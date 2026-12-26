@@ -178,6 +178,7 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
   - bridges D3D11 render targets and `MotionVectors` buffers to D3D12 via shared textures and `ID3D11Fence`/`ID3D12Fence` synchronization, loading `amd_fidelityfx_loader_dx12.dll` / `amd_fidelityfx_upscaler_dx12.dll` (and driver `amdxcffx64.dll` for FSR 4 when present)
   - auto-detects live provider versions (`FSR 3.1.x` / `FSR 4.x`) for UI labels, supports 5 quality presets (`NativeAA`, `Quality`, `Balanced`, `Performance`, `UltraPerformance`), configurable sharpening (`UpscalerSharpness`), Halton(2,3) phase-matched jitter, automatic negative texture `MipmapBias`, and graceful fallback when unavailable
 - Applies FSR 1 EASU spatial upscaling with configurable RCAS sharpening (`Upscaler`) when `SMAA T2x` runs below `100%` `ResolutionScale`, while keeping scaled windowed-sinc resampling for other manual modes and >100% SSAA downsampling
+  - fixes a duplicate variable name in the EASU pixel shader that prevented FSR 1 from compiling and caused a fallback to windowed-sinc resampling
 - Replaces Frostbite's Lanczos resampler with a 1-pass bilinear-paired scaled windowed-sinc resampler for sharper upscaling and cleaner SSAA downscaling
 - Fixes AR overlays and 3D HUD widgets under `ResolutionScale != 100%` and SMAA T2x so overlays align and occlude properly
   - syncs `RacingFeatures` overlay viewports to unscaled display dimensions so jump arcs, junction signs, and start regions align at any scale
