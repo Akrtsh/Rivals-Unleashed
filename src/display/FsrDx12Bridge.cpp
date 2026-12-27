@@ -329,9 +329,7 @@ std::atomic<bool>                g_bypassAmdxcSigCheck{false};
 std::atomic<uint32_t>            g_activeVerifyCalls{0u};
 ru::seh::FaultSite               g_amdxcScanFault{"FsrDx12Bridge::AmdxcPeScan"};
 
-bool    g_dirsCached = false;
-wchar_t g_exeDir[MAX_PATH * 4]{};
-wchar_t g_scriptsDir[MAX_PATH * 4]{};
+bool    g_selfDirCached = false;
 wchar_t g_selfDir[MAX_PATH * 4]{};
 
 void AnchorFuncForModulePath() noexcept {}
@@ -473,43 +471,36 @@ void NormalizeDirString(const wchar_t* input, wchar_t* outBuf, size_t outCap) no
     }
 }
 
-void CacheAllowedFfxDirsLocked() noexcept {
-    if (g_dirsCached) {
+void CacheSelfDirLocked() noexcept {
+    if (g_selfDirCached) {
         return;
     }
-    g_dirsCached = true;
+    g_selfDirCached = true;
 
     wchar_t modBuf[MAX_PATH * 4]{};
-    const DWORD exeLen = GetModuleFileNameW(nullptr, modBuf, static_cast<DWORD>(_countof(modBuf)));
-    if (exeLen > 0u && exeLen < _countof(modBuf)) {
+    HMODULE selfMod = nullptr;
+    (void)GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&AnchorFuncForModulePath),
+        &selfMod);
+
+    DWORD selfLen = 0u;
+    if (selfMod != nullptr) {
+        selfLen = GetModuleFileNameW(selfMod, modBuf, static_cast<DWORD>(_countof(modBuf)));
+    }
+    if (selfLen == 0u || selfLen >= _countof(modBuf)) {
+        selfLen = GetModuleFileNameW(nullptr, modBuf, static_cast<DWORD>(_countof(modBuf)));
+    }
+    if (selfLen > 0u && selfLen < _countof(modBuf)) {
         wchar_t* lastSlash = wcsrchr(modBuf, L'\\');
         if (lastSlash != nullptr) {
             *lastSlash = L'\0';
-            NormalizeDirString(modBuf, g_exeDir, _countof(g_exeDir));
-            if (g_exeDir[0] != L'\0') {
-                _snwprintf_s(g_scriptsDir, _countof(g_scriptsDir), _TRUNCATE, L"%ls\\Scripts", g_exeDir);
-            }
-        }
-    }
-
-    HMODULE selfMod = nullptr;
-    if (GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&AnchorFuncForModulePath),
-            &selfMod) &&
-        selfMod != nullptr) {
-        const DWORD selfLen = GetModuleFileNameW(selfMod, modBuf, static_cast<DWORD>(_countof(modBuf)));
-        if (selfLen > 0u && selfLen < _countof(modBuf)) {
-            wchar_t* lastSlash = wcsrchr(modBuf, L'\\');
-            if (lastSlash != nullptr) {
-                *lastSlash = L'\0';
-                NormalizeDirString(modBuf, g_selfDir, _countof(g_selfDir));
-            }
+            NormalizeDirString(modBuf, g_selfDir, _countof(g_selfDir));
         }
     }
 }
 
-bool IsGameDirFidelityFxDllPath(LPCWSTR filePath) noexcept {
+bool IsAsiDirFidelityFxDllPath(LPCWSTR filePath) noexcept {
     if (filePath == nullptr || filePath[0] == L'\0') {
         return false;
     }
@@ -549,9 +540,7 @@ bool IsGameDirFidelityFxDllPath(LPCWSTR filePath) noexcept {
     wmemcpy(dirBuf, dirStart, dirLen);
     dirBuf[dirLen] = L'\0';
 
-    return (g_exeDir[0] != L'\0' && _wcsicmp(dirBuf, g_exeDir) == 0) ||
-           (g_scriptsDir[0] != L'\0' && _wcsicmp(dirBuf, g_scriptsDir) == 0) ||
-           (g_selfDir[0] != L'\0' && _wcsicmp(dirBuf, g_selfDir) == 0);
+    return g_selfDir[0] != L'\0' && _wcsicmp(dirBuf, g_selfDir) == 0;
 }
 
 class ScopedAmdxcBypassArm {
@@ -573,7 +562,7 @@ uint32_t __fastcall DetourVerifyFfxDll(LPCWSTR filePath) noexcept {
 
     if (filePath != nullptr && filePath[0] != L'\0') {
         if (g_bypassAmdxcSigCheck.load(std::memory_order_acquire) ||
-            IsGameDirFidelityFxDllPath(filePath)) {
+            IsAsiDirFidelityFxDllPath(filePath)) {
             return 0u;
         }
     }
@@ -825,7 +814,7 @@ void ResetAmdxcVerifyBypassLocked() noexcept {
 }
 
 bool EnsureAmdxcVerifyBypassLocked(HMODULE hAmdxcffx) noexcept {
-    CacheAllowedFfxDirsLocked();
+    CacheSelfDirLocked();
     if (hAmdxcffx == nullptr) {
         return false;
     }
@@ -876,29 +865,25 @@ std::filesystem::path GetModuleDirFromHandle(HMODULE mod) noexcept {
 }
 
 HMODULE FindAndLoadFidelityFxDllLocked(const wchar_t* dllName) noexcept {
-    if (dllName == nullptr || dllName[0] == L'\0') {
+    if (dllName == nullptr || dllName[0] == L'\0' || g_selfDir[0] == L'\0') {
         return nullptr;
     }
-    if (HMODULE existing = GetModuleHandleW(dllName)) {
+
+    wchar_t cand[MAX_PATH * 4]{};
+    const int written = _snwprintf_s(cand, _countof(cand), _TRUNCATE, L"%ls\\%ls", g_selfDir, dllName);
+    if (written <= 0) {
+        return nullptr;
+    }
+    if (HMODULE existing = GetModuleHandleW(cand)) {
         return existing;
     }
 
-    const wchar_t* const dirs[3] = { g_exeDir, g_scriptsDir, g_selfDir };
-    wchar_t cand[MAX_PATH * 4]{};
-    for (const wchar_t* dir : dirs) {
-        if (dir[0] == L'\0') {
-            continue;
+    const DWORD attrs = GetFileAttributesW(cand);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+        if (HMODULE loaded = LoadLibraryExW(cand, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
+            return loaded;
         }
-        const int written = _snwprintf_s(cand, _countof(cand), _TRUNCATE, L"%ls\\%ls", dir, dllName);
-        if (written <= 0) {
-            continue;
-        }
-        const DWORD attrs = GetFileAttributesW(cand);
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
-            if (HMODULE loaded = LoadLibraryW(cand)) {
-                return loaded;
-            }
-        }
+        return LoadLibraryW(cand);
     }
     return nullptr;
 }
@@ -912,13 +897,23 @@ bool LoadFidelityFxApiLocked(FsrBridgeState& b, const char*& outErr) noexcept {
         return true;
     }
 
-    CacheAllowedFfxDirsLocked();
+    CacheSelfDirLocked();
     (void)FindAndLoadFidelityFxDllLocked(L"amd_fidelityfx_loader_dx12.dll");
     if (b.hUpscalerDll == nullptr) {
         b.hUpscalerDll = FindAndLoadFidelityFxDllLocked(L"amd_fidelityfx_upscaler_dx12.dll");
+        if (b.hUpscalerDll != nullptr) {
+            wchar_t loadedPath[MAX_PATH * 4]{};
+            const DWORD pathLen = GetModuleFileNameW(
+                b.hUpscalerDll, loadedPath, static_cast<DWORD>(_countof(loadedPath)));
+            if (pathLen > 0u && pathLen < _countof(loadedPath)) {
+                log::Debug(
+                    "FsrDx12Bridge: loaded %s.",
+                    ru::mem::WideToUtf8(std::wstring_view(loadedPath, pathLen)).c_str());
+            }
+        }
     }
     if (b.hUpscalerDll == nullptr) {
-        outErr = "amd_fidelityfx_upscaler_dx12.dll not found";
+        outErr = "amd_fidelityfx_upscaler_dx12.dll not found next to RivalsUnleashed.asi";
         return false;
     }
 

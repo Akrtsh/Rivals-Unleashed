@@ -304,29 +304,21 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
     const std::filesystem::path dllDir = GetModuleDirectory(hinstDLL);
     *g_exeDir = exeDir;
 
-    std::filesystem::path iniPath;
-    bool iniFound = false;
-    if (!dllDir.empty()) {
-        iniPath = dllDir / L"RivalsUnleashed.ini";
-        iniFound = Config::Load(iniPath);
-    }
-    if (!iniFound && !exeDir.empty() && exeDir != dllDir) {
-        iniPath = exeDir / L"RivalsUnleashed.ini";
-        iniFound = Config::Load(iniPath);
-    }
     const std::filesystem::path defaultDir = !dllDir.empty() ? dllDir : exeDir;
-    if (!iniFound && !defaultDir.empty()) {
-        Config::SetIniPath(defaultDir / L"RivalsUnleashed.ini");
+    if (!defaultDir.empty()) {
+        const std::filesystem::path iniPath = defaultDir / L"RivalsUnleashed.ini";
+        Config::SetIniPath(iniPath);
+        (void)Config::Load(iniPath);
     }
 
     const Config& cfg = Config::Get();
     log::Init(defaultDir / L"RivalsUnleashed.log", cfg.logLevel);
-    log::Info("Rivals-Unleashed v" RU_VERSION_STRING " attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
+    log::Info("Rivals-Unleashed v" RU_VERSION_STRING " loaded via %s (PID=%lu).", GetBuildTargetName(), GetCurrentProcessId());
     Config::FlushLoadDiagnostics();
 
     ru::events::RegisterOnCleanExit([]() {
         ru::seh::DumpFaultSummary();
-        log::Info("Rivals-Unleashed: game window closing; flushing log.");
+        log::Info("Rivals-Unleashed: shutting down; flushing log.");
         log::Flush();
     });
 

@@ -734,8 +734,14 @@ const char* FormatReflexModeValue(ReflexMode mode) noexcept {
 }
 
 std::filesystem::path ResolveDefaultIniPath() {
+    HMODULE selfMod = nullptr;
+    (void)GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&ResolveDefaultIniPath),
+        &selfMod);
+
     wchar_t buf[MAX_PATH * 4]{};
-    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    const DWORD len = GetModuleFileNameW(selfMod, buf, static_cast<DWORD>(std::size(buf)));
     if (len == 0 || len >= std::size(buf)) {
         return std::filesystem::path(L"RivalsUnleashed.ini");
     }

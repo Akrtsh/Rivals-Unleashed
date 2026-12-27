@@ -688,8 +688,9 @@ DWORD WINAPI ProfilerBootstrapThread(LPVOID) {
         return 0;
     }
 
-    ru::log::Init(*g_exeDir / L"RivalsProfiler.log", ru::log::LogLevel::Info);
-    ru::log::Info("RivalsProfiler: attached standalone (PID=%lu, vanilla mode).", GetCurrentProcessId());
+    const std::filesystem::path logDir = !g_dllDir->empty() ? *g_dllDir : *g_exeDir;
+    ru::log::Init(logDir / L"RivalsProfiler.log", ru::log::LogLevel::Info);
+    ru::log::Debug("Profiler: attached standalone (PID=%lu, vanilla mode).", GetCurrentProcessId());
 
     TryArmIatHooks();
     ULONGLONG unpackTick = 0;
