@@ -951,10 +951,14 @@ bool AcquireEnvD3dSnapshot(
     DXGI_FORMAT depthFmt,
     DXGI_FORMAT depthSrvFmt,
     EnvD3dSnapshot& out) noexcept {
-    if (!dev) {
+    if (!dev || g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
     AcquireSRWLockExclusive(&g_lock);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_lock);
+        return false;
+    }
     bool ready = (g_d3d.device == dev && g_d3d.vs != nullptr && g_d3d.ps != nullptr &&
                   g_d3d.csMips1To5 != nullptr && g_d3d.csTail != nullptr);
     if (!ready) {
@@ -1893,6 +1897,21 @@ void OnInitRtDepthArraySliceMid(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void ShutdownDynamicEnvmapOpt() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
+        log::Warn("DynamicEnvmapOpt: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
+        return;
+    }
+    AcquireSRWLockExclusive(&g_lock);
+    ReleaseAllD3dResourcesLocked();
+    g_compileFailed = false;
+    g_failedDevice  = nullptr;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
 } // namespace
 
 void SetEnvmapGpuPassHook(EnvmapGpuPassHook hook) noexcept {
@@ -1995,6 +2014,7 @@ void InstallDynamicEnvmapOpt() noexcept {
         return;
     }
     tx.Commit();
+    ru::events::RegisterOnCleanExit(&ShutdownDynamicEnvmapOpt);
 
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrCreateEnvTargetsRootBeg,

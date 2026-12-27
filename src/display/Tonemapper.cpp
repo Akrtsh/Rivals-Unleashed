@@ -581,7 +581,7 @@ bool TryCreateFusedLut3DLocked(ID3D11Device* device, DXGI_FORMAT fmt) noexcept {
 }
 
 bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
-    if (!device) {
+    if (!device || g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
     if (g_device == device && g_vs && g_csBakeGt7 && g_csBakeAgx &&
@@ -1285,6 +1285,20 @@ void __fastcall Hooked_DrawTonemap(void* ppDrawCtx, const void* tonemapParams) {
     }
 }
 
+void ShutdownTonemapper() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        log::Warn("Tonemapper: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
+        return;
+    }
+    AcquireSRWLockExclusive(&g_d3dLock);
+    ReleaseAllD3DResourcesLocked();
+    g_compileFailed = false;
+    ReleaseSRWLockExclusive(&g_d3dLock);
+}
+
 } // namespace
 
 void SetTonemapperMode(TonemapperMode mode) noexcept {
@@ -1339,6 +1353,7 @@ void InstallTonemapper() noexcept {
         g_installed.store(false, std::memory_order_release);
         return;
     }
+    ru::events::RegisterOnCleanExit(&ShutdownTonemapper);
 
     const char* modeName = "Default";
     const TonemapperMode curMode = Config::Get().tonemapper;

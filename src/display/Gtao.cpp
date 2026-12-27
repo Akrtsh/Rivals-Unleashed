@@ -2183,6 +2183,7 @@ void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t 
     }
 
     if (hbaoSystem == nullptr &&
+        !g_shuttingDown.load(std::memory_order_acquire) &&
         !g_gtaoEnabled.load(std::memory_order_acquire) &&
         g_lazyHbaoArmed.load(std::memory_order_acquire)) {
         hbaoSystem = EnsureStockHbaoSystemAllocated();
@@ -2194,6 +2195,10 @@ void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t 
 
 void ShutdownGtao() noexcept {
     g_shuttingDown.store(true, std::memory_order_release);
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        log::Warn("Gtao: active hook calls did not drain within 200 ms; skipping resource release.");
+        return;
+    }
     AcquireSRWLockExclusive(&g_captureLock);
     g_capturedView = {};
     ReleaseSRWLockExclusive(&g_captureLock);
@@ -2216,6 +2221,7 @@ void SetGtaoEnabled(bool enabled) noexcept {
 }
 
 GtaoDebugSrv GetGtaoDebugSrv() noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     GtaoDebugSrv out{};
     if (g_shuttingDown.load(std::memory_order_acquire) || !g_gtaoEnabled.load(std::memory_order_acquire)) {
         return out;

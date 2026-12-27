@@ -1887,6 +1887,10 @@ void InstallShadowCascadeCache() noexcept {
     });
     ru::events::RegisterOnCleanExit([]() {
         g_shuttingDown.store(true, std::memory_order_release);
+        if (!ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
+            log::Warn("ShadowCascadeCache: active hook calls did not drain within 200 ms; skipping resource release.");
+            return;
+        }
         AcquireSRWLockExclusive(&g_cacheLock);
         ReleaseAllD3dResourcesLocked();
         ReleaseSRWLockExclusive(&g_cacheLock);

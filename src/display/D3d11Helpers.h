@@ -462,9 +462,24 @@ inline void ReleasePtrArray(auto& arr) noexcept {
     }
 }
 
+inline ID3D11DeviceContext1* AcquireCtx1(
+    ID3D11DeviceContext* ctx,
+    ID3D11DeviceContext1* ctx1,
+    ID3D11DeviceContext1*& cachedCtx1) noexcept {
+    if (ctx1 != nullptr) {
+        return ctx1;
+    }
+    if (cachedCtx1 == nullptr &&
+        FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1),
+                                   reinterpret_cast<void**>(&cachedCtx1)))) {
+        cachedCtx1 = nullptr;
+    }
+    return cachedCtx1;
+}
+
 } // namespace detail
 
-// Trivially destructible CS pipeline snapshot (explicit Release() required).
+// Trivially destructible CS pipeline snapshot (single ctx1 QI, explicit Release() required).
 template <UINT CsSrvs, UINT CsUavs, UINT CsSamps, UINT CsCbs>
 struct SavedCsState {
     ID3D11ComputeShader*       cs = nullptr;
@@ -472,8 +487,10 @@ struct SavedCsState {
     ID3D11UnorderedAccessView* uavs[(CsUavs > 0u) ? CsUavs : 1u]{};
     ID3D11SamplerState*        samps[(CsSamps > 0u) ? CsSamps : 1u]{};
     SavedConstantBuffers<(CsCbs > 0u) ? CsCbs : 1u> cbs{};
+    ID3D11DeviceContext1*      cachedCtx1 = nullptr;
 
     void Save(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
+        Release();
         if (ctx == nullptr) {
             return;
         }
@@ -481,14 +498,20 @@ struct SavedCsState {
         if constexpr (CsSrvs > 0u) ctx->CSGetShaderResources(0u, CsSrvs, srvs);
         if constexpr (CsUavs > 0u) ctx->CSGetUnorderedAccessViews(0u, CsUavs, uavs);
         if constexpr (CsSamps > 0u) ctx->CSGetSamplers(0u, CsSamps, samps);
-        if constexpr (CsCbs > 0u) cbs.SaveCS(ctx, 0u, ctx1);
+        if constexpr (CsCbs > 0u) {
+            ID3D11DeviceContext1* activeCtx1 = detail::AcquireCtx1(ctx, ctx1, cachedCtx1);
+            cbs.SaveCS(ctx, 0u, activeCtx1);
+        }
     }
 
     void Restore(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
         if (ctx != nullptr) {
             UnbindCsResources(ctx, CsSrvs, CsUavs);
             ctx->CSSetShader(cs, nullptr, 0u);
-            if constexpr (CsCbs > 0u) cbs.RestoreCS(ctx, 0u, ctx1);
+            if constexpr (CsCbs > 0u) {
+                ID3D11DeviceContext1* activeCtx1 = (ctx1 != nullptr) ? ctx1 : cachedCtx1;
+                cbs.RestoreCS(ctx, 0u, activeCtx1);
+            }
             if constexpr (CsSamps > 0u) ctx->CSSetSamplers(0u, CsSamps, samps);
             if constexpr (CsSrvs > 0u) ctx->CSSetShaderResources(0u, CsSrvs, srvs);
             if constexpr (CsUavs > 0u) ctx->CSSetUnorderedAccessViews(0u, CsUavs, uavs, nullptr);
@@ -502,6 +525,7 @@ struct SavedCsState {
         if constexpr (CsUavs > 0u) detail::ReleasePtrArray(uavs);
         if constexpr (CsSamps > 0u) detail::ReleasePtrArray(samps);
         if constexpr (CsCbs > 0u) cbs.Release();
+        if constexpr (CsCbs > 0u) SafeRelease(cachedCtx1);
     }
 };
 static_assert(std::is_trivially_destructible_v<SavedCsState<8u, 4u, 2u, 2u>>);
@@ -551,14 +575,12 @@ struct SavedGraphicsState {
     float                     blendFac[4]{};
     UINT                      sampleMask = 0xFFFFFFFFu;
     ID3D11RasterizerState*    rs         = nullptr;
+    ID3D11DeviceContext1*     cachedCtx1 = nullptr;
 
-    void Save(ID3D11DeviceContext* ctx) noexcept {
+    void Save(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
+        Release();
         if (ctx == nullptr) {
             return;
-        }
-        ID3D11DeviceContext1* ctx1 = nullptr;
-        if constexpr (VsCbs > 0u || PsCbs > 0u) {
-            ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1));
         }
         if constexpr (SaveOm && OmRts > 0u) ctx->OMGetRenderTargets(OmRts, rtvs, &dsv);
         if constexpr (SaveVp) {
@@ -576,8 +598,11 @@ struct SavedGraphicsState {
         ctx->GSGetShader(&gs, nullptr, nullptr);
         ctx->HSGetShader(&hs, nullptr, nullptr);
         ctx->DSGetShader(&ds, nullptr, nullptr);
-        if constexpr (VsCbs > 0u) vsCbs.SaveVS(ctx, 0u, ctx1);
-        if constexpr (PsCbs > 0u) psCbs.SavePS(ctx, 0u, ctx1);
+        if constexpr (VsCbs > 0u || PsCbs > 0u) {
+            ID3D11DeviceContext1* activeCtx1 = detail::AcquireCtx1(ctx, ctx1, cachedCtx1);
+            if constexpr (VsCbs > 0u) vsCbs.SaveVS(ctx, 0u, activeCtx1);
+            if constexpr (PsCbs > 0u) psCbs.SavePS(ctx, 0u, activeCtx1);
+        }
         if constexpr (VsSrvs > 0u) ctx->VSGetShaderResources(0u, VsSrvs, vsSrvs);
         if constexpr (PsSrvs > 0u) ctx->PSGetShaderResources(0u, PsSrvs, psSrvs);
         if constexpr (VsSamps > 0u) ctx->VSGetSamplers(0u, VsSamps, vsSamps);
@@ -589,10 +614,9 @@ struct SavedGraphicsState {
         ctx->OMGetDepthStencilState(&dss, &stencilRef);
         ctx->OMGetBlendState(&bs, blendFac, &sampleMask);
         ctx->RSGetState(&rs);
-        SafeRelease(ctx1);
     }
 
-    void Restore(ID3D11DeviceContext* ctx) noexcept {
+    void Restore(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
         if (ctx != nullptr) {
             if constexpr (SaveOm && OmRts > 0u) {
                 if constexpr (PsSrvs > 0u) {
@@ -604,10 +628,6 @@ struct SavedGraphicsState {
                     ctx->VSSetShaderResources(0u, VsSrvs, nullVs);
                 }
                 ctx->OMSetRenderTargets(OmRts, rtvs, dsv);
-            }
-            ID3D11DeviceContext1* ctx1 = nullptr;
-            if constexpr (VsCbs > 0u || PsCbs > 0u) {
-                ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1));
             }
             if constexpr (SaveVp) {
                 if (numVps > 0u) {
@@ -626,8 +646,11 @@ struct SavedGraphicsState {
             ctx->GSSetShader(gs, nullptr, 0u);
             ctx->HSSetShader(hs, nullptr, 0u);
             ctx->DSSetShader(ds, nullptr, 0u);
-            if constexpr (VsCbs > 0u) vsCbs.RestoreVS(ctx, 0u, ctx1);
-            if constexpr (PsCbs > 0u) psCbs.RestorePS(ctx, 0u, ctx1);
+            if constexpr (VsCbs > 0u || PsCbs > 0u) {
+                ID3D11DeviceContext1* activeCtx1 = (ctx1 != nullptr) ? ctx1 : cachedCtx1;
+                if constexpr (VsCbs > 0u) vsCbs.RestoreVS(ctx, 0u, activeCtx1);
+                if constexpr (PsCbs > 0u) psCbs.RestorePS(ctx, 0u, activeCtx1);
+            }
             if constexpr (VsSrvs > 0u) ctx->VSSetShaderResources(0u, VsSrvs, vsSrvs);
             if constexpr (PsSrvs > 0u) ctx->PSSetShaderResources(0u, PsSrvs, psSrvs);
             if constexpr (VsSamps > 0u) ctx->VSSetSamplers(0u, VsSamps, vsSamps);
@@ -639,7 +662,6 @@ struct SavedGraphicsState {
             ctx->OMSetDepthStencilState(dss, stencilRef);
             ctx->OMSetBlendState(bs, blendFac, sampleMask);
             ctx->RSSetState(rs);
-            SafeRelease(ctx1);
         }
         Release();
     }
@@ -655,6 +677,7 @@ struct SavedGraphicsState {
         SafeRelease(ds);
         if constexpr (VsCbs > 0u) vsCbs.Release();
         if constexpr (PsCbs > 0u) psCbs.Release();
+        if constexpr (VsCbs > 0u || PsCbs > 0u) SafeRelease(cachedCtx1);
         if constexpr (VsSrvs > 0u) detail::ReleasePtrArray(vsSrvs);
         if constexpr (PsSrvs > 0u) detail::ReleasePtrArray(psSrvs);
         if constexpr (VsSamps > 0u) detail::ReleasePtrArray(vsSamps);
@@ -716,14 +739,12 @@ struct SavedCombinedD3dState {
     float                      blendFac[4]{};
     UINT                       sampleMask = 0xFFFFFFFFu;
     ID3D11RasterizerState*     rs         = nullptr;
+    ID3D11DeviceContext1*      cachedCtx1 = nullptr;
 
-    void Save(ID3D11DeviceContext* ctx) noexcept {
+    void Save(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
+        Release();
         if (ctx == nullptr) {
             return;
-        }
-        ID3D11DeviceContext1* ctx1 = nullptr;
-        if constexpr (VsCbs > 0u || PsCbs > 0u || CsCbs > 0u) {
-            ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1));
         }
 
         if constexpr (OmRts > 0u && SaveOmUavs) {
@@ -754,9 +775,12 @@ struct SavedCombinedD3dState {
         ctx->GSGetShader(&gs, nullptr, nullptr);
         ctx->HSGetShader(&hs, nullptr, nullptr);
         ctx->DSGetShader(&ds, nullptr, nullptr);
-        if constexpr (VsCbs > 0u) vsCbs.SaveVS(ctx, 0u, ctx1);
-        if constexpr (PsCbs > 0u) psCbs.SavePS(ctx, 0u, ctx1);
-        if constexpr (CsCbs > 0u) csCbs.SaveCS(ctx, 0u, ctx1);
+        if constexpr (VsCbs > 0u || PsCbs > 0u || CsCbs > 0u) {
+            ID3D11DeviceContext1* activeCtx1 = detail::AcquireCtx1(ctx, ctx1, cachedCtx1);
+            if constexpr (VsCbs > 0u) vsCbs.SaveVS(ctx, 0u, activeCtx1);
+            if constexpr (PsCbs > 0u) psCbs.SavePS(ctx, 0u, activeCtx1);
+            if constexpr (CsCbs > 0u) csCbs.SaveCS(ctx, 0u, activeCtx1);
+        }
         if constexpr (VsSrvs > 0u) ctx->VSGetShaderResources(0u, VsSrvs, vsSrvs);
         if constexpr (PsSrvs > 0u) ctx->PSGetShaderResources(0u, PsSrvs, psSrvs);
         if constexpr (CsSrvs > 0u) ctx->CSGetShaderResources(0u, CsSrvs, csSrvs);
@@ -766,11 +790,9 @@ struct SavedCombinedD3dState {
         ctx->OMGetDepthStencilState(&dss, &stencilRef);
         ctx->OMGetBlendState(&bs, blendFac, &sampleMask);
         ctx->RSGetState(&rs);
-
-        SafeRelease(ctx1);
     }
 
-    void Restore(ID3D11DeviceContext* ctx) noexcept {
+    void Restore(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
         if (ctx != nullptr) {
             UnbindCsResources(ctx, CsSrvs, CsUavs);
             if constexpr (PsSrvs > 0u) {
@@ -780,11 +802,6 @@ struct SavedCombinedD3dState {
             if constexpr (VsSrvs > 0u) {
                 ID3D11ShaderResourceView* nullVs[VsSrvs]{};
                 ctx->VSSetShaderResources(0u, VsSrvs, nullVs);
-            }
-
-            ID3D11DeviceContext1* ctx1 = nullptr;
-            if constexpr (VsCbs > 0u || PsCbs > 0u || CsCbs > 0u) {
-                ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1));
             }
 
             if constexpr (OmRts > 0u && SaveOmUavs) {
@@ -825,9 +842,12 @@ struct SavedCombinedD3dState {
             ctx->GSSetShader(gs, nullptr, 0u);
             ctx->HSSetShader(hs, nullptr, 0u);
             ctx->DSSetShader(ds, nullptr, 0u);
-            if constexpr (VsCbs > 0u) vsCbs.RestoreVS(ctx, 0u, ctx1);
-            if constexpr (PsCbs > 0u) psCbs.RestorePS(ctx, 0u, ctx1);
-            if constexpr (CsCbs > 0u) csCbs.RestoreCS(ctx, 0u, ctx1);
+            if constexpr (VsCbs > 0u || PsCbs > 0u || CsCbs > 0u) {
+                ID3D11DeviceContext1* activeCtx1 = (ctx1 != nullptr) ? ctx1 : cachedCtx1;
+                if constexpr (VsCbs > 0u) vsCbs.RestoreVS(ctx, 0u, activeCtx1);
+                if constexpr (PsCbs > 0u) psCbs.RestorePS(ctx, 0u, activeCtx1);
+                if constexpr (CsCbs > 0u) csCbs.RestoreCS(ctx, 0u, activeCtx1);
+            }
             if constexpr (VsSrvs > 0u) ctx->VSSetShaderResources(0u, VsSrvs, vsSrvs);
             if constexpr (PsSrvs > 0u) ctx->PSSetShaderResources(0u, PsSrvs, psSrvs);
             if constexpr (CsSrvs > 0u) ctx->CSSetShaderResources(0u, CsSrvs, csSrvs);
@@ -837,8 +857,6 @@ struct SavedCombinedD3dState {
             ctx->OMSetDepthStencilState(dss, stencilRef);
             ctx->OMSetBlendState(bs, blendFac, sampleMask);
             ctx->RSSetState(rs);
-
-            SafeRelease(ctx1);
         }
         Release();
     }
@@ -858,6 +876,7 @@ struct SavedCombinedD3dState {
         if constexpr (VsCbs > 0u) vsCbs.Release();
         if constexpr (PsCbs > 0u) psCbs.Release();
         if constexpr (CsCbs > 0u) csCbs.Release();
+        if constexpr (VsCbs > 0u || PsCbs > 0u || CsCbs > 0u) SafeRelease(cachedCtx1);
         if constexpr (VsSrvs > 0u) detail::ReleasePtrArray(vsSrvs);
         if constexpr (PsSrvs > 0u) detail::ReleasePtrArray(psSrvs);
         if constexpr (CsSrvs > 0u) detail::ReleasePtrArray(csSrvs);

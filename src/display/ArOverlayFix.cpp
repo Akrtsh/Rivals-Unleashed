@@ -2,6 +2,7 @@
 #include "display/ArOverlayFix.h"
 #include "display/D3d11Helpers.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -875,6 +876,20 @@ void InstallUiBillboardNanGuard() {
     }
 }
 
+void ShutdownArOverlayFix() noexcept {
+    if (g_shuttingDownArOverlay.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!ru::hooks::DrainActiveCalls(g_activeArOverlayHookCalls, 200)) {
+        log::Warn("ArOverlayFix: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
+        return;
+    }
+    AcquireSRWLockExclusive(&g_arDepthD3dLock);
+    ReleaseArDepthResourcesLocked();
+    g_arDepthInitFailed = false;
+    ReleaseSRWLockExclusive(&g_arDepthD3dLock);
+}
+
 } // namespace
 
 void InstallArOverlayFix() {
@@ -957,6 +972,7 @@ void InstallArOverlayFix() {
         g_installed.store(false, std::memory_order_release);
         return;
     }
+    ru::events::RegisterOnCleanExit(&ShutdownArOverlayFix);
 
     log::Debug(
         "ArOverlayFix: armed RacingFeatures::drawAROverlays viewport sync, AR de-jitter & SV_Depth resample hook @ 0x%llX..0x%llX (updateMatrices=%d, setJitterOffset=%d).",

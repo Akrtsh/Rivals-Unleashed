@@ -2,6 +2,7 @@
 #include "display/TiledLightsFix.h"
 #include "display/D3d11Helpers.h"
 
+#include "core/Callbacks.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -373,6 +374,7 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_dispatchMidHook{};
 std::atomic<uint32_t>         g_activeCalls{0u};
 std::atomic<bool>             g_installed{false};
+std::atomic<bool>             g_shuttingDown{false};
 std::atomic<bool>             g_loggedActive{false};
 
 SRWLOCK              g_shaderLock = SRWLOCK_INIT;
@@ -389,7 +391,7 @@ void ReleaseShadersLocked() noexcept {
 
 bool EnsureShadersReady(ID3D11DeviceContext* d3dCtx, bool twoUav, ID3D11ComputeShader*& outCs) noexcept {
     outCs = nullptr;
-    if (!d3dCtx) {
+    if (!d3dCtx || g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
 
@@ -400,6 +402,11 @@ bool EnsureShadersReady(ID3D11DeviceContext* d3dCtx, bool twoUav, ID3D11ComputeS
     }
 
     AcquireSRWLockExclusive(&g_shaderLock);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_shaderLock);
+        dev->Release();
+        return false;
+    }
     if (g_cachedDevice != dev) {
         ReleaseShadersLocked();
         g_cachedDevice  = dev;
@@ -460,6 +467,9 @@ bool EnsureShadersReady(ID3D11DeviceContext* d3dCtx, bool twoUav, ID3D11ComputeS
 
 void OnDrawTiledCsDispatchMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
 
     const uintptr_t renderCtx = ctx.rcx;
     const uintptr_t passParams = ctx.r14;
@@ -528,6 +538,20 @@ void OnDrawTiledCsDispatchMid(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void ShutdownTiledLightsFix() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
+        ru::log::Warn("TiledLightsFix: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
+        return;
+    }
+    AcquireSRWLockExclusive(&g_shaderLock);
+    ReleaseShadersLocked();
+    g_compileFailed = false;
+    ReleaseSRWLockExclusive(&g_shaderLock);
+}
+
 } // namespace
 
 void InstallTiledLightsFix() noexcept {
@@ -581,7 +605,9 @@ void InstallTiledLightsFix() noexcept {
                 sizeof(kSigDrawTiledCsDispatch),
                 &OnDrawTiledCsDispatchMid,
                 "TiledLightsFix::dispatch")) {
+            g_shuttingDown.store(false, std::memory_order_release);
             tx.Commit();
+            ru::events::RegisterOnCleanExit(&ShutdownTiledLightsFix);
             anyInstalled = true;
             PrecompileHlslShaderAsync(
                 "TiledLightsFix",

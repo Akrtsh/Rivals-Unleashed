@@ -3,6 +3,7 @@
 #include "display/D3d11Helpers.h"
 #include "display/MotionVectors.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -487,6 +488,7 @@ ru::NoDestruct<SafetyHookInline> g_drawSmaaEdgeHook{};
 ru::NoDestruct<SafetyHookInline> g_drawSmaaHook{};
 bool g_canCallUpdateMatrices = false;
 std::atomic<bool> g_installed{false};
+std::atomic<bool> g_shuttingDown{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<bool> g_loggedFirstEdgeDraw{false};
 std::atomic<bool> g_loggedFirstCustomDraw{false};
@@ -736,6 +738,9 @@ bool ComputeReprojectionMatrixFromViewsSeh(
 
 void OnCaptureSmaaT2xViewMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
     PendingT2xFrame frame{};
     if (!ComputeReprojectionMatrixFromViewsSeh(ctx.rsi, ctx.r15, frame)) {
         AcquireSRWLockExclusive(&g_frameLock);
@@ -889,7 +894,7 @@ bool ReadPpDrawCtxSeh(
 
 bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noexcept {
     outDeviceChanged = false;
-    if (!device) {
+    if (!device || g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
     if (g_cachedDevice == device &&
@@ -1073,7 +1078,8 @@ void __fastcall Hooked_DrawSmaaEdgeDetection(
     uint8_t useStencil) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
-    if (ExecuteCustomEdgeDetectionSeh(ppDrawCtx, srcTex, depthTex, useStencil)) {
+    if (!g_shuttingDown.load(std::memory_order_acquire) &&
+        ExecuteCustomEdgeDetectionSeh(ppDrawCtx, srcTex, depthTex, useStencil)) {
         return;
     }
 
@@ -1369,6 +1375,12 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
     void* prevTex,
     void* velTex) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        if (*g_drawSmaaHook) {
+            g_drawSmaaHook->call<void>(ppDrawCtx, currTex, prevTex, velTex);
+        }
+        return;
+    }
 
     PendingT2xFrame frame{};
     AcquireSRWLockExclusive(&g_frameLock);
@@ -1506,6 +1518,20 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
     }
 }
 
+void ShutdownSmaaT2xFix() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        log::Warn("SmaaT2xFix: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
+        return;
+    }
+    AcquireSRWLockExclusive(&g_d3dLock);
+    ReleaseD3DResourcesLocked();
+    g_shaderCompileFailed = false;
+    ReleaseSRWLockExclusive(&g_d3dLock);
+}
+
 } // namespace
 
 void InstallSmaaT2xFix() {
@@ -1590,6 +1616,7 @@ void InstallSmaaT2xFix() {
         "RenderView::updateMatrices",
         false);
 
+    g_shuttingDown.store(false, std::memory_order_release);
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 100);
     if (!tx.AddMid(
@@ -1618,6 +1645,7 @@ void InstallSmaaT2xFix() {
                   static_cast<unsigned long long>(kAddrDrawSmaaEdgeDetection));
     }
     tx.Commit();
+    ru::events::RegisterOnCleanExit(&ShutdownSmaaT2xFix);
 
     const bool smaaHighPrio = (Config::Get().antiAliasing == AntiAliasingMode::SmaaT2x);
     PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,

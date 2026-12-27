@@ -2526,6 +2526,10 @@ void InstallUnleashedShadows() noexcept {
     });
     ru::events::RegisterOnCleanExit([]() {
         g_shuttingDown.store(true, std::memory_order_release);
+        if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+            log::Warn("UnleashedShadows: active hook calls did not drain within 200 ms; skipping resource release.");
+            return;
+        }
         AcquireSRWLockExclusive(&g_d3dLock);
         ReleaseAllD3dResourcesLocked();
         ReleaseSRWLockExclusive(&g_d3dLock);

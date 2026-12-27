@@ -3332,6 +3332,10 @@ void InstallDiaphragmDof() noexcept {
     }
     ru::events::RegisterOnCleanExit([]() {
         g_shuttingDown.store(true, std::memory_order_release);
+        if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+            log::Warn("DiaphragmDof: active hook calls did not drain within 200 ms; skipping resource release.");
+            return;
+        }
         AcquireSRWLockExclusive(&g_d3dLock);
         ReleaseAllD3DResourcesLocked();
         ReleaseSRWLockExclusive(&g_d3dLock);
@@ -3420,6 +3424,7 @@ bool PrepareDeferredDof(
     ID3D11DeviceContext* d3dCtx,
     uint32_t             colorWidth,
     uint32_t             colorHeight) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> guard(g_activeHookCalls);
     if (g_shuttingDown.load(std::memory_order_acquire)) {
         ResetDeferredDof(0u);
         return false;
@@ -3433,6 +3438,7 @@ bool ExecuteDeferredDof(
     ID3D11RenderTargetView*   dstRtv,
     bool                      decodeSrgbInput,
     bool                      encodeSrgbOutput) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> guard(g_activeHookCalls);
     if (g_shuttingDown.load(std::memory_order_acquire)) {
         ResetDeferredDof(0u);
         return false;

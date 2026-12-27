@@ -719,6 +719,9 @@ bool CameraMatchesFrozenSnapshot(
 
 void OnStage15_5DrawRootViewMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
     const uintptr_t wrAddr      = static_cast<uintptr_t>(ctx.r15);
     const uintptr_t viewAddr    = static_cast<uintptr_t>(ctx.rsi);
     const uintptr_t renderCtx   = static_cast<uintptr_t>(ctx.r14);
@@ -1463,6 +1466,7 @@ using namespace ru::display::mv_detail;
 // ---------------------------------------------------------------------------
 
 void OnPreMainTransparent(void* worldRenderer, void* view, void* renderCtx, void* drawViewOutput) noexcept {
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (!IsReactiveMaskNeeded() || worldRenderer == nullptr || view == nullptr || renderCtx == nullptr) {
         return;
     }
@@ -1525,6 +1529,10 @@ void SetMvConsumerActive(MvConsumer consumer, bool active) noexcept {
 
 void OnCleanExitMotionVectors() noexcept {
     g_shuttingDown.store(true, std::memory_order_release);
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        log::Warn("MotionVectors: active hook calls did not drain within 200 ms; skipping resource release.");
+        return;
+    }
     ReleaseInactiveResources();
 }
 
@@ -1551,6 +1559,7 @@ void NotifyDofPassthrough(uint32_t viewIndex, bool passthrough) noexcept {
 
 // Caller must release every non-null returned SRV via ReleaseMotionVectorViewResources.
 MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex) noexcept {
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     MotionVectorViewResources out{};
     if (viewIndex >= kMaxViews || !IsMotionVectorsActive()) {
         return out;
@@ -1600,6 +1609,7 @@ void ReleaseMotionVectorViewResources(MotionVectorViewResources& res) noexcept {
 
 // Caller must release every non-null returned SRV via ReleaseViewDebugSrvs.
 DebugBufferSrvs GetViewDebugSrvs(uint32_t viewIndex) noexcept {
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     DebugBufferSrvs out{};
     if (viewIndex >= kMaxViews || !IsMotionVectorsActive() ||
         !g_debugSrvsCaptureActive.load(std::memory_order_acquire)) {
