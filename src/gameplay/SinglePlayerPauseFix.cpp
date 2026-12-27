@@ -9,6 +9,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "frostbite/MainStateObserver.h"
 #include "frostbite/Types.h"
 #include "gameplay/IntroSkipFix.h"
 
@@ -32,8 +33,6 @@ namespace {
 
 // Core Main loop & pause API
 constexpr uintptr_t kGlobalMainPtr            = 0x141A4A868ULL; // fb::Main*
-constexpr uintptr_t kAddrMainUpdate           = 0x14000C380ULL; // bool __fastcall Main::update(Main*)
-constexpr uintptr_t kAddrMainUpdateEnd        = 0x14000CAB1ULL;
 constexpr uintptr_t kAddrMainSetPaused        = 0x14000E840ULL; // Main::vt[5] (+0x28)
 constexpr uintptr_t kAddrMainIsPaused         = 0x14000CB30ULL; // Main::vt[6] (+0x30)
 constexpr uintptr_t kAddrMainWaitForServerJob = 0x14000CB70ULL; // Main::vt[7] (+0x38): joins prior frame's Job5 serverJob
@@ -72,17 +71,12 @@ constexpr uintptr_t kVtableSinglePlayerState  = 0x1415CCF08ULL;
 constexpr size_t    kOffStateName             = 0x98ULL;        // State::m_name (const char*)
 constexpr size_t    kOffSMMode                = 0x418ULL;       // int32 (diagnostic only; remains 0 in offline SP)
 
-// Driving Pause Menu singleton (ClientUIMenuRootWidgetEntity) & UISystem screen list
+// Driving Pause Menu singleton (ClientUIMenuRootWidgetEntity)
 constexpr uintptr_t kGlobalMenuRootWidgetPtr  = 0x141D9ECF0ULL; // set in ctor 0x1409E54B4, cleared in deinit 0x1409EC871
 constexpr uintptr_t kVtableMenuRootWidget     = 0x1415BE8A0ULL; // ClientUIMenuRootWidgetEntity vtable
 constexpr size_t    kOffEntityBus             = 0x20ULL;        // Entity::m_entityBus
 constexpr size_t    kOffEntityData            = 0x28ULL;        // Entity::m_data
 constexpr size_t    kOffMenuRootIsInGarage    = 0xC0ULL;        // UIMenuRootWidgetEntityData::IsInGarage (bool)
-constexpr uintptr_t kGlobalUiSystemPtr        = 0x141D09F10ULL; // UISystem* (verified via 0x140353CA0)
-constexpr size_t    kOffUiSysScreensBegin     = 0x398ULL;       // active ClientUIScreenRenderEntity* vector begin
-constexpr size_t    kOffUiSysScreensEnd       = 0x3A0ULL;       // active ClientUIScreenRenderEntity* vector end
-constexpr size_t    kOffScreenRenderScreenPtr = 0x40ULL;        // ClientUIScreenRenderEntity::m_screen (UICppScreen*)
-constexpr size_t    kOffScreenRenderEnabled   = 0x48ULL;        // ClientUIScreenRenderEntity::m_enabled (uint8)
 
 // MixManager & AudioCore voice pause subsystem
 constexpr uintptr_t kGlobalSoundSystemPtr          = 0x141DF2BA8ULL; // SoundSystem*
@@ -225,10 +219,6 @@ constexpr uintptr_t kBlueprintVtableMin       = ru::frostbite::kRdataStart; // .
 constexpr uintptr_t kBlueprintVtableMax       = ru::frostbite::kRdataEnd;   // .rdata vtable upper bound
 
 // Verified unpacked prologue byte signatures
-constexpr uint8_t kSigMainUpdate[16] = {
-    0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55,
-    0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24,
-};
 constexpr uint8_t kSigMainSetPaused[4] = {0x88, 0x51, 0x22, 0xC3};
 constexpr uint8_t kSigMainIsPaused[5]  = {0x0F, 0xB6, 0x41, 0x22, 0xC3};
 constexpr uint8_t kSigMainIsServerReady[16] = {
@@ -521,7 +511,6 @@ const char* DescribeReason(GateFailReason reason) noexcept {
 // ============================================================================
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-ru::NoDestruct<SafetyHookInline>   g_mainUpdateHook{};
 ru::NoDestruct<SafetyHookInline>   g_getSessionClockTimeHook{};
 ru::NoDestruct<SafetyHookInline>   g_updateGraphVoicesHook{};
 std::atomic<bool>                  g_installed{false};
@@ -572,23 +561,6 @@ uint64_t          g_clockUseSeq = 0;
 SessionClockSlot  g_clockSlots[4]{};
 std::atomic<bool> g_clockNeedsReset{false};
 std::atomic<bool> g_soloSpSessionActive{false};
-std::atomic<bool> g_uiContextUpdated{false};
-std::atomic<bool> g_inGarageOrHideout{false};
-std::atomic<bool> g_drivingMenuOpen{false};
-std::atomic<bool> g_screenFadeActive{false};
-std::atomic<bool> g_weatherValid{false};
-std::atomic<bool> g_weatherWet{false};
-std::atomic<uint64_t> g_mainFrameSequence{0ULL};
-
-// WeatherGlobalEntity singleton (0x140A550E0 writes 0x141DB31B0; vtable 0x1415E5B60;
-// Rain +0x40, Snow +0x44, Wetness +0x48 verified at 0x140A541A0 / 0x140A54B20).
-constexpr uintptr_t kGlobalWeatherEntityPtr   = 0x141DB31B0ULL;
-constexpr uintptr_t kVtableWeatherGlobal      = 0x1415E5B60ULL;
-constexpr uintptr_t kOffWeatherRain           = 0x0040ULL;
-constexpr uintptr_t kOffWeatherSnow           = 0x0044ULL;
-constexpr uintptr_t kOffWeatherWetness        = 0x0048ULL;
-constexpr float     kWeatherRainSnowThreshold = 0.01f;
-constexpr float     kWeatherWetnessThreshold  = 0.02f;
 
 // Throttled unpaused peer-connection probe cache (only used when pause menu & Photo Mode are closed
 // and g_clockNeedsReset is true; pause/PhotoMode eligibility checks always probe live).
@@ -2714,84 +2686,6 @@ double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
     return GetSessionClockTimeLockedSeh(clockPtr, key);
 }
 
-bool IsScreenFadeWidgetActiveSeh() noexcept {
-    __try {
-        const uintptr_t uiSys = *reinterpret_cast<const uintptr_t*>(kGlobalUiSystemPtr);
-        if (!ru::seh::IsPlausibleUserPtr(uiSys)) {
-            return false;
-        }
-        const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(uiSys + kOffUiSysScreensBegin);
-        const uintptr_t end   = *reinterpret_cast<const uintptr_t*>(uiSys + kOffUiSysScreensEnd);
-        if (end <= begin || ((end - begin) & 7ULL) != 0ULL) {
-            return false;
-        }
-        const size_t count = (end - begin) / sizeof(uintptr_t);
-        if (count == 0u || count > 64u || !ru::seh::IsPlausibleUserPtr(begin)) {
-            return false;
-        }
-        const auto* screens = reinterpret_cast<const uintptr_t*>(begin);
-        for (size_t i = 0; i < count; ++i) {
-            const uintptr_t sre = screens[i];
-            if (!ru::seh::IsPlausibleUserPtr(sre)) {
-                continue;
-            }
-            if (*reinterpret_cast<const uint8_t*>(sre + kOffScreenRenderEnabled) == 0u) {
-                continue;
-            }
-            if (*reinterpret_cast<const uintptr_t*>(sre + kOffScreenRenderScreenPtr) == 0ULL) {
-                continue;
-            }
-            const uintptr_t data = *reinterpret_cast<const uintptr_t*>(sre + kOffEntityData);
-            if (!ru::seh::IsPlausibleUserPtr(data)) {
-                continue;
-            }
-            const uintptr_t bp = *reinterpret_cast<const uintptr_t*>(data + kOffRefObjBlueprint);
-            if (!ru::seh::IsPlausibleUserPtr(bp)) {
-                continue;
-            }
-            const uintptr_t bpVt = *reinterpret_cast<const uintptr_t*>(bp);
-            if (bpVt < kBlueprintVtableMin || bpVt >= kBlueprintVtableMax) {
-                continue;
-            }
-            const char* assetName = *reinterpret_cast<const char* const*>(bp + kOffAssetName);
-            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(assetName)) &&
-                ru::mem::AsciiEqualsIgnoreCase(assetName, "UI/Flow/FadeWidget")) {
-                return true;
-            }
-        }
-        return false;
-    } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
-        return false;
-    }
-}
-
-void UpdateWeatherSnapshotSeh() noexcept {
-    bool valid = false;
-    bool wet   = false;
-    __try {
-        const uintptr_t weatherAddr = *reinterpret_cast<const uintptr_t*>(kGlobalWeatherEntityPtr);
-        if (ru::seh::IsPlausibleUserPtr(weatherAddr) &&
-            *reinterpret_cast<const uintptr_t*>(weatherAddr) == kVtableWeatherGlobal) {
-            const float rain    = *reinterpret_cast<const float*>(weatherAddr + kOffWeatherRain);
-            const float snow    = *reinterpret_cast<const float*>(weatherAddr + kOffWeatherSnow);
-            const float wetness = *reinterpret_cast<const float*>(weatherAddr + kOffWeatherWetness);
-            if (std::isfinite(rain) && std::isfinite(snow) && std::isfinite(wetness)) {
-                valid = true;
-                wet   = (rain > kWeatherRainSnowThreshold) ||
-                        (snow > kWeatherRainSnowThreshold) ||
-                        (wetness > kWeatherWetnessThreshold);
-            }
-        }
-    } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
-        valid = false;
-        wet   = false;
-    }
-    g_weatherWet.store(wet, std::memory_order_release);
-    g_weatherValid.store(valid, std::memory_order_release);
-    ru::state::SetWeatherWet(wet);
-    ru::state::SetWeatherStateValid(valid);
-}
-
 void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
     OnSessionClockPaused();
     size_t audioExcludedCount = 0;
@@ -2823,8 +2717,9 @@ void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
     log::Debug("SinglePlayerPauseFix: Simulation resumed (%s).", DescribeReason(reason));
 }
 
-bool __fastcall Hooked_MainUpdate(void* mainPtr) {
+void OnMainUpdateForPause(uintptr_t mainAddr) {
     ScopedHookCallGuard hookGuard;
+    auto* mainPtr = reinterpret_cast<void*>(mainAddr);
 
     // Join prior frame's async Job5 serverJob (Main::vt[7] 0x14000CB70, idempotent) BEFORE inspecting
     // Server/ServerPeer or mutating GameTimeSettings::TimeScale / Main::setPaused.
@@ -2841,18 +2736,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         snap);
     const bool wantPause    = (gate == GateFailReason::Eligible);
     const bool isPausedByUs = g_pausedByUs.load(std::memory_order_acquire);
-    const bool screenFadeActive = IsScreenFadeWidgetActiveSeh();
-    g_inGarageOrHideout.store(snap.inGarage, std::memory_order_release);
-    g_drivingMenuOpen.store(snap.drivingMenuOpen, std::memory_order_release);
-    g_screenFadeActive.store(screenFadeActive, std::memory_order_release);
-    ru::state::SetInGarageOrHideout(snap.inGarage);
-    ru::state::SetDrivingMenuOpen(snap.drivingMenuOpen);
-    ru::state::SetScreenFadeActiveCached(screenFadeActive);
-    UpdateWeatherSnapshotSeh();
-    g_mainFrameSequence.fetch_add(1ULL, std::memory_order_release);
-    g_uiContextUpdated.store(true, std::memory_order_release);
-    (void)ru::state::IncrementMainFrameSequence();
-    ru::state::SetUiContextStateReady(true);
+    const bool screenFadeActive = ru::state::IsScreenFadeActiveCached();
 
     if (!snap.drivingMenuOpen) {
         g_lastLoggedBlockedMenuRoot = 0;
@@ -2962,8 +2846,6 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     if (!g_pausedByUs.load(std::memory_order_acquire) && !snap.soloSpSession) {
         ResetSessionClockOffset();
     }
-
-    return (*g_mainUpdateHook) ? g_mainUpdateHook->call<bool>(mainPtr) : false;
 }
 
 } // namespace
@@ -2977,8 +2859,14 @@ void InstallSinglePlayerPauseFix() {
         return;
     }
 
-    // Require IntroSkipFix's UISystem/RaceUISystem vtable hooks so we cleanly share the
-    // realDeltaTime UI update point without conflicting hooks and never stall UI menus.
+    // Require MainStateObserver's Main::update hook and IntroSkipFix's UISystem/RaceUISystem
+    // vtable hooks so we share those callbacks without duplicate inline hooks on Main::update.
+    if (!ru::frostbite::IsMainStateObserverInstalled()) {
+        g_installed.store(false, std::memory_order_release);
+        log::Warn("SinglePlayerPauseFix: MainStateObserver hook not active; aborting install.");
+        return;
+    }
+
     if (!AreUISystemUpdateHooksInstalled()) {
         g_installed.store(false, std::memory_order_release);
         log::Warn("SinglePlayerPauseFix: IntroSkipFix UISystem update hooks not active; aborting install.");
@@ -2986,8 +2874,7 @@ void InstallSinglePlayerPauseFix() {
     }
 
     // 1. Verify .pdata RUNTIME_FUNCTION bounds for every non-leaf hooked/invoked function
-    if (!ru::hooks::VerifyFunctionPdata(kAddrMainUpdate, kAddrMainUpdateEnd, "SinglePlayerPauseFix", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrMainWaitForServerJob, kAddrMainWaitForServerEnd, "SinglePlayerPauseFix", true) ||
+    if (!ru::hooks::VerifyFunctionPdata(kAddrMainWaitForServerJob, kAddrMainWaitForServerEnd, "SinglePlayerPauseFix", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrGetSessionClockTime, kAddrGetSessionClockTimeEnd, "SinglePlayerPauseFix", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrMixManagerSetPaused, kAddrMixManagerSetPausedEnd, "SinglePlayerPauseFix", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrUpdateGraphVoices, kAddrUpdateGraphVoicesEnd, "SinglePlayerPauseFix", true) ||
@@ -3022,8 +2909,7 @@ void InstallSinglePlayerPauseFix() {
     }
 
     // 2. Verify exact unpacked prologue byte signatures on every target function
-    if (!ru::mem::VerifyBytesEqual(kAddrMainUpdate, kSigMainUpdate, sizeof(kSigMainUpdate)) ||
-        !ru::mem::VerifyBytesEqual(kAddrMainSetPaused, kSigMainSetPaused, sizeof(kSigMainSetPaused)) ||
+    if (!ru::mem::VerifyBytesEqual(kAddrMainSetPaused, kSigMainSetPaused, sizeof(kSigMainSetPaused)) ||
         !ru::mem::VerifyBytesEqual(kAddrMainIsPaused, kSigMainIsPaused, sizeof(kSigMainIsPaused)) ||
         !ru::mem::VerifyBytesEqual(kAddrMainIsServerReady, kSigMainIsServerReady, sizeof(kSigMainIsServerReady)) ||
         !ru::mem::VerifyBytesEqual(kAddrGetSessionClockTime, kSigGetSessionClockTime, sizeof(kSigGetSessionClockTime)) ||
@@ -3073,8 +2959,8 @@ void InstallSinglePlayerPauseFix() {
     }
     g_invQpcFreq = 1.0 / static_cast<double>(qpcFreq.QuadPart);
 
-    // 3. Install SafetyHookInline detours atomically on SessionClock::getTime (0x1404D30B0),
-    //    SoundGraphVoiceUpdater::update (0x141077CF0), & Main::update (0x14000C380)
+    // 3. Install SafetyHookInline detours atomically on SessionClock::getTime (0x1404D30B0)
+    //    and SoundGraphVoiceUpdater::update (0x141077CF0)
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 50);
     if (!tx.AddInline(
@@ -3086,18 +2972,14 @@ void InstallSinglePlayerPauseFix() {
             g_updateGraphVoicesHook,
             kAddrUpdateGraphVoices,
             reinterpret_cast<void*>(&Hooked_UpdateGraphVoices),
-            "SinglePlayerPauseFix(SoundGraphVoiceUpdater::update)") ||
-        !tx.AddInline(
-            g_mainUpdateHook,
-            kAddrMainUpdate,
-            reinterpret_cast<void*>(&Hooked_MainUpdate),
-            "SinglePlayerPauseFix(Main::update)")) {
+            "SinglePlayerPauseFix(SoundGraphVoiceUpdater::update)")) {
         g_installed.store(false, std::memory_order_release);
         log::Error("SinglePlayerPauseFix: Failed to install required inline hooks; rolled back.");
         return;
     }
     tx.Commit();
 
+    ru::frostbite::RegisterMainUpdatePreCallback(&OnMainUpdateForPause);
     SetPostUISystemUpdateCallback(&OnPostUISystemUpdate);
 
     log::Debug("SinglePlayerPauseFix: installed (enabled=%d).",
@@ -3133,37 +3015,35 @@ void SetPhotoModeTimeScale(float scale) noexcept {
 }
 
 bool IsScreenFadeActive() noexcept {
-    return IsScreenFadeWidgetActiveSeh();
+    return ru::frostbite::IsScreenFadeActive();
 }
 
 bool IsUiContextStateReady() noexcept {
-    return g_installed.load(std::memory_order_acquire) &&
-           g_uiContextUpdated.load(std::memory_order_acquire);
+    return ru::state::IsUiContextStateReady();
 }
 
 bool IsInGarageOrHideout() noexcept {
-    return g_inGarageOrHideout.load(std::memory_order_acquire);
+    return ru::state::IsInGarageOrHideout();
 }
 
 bool IsDrivingMenuOpen() noexcept {
-    return g_drivingMenuOpen.load(std::memory_order_acquire);
+    return ru::state::IsDrivingMenuOpen();
 }
 
 bool IsScreenFadeActiveCached() noexcept {
-    return g_screenFadeActive.load(std::memory_order_acquire);
+    return ru::state::IsScreenFadeActiveCached();
 }
 
 bool IsWeatherStateValid() noexcept {
-    return g_installed.load(std::memory_order_acquire) &&
-           g_weatherValid.load(std::memory_order_acquire);
+    return ru::state::IsWeatherStateValid();
 }
 
 bool IsWeatherWet() noexcept {
-    return g_weatherWet.load(std::memory_order_acquire);
+    return ru::state::IsWeatherWet();
 }
 
 uint64_t GetMainFrameSequence() noexcept {
-    return g_mainFrameSequence.load(std::memory_order_acquire);
+    return ru::state::GetMainFrameSequence();
 }
 
 } // namespace ru::gameplay

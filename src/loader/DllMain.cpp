@@ -47,6 +47,7 @@
 #include "frostbite/EnlightenFix.h"
 #include "frostbite/HavokPhysicsFix.h"
 #include "frostbite/JobSystemOpt.h"
+#include "frostbite/MainStateObserver.h"
 #include "frostbite/PathfindingFix.h"
 #include "frostbite/RendererParticleFix.h"
 #include "frostbite/ShaderSystemFix.h"
@@ -131,6 +132,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     // Phase 0: Diagnostics
     { InitPhase::Diagnostics,       "HangDebugger",               [](const Config&) { diag::InstallHangDebugger(); } },
     // Phase 1: Engine core and Frostbite systems
+    { InitPhase::Engine,            "MainStateObserver",          [](const Config&) { frostbite::InstallMainStateObserver(); } },
     { InitPhase::Engine,            "JobSystemOpt",               [](const Config&) { frostbite::InstallJobSystemOpt(); } },
     { InitPhase::Engine,            "PathfindingFix",             [](const Config&) { frostbite::InstallPathfindingFix(); } },
     { InitPhase::Engine,            "EngineSettings",             [](const Config&) { frostbite::InstallEngineSettings(); } },

@@ -160,6 +160,7 @@ add_library(ru_frostbite STATIC
     src/frostbite/EnlightenFix.cpp
     src/frostbite/HavokPhysicsFix.cpp
     src/frostbite/JobSystemOpt.cpp
+    src/frostbite/MainStateObserver.cpp
     src/frostbite/PathfindingFix.cpp
     src/frostbite/RendererParticleFix.cpp
     src/frostbite/ShaderSystemFix.cpp
