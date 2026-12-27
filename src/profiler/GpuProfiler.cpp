@@ -584,9 +584,11 @@ void InstallGpuPassProbes() noexcept {
             ++ok;
         }
     };
+    constexpr uintptr_t kRootBegin    = 0x1406DF0C0ULL;
+    constexpr uintptr_t kRootEnd      = 0x1406E2B9CULL;
     addInl(g_hWorldDraw,       0x1406D60A0ULL, 0x1406D60D9ULL, reinterpret_cast<void*>(&Hooked_WorldDraw),       "WorldRenderer::draw");
     addInl(g_hBuildDrawPasses, 0x1406ED890ULL, 0x1406F11C6ULL, reinterpret_cast<void*>(&Hooked_BuildDrawPasses), "WorldRenderer::buildDrawPasses");
-    addInl(g_hDrawRootView,    0x1406DF0C0ULL, 0x1406E2B9CULL, reinterpret_cast<void*>(&Hooked_DrawRootView),    "WorldRenderer::drawRootView");
+    addInl(g_hDrawRootView,    kRootBegin,     kRootEnd,       reinterpret_cast<void*>(&Hooked_DrawRootView),    "WorldRenderer::drawRootView");
     addInl(g_hSkyEnvmap,       0x1406E3F00ULL, 0x1406E3F88ULL, reinterpret_cast<void*>(&Hooked_SkyEnvmap),       "SkyEnvmap::draw");
     addInl(g_hTiledLights,     0x1406DD740ULL, 0x1406DD7B4ULL, reinterpret_cast<void*>(&Hooked_TiledLights),     "LightRenderer::drawTiledLightsCs");
     addInl(g_hHbao,            0x1405C07E0ULL, 0x1405C0995ULL, reinterpret_cast<void*>(&Hooked_Hbao),            "HbaoSystem::drawHbao");
@@ -594,8 +596,6 @@ void InstallGpuPassProbes() noexcept {
     addInl(g_hResample,        0x1405C9690ULL, 0x1405C972FULL, reinterpret_cast<void*>(&Hooked_Resample),        "drawRenderScaleResampleLanczos");
     addInl(g_hUiRender,        0x1406691A0ULL, 0x14066937FULL, reinterpret_cast<void*>(&Hooked_UiRender),        "UISystemRender::renderScreens");
 
-    constexpr uintptr_t kRootBegin    = 0x1406DF0C0ULL;
-    constexpr uintptr_t kRootEnd      = 0x1406E2B9CULL;
     constexpr uintptr_t kLightBegin   = 0x1406DAE50ULL;
     constexpr uintptr_t kLightEnd     = 0x1406DB1A6ULL;
     constexpr uintptr_t kPostBegin    = 0x1405C38C0ULL;

@@ -16,6 +16,7 @@
 #include <dxgi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -169,10 +170,11 @@ ru::RuProfilerUpscalerTelemetry g_latchedUp{};
 bool                            g_latchInit    = false;
 int64_t                         g_lastLatchQpc = 0;
 
-SRWLOCK g_extraUiLock = SRWLOCK_INIT;
-char    g_bufferBanner[160]{};
-char    g_customToastText[160]{};
-int64_t g_customToastExpireQpc = 0;
+SRWLOCK              g_extraUiLock = SRWLOCK_INIT;
+std::atomic<bool>    g_hasBufferBanner{false};
+char                 g_bufferBanner[160]{};
+char                 g_customToastText[160]{};
+std::atomic<int64_t> g_customToastExpireQpc{0};
 
 void GetExtraUiSnapshot(char (&outBanner)[160], char (&outToast)[160], bool& outHasToast) noexcept {
     outBanner[0] = '\0';
@@ -181,7 +183,8 @@ void GetExtraUiSnapshot(char (&outBanner)[160], char (&outToast)[160], bool& out
     const int64_t now = ru::time::NowQpc();
     ru::SrwSharedLock lock(g_extraUiLock);
     std::snprintf(outBanner, sizeof(outBanner), "%s", g_bufferBanner);
-    if (g_customToastExpireQpc > 0 && now < g_customToastExpireQpc && g_customToastText[0] != '\0') {
+    const int64_t expire = g_customToastExpireQpc.load(std::memory_order_acquire);
+    if (expire > 0 && now < expire && g_customToastText[0] != '\0') {
         std::snprintf(outToast, sizeof(outToast), "%s", g_customToastText);
         outHasToast = true;
     }
@@ -838,15 +841,17 @@ using SavedHudState = ru::display::SavedGraphicsState<
 void SetHudBufferBanner(const char* text) noexcept {
     ru::SrwExclusiveLock lock(g_extraUiLock);
     std::snprintf(g_bufferBanner, sizeof(g_bufferBanner), "%s", text ? text : "");
+    g_hasBufferBanner.store(g_bufferBanner[0] != '\0', std::memory_order_release);
 }
 
 void ShowHudToast(const char* text, double durationSec) noexcept {
-    const int64_t expire = (durationSec > 0.0)
+    const bool nonEmpty = (text != nullptr && text[0] != '\0');
+    const int64_t expire = (nonEmpty && durationSec > 0.0)
         ? (ru::time::NowQpc() + static_cast<int64_t>(durationSec * static_cast<double>(ru::time::QpcFreq())))
         : 0;
     ru::SrwExclusiveLock lock(g_extraUiLock);
     std::snprintf(g_customToastText, sizeof(g_customToastText), "%s", text ? text : "");
-    g_customToastExpireQpc = expire;
+    g_customToastExpireQpc.store(g_customToastText[0] != '\0' ? expire : 0, std::memory_order_release);
 }
 
 void RenderHudOverlay(void* swapChainPtr) noexcept {
@@ -854,12 +859,26 @@ void RenderHudOverlay(void* swapChainPtr) noexcept {
     if (!guard.entered || swapChainPtr == nullptr || HostIsPhotoModeActive()) {
         return;
     }
+    const bool coreHudActive = IsHudVisibleOrToasting();
+    const bool hasBannerHint = g_hasBufferBanner.load(std::memory_order_acquire);
+    const int64_t customExpire = g_customToastExpireQpc.load(std::memory_order_acquire);
+    const bool hasCustomHint = (customExpire > 0 && ru::time::NowQpc() < customExpire);
+    if (!coreHudActive && !hasBannerHint && !hasCustomHint) {
+        return;
+    }
+
     HudSnapshot snap{};
-    GetHudSnapshot(snap);
+    if (coreHudActive) {
+        GetHudSnapshot(snap);
+    } else {
+        snap.overlayEnabled = false;
+    }
     char banner[160]{};
     char customToast[160]{};
     bool hasCustomToast = false;
-    GetExtraUiSnapshot(banner, customToast, hasCustomToast);
+    if (hasBannerHint || hasCustomHint) {
+        GetExtraUiSnapshot(banner, customToast, hasCustomToast);
+    }
     if (!snap.overlayEnabled && !snap.showToast && banner[0] == '\0' && !hasCustomToast) {
         return;
     }
@@ -918,9 +937,10 @@ void ShutdownHudOverlay() noexcept {
         ReleaseHudResourcesLocked();
     });
     ru::SrwExclusiveLock lock(g_extraUiLock);
-    g_bufferBanner[0]      = '\0';
-    g_customToastText[0]   = '\0';
-    g_customToastExpireQpc = 0;
+    g_bufferBanner[0] = '\0';
+    g_hasBufferBanner.store(false, std::memory_order_release);
+    g_customToastText[0] = '\0';
+    g_customToastExpireQpc.store(0, std::memory_order_release);
 }
 
 } // namespace ru::profiler

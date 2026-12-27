@@ -5,6 +5,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "core/Time.h"
 
 #include <windows.h>
@@ -496,21 +497,13 @@ constexpr uint8_t kSigEaThreadSleep[9] = {
     0x48, 0x83, 0x39, 0x00, 0x75, 0x07, 0x48, 0xFF, 0x25,
 };
 
-int64_t SafeReadSleepMsSeh(const int64_t* ptr) noexcept {
-    if (ptr == nullptr) {
-        return 0;
-    }
-    __try {
-        return *ptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
-}
-
 void Detour_ThreadSleep(const int64_t* timeRelative) {
     constexpr size_t kCustomIdx = static_cast<size_t>(CustomProbeId::ThreadSleep);
     const uintptr_t retAddr = reinterpret_cast<uintptr_t>(_ReturnAddress());
-    const int64_t relMs = SafeReadSleepMsSeh(timeRelative);
+    uint64_t rawRelMs = 0u;
+    const int64_t relMs = ru::seh::SafeReadU64(reinterpret_cast<uintptr_t>(timeRelative), rawRelMs)
+        ? static_cast<int64_t>(rawRelMs)
+        : 0;
     const size_t phaseIdx = CurrentPhaseIdx();
     const int64_t t0 = ru::time::NowQpc();
     g_customHooks[kCustomIdx]->call<void>(timeRelative);

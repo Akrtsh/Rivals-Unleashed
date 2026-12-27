@@ -90,12 +90,15 @@ std::atomic<bool>     g_overlayEnabled{true};
 std::atomic<bool>     g_dumpRequested{false};
 std::atomic<bool>     g_dumpInProgress{false};
 
-char     g_toastText[160]{};
-int64_t  g_toastExpireQpc = 0;
+char                 g_toastText[160]{};
+std::atomic<int64_t> g_toastExpireQpc{0};
 
 void SetToastLocked(const char* text, double durationSec) noexcept {
     std::snprintf(g_toastText, sizeof(g_toastText), "%s", text ? text : "");
-    g_toastExpireQpc = ru::time::NowQpc() + static_cast<int64_t>(durationSec * static_cast<double>(ru::time::QpcFreq()));
+    const int64_t expire = (g_toastText[0] != '\0' && durationSec > 0.0)
+        ? (ru::time::NowQpc() + static_cast<int64_t>(durationSec * static_cast<double>(ru::time::QpcFreq())))
+        : 0;
+    g_toastExpireQpc.store(expire, std::memory_order_release);
 }
 
 double ComputeMedianMsLocked(size_t window, size_t& outValidCount) noexcept {
@@ -746,6 +749,14 @@ void RequestCsvDump() noexcept {
     g_dumpRequested.store(true, std::memory_order_release);
 }
 
+bool IsHudVisibleOrToasting() noexcept {
+    if (IsOverlayEnabled()) {
+        return true;
+    }
+    const int64_t expire = g_toastExpireQpc.load(std::memory_order_acquire);
+    return expire > 0 && ru::time::NowQpc() < expire;
+}
+
 void GetHudSnapshot(HudSnapshot& out) noexcept {
     out = HudSnapshot{};
     out.overlayEnabled = IsOverlayEnabled();
@@ -813,7 +824,8 @@ void GetHudSnapshot(HudSnapshot& out) noexcept {
         out.sparklineCount = sparkN;
     }
 
-    if (g_toastExpireQpc > 0 && ru::time::NowQpc() < g_toastExpireQpc && g_toastText[0] != '\0') {
+    const int64_t toastExpire = g_toastExpireQpc.load(std::memory_order_acquire);
+    if (toastExpire > 0 && ru::time::NowQpc() < toastExpire && g_toastText[0] != '\0') {
         std::snprintf(out.toastText, sizeof(out.toastText), "%s", g_toastText);
         out.showToast = true;
     }

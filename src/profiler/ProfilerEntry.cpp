@@ -9,13 +9,13 @@
 #include "profiler/ProfilerCore.h"
 #include "profiler/ProfilerHostClient.h"
 
-#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/ProfilerBridge.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "core/UnpackBarrier.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -268,24 +268,9 @@ void OnModdedCleanExit() noexcept {
 // Standalone Vanilla Mode (RivalsUnleashed.asi absent)
 // ============================================================================
 
-constexpr uintptr_t kIatMsvcrGetMainArgs  = 0x1413AA670ULL;
-constexpr uintptr_t kIatMsvcrInitTerm     = 0x1413AA6B0ULL;
-constexpr uintptr_t kIatKernelGetCmdLineA = 0x1413AA1F8ULL;
-constexpr uintptr_t kRdataStart           = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd             = 0x1419F1000ULL;
-constexpr uintptr_t kGlobalPrimaryHwnd    = 0x1419F6108ULL;
+constexpr uintptr_t kGlobalPrimaryHwnd = 0x1419F6108ULL;
 
-using FnGetMainArgs     = int(__cdecl*)(int*, char***, char***, int, void*);
-using FnInitTerm        = void(__cdecl*)(void*, void*);
-using FnGetCommandLineA = LPSTR(WINAPI*)();
-
-INIT_ONCE           g_vanillaInitOnce = INIT_ONCE_STATIC_INIT;
-std::atomic<bool>   g_vanillaReady{false};
-std::atomic<bool>   g_iatClosed{false};
-std::atomic<int>    g_armedIatCount{0};
-SRWLOCK             g_iatLock = SRWLOCK_INIT;
-std::atomic<void*>  g_iatOrig[3]{};
-bool                g_iatHooked[3]{};
+INIT_ONCE g_vanillaInitOnce = INIT_ONCE_STATIC_INIT;
 
 ru::NoDestruct<SafetyHookInline> g_presentHook{};
 std::atomic<IDXGISwapChain*>     g_primarySwapChain{nullptr};
@@ -475,39 +460,9 @@ bool InstallDummySwapChainPresentHook() noexcept {
     return ok;
 }
 
-void __cdecl Hooked_InitTerm(void* pfbegin, void* pfend);
-int __cdecl Hooked_GetMainArgs(int* argc, char*** argv, char*** env, int doWildCard, void* startInfo);
-LPSTR WINAPI Hooked_GetCommandLineA();
-
-struct IatHookSpec {
-    const wchar_t* moduleName;
-    uintptr_t      slotAddr;
-    void*          detour;
-};
-
-const IatHookSpec kIatHooks[3] = {
-    { L"MSVCR110.dll", kIatMsvcrInitTerm,     reinterpret_cast<void*>(&Hooked_InitTerm)        },
-    { L"MSVCR110.dll", kIatMsvcrGetMainArgs,  reinterpret_cast<void*>(&Hooked_GetMainArgs)     },
-    { L"KERNEL32.dll", kIatKernelGetCmdLineA, reinterpret_cast<void*>(&Hooked_GetCommandLineA) },
-};
-
-void RestoreIatHooks() noexcept {
-    ru::SrwExclusiveLock lock(g_iatLock);
-    g_iatClosed.store(true, std::memory_order_release);
-    for (size_t i = 0; i < std::size(kIatHooks); ++i) {
-        if (g_iatHooked[i]) {
-            if (void* orig = g_iatOrig[i].load(std::memory_order_acquire)) {
-                ru::mem::PatchVtableSlot(kIatHooks[i].slotAddr, orig, nullptr);
-            }
-            g_iatHooked[i] = false;
-        }
-    }
-    g_armedIatCount.store(0, std::memory_order_release);
-}
-
 BOOL CALLBACK VanillaInitOnceCallback(PINIT_ONCE, PVOID param, PVOID*) noexcept {
     const auto* src = static_cast<const char*>(param);
-    RestoreIatHooks();
+    ru::unpack::RestoreIatHooks();
     (void)safetyhook::Allocator::global();
     ru::log::Debug("Profiler: unpack barrier passed via %s (vanilla mode).", src ? src : "unknown");
     tracy::StartupProfiler();
@@ -518,7 +473,6 @@ BOOL CALLBACK VanillaInitOnceCallback(PINIT_ONCE, PVOID param, PVOID*) noexcept 
     if (!InstallDummySwapChainPresentHook()) {
         ru::log::Warn("Profiler: failed to hook DXGI Present via dummy swapchain.");
     }
-    g_vanillaReady.store(true, std::memory_order_release);
     ru::log::Info("Profiler: ready in standalone mode (F8 overlay, F9 CSV dump).");
     ru::log::Flush();
     return TRUE;
@@ -526,69 +480,6 @@ BOOL CALLBACK VanillaInitOnceCallback(PINIT_ONCE, PVOID param, PVOID*) noexcept 
 
 void FireVanillaProfilerInit(const char* src) noexcept {
     InitOnceExecuteOnce(&g_vanillaInitOnce, &VanillaInitOnceCallback, const_cast<char*>(src), nullptr);
-}
-
-void __cdecl Hooked_InitTerm(void* pfbegin, void* pfend) {
-    const auto orig = reinterpret_cast<FnInitTerm>(g_iatOrig[0].load(std::memory_order_acquire));
-    if (orig) {
-        orig(pfbegin, pfend);
-    }
-    const auto beginAddr = reinterpret_cast<uintptr_t>(pfbegin);
-    if (!g_vanillaReady.load(std::memory_order_acquire) &&
-        ru::mem::IsRangeWithin(beginAddr, sizeof(void*), kRdataStart, kRdataEnd) &&
-        ru::mem::IsExecutableUnpacked()) {
-        FireVanillaProfilerInit("MSVCR110!_initterm");
-    }
-}
-
-int __cdecl Hooked_GetMainArgs(int* argc, char*** argv, char*** env, int doWildCard, void* startInfo) {
-    if (!g_vanillaReady.load(std::memory_order_acquire) && ru::mem::IsExecutableUnpacked()) {
-        FireVanillaProfilerInit("MSVCR110!__getmainargs");
-    }
-    const auto orig = reinterpret_cast<FnGetMainArgs>(g_iatOrig[1].load(std::memory_order_acquire));
-    return orig ? orig(argc, argv, env, doWildCard, startInfo) : 0;
-}
-
-LPSTR WINAPI Hooked_GetCommandLineA() {
-    const auto orig = reinterpret_cast<FnGetCommandLineA>(g_iatOrig[2].load(std::memory_order_acquire));
-    LPSTR cmd = orig ? orig() : nullptr;
-    if (!g_vanillaReady.load(std::memory_order_acquire) && ru::mem::IsExecutableUnpacked()) {
-        FireVanillaProfilerInit("KERNEL32!GetCommandLineA");
-    }
-    return cmd;
-}
-
-void TryArmIatHooks() noexcept {
-    if (g_vanillaReady.load(std::memory_order_acquire) || g_iatClosed.load(std::memory_order_acquire)) {
-        return;
-    }
-    ru::SrwExclusiveLock lock(g_iatLock);
-    if (g_vanillaReady.load(std::memory_order_acquire) || g_iatClosed.load(std::memory_order_acquire)) {
-        return;
-    }
-    int armed = 0;
-    for (size_t i = 0; i < std::size(kIatHooks); ++i) {
-        if (!g_iatHooked[i]) {
-            HMODULE mod = GetModuleHandleW(kIatHooks[i].moduleName);
-            if (mod != nullptr && ru::mem::IsMemoryReadable(kIatHooks[i].slotAddr, sizeof(void*))) {
-                void* cur = *reinterpret_cast<void* const*>(kIatHooks[i].slotAddr);
-                if (ru::mem::IsPointerInsideModule(mod, cur)) {
-                    g_iatOrig[i].store(cur, std::memory_order_release);
-                    void* orig = nullptr;
-                    if (ru::mem::PatchVtableSlot(kIatHooks[i].slotAddr, kIatHooks[i].detour, &orig)) {
-                        if (orig != nullptr) {
-                            g_iatOrig[i].store(orig, std::memory_order_release);
-                        }
-                        g_iatHooked[i] = true;
-                    }
-                }
-            }
-        }
-        if (g_iatHooked[i]) {
-            ++armed;
-        }
-    }
-    g_armedIatCount.store(armed, std::memory_order_release);
 }
 
 bool FileExistsW(const std::filesystem::path& path) noexcept {
@@ -607,15 +498,6 @@ bool IsModHostPresent() noexcept {
         return true;
     }
     return false;
-}
-
-std::filesystem::path GetModuleDirectory(HMODULE mod) {
-    wchar_t buf[MAX_PATH * 4]{};
-    const DWORD len = GetModuleFileNameW(mod, buf, static_cast<DWORD>(std::size(buf)));
-    if (len == 0 || len >= std::size(buf)) {
-        return {};
-    }
-    return std::filesystem::path(buf).parent_path();
 }
 
 DWORD WINAPI ProfilerBootstrapThread(LPVOID) {
@@ -652,28 +534,7 @@ DWORD WINAPI ProfilerBootstrapThread(LPVOID) {
     ru::log::Init(logDir / L"RivalsProfiler.log", ru::log::LogLevel::Info);
     ru::log::Debug("Profiler: attached standalone (PID=%lu, vanilla mode).", GetCurrentProcessId());
 
-    TryArmIatHooks();
-    ULONGLONG unpackTick = 0;
-    for (int i = 0; i < 12000; ++i) {
-        if (g_vanillaReady.load(std::memory_order_acquire) || g_iatClosed.load(std::memory_order_acquire)) {
-            return 0;
-        }
-        Sleep(5);
-        if (g_armedIatCount.load(std::memory_order_acquire) < 3) {
-            TryArmIatHooks();
-        }
-        if (ru::mem::IsExecutableUnpacked()) {
-            const ULONGLONG now = GetTickCount64();
-            if (unpackTick == 0) {
-                unpackTick = now;
-            }
-            const ULONGLONG grace = (g_armedIatCount.load(std::memory_order_acquire) > 0) ? 15000ULL : 500ULL;
-            if (now - unpackTick >= grace) {
-                FireVanillaProfilerInit("Watchdog");
-                return 0;
-            }
-        }
-    }
+    ru::unpack::RunBlocking(&FireVanillaProfilerInit, "Profiler");
     return 0;
 }
 
@@ -705,8 +566,8 @@ void OnProcessAttach(HINSTANCE hinst) {
         return;
     }
 
-    *g_exeDir = GetModuleDirectory(nullptr);
-    *g_dllDir = GetModuleDirectory(hinst);
+    *g_exeDir = std::filesystem::path(ru::mem::GetModuleDirectoryW(nullptr));
+    *g_dllDir = std::filesystem::path(ru::mem::GetModuleDirectoryW(hinst));
 
     HANDLE thread = CreateThread(nullptr, 0, &ProfilerBootstrapThread, nullptr, 0, nullptr);
     if (thread != nullptr) {

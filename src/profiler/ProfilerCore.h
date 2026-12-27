@@ -77,6 +77,7 @@ void EndPresentFrame(void* swapChain) noexcept;
 
 void ToggleOverlayEnabled() noexcept;
 void RequestCsvDump() noexcept;
+bool IsHudVisibleOrToasting() noexcept;
 void GetHudSnapshot(HudSnapshot& out) noexcept;
 
 } // namespace ru::profiler

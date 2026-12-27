@@ -272,11 +272,10 @@ inline double QpcInvFreqMs() noexcept {
     return 1000.0 / static_cast<double>(ru::time::QpcFreq());
 }
 
-// Active-call gate with shutdown drain spin loop for profiler D3D11 subsystems.
+// Shared/exclusive SRWLOCK gate ensuring active calls finish before teardown runs.
 struct ShutdownGate {
-    std::atomic<bool>     shuttingDown{false};
-    std::atomic<uint32_t> activeCalls{0u};
-    SRWLOCK               lock = SRWLOCK_INIT;
+    std::atomic<bool> shuttingDown{false};
+    SRWLOCK           lock = SRWLOCK_INIT;
 
     struct Guard {
         ShutdownGate& gate;
@@ -291,13 +290,11 @@ struct ShutdownGate {
                 ReleaseSRWLockShared(&gate.lock);
                 return;
             }
-            gate.activeCalls.fetch_add(1u, std::memory_order_acq_rel);
             entered = true;
         }
 
         ~Guard() noexcept {
             if (entered) {
-                gate.activeCalls.fetch_sub(1u, std::memory_order_acq_rel);
                 ReleaseSRWLockShared(&gate.lock);
             }
         }
@@ -318,11 +315,6 @@ struct ShutdownGate {
     void Shutdown(Fn&& teardown) noexcept {
         BeginShutdown();
         AcquireSRWLockExclusive(&lock);
-        while (activeCalls.load(std::memory_order_acquire) != 0u) {
-            ReleaseSRWLockExclusive(&lock);
-            SwitchToThread();
-            AcquireSRWLockExclusive(&lock);
-        }
         teardown();
         ReleaseSRWLockExclusive(&lock);
     }

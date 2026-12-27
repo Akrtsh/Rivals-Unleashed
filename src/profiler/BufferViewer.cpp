@@ -216,8 +216,7 @@ Buffer<uint> g_tileList : register(t0);
 
 cbuffer MbTileOverlayCB : register(b0) {
     uint2  g_frameDims;
-    uint   g_bucket;
-    float  g_pad0;
+    uint2  g_pad0;
     float4 g_tileColor;
 };
 
@@ -300,8 +299,7 @@ constexpr uint32_t kMbBucketCount = 9u;
 
 struct alignas(16) MbTileOverlayCB {
     uint32_t frameDims[2]{};
-    uint32_t bucket = 0u;
-    float    pad0   = 0.0f;
+    uint32_t pad0[2]{};
     float    tileColor[4]{};
 };
 static_assert(sizeof(MbTileOverlayCB) == 32u);
@@ -852,7 +850,6 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
                 MbTileOverlayCB cb{};
                 cb.frameDims[0] = snap.width;
                 cb.frameDims[1] = snap.height;
-                cb.bucket       = b;
                 std::memcpy(cb.tileColor, kMbLoadPalette[b], sizeof(cb.tileColor));
                 if (ru::display::UpdateDynamicConstantBuffer(bb.ctx, g_cbMbTile, cb)) {
                     auto* tileSrv = static_cast<ID3D11ShaderResourceView*>(snap.tileListSrv[b]);

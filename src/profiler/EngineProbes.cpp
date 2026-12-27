@@ -253,6 +253,30 @@ void Hooked_RenderDispatchJob() {
     HookSlot<ProbeId::RenderDispatchJob>()->call<void>();
 }
 
+bool SafeCopyCStrDirect(const char* src, char* dst, size_t dstSize) noexcept {
+    if (dst == nullptr || dstSize == 0u) {
+        return false;
+    }
+    dst[0] = '\0';
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(src))) {
+        return false;
+    }
+    __try {
+        for (size_t i = 0u; i + 1u < dstSize; ++i) {
+            const char c = src[i];
+            dst[i] = c;
+            if (c == '\0') {
+                return i > 0u;
+            }
+        }
+        dst[dstSize - 1u] = '\0';
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        dst[0] = '\0';
+        return false;
+    }
+}
+
 void Hooked_SetThreadName(void* threadObj, const char* name) {
     HookSlot<ProbeId::SetThreadName>()->call<void>(threadObj, name);
     if (threadObj == nullptr || name == nullptr) {
@@ -264,10 +288,10 @@ void Hooked_SetThreadName(void* threadObj, const char* name) {
     if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(threadObj), dataPtr) &&
         dataPtr != 0 &&
         ru::seh::SafeReadU32(dataPtr + 0x8u, tid) &&
-        ru::seh::SafeReadCStrCopy(reinterpret_cast<uintptr_t>(name), buf, sizeof(buf))) {
-        if (tid == GetCurrentThreadId() && tracy::IsProfilerStarted()) {
-            tracy::SetThreadName(buf);
-        }
+        tid == GetCurrentThreadId() &&
+        tracy::IsProfilerStarted() &&
+        SafeCopyCStrDirect(name, buf, sizeof(buf))) {
+        tracy::SetThreadName(buf);
     }
 }
 
