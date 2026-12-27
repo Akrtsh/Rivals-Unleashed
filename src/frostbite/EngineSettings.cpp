@@ -101,11 +101,13 @@ constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 // Using 10000.0f (0.1 ms min frame time) for MaxFps = 0 gives zero limiter sleep at any real GPU
 // framerate while keeping variable-frame interpolation 100% active.
 constexpr float kUnlimitedMaxVariableFps = 10000.0f;
+constexpr float kBackgroundMaxVariableFps = 30.0f;
 
 // Verified fallback field offsets on WindowSettings (0x141F6B480, size 0x38),
 // DxDisplaySettings (0x141F8A060, size 0x88), GameRenderSettings (0x141F49760, size 0xD0),
 // WorldRenderSettings (0x141F9BBC0, size 0x2D0), VisualTerrainSettings (0x141F92350, size 0x188),
 // and TerrainStreamingSettings (0x141F90E30, size 0x48):
+constexpr size_t kFallbackOffMaxInactiveVariableFps         = 0x38ULL;
 constexpr size_t kFallbackOffDoubleNoTickWait               = 0x51ULL;
 constexpr size_t kFallbackOffClientPcDeadZoneCenter         = 0x84ULL;
 constexpr size_t kFallbackOffClientPcDeadZoneAxis           = 0x88ULL;
@@ -208,6 +210,7 @@ std::atomic<uint32_t> g_vtSlotWaitFrames{12u};
 struct SettingsReflectionCache {
     const fb::ClassInfo* ciGameTimeSettings   = nullptr;
     size_t offMaxVariableFps                  = 0; // +0x34 (Float32)
+    size_t offMaxInactiveVariableFps          = 0; // +0x38 (Float32)
     size_t offMaxSimFps                       = 0; // +0x2C (Float32)
     size_t offForceSimRate                    = 0; // +0x30 (Uint32)
     size_t offDoubleNoTickWait                = 0; // +0x51 (Boolean)
@@ -696,8 +699,9 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
     const auto* ciTs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoTerrainStreamingSettings);
     const auto* ciAudio  = reinterpret_cast<const fb::ClassInfo*>(kClassInfoAudioSettings);
 
-    g_settingsMeta.offMaxVariableFps   = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxVariableFps", "Float32");
-    g_settingsMeta.offMaxSimFps        = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxSimFps", "Float32");
+    g_settingsMeta.offMaxVariableFps         = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxVariableFps", "Float32");
+    g_settingsMeta.offMaxInactiveVariableFps = FindVerifiedFloat32FieldOffset(*cache, ciTime, "GameTimeSettings", "MaxInactiveVariableFps", kFallbackOffMaxInactiveVariableFps);
+    g_settingsMeta.offMaxSimFps              = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxSimFps", "Float32");
     g_settingsMeta.offForceSimRate     = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "ForceSimRate", "Uint32");
     g_settingsMeta.offDoubleNoTickWait = FindVerifiedBoolFieldOffset(*cache, ciTime, "GameTimeSettings", "DoubleNoTickWait", kFallbackOffDoubleNoTickWait);
     if (g_settingsMeta.offMaxVariableFps != 0) {
@@ -835,7 +839,7 @@ void EnsureSettingsMetadataResolved() {
         }
 
         log::Debug(
-            "EngineSettings: reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX,DoubleNoTick=+0x%zX), "
+            "EngineSettings: reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxInactive=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX,DoubleNoTick=+0x%zX), "
             "Client=%p(VFI=+0x%zX,Vsync=+0x%zX), Ant=%p(Interp=+0x%zX,Force=+0x%zX), "
             "Window=%p(Borders=+0x%zX,FsAuto=+0x%zX), DxDisplay=%p(W=+0x%zX,H=+0x%zX,FsMode=+0x%zX,Fs=+0x%zX,VSync=+0x%zX), "
             "GameRender=%p(ResScale=+0x%zX,Fs=+0x%zX,ForceVSync=+0x%zX), WorldRender=%p(AA=+0x%zX,ResampleMode=+0x%zX,ResampleEn=+0x%zX), "
@@ -845,6 +849,7 @@ void EnsureSettingsMetadataResolved() {
             "Audio=%p(MaxIssue=+0x%zX,MaxActive=+0x%zX)",
             reinterpret_cast<const void*>(g_settingsMeta.ciGameTimeSettings),
             g_settingsMeta.offMaxVariableFps,
+            g_settingsMeta.offMaxInactiveVariableFps,
             g_settingsMeta.offMaxSimFps,
             g_settingsMeta.offForceSimRate,
             g_settingsMeta.offDoubleNoTickWait,
@@ -1129,6 +1134,18 @@ void ApplySettingsToContainer(
                 } else {
                     emitMaxFps("EngineSettings: set GameTimeSettings.MaxVariableFps: %.2f -> %.2f", prev, desiredMaxFps);
                 }
+            }
+        }
+
+        if (g_settingsMeta.offMaxInactiveVariableFps != 0) {
+            auto* maxInactivePtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offMaxInactiveVariableFps);
+            if (std::fabs(*maxInactivePtr - kBackgroundMaxVariableFps) > 0.05f) {
+                const float prev = *maxInactivePtr;
+                *maxInactivePtr = kBackgroundMaxVariableFps;
+                log::Debug(
+                    "EngineSettings: set GameTimeSettings.MaxInactiveVariableFps: %.1f -> %.1f",
+                    prev,
+                    kBackgroundMaxVariableFps);
             }
         }
 

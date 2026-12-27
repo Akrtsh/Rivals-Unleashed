@@ -83,7 +83,7 @@ Unlocks the render framerate while keeping simulation locked at 30 Hz and preven
   - raises Frostbite's cap to `10000` when uncapped or when Anti-Lag 2 / Reflex caps frames so limiters never fight each other
 - Bypasses `GameTime::tick` Mode 4's trailing 8-sample sim-frame average clamp so occasional slow 30 Hz ticks cannot drag down render pacing
 - Disables `GameTimeSettings.DoubleNoTickWait` to eliminate redundant sleeps on non-sim frames
-- Extends `fb::isWindowVisible` to require foreground focus so Borderless and Windowed modes engage Frostbite's 10 FPS background throttle on Alt-Tab
+- Extends `fb::isWindowVisible` to require foreground focus and raises `GameTimeSettings.MaxInactiveVariableFps` from 10 to 30 so unfocused Borderless/Windowed and minimized windows throttle to 30 FPS without dropping below the 30 Hz simulation and network tick rate
 - Re-syncs 11 Frostbite settings containers via live reflection on Lua, settings, console flushes, and periodic Present checks so the engine cannot revert mod settings
   - caches validated `SettingsManager` container pointers across 500 ms ticks and throttles unchanged `GstInput` deadzone sync to 5 s to cut periodic overhead
 - Unlocks `JobManager`'s processor cap from 6 up to 16 logical cores (`JobSystemOpt`) to scale CPU workloads across modern multi-core CPUs

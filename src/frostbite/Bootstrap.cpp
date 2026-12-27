@@ -183,6 +183,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         // Deduplicate settings managed by RivalsUnleashed.ini so INI settings take clean precedence.
         const bool managedFlag =
             low == "-gametime.maxvariablefps" ||
+            low == "-gametime.maxinactivevariablefps" ||
             low == "-gametime.doublenotickwait" ||
             low == "-client.visualframeinterpolation" ||
             low == "-disable-client-correction" ||
@@ -242,6 +243,9 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
 
     args.emplace_back("-GameTime.MaxVariableFps");
     args.emplace_back(std::to_string(effectiveCliMaxFps));
+
+    args.emplace_back("-GameTime.MaxInactiveVariableFps");
+    args.emplace_back("30");
 
     // Prevent GameTime::tick Mode 4 (0x1403B73E6) from sleeping a second time on non-sim frames
     // whenever a 30 Hz simulation tick runs slower than non-sim frames.

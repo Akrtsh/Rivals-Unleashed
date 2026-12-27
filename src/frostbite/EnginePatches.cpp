@@ -31,7 +31,7 @@ namespace {
 //   GameTime::waitForFrameTime(this, xmm1, this);
 // Zeroing xmm7 at 0x1403B73BB removes Frostbite's trailing ~267 ms sim-frame average clamp across all GPUs
 // and limiters (Anti-Lag 2, RTSS, NVCP, MaxFps=0, and Frostbite's own cap) while preserving
-// MaxInactiveVariableFps (100 ms) when the window is minimized.
+// MaxInactiveVariableFps (30 FPS) when the window is unfocused or minimized.
 constexpr uintptr_t kAddrGameTimeTick                  = 0x1403B7230ULL;
 constexpr uintptr_t kAddrGameTimeTickEnd               = 0x1403B78B5ULL;
 constexpr uintptr_t kAddrGameTimeMode4NonSimCalc       = 0x1403B73BBULL;
@@ -43,7 +43,7 @@ constexpr uint8_t kBytesGameTimeMode4NonSimCalc[11]    = {
 
 // Verified NFS14.exe v1.4.0.0 x64 fb::isWindowVisible (.pdata 0x1403B66F0..0x1403B672A).
 // Sole caller is GameTime::tick @ 0x1403B7390. Stock code only checks !IsIconic && IsWindowVisible,
-// which stays true in unfocused Borderless/Windowed windows and prevents MaxInactiveVariableFps (10 FPS / 100ms).
+// which stays true in unfocused Borderless/Windowed windows and prevents MaxInactiveVariableFps (30 FPS).
 constexpr uintptr_t kAddrGameTimeIsWindowVisible       = 0x1403B66F0ULL;
 constexpr uintptr_t kAddrGameTimeIsWindowVisibleEnd    = 0x1403B672AULL;
 constexpr uint8_t kSigGameTimeIsWindowVisible[16]      = {
@@ -435,7 +435,7 @@ void OnPrepareViewSsaoPingPongMid(SafetyHookContext& ctx) {
     const bool releasedAny = (r0 || r1 || t0 || t1);
 
     if (!g_ssaoPingPongSkipLogged.exchange(true, std::memory_order_acq_rel)) {
-        log::Info("EnginePatches: skipping unused legacy SSAO half-res ping-pong allocation (view+0x1D0..+0x1E8).");
+        log::Debug("EnginePatches: skipping unused legacy SSAO half-res ping-pong allocation (view+0x1D0..+0x1E8).");
     } else if (releasedAny) {
         log::Debug("EnginePatches: released legacy SSAO half-res ping-pong targets after AO mode change.");
     }
@@ -479,7 +479,7 @@ void OnPrepareViewHbaoHalfLinZMid(SafetyHookContext& ctx) {
     const bool releasedAny = (r || t);
 
     if (!g_hbaoHalfLinZSkipLogged.exchange(true, std::memory_order_acq_rel)) {
-        log::Info("EnginePatches: skipping unused HBAO half-res linear depth allocation (view+0x538/+0x540).");
+        log::Debug("EnginePatches: skipping unused HBAO half-res linear depth allocation (view+0x538/+0x540).");
     } else if (releasedAny) {
         log::Debug("EnginePatches: released HBAO half-res linear depth targets after AO mode change.");
     }
@@ -574,7 +574,7 @@ void OnPrepareViewVelocityTargetsMid(SafetyHookContext& ctx) {
     const bool r0 = ReleaseViewTargetSlotSeh(viewAddr, kOffViewVelocityRts);
     const bool t0 = ReleaseViewTargetSlotSeh(viewAddr, kOffViewVelocityTex);
     if (!g_velTargetsSkipLogged.exchange(true, std::memory_order_acq_rel)) {
-        log::Info("EnginePatches: skipping stock velocity target allocation (view+0x1B8/+0x1C0/+0x1C8).");
+        log::Debug("EnginePatches: skipping stock velocity target allocation (view+0x1B8/+0x1C0/+0x1C8).");
     } else if (r1 || r0 || t0) {
         log::Debug("EnginePatches: released stale stock velocity targets.");
     }
@@ -886,7 +886,7 @@ void InstallEnginePatches() {
         kSigGameTimeIsWindowVisible,
         sizeof(kSigGameTimeIsWindowVisible),
         reinterpret_cast<void*>(&Hooked_GameTimeIsWindowVisible),
-        "fb::isWindowVisible (GameTime background 100ms cap)",
+        "fb::isWindowVisible (GameTime background 30 FPS cap)",
         true);
 
     bool okNetMultiPeerPace = false;
@@ -1091,7 +1091,7 @@ void InstallEnginePatches() {
         }
     }
 
-    log::Info(
+    log::Debug(
         "EnginePatches: armed core patches (Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX, SessionStats30Hz=%d @ 0x%llX, ReadOnlyDepth=%d @ 0x%llX, SsaoPingPongDrop=%d @ 0x%llX, HbaoHalfLinZDrop=%d @ 0x%llX, SsssDrop=%d @ 0x%llX).",
         okMode4Clamp ? 1 : 0,
         static_cast<unsigned long long>(kAddrGameTimeMode4NonSimCalc),
@@ -1216,7 +1216,7 @@ void InstallEnginePatches() {
         }
     }
 
-    log::Info(
+    log::Debug(
         "EnginePatches: stock motion blur teardown & wheel radial blur decouple=%d (HDR1=0x%llX, VelTargets=0x%llX, SetupViewFlag=0x%llX, SmaaGuard=0x%llX, RadialBlur=0x%llX).",
         okStockMbTeardown ? 1 : 0,
         static_cast<unsigned long long>(kAddrPrepareViewHdr1MotionBlurJne),
