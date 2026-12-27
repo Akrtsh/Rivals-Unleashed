@@ -290,7 +290,7 @@ constexpr uintptr_t kIatMsvcrGetMainArgs  = 0x1413AA670ULL;
 constexpr uintptr_t kIatMsvcrInitTerm     = 0x1413AA6B0ULL;
 constexpr uintptr_t kIatKernelGetCmdLineA = 0x1413AA1F8ULL;
 constexpr uintptr_t kRdataStart           = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd             = 0x1419F0000ULL;
+constexpr uintptr_t kRdataEnd             = 0x1419F1000ULL;
 constexpr uintptr_t kGlobalPrimaryHwnd    = 0x1419F6108ULL;
 
 using FnGetMainArgs     = int(__cdecl*)(int*, char***, char***, int, void*);

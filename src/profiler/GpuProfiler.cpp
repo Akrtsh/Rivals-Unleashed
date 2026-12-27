@@ -693,7 +693,7 @@ void InstallGpuPassProbes() noexcept {
         { 12, 0x1406DB0C0ULL, 0x1406DB0C5ULL, kLightBegin, kLightEnd, &OnBegin_Pass_SpotLights,    &OnEnd_Pass_SpotLights,    "GPU:SpotLights" },
         { 13, 0x1406DB17FULL, 0x1406DB184ULL, kLightBegin, kLightEnd, &OnBegin_Pass_OutdoorLight,  &OnEnd_Pass_OutdoorLight,  "GPU:OutdoorLight" },
         { 14, 0x1406E0E33ULL, 0x1406E0E38ULL, kRootBegin,  kRootEnd,  &OnBegin_Pass_Sky,           &OnEnd_Pass_Sky,           "GPU:Sky" },
-        { 15, 0x1405C4041ULL, 0x1405C4776ULL, kPostBegin,    kPostEnd,    &OnBegin_Pass_Bloom,      &OnEnd_Pass_Bloom,      "GPU:Bloom" },
+        { 15, 0x1405C4041ULL, 0x1405C4799ULL, kPostBegin,    kPostEnd,    &OnBegin_Pass_Bloom,      &OnEnd_Pass_Bloom,      "GPU:Bloom" },
         { 16, 0x1406D9503ULL, 0x1406D953CULL, kEnvLoopBegin, kEnvLoopEnd, &OnBegin_Pass_DynEnvGeom, &OnEnd_Pass_DynEnvGeom, "GPU:DynEnvGeom" },
         { 17, 0x1406D95F7ULL, 0x1406D95FCULL, kEnvLoopBegin, kEnvLoopEnd, &OnBegin_Pass_DynEnvSky,  &OnEnd_Pass_DynEnvSky,  "GPU:DynEnvSky" },
         { 18, 0x1406D96A3ULL, 0x1406D96A8ULL, kEnvMipsBegin, kEnvMipsEnd, &OnBegin_Pass_DynEnvMips, &OnEnd_Pass_DynEnvMips, "GPU:DynEnvMips" },

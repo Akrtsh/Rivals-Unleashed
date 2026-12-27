@@ -214,13 +214,15 @@ void Hooked_RenderDispatchJob() {
     g_hRenderDispatchJob->call<void>();
 }
 
-void Hooked_DxBeginFrame(void* self, uint32_t frameParam) {
+bool Hooked_DxBeginFrame(void* self) {
     const int64_t t0 = QueryQpcNow();
+    bool ret = true;
     {
         PROF_ZONE("Dx11RenderDevice::beginFrameAndWaitGpuFence");
-        g_hDxBeginFrame->call<void>(self, frameParam);
+        ret = g_hDxBeginFrame->call<bool>(self);
     }
     AddLockWaitTicks(QueryQpcNow() - t0);
+    return ret;
 }
 
 void Hooked_DxPresentScreens(void* self, uint64_t a2) {

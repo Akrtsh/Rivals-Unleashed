@@ -71,7 +71,7 @@ constexpr std::array<const char*, static_cast<size_t>(SubsystemId::Count)> kSubs
 }};
 
 enum class BootProbeId : size_t {
-    // Pass 1 probes (40)
+    // Pass 1 probes (39)
     MainInit = 0,
     MainInitFileSystem,
     MainInitSettings,
@@ -107,12 +107,11 @@ enum class BootProbeId : size_t {
     ServerLevelUpdateLoad,
     ServerLevelInit,
     TerrainStepSyncLoads,
-    SubLevelMgrUpdate,
     SubLevelTrackerUpdate,
     UiLoadingShow,
     UiLoadingHide,
     RaceStreamComplete,
-    // Pass 2 standard 4-GPR probes (23)
+    // Pass 2 standard 4-GPR probes (21)
     MainCreateWindow,
     RaceClientCtor,
     ProfileOptionsCtor,
@@ -145,6 +144,7 @@ enum class CustomProbeId : size_t {
     ThreadSleep,
     ClientSubLevelSpawn,
     SwfMovieInit,
+    SubLevelMgrUpdate,
     Count
 };
 
@@ -197,7 +197,6 @@ constexpr std::array<BootProbeDesc, kStandardProbeCount> kStandardProbes = {{
     { 0x1403F71C0ULL, 0x1403F732EULL, "ServerLevel::updateLoad",                                false },
     { 0x1403F0320ULL, 0x1403F0A5FULL, "ServerLevel::initialize",                                true  },
     { 0x14061E8D0ULL, 0x14061E91DULL, "TerrainStreamingManager::stepSyncLoads",                 false },
-    { 0x1403B36B0ULL, 0x1403B3719ULL, "SubLevelManager::update",                                false },
     { 0x1403B2D70ULL, 0x1403B36AEULL, "SubLevelBundleTracker::update",                          false },
     { 0x1407AD390ULL, 0x1407AD47CULL, "UiLoadingScreen::show",                                  true  },
     { 0x1407AE6B0ULL, 0x1407AE79CULL, "UiLoadingScreen::hide",                                  true  },
@@ -234,6 +233,7 @@ constexpr std::array<BootProbeDesc, kCustomProbeCount> kCustomProbes = {{
     { 0x1401B4060ULL, 0x1401B407BULL, "EA::Thread::ThreadSleep",                                false },
     { 0x14027A030ULL, 0x14027A1DDULL, "ClientSubLevelManager::spawnSubLevelFromGhost",          false },
     { 0x1406674D0ULL, 0x140667563ULL, "UIScaleformMovieDef::initFromSwfMovie",                  false },
+    { 0x1403B36B0ULL, 0x1403B3719ULL, "SubLevelManager::update",                                false },
 }};
 
 constexpr size_t CustomStatIdx(CustomProbeId id) noexcept {
@@ -419,9 +419,7 @@ uint64_t BootProbeDetour(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     const int64_t dt = (t1 >= t0) ? (t1 - t0) : 0;
 
     RecordSampleStats(kIdx, t0, t1);
-    if constexpr (Id == BootProbeId::SubLevelMgrUpdate) {
-        g_phaseStats[CurrentPhaseIdx()].subLevelUpdates.fetch_add(1u, std::memory_order_relaxed);
-    } else if constexpr (Id == BootProbeId::CasDecompressRunSync) {
+    if constexpr (Id == BootProbeId::CasDecompressRunSync) {
         g_phaseStats[CurrentPhaseIdx()].casDecompTicks.fetch_add(dt, std::memory_order_relaxed);
     }
 
@@ -476,10 +474,20 @@ void Detour_ClientEnterState(void* self, int32_t state) {
     RecordMilestone(kCustomProbes[kCustomIdx].label, t0, t1, GetCurrentThreadId(), true, state);
 }
 
-void* Detour_LuaOptionSetCtor(void* self, uint32_t a2, uint32_t a3, float a4) {
+void* Detour_LuaOptionSetCtor(
+    void* self,
+    uint64_t a2,
+    uint64_t a3,
+    float a4,
+    uint64_t a5,
+    uint64_t a6,
+    uint64_t a7,
+    uint64_t a8,
+    uint64_t a9,
+    uint64_t a10) {
     constexpr size_t kCustomIdx = static_cast<size_t>(CustomProbeId::LuaOptionSetCtor);
     const int64_t t0 = QueryQpcNow();
-    void* ret = g_customHooks[kCustomIdx]->call<void*>(self, a2, a3, a4);
+    void* ret = g_customHooks[kCustomIdx]->call<void*>(self, a2, a3, a4, a5, a6, a7, a8, a9, a10);
     const int64_t t1 = QueryQpcNow();
     RecordSampleStats(CustomStatIdx(CustomProbeId::LuaOptionSetCtor), t0, t1);
     RecordMilestone(kCustomProbes[kCustomIdx].label, t0, t1, GetCurrentThreadId());
@@ -559,6 +567,15 @@ uint64_t Detour_SwfMovieInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     return ret;
 }
 
+void Detour_SubLevelMgrUpdate(void* self, float dt) {
+    constexpr size_t kCustomIdx = static_cast<size_t>(CustomProbeId::SubLevelMgrUpdate);
+    const int64_t t0 = QueryQpcNow();
+    g_customHooks[kCustomIdx]->call<void>(self, dt);
+    const int64_t t1 = QueryQpcNow();
+    RecordSampleStats(CustomStatIdx(CustomProbeId::SubLevelMgrUpdate), t0, t1);
+    g_phaseStats[CurrentPhaseIdx()].subLevelUpdates.fetch_add(1u, std::memory_order_relaxed);
+}
+
 const std::array<void*, kCustomProbeCount> kCustomDetours = {{
     reinterpret_cast<void*>(&Detour_ClientEnterState),
     reinterpret_cast<void*>(&Detour_LuaOptionSetCtor),
@@ -567,6 +584,7 @@ const std::array<void*, kCustomProbeCount> kCustomDetours = {{
     reinterpret_cast<void*>(&Detour_ThreadSleep),
     reinterpret_cast<void*>(&Detour_ClientSubLevelSpawn),
     reinterpret_cast<void*>(&Detour_SwfMovieInit),
+    reinterpret_cast<void*>(&Detour_SubLevelMgrUpdate),
 }};
 
 struct SortedProbeRow {
