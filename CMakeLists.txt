@@ -79,7 +79,6 @@ function(ru_configure_static_lib target)
     target_include_directories(${target} PUBLIC
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_CURRENT_BINARY_DIR}/generated
-        ${CMAKE_SOURCE_DIR}/external/safetyhook
     )
     target_compile_definitions(${target} PUBLIC
         WIN32_LEAN_AND_MEAN
@@ -174,8 +173,6 @@ add_library(ru_frostbite STATIC
 ru_configure_static_lib(ru_frostbite)
 target_link_libraries(ru_frostbite PUBLIC
     ru_core
-    dxgi
-    dxguid
 )
 
 # Layer 3: domain feature modules
@@ -421,33 +418,18 @@ add_library(rivals_profiler_asi SHARED EXCLUDE_FROM_ALL
     src/loader/Version.rc
 )
 target_include_directories(rivals_profiler_asi PRIVATE
-    ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_BINARY_DIR}/generated
-    ${CMAKE_SOURCE_DIR}/external/safetyhook
     ${CMAKE_SOURCE_DIR}/external/tracy/public
 )
 target_compile_definitions(rivals_profiler_asi PRIVATE
     RU_TARGET_PROFILER=1
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    _CRT_SECURE_NO_WARNINGS
-    UNICODE
-    _UNICODE
 )
 target_link_libraries(rivals_profiler_asi PRIVATE
     ru_core_base
     ru_d3d11_util
     tracy_client
-    safetyhook
     d3d11
-    dxgi
-    dxguid
     dbghelp
     psapi
-    user32
-    gdi32
-    shell32
-    ole32
 )
 set_target_properties(rivals_profiler_asi PROPERTIES
     PREFIX ""
