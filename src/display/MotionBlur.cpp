@@ -9,6 +9,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 
 #include <windows.h>
 #include <d3d11_1.h>
@@ -36,7 +37,7 @@ constexpr size_t kOffWrsMotionBlurMax           = 0x0080ULL;
 constexpr size_t kOffWrsMotionBlurMaxFrameTime  = 0x0094ULL;
 constexpr size_t kOffWrsMotionBlurEnable        = 0x0106ULL;
 
-constexpr size_t kOffViewIndex                  = 0x0560ULL;
+constexpr size_t kOffViewIndex                  = ru::frostbite::render::kOffViewIndex;
 constexpr size_t kOffViewIsCameraCut            = 0x1810ULL;
 constexpr size_t kOffViewVemMotionBlurScale     = 0x324D8ULL;
 constexpr size_t kOffViewVemMotionBlurMax       = 0x324DCULL;

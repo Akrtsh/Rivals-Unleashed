@@ -8,6 +8,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -55,7 +56,7 @@ constexpr uint8_t kSigDrawTiledCsDispatch[8] = {
 };
 
 constexpr uint32_t  kShaderIdDeferredPointLightCs = 0x89u;
-constexpr uintptr_t kOffDx11CtxD3dContext         = 0x0018ULL;
+constexpr uintptr_t kOffDx11CtxD3dContext         = ru::frostbite::render::kOffDx11CtxD3dContext;
 constexpr uintptr_t kOffDx11CtxCachedCs           = 0x1D18ULL;
 constexpr uintptr_t kOffDx11CtxShaderId           = 0x1F4CULL;
 constexpr uintptr_t kOffPassParamsTwoUav          = 0x00D1ULL;

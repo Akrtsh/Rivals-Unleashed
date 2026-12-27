@@ -16,6 +16,7 @@
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/EngineSettings.h"
+#include "frostbite/RendererLayout.h"
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -69,17 +70,17 @@ constexpr uint8_t kSigStage29ResampleEntry[9] = {
 
 // Verified Frostbite struct offsets (matched in SmaaT2xFix, DiaphragmDof, and ArOverlayFix):
 constexpr uintptr_t kOffPpDrawCtxRenderContext     = 0x0030ULL; // Dx11RenderContext*
-constexpr uintptr_t kOffDx11CtxD3dContext          = 0x0018ULL; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11CtxD3dContext          = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
 constexpr uintptr_t kOffDx11CtxCurrentRt           = 0x0028ULL; // Dx11RenderTarget*
-constexpr uintptr_t kOffDx11RtRtv0                 = 0x0028ULL; // ID3D11RenderTargetView* rtv[0]
-constexpr uintptr_t kOffDx11TextureD3dTex          = 0x0098ULL; // ID3D11Texture2D* m_texture
-constexpr uintptr_t kOffDx11TextureSrv             = 0x00B0ULL; // ID3D11ShaderResourceView* m_srv
+constexpr uintptr_t kOffDx11RtRtv0                 = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView* rtv[0]
+constexpr uintptr_t kOffDx11TextureD3dTex          = ru::frostbite::render::kOffDx11TextureD3dRes; // ID3D11Texture2D* m_texture
+constexpr uintptr_t kOffDx11TextureSrv             = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView* m_srv
 constexpr uintptr_t kOffViewLdrTextureArray        = 0x00A0ULL; // Dx11Texture* ldrTex[3] (+0xA0, +0xA8, +0xB0)
-constexpr uintptr_t kOffViewIndex                  = 0x0560ULL; // uint32_t viewIndex
+constexpr uintptr_t kOffViewIndex                  = ru::frostbite::render::kOffViewIndex; // uint32_t viewIndex
 constexpr uintptr_t kOffViewWorldViewMode          = 0x0588ULL; // uint32_t worldViewMode
 constexpr uintptr_t kOffViewUseRenderScaleResample = 0x327A5ULL; // uint8_t useRenderScaleResample
-constexpr uintptr_t kOffViewInternalWidth          = 0x329B0ULL; // uint32_t W_int
-constexpr uintptr_t kOffViewInternalHeight         = 0x329B4ULL; // uint32_t H_int
+constexpr uintptr_t kOffViewInternalWidth          = ru::frostbite::render::kOffViewInternalWidth; // uint32_t W_int
+constexpr uintptr_t kOffViewInternalHeight         = ru::frostbite::render::kOffViewInternalHeight; // uint32_t H_int
 constexpr uintptr_t kOffViewOutputRenderTarget     = 0x329C0ULL; // Dx11RenderTarget*
 constexpr uintptr_t kOffViewOutputViewport         = 0x329D0ULL; // uint16_t[4] viewport
 

@@ -8,6 +8,7 @@
 #include "core/Logger.h"
 #include "core/Callbacks.h"
 #include "core/Memory.h"
+#include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
@@ -77,14 +78,13 @@ constexpr uintptr_t kOffWrsShadowmapQuality       = 0x0054ULL; // uint32_t (1 = 
 constexpr uintptr_t kOffWrsMultisampleCount       = 0x00A0ULL; // uint32_t (1 on Win32)
 constexpr uintptr_t kOffWrsTransShadowmapsEnable  = 0x00F1ULL; // uint8_t
 
-// SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-constexpr uintptr_t kSafetyHookMidRspShift        = sizeof(uintptr_t);
+using ru::hooks::kSafetyHookMidRspShift;
 constexpr uintptr_t kOffStackUseTransitionBlend   = 0x0030ULL; // [rsp + 0x30] uint8_t
 constexpr uintptr_t kOffFrameTransTex             = 0x0050ULL; // [rbp + 0x50] Dx11Texture*
 constexpr uintptr_t kOffFrameSliceIndex           = 0x1518ULL; // [rbp + 0x1518] uint32_t param_8
 constexpr uintptr_t kOffFrameSliceCount           = 0x1520ULL; // [rbp + 0x1520] uint32_t param_9
 
-constexpr uintptr_t kOffDx11CtxD3dContext         = 0x0018ULL; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11CtxD3dContext         = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
 constexpr uintptr_t kOffDx11CtxCachedPS           = 0x1D00ULL; // cached Dx11PixelShader*
 constexpr uintptr_t kOffDx11CtxCachedCS           = 0x1D18ULL; // cached Dx11ComputeShader*
 constexpr uintptr_t kOffDx11CtxVtblClearSrvs      = 0x0048ULL; // Dx11RenderContext::clearShaderResources

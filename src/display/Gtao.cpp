@@ -11,6 +11,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 #include "frostbite/Types.h"
 
 #pragma warning(push, 0)
@@ -100,11 +101,11 @@ using FnAssetRelease = void(__fastcall*)(void*);
 // Verified Frostbite WorldRendererView / Dx11RenderContext / Dx11RenderTarget / Dx11Texture offsets:
 constexpr uintptr_t kOffViewGB0Tex          = 0x0150ULL; // Dx11Texture* (world normal .xyz, smoothness .w)
 constexpr uintptr_t kOffViewGB1Tex          = 0x0158ULL; // Dx11Texture* (sqrt diffuse albedo .xyz, spec .w)
-constexpr uintptr_t kOffViewIndex           = 0x0560ULL; // uint32_t viewIndex
+constexpr uintptr_t kOffViewIndex           = ru::frostbite::render::kOffViewIndex; // uint32_t viewIndex
 
-constexpr uintptr_t kOffDx11CtxD3dContext   = 0x0018ULL; // ID3D11DeviceContext*
-constexpr uintptr_t kOffDx11RtRtv0          = 0x0028ULL; // ID3D11RenderTargetView* m_rtv[0]
-constexpr uintptr_t kOffDx11TextureSrv      = 0x00B0ULL; // ID3D11ShaderResourceView* primary m_srv
+constexpr uintptr_t kOffDx11CtxD3dContext   = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11RtRtv0          = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView* m_rtv[0]
+constexpr uintptr_t kOffDx11TextureSrv      = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView* primary m_srv
 
 // Verified HbaoDrawParams offsets (0x180 B, populated in WorldRenderer::drawView 0x1406E0456..0x1406E0A40):
 constexpr uintptr_t kOffHbaoTargetRt        = 0x0000ULL; // Dx11RenderTarget* (m_hdrSceneRt)

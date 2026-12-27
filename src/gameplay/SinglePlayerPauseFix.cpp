@@ -5,6 +5,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -85,8 +86,8 @@ constexpr uintptr_t kVtablePau0Plugin              = 0x14171DD50ULL; // 'Pau0' p
 constexpr uintptr_t kAddrSoundSysSetPaused         = 0x141073C60ULL; // SoundSystem::vt[+0xC8] (tail-jumps to MixManager::setPaused)
 constexpr uintptr_t kAddrMixManagerSetPaused       = 0x141080C70ULL; // void __fastcall MixManager::setPaused(MixManager*, MixGroup*, bool)
 constexpr uintptr_t kAddrMixManagerSetPausedEnd    = 0x141080D38ULL;
-constexpr uintptr_t kAddrMutexLock                 = 0x140162FC0ULL; // EnterCriticalSection thunk
-constexpr uintptr_t kAddrMutexUnlock               = 0x140164890ULL; // LeaveCriticalSection thunk
+constexpr uintptr_t kAddrMutexLock                 = ru::frostbite::kAddrMutexLock; // EnterCriticalSection thunk
+constexpr uintptr_t kAddrMutexUnlock               = ru::frostbite::kAddrMutexUnlock; // LeaveCriticalSection thunk
 constexpr uintptr_t kAddrUpdateGraphVoices         = 0x141077CF0ULL; // SoundGraphVoiceUpdater::update(graphRunner*)
 constexpr uintptr_t kAddrUpdateGraphVoicesEnd      = 0x141077D03ULL;
 constexpr uintptr_t kAddrAudioCoreAllocCmd         = 0x140FF2AB0ULL; // void* __fastcall AudioCoreAllocCmd(audioCoreSys*, uint32 bytes)
@@ -146,7 +147,7 @@ constexpr uintptr_t kGlobalUiEventPoiUpd      = 0x141D9EB20ULL; // ClientUISelec
 constexpr uintptr_t kGlobalRemotePadStatusUpd = 0x141D90E68ULL; // RemotePadStatusEntity updater* (Pass 2)
 constexpr uintptr_t kGlobalUiEntityManagerUpd = 0x141D95410ULL; // ClientUIEntityManagerEntity updater* (Pass 2)
 
-constexpr uintptr_t kAddrFlushPending         = 0x14024B430ULL; // EntityUpdaterBase::flushPending(updater*)
+constexpr uintptr_t kAddrFlushPending         = ru::frostbite::kAddrSimpleUpdaterFlush; // EntityUpdaterBase::flushPending(updater*)
 constexpr uintptr_t kAddrFlushPendingEnd      = 0x14024B4F4ULL;
 constexpr uintptr_t kAddrFlushDeferredSeq     = 0x14023D170ULL; // SequenceEntityUpdater::flushDeferredCmds(updater*)
 constexpr uintptr_t kAddrFlushDeferredSeqEnd  = 0x14023D1A3ULL;
@@ -164,7 +165,7 @@ constexpr uintptr_t kAddrBusFireEvent         = 0x14023CEE0ULL; // EntityBus::fi
 constexpr uintptr_t kAddrBusFireEventEnd      = 0x14023CF31ULL;
 constexpr uintptr_t kAddrBusFireEventByHash   = 0x14023CE00ULL; // EntityBus::fireEventByHash(bus*, data*, uint32 hash)
 constexpr uintptr_t kAddrBusFireEventByHashEnd = 0x14023CEADULL;
-constexpr uintptr_t kAddrEntityFireEvent      = 0x140240550ULL; // Entity::fireEvent(entity*, bus*, data*, uint32 hash)
+constexpr uintptr_t kAddrEntityFireEvent      = ru::frostbite::kAddrEntityFireEvent; // Entity::fireEvent(entity*, bus*, data*, uint32 hash)
 constexpr uintptr_t kAddrEntityFireEventEnd   = 0x140240603ULL;
 constexpr uintptr_t kAddrGetBusInfo           = 0x14023B600ULL; // EntityBus::getBusInfo(bus*, BusInfo* out)
 constexpr uintptr_t kAddrGetBusInfoEnd        = 0x14023B64AULL;
@@ -173,7 +174,7 @@ constexpr uintptr_t kAddrIntDeltaGetPropEnd   = 0x14137CCA7ULL;
 constexpr uintptr_t kAddrFloatDeltaGetProp    = 0x1412956B0ULL; // DeltaEntityData prop resolver
 constexpr uintptr_t kAddrFloatDeltaGetPropEnd = 0x1412956F7ULL;
 constexpr uintptr_t kAddrPropGetPtr           = 0x140156620ULL; // void* PropGetPtr(PropRef*, TypeInfo*)
-constexpr uintptr_t kAddrPropNotify           = 0x140150CB0ULL; // void PropNotify(void* outProp, bool notifyFlag)
+constexpr uintptr_t kAddrPropNotify           = ru::frostbite::kAddrCacheDataCallListeners; // void PropNotify(void* outProp, bool notifyFlag)
 constexpr uintptr_t kAddrPropNotifyEnd        = 0x140150E4CULL;
 constexpr uintptr_t kAddrDestManagerUpdate    = 0x14075A060ULL; // ClientDestinationManagerEntity::update (split .pdata chunk 1; chunks 2..3 span 0x14075A088..0x14075A247)
 constexpr uintptr_t kAddrDestManagerUpdateEnd = 0x14075A088ULL;

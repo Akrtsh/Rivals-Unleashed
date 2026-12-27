@@ -336,7 +336,7 @@ void OnBeginGradientLoopMid(SafetyHookContext& ctx) {
     }
 
     // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-    constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+    constexpr uintptr_t kSafetyHookMidRspShift = ru::hooks::kSafetyHookMidRspShift;
     const uintptr_t     origRsp                = ctx.rsp + kSafetyHookMidRspShift;
 
     uintptr_t alphasObj = 0u;

@@ -9,6 +9,7 @@
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -131,8 +132,8 @@ constexpr uintptr_t kVtableSlotVehAudioUpdaterUpdate = 0x14153DAD0ULL;
 constexpr uintptr_t kExpectedVehAudioUpdaterUpdate  = 0x14080F390ULL;
 constexpr uintptr_t kVtableSlotVehAudioEntityDtor   = 0x14153DA10ULL;
 constexpr uintptr_t kExpectedVehAudioEntityDtor     = 0x140809BA0ULL;
-constexpr uintptr_t kAddrSimpleUpdaterFlush         = 0x14024B430ULL;
-constexpr uintptr_t kAddrCacheDataCallListeners     = 0x140150CB0ULL;
+constexpr uintptr_t kAddrSimpleUpdaterFlush         = ru::frostbite::kAddrSimpleUpdaterFlush;
+constexpr uintptr_t kAddrCacheDataCallListeners     = ru::frostbite::kAddrCacheDataCallListeners;
 constexpr size_t    kOffSimpleUpdaterBegin          = 0x18ULL;
 constexpr size_t    kOffSimpleUpdaterEnd            = 0x20ULL;
 constexpr size_t    kOffVehAudioWheelOverrides[4]   = { 0x30ULL, 0x38ULL, 0x40ULL, 0x48ULL };
@@ -156,7 +157,7 @@ constexpr uint8_t kSigAudioCoreUpdateVoiceBudget[16] = {
 
 // Verified WallTrackerNode::update and Race AudioGraph dt scaling addresses in NFS14.exe v1.4.0.0 x64.
 // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - sizeof(uintptr_t).
-constexpr size_t    kSafetyHookMidRspShift             = sizeof(uintptr_t);
+constexpr size_t    kSafetyHookMidRspShift             = ru::hooks::kSafetyHookMidRspShift;
 constexpr uintptr_t kAddrWallTrackerChunk2             = 0x140A05101ULL;
 constexpr uintptr_t kAddrWallTrackerChunk2End          = 0x140A0556DULL;
 constexpr uintptr_t kAddrWallTrackerOrientLerpHook     = 0x140A051F4ULL; // 8B: mov rax, qword ptr [rsp + 0x160]

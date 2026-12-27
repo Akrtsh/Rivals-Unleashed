@@ -16,6 +16,7 @@
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/EngineSettings.h"
+#include "frostbite/RendererLayout.h"
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -60,16 +61,16 @@ constexpr uint8_t   kSigWorldOverlayMid[12] = {
     0x49, 0x83, 0xBC, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x84, 0x96,
 };
 
-constexpr size_t kOffViewIndex                 = 0x00560ULL;
+constexpr size_t kOffViewIndex                 = ru::frostbite::render::kOffViewIndex;
 constexpr size_t kOffViewWorldViewMode         = 0x00588ULL;
 constexpr size_t kOffViewCurrRenderView        = 0x005D0ULL;
 constexpr size_t kOffViewIsCameraCut           = 0x01810ULL;
-constexpr size_t kOffViewInternalWidth         = 0x329B0ULL;
-constexpr size_t kOffViewInternalHeight        = 0x329B4ULL;
+constexpr size_t kOffViewInternalWidth         = ru::frostbite::render::kOffViewInternalWidth;
+constexpr size_t kOffViewInternalHeight        = ru::frostbite::render::kOffViewInternalHeight;
 constexpr size_t kOffViewOutputRenderTarget    = 0x329C0ULL;
 constexpr size_t kOffViewOutputViewport        = 0x329D0ULL;
 
-constexpr size_t kOffRenderViewViewportOffset  = 0x0040ULL;
+constexpr size_t kOffRenderViewViewportOffset  = ru::frostbite::render::kOffRenderViewViewportOff;
 constexpr size_t kOffRenderViewNearPlane       = 0x006CULL;
 constexpr size_t kOffRenderViewFarPlane        = 0x0070ULL;
 constexpr size_t kOffRenderViewProjMatrix      = 0x02D0ULL;
@@ -80,7 +81,7 @@ constexpr size_t kOffFinalPostViewport         = 0x0090ULL;
 constexpr size_t kOffFinalPostDstLdrRt         = 0x00A0ULL;
 constexpr size_t kOffFinalPostDstLdrTex        = 0x00A8ULL;
 
-constexpr size_t kOffDx11CtxD3dContext         = 0x0018ULL;
+constexpr size_t kOffDx11CtxD3dContext         = ru::frostbite::render::kOffDx11CtxD3dContext;
 
 constexpr size_t kOffDx11RefCount              = 0x0008ULL;
 constexpr size_t kDx11TextureCopyBytes         = 0x00C0ULL;
@@ -88,20 +89,20 @@ constexpr size_t kDx11TextureProxyBytes        = 0x0100ULL;
 constexpr size_t kOffDx11TextureWidth          = 0x0030ULL;
 constexpr size_t kOffDx11TextureHeight         = 0x0034ULL;
 constexpr size_t kOffDx11TextureFormat         = 0x0048ULL;
-constexpr size_t kOffDx11TextureD3dRes         = 0x0098ULL;
-constexpr size_t kOffDx11TextureSrvLinear      = 0x00A8ULL;
-constexpr size_t kOffDx11TextureSrv            = 0x00B0ULL;
+constexpr size_t kOffDx11TextureD3dRes         = ru::frostbite::render::kOffDx11TextureD3dRes;
+constexpr size_t kOffDx11TextureSrvLinear      = ru::frostbite::render::kOffDx11TextureSrvLinear;
+constexpr size_t kOffDx11TextureSrv            = ru::frostbite::render::kOffDx11TextureSrv;
 
 constexpr size_t    kDx11RenderTargetBytes     = 0x0128ULL;
 constexpr size_t    kDx11RenderTargetSetBytes  = 0x0180ULL;
 constexpr size_t    kDx11RtSetInnerOffset      = 0x0010ULL;
-constexpr uintptr_t kVtblDx11RenderTarget      = 0x1414E50A0ULL;
-constexpr uintptr_t kVtblDxRenderTargetSet     = 0x1414E5110ULL;
+constexpr uintptr_t kVtblDx11RenderTarget      = ru::frostbite::render::kVtblDx11RenderTarget;
+constexpr uintptr_t kVtblDxRenderTargetSet     = ru::frostbite::render::kVtblDxRenderTargetSet;
 constexpr size_t    kOffDx11RtWidth            = 0x0014ULL;
 constexpr size_t    kOffDx11RtHeight           = 0x0018ULL;
 constexpr size_t    kOffDx11RtRtvCount         = 0x0020ULL;
-constexpr size_t    kOffDx11RtRtv0             = 0x0028ULL;
-constexpr size_t    kOffDx11RtDsv              = 0x0068ULL;
+constexpr size_t    kOffDx11RtRtv0             = ru::frostbite::render::kOffDx11RtRtv0;
+constexpr size_t    kOffDx11RtDsv              = ru::frostbite::render::kOffDx11RtDsv;
 constexpr size_t    kOffDx11RtSetColorTex0     = 0x0138ULL;
 constexpr size_t    kOffDx11RtSetDepthTex      = 0x0178ULL;
 

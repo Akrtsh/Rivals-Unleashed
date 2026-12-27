@@ -11,6 +11,7 @@
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 #include "interpolation/CameraInterpolation.h"
 #include "interpolation/VehicleInterpolation.h"
@@ -69,9 +70,9 @@ constexpr uintptr_t kOffPpsGpps              = 0x08ULL; // GlobalPostProcessSett
 constexpr uintptr_t kOffPpViewIndex          = 0x10ULL; // uint32_t m_viewIndex (0 = Main)
 constexpr uintptr_t kOffPpViewWidth          = 0x14ULL; // uint32_t full internal width
 constexpr uintptr_t kOffPpViewHeight         = 0x18ULL; // uint32_t full internal height
-constexpr uintptr_t kOffDx11CtxD3dContext    = 0x18ULL; // ID3D11DeviceContext*
-constexpr uintptr_t kOffDx11RtRtv0           = 0x28ULL; // ID3D11RenderTargetView* rtv[0]
-constexpr uintptr_t kOffDx11TextureSrv       = 0xB0ULL; // ID3D11ShaderResourceView* m_srv
+constexpr uintptr_t kOffDx11CtxD3dContext    = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11RtRtv0           = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView* rtv[0]
+constexpr uintptr_t kOffDx11TextureSrv       = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView* m_srv
 
 // Verified DofComponentState offsets (0x1405CB9F0..0x1405CBAA7):
 constexpr uintptr_t kOffDofStateFocusDist    = 0x04ULL; // float FocusDistance (m)

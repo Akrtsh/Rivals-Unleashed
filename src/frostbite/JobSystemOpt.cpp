@@ -22,7 +22,7 @@
 namespace ru::frostbite {
 namespace {
 
-constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+constexpr uintptr_t kSafetyHookMidRspShift = ru::hooks::kSafetyHookMidRspShift;
 
 // Static fb::CoreSettings block (.data):
 //   +0x00 (0x141A7A170): int32 ProcessorCount        = -1

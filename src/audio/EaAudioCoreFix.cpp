@@ -169,7 +169,7 @@ ru::NoDestruct<SafetyHookMid> g_fftGrowHook{};
 std::atomic<uint32_t> g_activeAudioCoreCalls{0u};
 
 // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+constexpr uintptr_t kSafetyHookMidRspShift = ru::hooks::kSafetyHookMidRspShift;
 
 inline void ClearPcmXasActiveState(uintptr_t decoder) noexcept {
     (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(decoder + 0x58ULL, 0ULL);

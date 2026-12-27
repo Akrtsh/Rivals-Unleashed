@@ -11,6 +11,7 @@
 #include <windows.h>
 
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
 
 #include <algorithm>
@@ -119,7 +120,7 @@ constexpr uintptr_t kAddrPlayVideoCreate          = 0x140352470ULL;
 constexpr uintptr_t kAddrPlayVideoCreateEnd       = 0x140352539ULL;
 
 // Engine helper functions called directly (verified .pdata + prologues)
-constexpr uintptr_t kAddrEntityFireEvent          = 0x140240550ULL;
+constexpr uintptr_t kAddrEntityFireEvent          = ru::frostbite::kAddrEntityFireEvent;
 constexpr uintptr_t kAddrEntityFireEventEnd       = 0x140240603ULL;
 constexpr uintptr_t kAddrPlayVideoPlay            = 0x140357F90ULL;
 constexpr uintptr_t kAddrPlayVideoPlayEnd         = 0x14035835BULL;

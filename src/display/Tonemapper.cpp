@@ -8,6 +8,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
@@ -59,10 +60,10 @@ constexpr uintptr_t kOffPpDrawCtxInvWidth      = 0x0010ULL; // float 1/W
 constexpr uintptr_t kOffPpDrawCtxInvHeight     = 0x0014ULL; // float 1/H
 constexpr uintptr_t kOffPpDrawCtxViewport      = 0x0020ULL; // float[4]: x, y, w, h
 constexpr uintptr_t kOffPpDrawCtxRenderContext = 0x0030ULL; // Dx11RenderContext*
-constexpr uintptr_t kOffDx11CtxD3dContext      = 0x0018ULL; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11CtxD3dContext      = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
 constexpr uintptr_t kOffDx11CtxCurrentRt       = 0x0028ULL; // Dx11RenderTarget*
-constexpr uintptr_t kOffDx11RtRtv0             = 0x0028ULL; // ID3D11RenderTargetView* rtv[0]
-constexpr uintptr_t kOffDx11TextureSrv         = 0x00B0ULL; // ID3D11ShaderResourceView* m_srv
+constexpr uintptr_t kOffDx11RtRtv0             = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView* rtv[0]
+constexpr uintptr_t kOffDx11TextureSrv         = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView* m_srv
 
 // Verified TonemapParams offsets (0x140 bytes, ctor 0x1405B71F0, consumer 0x1405CE8B0):
 constexpr uintptr_t kOffTmMainTexture          = 0x0000ULL; // Dx11Texture*

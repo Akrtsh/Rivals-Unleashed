@@ -6,6 +6,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
 
@@ -33,8 +34,6 @@ constexpr uintptr_t kAddrRemoveSurfaceShaderBegin    = 0x1406088D0ULL;
 constexpr uintptr_t kAddrRemoveSurfaceShaderEnd      = 0x140608974ULL;
 constexpr uintptr_t kAddrBuildSurfaceSolutionsBegin  = 0x14060BAF0ULL;
 constexpr uintptr_t kAddrBuildSurfaceSolutionsEnd    = 0x14060BF7DULL;
-constexpr uintptr_t kAddrMutexLock                   = 0x140162FC0ULL;
-constexpr uintptr_t kAddrMutexUnlock                 = 0x140164890ULL;
 
 constexpr size_t   kOffDatabasesBegin    = 0x018ULL;
 constexpr size_t   kOffDatabasesEnd      = 0x020ULL;

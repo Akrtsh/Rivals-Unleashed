@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/EngineSettings.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
@@ -47,8 +48,6 @@ constexpr uintptr_t kAddrTsmUnregisterEnd    = 0x1405B0AFDULL;
 constexpr uintptr_t kAddrTsmUnregHandleSite  = 0x1405B0919ULL;
 constexpr uintptr_t kAddrTsmUnregSkip        = 0x1405B0AC2ULL;
 
-constexpr uintptr_t kAddrMutexLock           = 0x140162FC0ULL;
-constexpr uintptr_t kAddrMutexUnlock         = 0x140164890ULL;
 
 // Verified NFS14.exe v1.4.0.0 x64 MeshStreamingManager addresses:
 // - MeshStreamingManager::registerCompartmentMeshes : 0x1405D6CD0..0x1405D7081
@@ -141,7 +140,7 @@ constexpr size_t    kOffMsmSlotLodCount          = 0xBEULL;
 constexpr size_t    kOffMsmSlotLodByteSizeBase   = 0xC8ULL;
 constexpr size_t    kOffMsmSlotPendingLodBase    = 0x108ULL;
 
-constexpr uintptr_t kSafetyHookMidRspShift       = sizeof(uintptr_t);
+constexpr uintptr_t kSafetyHookMidRspShift       = ru::hooks::kSafetyHookMidRspShift;
 constexpr double    kDrivingDmaBytesPerSec       = 192.0 * 1024.0 * 1024.0;
 constexpr int64_t   kDrivingDmaBurstBytes        = 4LL * 1024LL * 1024LL;
 constexpr int64_t   kDrivingDmaDebtFloorBytes    = -4LL * 1024LL * 1024LL;
@@ -153,8 +152,6 @@ constexpr uint32_t  kDrivingMsmMaxSlotsPerFrame  = 12u;
 constexpr size_t    kOffTexUploadReqBytes        = 0x248ULL;
 constexpr size_t    kOffTexUploadReqOp           = 0x278ULL;
 
-constexpr uintptr_t kGlobalUiSystemPtr           = 0x141D09F10ULL;
-constexpr uintptr_t kGlobalStreamingGatePtr      = 0x141D08BC8ULL;
 constexpr size_t    kOffStreamingGateBegin       = 0x18ULL;
 constexpr size_t    kOffStreamingGateEnd         = 0x20ULL;
 constexpr size_t    kMaxStreamingGateEntries     = 64u;

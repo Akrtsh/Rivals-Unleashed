@@ -7,6 +7,7 @@
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "display/VehicleRenderFix.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 #include "gameplay/SinglePlayerPauseFix.h"
@@ -79,7 +80,7 @@ constexpr uintptr_t kAddrTodOnBundleLoaded        = 0x14077B570ULL; // void (tod
 constexpr uintptr_t kAddrSyncTodGroupsAndWeather  = 0x14077E170ULL; // uint32_t (float todHours, uint32 stage)
 constexpr uintptr_t kAddrWeatherQueryPostUpdate   = 0x140A54840ULL; // (updater, updateInfo*, query*)
 constexpr uintptr_t kAddrClientFxUpdateWeather    = 0x140872A50ULL; // void (ClientFxComponent*)
-constexpr uintptr_t kAddrCacheDataCallListeners   = 0x140150CB0ULL; // (cacheData*, bool firstWrite)
+constexpr uintptr_t kAddrCacheDataCallListeners   = ru::frostbite::kAddrCacheDataCallListeners; // (cacheData*, bool firstWrite)
 constexpr uintptr_t kAddrSpatialEntitySetRender   = 0x14024DD00ULL; // void (SpatialEntity*, bool renderable) -> SpatialEntity::updateFlags (0x14024CB50)
 constexpr uintptr_t kAddrDriverUpdateRuntimeParam = 0x140872630ULL; // (driverComp*)
 constexpr uintptr_t kAddrProxyWriterFloatAssign   = 0x1407B7270ULL; // (writer*, const float*)

@@ -13,6 +13,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SideTable.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
 #include "interpolation/VehicleInterpolation.h"
 
@@ -20,9 +21,9 @@ namespace ru::interp {
 
 namespace {
 
-constexpr uintptr_t kFnReturnFalse = 0x14030A0B0ULL;
-constexpr uintptr_t kFnReturnTrue  = 0x140759840ULL;
-constexpr uintptr_t kFnNoopStub    = 0x140169F90ULL;
+constexpr uintptr_t kFnReturnFalse = ru::frostbite::kAddrStubReturnFalse;
+constexpr uintptr_t kFnReturnTrue  = ru::frostbite::kAddrStubReturnTrue;
+constexpr uintptr_t kFnNoopStub    = ru::frostbite::kAddrStubNoop;
 
 constexpr uintptr_t kAddrDriverSlotReqFI          = 0x14154E4B8ULL;
 constexpr uintptr_t kAddrDriverSlotOnFI           = 0x14154E540ULL;

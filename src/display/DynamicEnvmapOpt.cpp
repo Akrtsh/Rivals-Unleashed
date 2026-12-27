@@ -9,6 +9,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -155,7 +156,7 @@ constexpr uintptr_t kOffWrsDynEnvMipGenEnable       = 0x0154ULL; // uint8 Dynami
 constexpr uintptr_t kOffViewEnvColorCube            = 0x0238ULL; // Dx11Texture* 6-slice FP16 cubemap
 constexpr uintptr_t kOffViewEnvDepthCube            = 0x0240ULL; // Dx11Texture* 6-slice D24S8_TYPELESS cubemap
 constexpr uintptr_t kOffViewEnvFaceRtsBase          = 0x0250ULL; // Dx11RenderTarget* [6] (+0x250..+0x278)
-constexpr uintptr_t kOffViewIndex                   = 0x0560ULL; // uint32 viewIndex (0 = primary view)
+constexpr uintptr_t kOffViewIndex                   = ru::frostbite::render::kOffViewIndex; // uint32 viewIndex (0 = primary view)
 constexpr uintptr_t kOffViewEnvFaceCount            = 0x28970ULL; // uint32 (6)
 constexpr uintptr_t kOffViewEnvFace0AnchorPos       = 0x28B90ULL; // float3 (view+0x28B60 RenderView[0] + 0x30 trans)
 constexpr uintptr_t kOffViewSunDir                  = 0x313F0ULL; // float3 unit sun direction (0x31430 is sun color)
@@ -164,12 +165,12 @@ constexpr uintptr_t kOffViewEnvShadowEnabled        = 0x327B4ULL; // uint8
 constexpr uintptr_t kOffDrawListsEnvFaceBase        = 0x0088ULL; // void* [6]
 constexpr uintptr_t kOffDrawListsEnvShadow          = 0x00B8ULL; // void*
 
-constexpr uintptr_t kOffDx11CtxD3dContext           = 0x0018ULL; // ID3D11DeviceContext* (verified at 0x1405F64B9)
+constexpr uintptr_t kOffDx11CtxD3dContext           = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext* (verified at 0x1405F64B9)
 constexpr uintptr_t kOffDx11TexMipCount             = 0x0040ULL; // uint32 mipmapCount (verified vt+0x70 @ 0x1405EF6A0)
 constexpr uintptr_t kOffDx11TexType                 = 0x0044ULL; // uint32 textureType (verified vt+0x50 @ 0x14065CFC0)
-constexpr uintptr_t kOffDx11TexD3dResource          = 0x0098ULL; // ID3D11Texture2D*
-constexpr uintptr_t kOffDx11TexSrvPrimary           = 0x00B0ULL; // ID3D11ShaderResourceView*
-constexpr uintptr_t kOffDx11RtsRtv0                 = 0x0028ULL; // ID3D11RenderTargetView*
+constexpr uintptr_t kOffDx11TexD3dResource          = ru::frostbite::render::kOffDx11TextureD3dRes; // ID3D11Texture2D*
+constexpr uintptr_t kOffDx11TexSrvPrimary           = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView*
+constexpr uintptr_t kOffDx11RtsRtv0                 = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView*
 constexpr uintptr_t kOffRtDescSubresource           = 0x0008ULL; // uint32 FbRenderTargetViewDesc::subresourceIndex
 constexpr uintptr_t kOffRtDescColorTarget0          = 0x0010ULL; // Dx11Texture* colorTargets[0]
 
@@ -179,8 +180,7 @@ constexpr uint32_t  kMinEnvRes                      = 64u;
 constexpr uint32_t  kMaxEnvRes                      = 2048u;
 constexpr uint32_t  kMaxEnvMips                     = 12u;
 constexpr uint32_t  kBuildRingSize                  = 16u;
-// SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-constexpr uintptr_t kSafetyHookMidRspShift          = sizeof(uintptr_t);
+using ru::hooks::kSafetyHookMidRspShift;
 
 // Verified DynamicEnvmap perspective planes (0x141A03E34 / 0x141A03E38):
 //   Near = 0.1f, Far = 100.0f -> Kz = 100.0f / 99.9f, -Kw = 10.0f / 99.9f

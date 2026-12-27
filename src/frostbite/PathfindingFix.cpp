@@ -6,6 +6,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
 #pragma warning(push, 0)
@@ -42,7 +43,7 @@ namespace {
 // NavMeshResource::~NavMeshResource 0x140A9AD50) and NavigationSystem teardown (0x1407D44F0 -> 0x140A67070 -> 0x140A5E4E0).
 
 constexpr uintptr_t kExeImageBase                   = 0x140000000ULL;
-constexpr uintptr_t kExeImageEnd                    = 0x1420BD000ULL;
+constexpr uintptr_t kExeImageEnd                    = ru::frostbite::kExeScanEnd;
 
 constexpr uintptr_t kAddrAiWorkerConsumer           = 0x140A67310ULL;
 constexpr uintptr_t kEndAiWorkerConsumer            = 0x140A675A5ULL;

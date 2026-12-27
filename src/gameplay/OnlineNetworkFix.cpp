@@ -7,6 +7,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -37,7 +38,7 @@ constexpr uintptr_t kExpectedClientPresenceEvent   = 0x14085CA70ULL;
 constexpr uintptr_t kAddrClientPresenceSkipBlock   = 0x14085CC2AULL;
 constexpr uintptr_t kAddrGetOnlineManager          = 0x140842B30ULL;
 constexpr uintptr_t kAddrOnlineManagerOnSkipSignIn = 0x1408546B0ULL;
-constexpr uintptr_t kAddrEntityFireEvent           = 0x140240550ULL;
+constexpr uintptr_t kAddrEntityFireEvent           = ru::frostbite::kAddrEntityFireEvent;
 using FnEntityFireEvent = void(__fastcall*)(void* self, void* entityBus, const void* data, uint32_t eventId);
 
 constexpr uint32_t kEventIdBootSignIn      = 0xC7C3EA71U; // "SignIn" (FrontEnd auto-boot only; Hideout menu uses 0x83CE4262 "SignInMenu")
@@ -374,7 +375,7 @@ void OnXmlCreateAllocMid(SafetyHookContext& ctx) {
     }
     // Alloc() failed before memcpy: free stream object, restore saved r15 ([orig_rsp+0x40]), return NULL.
     // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-    constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+    constexpr uintptr_t kSafetyHookMidRspShift = ru::hooks::kSafetyHookMidRspShift;
     SetXmlReaderErrorIfZero(ctx.rdi, 0x2A7C0003u); // kErrorOutOfMemory
     FreeXmlReaderAlloc(ctx.rdi, ctx.rbx);
     uintptr_t savedR15 = 0;

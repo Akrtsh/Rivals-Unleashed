@@ -9,6 +9,7 @@
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/HavokPhysicsFix.h"
 #include "frostbite/Types.h"
 #include "interpolation/CameraInterpolation.h"
@@ -273,7 +274,7 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
         m_isElectrified = vehicle->electrifiedAmount() > 0.000001f;
         if (m_isElectrified != prevIsElectrified) {
             using FireEventFn = void(__fastcall*)(void*, void*, void*, int32_t);
-            auto fireEvent = reinterpret_cast<FireEventFn>(0x140240550ULL);
+            auto fireEvent = reinterpret_cast<FireEventFn>(ru::frostbite::kAddrEntityFireEvent);
             fireEvent(
                 this,
                 m_entityBus,
@@ -1402,7 +1403,7 @@ bool ReadBuilderSimDeltaTime(uintptr_t builderAddr, float& outSimDt) noexcept {
 bool ReadStaticProxySimDeltaTime(const SafetyHookContext& ctx, float& outSimDt) noexcept {
     // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8;
     // orig_rsp + 0x48 (StaticModelProxy::cullCallback builder slot) lives at ctx.rsp + 0x50.
-    constexpr size_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+    using ru::hooks::kSafetyHookMidRspShift;
     uintptr_t builderAddr = 0;
     if (!ctx.rsp ||
         !ru::seh::SafeReadPtr(ctx.rsp + 0x48ULL + kSafetyHookMidRspShift, builderAddr)) {
@@ -2181,7 +2182,7 @@ void InstallUiAndWorldInterpolation() {
         constexpr uintptr_t kRetAddrPartComponentVel       = 0x14026B633ULL;
         constexpr uintptr_t kRetAddrStaticModelGroupVel    = 0x14026B545ULL;
         // orig_rsp + 0x78 (push r14 + sub rsp, 0x70), shifted +8 by SafetyHookMid trampoline push.
-        constexpr uintptr_t kApplyDetachedVelRetAddrOffset = 0x78ULL + sizeof(uintptr_t);
+        constexpr uintptr_t kApplyDetachedVelRetAddrOffset = 0x78ULL + ru::hooks::kSafetyHookMidRspShift;
         if (okClampConst &&
             ru::hooks::VerifyPrologueBytes(
                 kAddrBreakableLoadClamp, kSigBreakableLoadClamp, sizeof(kSigBreakableLoadClamp),
@@ -2523,7 +2524,7 @@ void InstallUiAndWorldInterpolation() {
                             return;
                         }
                     }
-                    const uintptr_t origRsp = ctx.rsp + sizeof(uintptr_t);
+                    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
                     for (size_t i = 0u; i < 8u; ++i) {
                         (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(
                             origRsp + 0x20ULL + i * sizeof(uintptr_t), existingTransform[i]);

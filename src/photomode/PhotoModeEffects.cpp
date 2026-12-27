@@ -67,7 +67,7 @@ constexpr uint8_t   kPrologueColorGradingUpdate[16] = {
 };
 
 // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+constexpr uintptr_t kSafetyHookMidRspShift = ru::hooks::kSafetyHookMidRspShift;
 
 // Targeted LUT lock/unlock mid-hooks scoped strictly to ColorGradingUpdater
 // (.pdata verified against unpacked NFS14.exe v1.4.0.0) so generic Dx11RenderDevice::lock/unlock

@@ -15,6 +15,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
@@ -29,9 +30,9 @@ namespace ru::interp {
 
 namespace {
 
-constexpr uintptr_t kFnReturnFalse                  = 0x14030A0B0ULL;
-constexpr uintptr_t kFnReturnTrue                   = 0x140759840ULL;
-constexpr uintptr_t kFnNoopStub                     = 0x140169F90ULL;
+constexpr uintptr_t kFnReturnFalse                  = ru::frostbite::kAddrStubReturnFalse;
+constexpr uintptr_t kFnReturnTrue                   = ru::frostbite::kAddrStubReturnTrue;
+constexpr uintptr_t kFnNoopStub                     = ru::frostbite::kAddrStubNoop;
 constexpr uintptr_t kFnWheelComputeContactPosition  = 0x140577330ULL;
 
 constexpr uint8_t   kExpectedContactCall[8]         = {0xE8, 0x3F, 0xDE, 0xFF, 0xFF, 0x0F, 0x28, 0x00};

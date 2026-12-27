@@ -7,6 +7,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -53,10 +54,10 @@ constexpr uintptr_t kAddrUiScreenBillboardRightNorm = 0x14039E1C0ULL;
 // Verified RenderView jitter & matrix refresh routines for post-SMAA-T2x AR overlay de-jitter:
 // - 0x1405AF660: RenderView::setJitterOffset (37-byte leaf: writes float2 [rcx+0x40], sets [rcx+0x90] |= 9)
 // - 0x1405B22C0..0x1405B278E: RenderView::updateMatrices (rebuilds projection/viewProj matrices from [rcx+0x40])
-constexpr uintptr_t kAddrRenderViewSetJitterOffset       = 0x1405AF660ULL;
+constexpr uintptr_t kAddrRenderViewSetJitterOffset       = ru::frostbite::render::kAddrRenderViewSetViewportOffset;
 constexpr uintptr_t kAddrRenderViewUpdateMatrices        = 0x1405B22C0ULL;
 constexpr uintptr_t kAddrRenderViewUpdateMatricesEnd     = 0x1405B278EULL;
-constexpr size_t    kOffRenderViewJitterOffset           = 0x40ULL;
+constexpr size_t    kOffRenderViewJitterOffset           = ru::frostbite::render::kOffRenderViewViewportOff;
 constexpr size_t    kOffRenderViewDirtyFlags             = 0x90ULL;
 
 // Verified RacingFeatures / Dx11RenderContext / Dx11RenderTarget / Dx11Texture offsets for
@@ -67,10 +68,10 @@ constexpr uintptr_t kOffRfJumpArcsBegin                  = 0x4180ULL;  // +0x00 
 constexpr uintptr_t kOffRfJunctionSignsBegin             = 0x4520ULL;  // +0x00 begin, +0x08 end (0x1406A49E3)
 constexpr uintptr_t kOffRfJunctionFloorsBegin            = 0x4AC0ULL;  // +0x00 begin, +0x08 end (0x1406A4C89)
 constexpr uintptr_t kOffRfStartRegionsBegin              = 0x370A0ULL; // +0x00 begin, +0x08 end (0x1406A5DF2)
-constexpr uintptr_t kOffRenderCtxD3dContext              = 0x18ULL;    // ID3D11DeviceContext* (0x1405F66D4)
+constexpr uintptr_t kOffRenderCtxD3dContext              = ru::frostbite::render::kOffDx11CtxD3dContext;    // ID3D11DeviceContext* (0x1405F66D4)
 constexpr uintptr_t kOffRenderCtxActiveRt                = 0x28ULL;    // Dx11RenderTarget* (0x1405F668F)
-constexpr uintptr_t kOffRenderTargetDsv                  = 0x68ULL;    // ID3D11DepthStencilView* (0x14001FBF0)
-constexpr uintptr_t kOffDx11TextureSrv                   = 0xB0ULL;    // ID3D11ShaderResourceView* (0x1405F649D)
+constexpr uintptr_t kOffRenderTargetDsv                  = ru::frostbite::render::kOffDx11RtDsv;    // ID3D11DepthStencilView* (0x14001FBF0)
+constexpr uintptr_t kOffDx11TextureSrv                   = ru::frostbite::render::kOffDx11TextureSrv;    // ID3D11ShaderResourceView* (0x1405F649D)
 
 // Frostbite 3 16-byte ShaderViewport ("shaderState/viewport", verified @ 0x14060A1F2..0x14060A254):
 struct FrostbiteShaderViewport {
@@ -918,23 +919,10 @@ void InstallArOverlayFix() {
         true);
     g_canCallRenderViewUpdateMatrices.store(okUpdateMatrices, std::memory_order_release);
 
-    // Verified 37-byte leaf body of RenderView::setJitterOffset (0x1405AF660..0x1405AF685):
-    static constexpr uint8_t kSigRenderViewSetJitterOffset[37] = {
-        0xF3, 0x0F, 0x10, 0x02,                   // movss xmm0, [rdx]
-        0x0F, 0x2E, 0x41, 0x40,                   // ucomiss xmm0, [rcx+0x40]
-        0x75, 0x0B,                               // jne +0x0B
-        0xF3, 0x0F, 0x10, 0x42, 0x04,             // movss xmm0, [rdx+0x04]
-        0x0F, 0x2E, 0x41, 0x44,                   // ucomiss xmm0, [rcx+0x44]
-        0x74, 0x0E,                               // je +0x0E
-        0x48, 0x8B, 0x02,                         // mov rax, [rdx]
-        0x83, 0x89, 0x90, 0x00, 0x00, 0x00, 0x09, // or dword ptr [rcx+0x90], 9
-        0x48, 0x89, 0x41, 0x40,                   // mov [rcx+0x40], rax
-        0xF3, 0xC3,                               // repz ret
-    };
     const bool okSetJitterOffset = ru::hooks::VerifyPrologueBytes(
         kAddrRenderViewSetJitterOffset,
-        kSigRenderViewSetJitterOffset,
-        sizeof(kSigRenderViewSetJitterOffset),
+        ru::frostbite::render::kSigRenderViewSetViewportOffset,
+        sizeof(ru::frostbite::render::kSigRenderViewSetViewportOffset),
         "ArOverlayFix::RenderViewSetJitterOffset");
     g_canCallRenderViewSetJitterOffset.store(okSetJitterOffset, std::memory_order_release);
 

@@ -7,6 +7,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
 
@@ -48,8 +49,8 @@ constexpr uintptr_t kAddrBindSamplersHook          = 0x1405FECA9ULL;
 constexpr uintptr_t kAddrBeginFrame                = 0x1405FF490ULL;
 constexpr uintptr_t kAddrBeginFrameEnd             = 0x1405FF526ULL;
 constexpr uintptr_t kAddrRebuildSamplers           = 0x14060B200ULL;
-constexpr uintptr_t kAddrMutexLock                 = 0x140162FC0ULL;
-constexpr uintptr_t kAddrMutexUnlock               = 0x140164890ULL;
+constexpr uintptr_t kAddrMutexLock                 = ru::frostbite::kAddrMutexLock;
+constexpr uintptr_t kAddrMutexUnlock               = ru::frostbite::kAddrMutexUnlock;
 
 constexpr size_t kOffShaderSysDbsBegin             = 0x018ULL;
 constexpr size_t kOffShaderSysDbsEnd               = 0x020ULL;

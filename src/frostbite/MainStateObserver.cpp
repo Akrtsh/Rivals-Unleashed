@@ -7,6 +7,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 
 #include <windows.h>
@@ -33,7 +34,6 @@ constexpr uintptr_t kGlobalMenuRootWidgetPtr  = 0x141D9ECF0ULL;
 constexpr uintptr_t kVtableMenuRootWidget     = 0x1415BE8A0ULL;
 constexpr size_t    kOffEntityData            = 0x28ULL;        // Entity::m_data
 constexpr size_t    kOffMenuRootIsInGarage    = 0xC0ULL;        // UIMenuRootWidgetEntityData::IsInGarage (bool)
-constexpr uintptr_t kGlobalUiSystemPtr        = 0x141D09F10ULL; // UISystem*
 constexpr size_t    kOffUiSysScreensBegin     = 0x398ULL;       // ClientUIScreenRenderEntity* vector begin
 constexpr size_t    kOffUiSysScreensEnd       = 0x3A0ULL;       // ClientUIScreenRenderEntity* vector end
 constexpr size_t    kOffScreenRenderScreenPtr = 0x40ULL;        // ClientUIScreenRenderEntity::m_screen

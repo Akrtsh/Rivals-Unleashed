@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/EngineLoadingOpt.h"
 
 #include <windows.h>
@@ -128,8 +129,8 @@ constexpr uintptr_t kAddrGetUiSystemRef            = 0x140353CA0ULL;
 constexpr uintptr_t kAddrStreamingGateCheckRef     = 0x14033CCF2ULL;
 
 constexpr uintptr_t kGlobalCasBundleReadMgr        = 0x141CDD360ULL;
-constexpr uintptr_t kGlobalUiSystemPtr             = 0x141D09F10ULL;
-constexpr uintptr_t kGlobalStreamingGatePtr        = 0x141D08BC8ULL;
+constexpr uintptr_t kGlobalUiSystemPtr             = ru::frostbite::kGlobalUiSystemPtr;
+constexpr uintptr_t kGlobalStreamingGatePtr        = ru::frostbite::kGlobalStreamingGatePtr;
 constexpr size_t    kOffStreamingGateBegin         = 0x18ULL;
 constexpr size_t    kOffStreamingGateEnd           = 0x20ULL;
 constexpr size_t    kMaxStreamingGateEntries       = 64u;

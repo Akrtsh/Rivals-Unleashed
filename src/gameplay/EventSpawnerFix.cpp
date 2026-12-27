@@ -6,6 +6,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
 
@@ -49,7 +50,7 @@ constexpr uintptr_t kExpectedHpEnterWaitingForAiSpawn        = 0x140B68CE0ULL;
 constexpr uintptr_t kVtableHpSpawnerListener                 = 0x14162FB90ULL;
 constexpr uintptr_t kVtableSlotHpListenerAbort               = 0x14162FBC0ULL;
 constexpr uintptr_t kVtableSlotHpListenerAiReady             = 0x14162FBC8ULL;
-constexpr uintptr_t kExpectedHpListenerApprove               = 0x140759840ULL;
+constexpr uintptr_t kExpectedHpListenerApprove               = ru::frostbite::kAddrStubReturnTrue;
 constexpr uintptr_t kExpectedHpListenerAbort                 = 0x140B64E10ULL;
 constexpr uintptr_t kExpectedHpListenerAiReady             = 0x140B636D0ULL;
 

@@ -11,6 +11,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 
 #pragma warning(push, 0)
@@ -155,24 +156,24 @@ constexpr size_t kOffViewDepthTexReadOnly           = 0x00E8ULL;
 constexpr size_t kOffViewGBuffer0Tex                = 0x0150ULL;
 constexpr size_t kOffViewDepthTexFallback           = 0x0508ULL;
 constexpr size_t kOffViewLinearDepthTex             = 0x0518ULL;
-constexpr size_t kOffViewIndex                      = 0x0560ULL;
+constexpr size_t kOffViewIndex                      = ru::frostbite::render::kOffViewIndex;
 constexpr size_t kOffViewCurrRenderView             = 0x05D0ULL;
 constexpr size_t kOffViewPrevRenderView             = 0x0EF0ULL;
 constexpr size_t kOffViewIsCameraCut                = 0x1810ULL;
 constexpr size_t kOffViewMotionBlurEnabled          = 0x3279FULL;
 constexpr size_t kOffViewSpriteDofEnabled           = 0x327A0ULL;
-constexpr size_t kOffViewInternalWidth              = 0x329B0ULL;
-constexpr size_t kOffViewInternalHeight             = 0x329B4ULL;
+constexpr size_t kOffViewInternalWidth              = ru::frostbite::render::kOffViewInternalWidth;
+constexpr size_t kOffViewInternalHeight             = ru::frostbite::render::kOffViewInternalHeight;
 
 constexpr size_t kOffRenderViewTransform            = 0x0000ULL;
-constexpr size_t kOffRenderViewJitterOffset         = 0x0040ULL;
+constexpr size_t kOffRenderViewJitterOffset         = ru::frostbite::render::kOffRenderViewViewportOff;
 constexpr size_t kOffRenderViewProjType             = 0x0060ULL;
 constexpr size_t kOffRenderViewDirtyFlags           = 0x0090ULL;
 constexpr size_t kOffRenderViewProjMatrix           = 0x02D0ULL;
 constexpr size_t kOffRenderViewViewMatAtOrigin      = 0x0310ULL;
 
-constexpr size_t kOffDx11CtxD3dCtx                  = 0x0018ULL;
-constexpr size_t kOffDx11TextureSrv                 = 0x00B0ULL;
+constexpr size_t kOffDx11CtxD3dCtx                  = ru::frostbite::render::kOffDx11CtxD3dContext;
+constexpr size_t kOffDx11TextureSrv                 = ru::frostbite::render::kOffDx11TextureSrv;
 constexpr size_t kOffDxRenderBufferD3dBuf           = 0x0010ULL;
 constexpr size_t kOffDxRenderBufferIndexFmtFlag     = 0x0034ULL;
 

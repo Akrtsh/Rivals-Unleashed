@@ -8,6 +8,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -62,8 +63,8 @@ constexpr uintptr_t kOffViewCurrRenderView                = 0x05D0ULL; // Render
 constexpr uintptr_t kOffViewIsCameraCut                   = 0x1810ULL; // uint8_t isCameraCut
 
 constexpr uintptr_t kOffPpSystemSettings                  = 0x0008ULL; // GlobalPostProcessSettings*
-constexpr uintptr_t kOffDx11CtxD3dContext                 = 0x0018ULL; // ID3D11DeviceContext*
-constexpr uintptr_t kOffDx11TextureSrv                    = 0x00B0ULL; // ID3D11ShaderResourceView*
+constexpr uintptr_t kOffDx11CtxD3dContext                 = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11TextureSrv                    = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView*
 
 constexpr uintptr_t kOffFinalPostView                     = 0x0000ULL; // PostProcessView*
 constexpr uintptr_t kOffFinalPostHdrScale                 = 0x0020ULL; // float hdrScale

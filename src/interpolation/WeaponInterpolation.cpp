@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -74,7 +75,7 @@ constexpr uintptr_t kSlotWeaponSubC8    = 0x141571568ULL; // +0xC8 base
 
 constexpr uintptr_t kExpectedWeaponDtor     = 0x1408F7D50ULL;
 constexpr uintptr_t kExpectedWeaponOnDeinit = 0x1403AD820ULL;
-constexpr uintptr_t kExpectedWeaponNeedFI   = 0x14030A0B0ULL;
+constexpr uintptr_t kExpectedWeaponNeedFI   = ru::frostbite::kAddrStubReturnFalse;
 constexpr uintptr_t kExpectedWeaponOnFI     = 0x1402BA9C0ULL;
 constexpr uintptr_t kExpectedWeaponSub58    = 0x1408F779CULL;
 constexpr uintptr_t kExpectedWeaponSubB0    = 0x1408F77A8ULL;
@@ -328,7 +329,7 @@ void InstallWeaponInterpolation() {
             tx,
             kSlotWeaponNeedFI,
             kExpectedWeaponNeedFI,
-            reinterpret_cast<void*>(0x140759840ULL),
+            reinterpret_cast<void*>(ru::frostbite::kAddrStubReturnTrue),
             nullptr,
             "ClientVehicleWeaponEntity::needFrameInterpolationUpdate") &&
         addVerifiedSlot(

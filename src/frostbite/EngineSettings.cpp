@@ -6,6 +6,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -103,15 +104,8 @@ constexpr uintptr_t kAddrConsoleFlushCommandsEnd       = 0x140141EE2ULL;
 
 // NFS14.exe section bounds for overflow-safe reflection validation:
 constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
-constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
 constexpr uintptr_t kRdataStart    = ru::frostbite::kRdataStart;
 constexpr uintptr_t kRdataEnd      = ru::frostbite::kRdataEnd;
-constexpr uintptr_t kDataStart     = 0x1419F1000ULL;
-constexpr uintptr_t kDataEnd       = 0x141DF9CA0ULL;
-constexpr uintptr_t kTypeInfoStart = 0x141F27000ULL;
-constexpr uintptr_t kTypeInfoEnd   = 0x1420279F8ULL;
-constexpr uintptr_t kFieldInfStart = 0x142028000ULL;
-constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 
 // Frostbite 3's GameTime variable-FPS limiter computes minFrameTime = 1.0f / MaxVariableFps while
 // requiring MaxVariableFps > MaxSimFps (30.0f) to keep sub-step VisualFrameInterpolation active.

@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
@@ -31,17 +32,8 @@ ru::seh::FaultSite g_memFault{"BlueprintPatcher::MemoryAccess"};
 
 // NFS14.exe v1.4.0.0 x64 section virtual address bounds (ImageBase = 0x140000000).
 constexpr uintptr_t kExeBase       = 0x140000000ULL;
-constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
-constexpr uintptr_t kCodeStart     = 0x140001000ULL;
-constexpr uintptr_t kCodeEnd       = 0x1413A961CULL; // End of .text + ctr
 constexpr uintptr_t kRdataStart    = ru::frostbite::kRdataStart;
 constexpr uintptr_t kRdataEnd      = ru::frostbite::kRdataEnd;
-constexpr uintptr_t kDataStart     = 0x1419F1000ULL;
-constexpr uintptr_t kDataEnd       = 0x141DF9CA0ULL;
-constexpr uintptr_t kTypeInfoStart = 0x141F27000ULL;
-constexpr uintptr_t kTypeInfoEnd   = 0x1420279F8ULL;
-constexpr uintptr_t kFieldInfStart = 0x142028000ULL;
-constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 
 // Verified Frostbite 3 EntityFactory / ReferenceObject / FullEntityBus entry points in NFS14.exe
 // (.pdata / .xdata / .rdata verified). Hooking pre-FullEntityBus entry points guarantees that
@@ -1451,7 +1443,7 @@ void OnFullEntityBusCtor(SafetyHookContext& ctx) {
     // `push qword ptr [rip+0x15f]` (pushing trampoline RIP) BEFORE `push rsp` (0x54), and restores
     // via `pop rsp; ret`, so `entryRsp == ctx.rsp + 0x08` ([ctx.rsp + 0x30] & [ctx.rsp + 0x38]).
     if (ctx.rsp != 0 && ctx.rsp <= 0x00007FFFFFFEFFFFULL - 0x40ULL) {
-        const uintptr_t entryRsp = ctx.rsp + sizeof(uintptr_t);
+        const uintptr_t entryRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
         uintptr_t stackCreator = 0;
         uintptr_t stackDataBus = 0;
         (void)SafeReadPtrSeh(entryRsp + 0x28, stackCreator);

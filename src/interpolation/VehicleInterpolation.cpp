@@ -22,6 +22,7 @@
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
 
 namespace ru::interp {
@@ -48,8 +49,8 @@ constexpr uintptr_t kAddrRepSlotWorldTransform       = 0x14153FFD8ULL; // vt[3]
 constexpr uintptr_t kExpectedRepWorldTransform       = 0x14082A110ULL;
 constexpr uintptr_t kAddrRepSlotPostPhysReq          = 0x14153FFE8ULL; // vt[5]
 constexpr uintptr_t kAddrRepSlotFrameInterpReq       = 0x14153FFF0ULL; // vt[6]
-constexpr uintptr_t kExpectedReturnFalse             = 0x14030A0B0ULL;
-constexpr uintptr_t kPatchedReturnTrue               = 0x140759840ULL;
+constexpr uintptr_t kExpectedReturnFalse             = ru::frostbite::kAddrStubReturnFalse;
+constexpr uintptr_t kPatchedReturnTrue               = ru::frostbite::kAddrStubReturnTrue;
 constexpr uintptr_t kVtableVehicleReplicationAdapter = 0x1415421E0ULL;
 
 // Component::ownerTransformChanged (0x140258270): 17-byte leaf tail-call to owner->vfunc_26().

@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 
@@ -1571,7 +1572,7 @@ void OnCamCloudClampMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     // Fix vanilla 33.0f seconds clamp typo to 1/30 s for 30 Hz parity.
     // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-    constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+    using ru::hooks::kSafetyHookMidRspShift;
     constexpr float kMaxDt30Hz = 1.0f / 30.0f;
     const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     const float dt          = ctx.xmm1.f32[0];
@@ -1881,7 +1882,7 @@ void InstallCameraInterpolation() {
     }
 
     constexpr uintptr_t kExpectedVtDtor          = 0x1400F0790ULL; // CinebotCamera::scalarDeletingDtor
-    constexpr uintptr_t kExpectedVtPostSimUpdate = 0x140169F90ULL;
+    constexpr uintptr_t kExpectedVtPostSimUpdate = ru::frostbite::kAddrStubNoop;
     constexpr uintptr_t kExpectedVtOnActivate    = 0x1400F1510ULL;
     constexpr uintptr_t kExpectedVtOnDeactivate  = 0x1400F5740ULL;
 

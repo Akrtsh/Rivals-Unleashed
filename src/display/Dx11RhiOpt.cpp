@@ -21,9 +21,6 @@
 namespace ru::display {
 namespace {
 
-// SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
-
 // 1. Dx11RenderDevice::beginFrameAndWaitGpuFence (spin-loop .pdata chunk 0x1405E53A1..0x1405E5460):
 //   0x1405E53EB: initial ID3D11DeviceContext::GetData(pAsync, &done, 4, 0) (flushes once; kept intact)
 //   0x1405E543A: 89 6C 24 20        mov dword ptr [rsp+0x20], ebp   ; bug: Flags=0 flushes every spin iteration
@@ -387,7 +384,7 @@ LRESULT __fastcall Hooked_Dx11HandleWindowMessage(
 
 void OnGpuFenceSpinGetDataMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
-    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
     (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x20ULL, kD3d11AsyncGetDataDoNotFlush);
 }
 

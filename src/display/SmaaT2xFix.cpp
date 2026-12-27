@@ -8,6 +8,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -67,22 +68,22 @@ constexpr uintptr_t kOffWrsReadOnlyDepthEnable    = 0x0115ULL;  // bool ReadOnly
 
 constexpr uintptr_t kOffViewDepthTexReadOnly      = 0x00E8ULL;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable != 0)
 constexpr uintptr_t kOffViewDepthTexFallback      = 0x0508ULL;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable == 0)
-constexpr uintptr_t kOffViewIndex                 = 0x0560ULL;  // uint32_t viewIndex (0..1)
+constexpr uintptr_t kOffViewIndex                 = ru::frostbite::render::kOffViewIndex;  // uint32_t viewIndex (0..1)
 constexpr uintptr_t kOffViewCurrRenderView        = 0x05D0ULL;  // RenderView currView (jittered)
 constexpr uintptr_t kOffViewPrevRenderView        = 0x0EF0ULL;  // RenderView prevView (un-jittered)
 constexpr uintptr_t kOffViewIsCameraCut           = 0x1810ULL;  // uint8_t isCameraCut (WorldViewParams + 0x12A0)
-constexpr uintptr_t kOffViewInternalWidth         = 0x329B0ULL; // uint32_t scaled internal width
-constexpr uintptr_t kOffViewInternalHeight        = 0x329B4ULL; // uint32_t scaled internal height
+constexpr uintptr_t kOffViewInternalWidth         = ru::frostbite::render::kOffViewInternalWidth; // uint32_t scaled internal width
+constexpr uintptr_t kOffViewInternalHeight        = ru::frostbite::render::kOffViewInternalHeight; // uint32_t scaled internal height
 
 constexpr uintptr_t kOffRenderViewTransform       = 0x0000ULL;  // float[4][4] right/up/forward/trans (rows)
-constexpr uintptr_t kOffRenderViewJitterOffset    = 0x0040ULL;  // float2 (jx, jy) in screen fraction
+constexpr uintptr_t kOffRenderViewJitterOffset    = ru::frostbite::render::kOffRenderViewViewportOff;  // float2 (jx, jy) in screen fraction
 constexpr uintptr_t kOffRenderViewProjType        = 0x0060ULL;  // uint32_t projectionType (0 = perspective, non-zero = ortho)
 constexpr uintptr_t kOffRenderViewDirtyFlags      = 0x0090ULL;  // uint32_t dirty bitmask (bit 0 = matrices dirty)
 constexpr uintptr_t kOffRenderViewProjMatrix      = 0x02D0ULL;  // float[4][4] row-vector projection matrix
 
 constexpr uintptr_t kOffPpDrawCtxRcpFrame         = 0x0010ULL;  // float4 rcpFrame
 constexpr uintptr_t kOffPpDrawCtxRenderContext    = 0x0030ULL;  // Dx11RenderContext*
-constexpr uintptr_t kOffDx11CtxD3D11Context       = 0x0018ULL;  // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11CtxD3D11Context       = ru::frostbite::render::kOffDx11CtxD3dContext;  // ID3D11DeviceContext*
 constexpr uintptr_t kOffDx11CtxCachedPS           = 0x1D00ULL;  // cached Dx11PixelShader*
 
 // Exact Frostbite 3 Dx11SamplerDesc layout matched at 0x1405CB3EF..0x1405CB426 & 0x1405CB6B4..0x1405CB6EB

@@ -6,6 +6,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
 
@@ -87,8 +88,6 @@ constexpr uintptr_t kExpectedNativeFileSkip     = 0x140166DB0ULL;
 constexpr uintptr_t kExpectedNativeFileSetPos   = 0x140166CB0ULL;
 constexpr uintptr_t kExpectedNativeFileGetPos   = 0x1401637D0ULL;
 
-constexpr uintptr_t kAddrMutexLock              = 0x140162FC0ULL;
-constexpr uintptr_t kAddrMutexUnlock            = 0x140164890ULL;
 
 constexpr size_t   kOffStreamAccessMode         = 0x08ULL;
 constexpr size_t   kOffCacheMutex               = 0x10ULL;
