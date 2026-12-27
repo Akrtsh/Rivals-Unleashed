@@ -3,6 +3,7 @@
 
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -31,7 +32,6 @@ BOOL CALLBACK InitBlueprintCsCallback(PINIT_ONCE, PVOID, PVOID*) noexcept {
 }
 
 ru::NoDestruct<std::unordered_map<uintptr_t, uintptr_t>> g_patchedBlueprints{};
-static_assert(std::is_trivially_destructible_v<decltype(g_patchedBlueprints)>);
 alignas(16) uint8_t g_templateListIfaceBytes[0x38]{};
 std::atomic<bool> g_hasTemplateListIfaceSnapshot{false};
 alignas(16) uint8_t g_templateSliderIfaceBytes[0x38]{};
@@ -70,19 +70,54 @@ void* CloneDataContainerSeh(const void* src, size_t byteSize) noexcept {
     return dst;
 }
 
+enum ScrollNodeIdx : size_t {
+    kScrollVecBuilder = 0,
+    kScrollMathOp,
+    kScrollPropCast,
+    kScrollLogicRef,
+    kScrollFloatA,
+    kScrollFloatB,
+    kScrollNotTop,
+    kScrollNotBot,
+    kScrollTopArrow,
+    kScrollBottomArrow,
+    kScrollNodeCount,
+};
+
+struct ScrollNodeSpec {
+    size_t byteSize;
+    bool   validateOnSynth;
+    bool   isElement;
+};
+
+constexpr ScrollNodeSpec kScrollNodeSpecs[kScrollNodeCount] = {
+    {0x30u,  false, false}, // vecBuilder
+    {0x28u,  false, false}, // mathOp
+    {0x38u,  false, false}, // propCast
+    {0x90u,  true,  false}, // logicRef
+    {0x28u,  false, false}, // floatA
+    {0x28u,  false, false}, // floatB
+    {0x20u,  false, false}, // notTop
+    {0x20u,  false, false}, // notBot
+    {0x110u, false, true},  // topArrow
+    {0x110u, false, true},  // bottomArrow
+};
+
+constexpr size_t kScrollCompPushOrder[] = {
+    kScrollLogicRef,
+    kScrollFloatA,
+    kScrollFloatB,
+    kScrollMathOp,
+    kScrollPropCast,
+    kScrollNotTop,
+    kScrollNotBot,
+    kScrollVecBuilder,
+};
+
 struct DisplayScrollTemplate {
-    const void* subMenuObj  = nullptr;
-    const void* seqEntity   = nullptr;
-    const void* vecBuilder  = nullptr;
-    const void* mathOp      = nullptr;
-    const void* propCast    = nullptr;
-    const void* logicRef    = nullptr;
-    const void* floatA      = nullptr;
-    const void* floatB      = nullptr;
-    const void* notTop      = nullptr;
-    const void* notBot      = nullptr;
-    const void* topArrow    = nullptr;
-    const void* bottomArrow = nullptr;
+    const void* subMenuObj = nullptr;
+    const void* seqEntity  = nullptr;
+    const void* nodes[kScrollNodeCount]{};
     std::vector<void*> textureMappings;
     std::vector<fb::PropertyConnection> scrollProps;
     std::vector<EventConnection> scrollEvents;
@@ -90,8 +125,79 @@ struct DisplayScrollTemplate {
 };
 SRWLOCK g_scrollTemplateLock = SRWLOCK_INIT;
 ru::NoDestruct<DisplayScrollTemplate> g_displayScrollTemplate{};
-static_assert(std::is_trivially_destructible_v<decltype(g_displayScrollTemplate)>);
 std::atomic<bool> g_hasScrollTemplate{false};
+
+template <typename ConnT, typename FilterFn, typename RemapFn>
+void RemapConnections(
+    const ConnT* src,
+    size_t count,
+    std::vector<ConnT>& dst,
+    FilterFn&& keep,
+    RemapFn&& remap) {
+    for (size_t i = 0; i < count; ++i) {
+        if (!keep(src[i])) {
+            continue;
+        }
+        ConnT mapped = src[i];
+        mapped.source = remap(mapped.source);
+        mapped.target = remap(mapped.target);
+        if (mapped.source && mapped.target) {
+            dst.push_back(mapped);
+        }
+    }
+}
+
+struct SubMenuPatchBuilder {
+    std::vector<void*>                  elems;
+    std::vector<void*>                  comps;
+    std::vector<fb::PropertyConnection> props;
+    std::vector<fb::LinkConnection>     links;
+    std::vector<EventConnection>        events;
+
+    void AddMenuRowLink(uintptr_t subMenuObj, fb::DataContainer* row) {
+        links.push_back(fb::LinkConnection{
+            reinterpret_cast<fb::DataContainer*>(subMenuObj),
+            row,
+            kLink_MenuItems,
+            0,
+        });
+    }
+
+    void AddInterfaceLink(void* rowRef, void* ifaceData) {
+        links.push_back(fb::LinkConnection{
+            static_cast<fb::DataContainer*>(rowRef),
+            static_cast<fb::DataContainer*>(ifaceData),
+            kLink_Interface,
+            0,
+        });
+    }
+
+    static bool IsCascadeTrackProp(const fb::DataContainer* seqEntityData, const fb::PropertyConnection& pc) noexcept {
+        return seqEntityData && pc.source == seqEntityData &&
+               (pc.targetFieldId == kProp_Flash || pc.targetFieldId == kProp_Alpha || pc.targetFieldId == kProp_WidgetAlpha);
+    }
+
+    bool Commit(uintptr_t bpAddr, uintptr_t subMenuObj, uintptr_t buttonsLayerAddr, bool writeEvents) const noexcept {
+        void** elemsArr = AllocFbArray(elems.data(), elems.size());
+        void** compsArr = AllocFbArray(comps.data(), comps.size());
+        fb::PropertyConnection* propsArr = AllocFbArray(props.data(), props.size());
+        fb::LinkConnection* linksArr = AllocFbArray(links.data(), links.size());
+        EventConnection* eventsArr = (writeEvents && !events.empty())
+            ? AllocFbArray(events.data(), events.size())
+            : nullptr;
+        if (!elemsArr || !compsArr || !propsArr || !linksArr || (writeEvents && !events.empty() && !eventsArr)) {
+            return false;
+        }
+        WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, elemsArr);
+        WriteFieldSafe<void**>(subMenuObj + 0x30, compsArr);
+        WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
+        WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
+        if (eventsArr) {
+            WriteFieldSafe<EventConnection*>(bpAddr + 0x38, eventsArr);
+        }
+        return true;
+    }
+};
 
 
 // ============================================================================
@@ -1013,33 +1119,39 @@ void CaptureDisplayScrollTemplate(
         return;
     }
 
+    const void* srcNodes[kScrollNodeCount] = {
+        vecBuilder, mathOp, propCast, logicRef, floatA,
+        floatB, notTop, notBot, topArrow, bottomArrow,
+    };
+
     auto isScrollNode = [&](const void* p) noexcept -> bool {
-        return p != nullptr &&
-               (p == vecBuilder || p == mathOp || p == propCast || p == logicRef ||
-                p == floatA || p == floatB || p == notTop || p == notBot ||
-                p == topArrow || p == bottomArrow);
+        if (!p) {
+            return false;
+        }
+        for (size_t i = 0; i < kScrollNodeCount; ++i) {
+            if (p == srcNodes[i]) {
+                return true;
+            }
+        }
+        return false;
     };
     auto isKnownEndpoint = [&](const void* p) noexcept -> bool {
         return isScrollNode(p) || p == subDc || (seqEntityData != nullptr && p == seqEntityData);
     };
 
-    auto* const clonedVec    = static_cast<const fb::DataContainer*>(CloneDataContainerSeh(vecBuilder, 0x30));
-    auto* const clonedMath   = static_cast<fb::DataContainer*>(CloneDataContainerSeh(mathOp, 0x28));
-    auto* const clonedCast   = static_cast<const fb::DataContainer*>(CloneDataContainerSeh(propCast, 0x38));
-    auto* const clonedLogic  = logicRef    ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(logicRef, 0x90))     : nullptr;
-    auto* const clonedFloatA = floatA      ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(floatA, 0x28))       : nullptr;
-    auto* const clonedFloatB = floatB      ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(floatB, 0x28))       : nullptr;
-    auto* const clonedNotTop = notTop      ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(notTop, 0x20))       : nullptr;
-    auto* const clonedNotBot = notBot      ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(notBot, 0x20))       : nullptr;
-    auto* const clonedTopArr = topArrow    ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(topArrow, 0x110))    : nullptr;
-    auto* const clonedBotArr = bottomArrow ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(bottomArrow, 0x110)) : nullptr;
-    if (!clonedVec || !clonedMath || !clonedCast) {
+    void* clonedNodes[kScrollNodeCount]{};
+    for (size_t i = 0; i < kScrollNodeCount; ++i) {
+        if (srcNodes[i]) {
+            clonedNodes[i] = CloneDataContainerSeh(srcNodes[i], kScrollNodeSpecs[i].byteSize);
+        }
+    }
+    if (!clonedNodes[kScrollVecBuilder] || !clonedNodes[kScrollMathOp] || !clonedNodes[kScrollPropCast]) {
         return;
     }
 
     // Deep-copy MathOpEntityData::Operators (+0x20) into permanent memory so clonedMath never
     // aliases DisplayWidget's EBX array across compartment unloads.
-    if (!DeepCopyMathOpOperators(mathOp, clonedMath)) {
+    if (!DeepCopyMathOpOperators(srcNodes[kScrollMathOp], clonedNodes[kScrollMathOp])) {
         return;
     }
 
@@ -1047,90 +1159,64 @@ void CaptureDisplayScrollTemplate(
         if (!p) {
             return nullptr;
         }
-        if (p == vecBuilder)  return const_cast<fb::DataContainer*>(clonedVec);
-        if (p == mathOp)      return clonedMath;
-        if (p == propCast)    return const_cast<fb::DataContainer*>(clonedCast);
-        if (p == logicRef)    return const_cast<fb::DataContainer*>(clonedLogic);
-        if (p == floatA)      return const_cast<fb::DataContainer*>(clonedFloatA);
-        if (p == floatB)      return const_cast<fb::DataContainer*>(clonedFloatB);
-        if (p == notTop)      return const_cast<fb::DataContainer*>(clonedNotTop);
-        if (p == notBot)      return const_cast<fb::DataContainer*>(clonedNotBot);
-        if (p == topArrow)    return const_cast<fb::DataContainer*>(clonedTopArr);
-        if (p == bottomArrow) return const_cast<fb::DataContainer*>(clonedBotArr);
+        for (size_t i = 0; i < kScrollNodeCount; ++i) {
+            if (p == srcNodes[i]) {
+                return static_cast<fb::DataContainer*>(clonedNodes[i]);
+            }
+        }
         return p;
     };
 
-    AcquireSRWLockExclusive(&g_scrollTemplateLock);
-    DisplayScrollTemplate& tmpl = *g_displayScrollTemplate.get();
-    tmpl.subMenuObj  = subDc;
-    tmpl.seqEntity   = seqEntityData;
-    tmpl.vecBuilder  = clonedVec;
-    tmpl.mathOp      = clonedMath;
-    tmpl.propCast    = clonedCast;
-    tmpl.logicRef    = clonedLogic;
-    tmpl.floatA      = clonedFloatA;
-    tmpl.floatB      = clonedFloatB;
-    tmpl.notTop      = clonedNotTop;
-    tmpl.notBot      = clonedNotBot;
-    tmpl.topArrow    = clonedTopArr;
-    tmpl.bottomArrow = clonedBotArr;
+    {
+        ru::SrwExclusiveLock lock(g_scrollTemplateLock);
+        DisplayScrollTemplate& tmpl = *g_displayScrollTemplate.get();
+        tmpl.subMenuObj = subDc;
+        tmpl.seqEntity  = seqEntityData;
+        for (size_t i = 0; i < kScrollNodeCount; ++i) {
+            tmpl.nodes[i] = clonedNodes[i];
+        }
 
-    tmpl.textureMappings.clear();
-    void* const* texMaps = nullptr;
-    const size_t texMapCount = ReadFbArraySpan<void*>(subMenuObj + 0x28, texMaps);
-    if (texMapCount > 0 && texMaps) {
-        for (size_t i = 0; i < texMapCount; ++i) {
-            if (IsValidDataContainerSeh(texMaps[i])) {
-                tmpl.textureMappings.push_back(texMaps[i]);
+        tmpl.textureMappings.clear();
+        void* const* texMaps = nullptr;
+        const size_t texMapCount = ReadFbArraySpan<void*>(subMenuObj + 0x28, texMaps);
+        if (texMapCount > 0 && texMaps) {
+            for (size_t i = 0; i < texMapCount; ++i) {
+                if (IsValidDataContainerSeh(texMaps[i])) {
+                    tmpl.textureMappings.push_back(texMaps[i]);
+                }
             }
         }
-    }
 
-    tmpl.scrollProps.clear();
-    for (size_t i = 0; i < propCount; ++i) {
-        const auto& pc = origProps[i];
-        if (pc.source == vecBuilder && pc.sourceFieldId == kProp_Vec3 && pc.targetFieldId == kProp_PositionOffset) {
-            continue; // Synthesized dynamically for each target row
-        }
-        if ((isScrollNode(pc.source) || isScrollNode(pc.target)) &&
-            isKnownEndpoint(pc.source) && isKnownEndpoint(pc.target)) {
-            fb::PropertyConnection remapped = pc;
-            remapped.source = remapCapturedPtr(pc.source);
-            remapped.target = remapCapturedPtr(pc.target);
-            if (remapped.source && remapped.target) {
-                tmpl.scrollProps.push_back(remapped);
-            }
-        }
-    }
+        tmpl.scrollProps.clear();
+        RemapConnections(
+            origProps, propCount, tmpl.scrollProps,
+            [&](const fb::PropertyConnection& pc) noexcept {
+                if (pc.source == vecBuilder && pc.sourceFieldId == kProp_Vec3 && pc.targetFieldId == kProp_PositionOffset) {
+                    return false; // Synthesized dynamically for each target row
+                }
+                return (isScrollNode(pc.source) || isScrollNode(pc.target)) &&
+                       isKnownEndpoint(pc.source) && isKnownEndpoint(pc.target);
+            },
+            remapCapturedPtr);
 
-    tmpl.scrollEvents.clear();
-    for (size_t i = 0; i < eventCount; ++i) {
-        const auto& ec = origEvents[i];
-        if ((isScrollNode(ec.source) || isScrollNode(ec.target)) &&
-            isKnownEndpoint(ec.source) && isKnownEndpoint(ec.target)) {
-            EventConnection remapped = ec;
-            remapped.source = remapCapturedPtr(ec.source);
-            remapped.target = remapCapturedPtr(ec.target);
-            if (remapped.source && remapped.target) {
-                tmpl.scrollEvents.push_back(remapped);
-            }
-        }
-    }
+        tmpl.scrollEvents.clear();
+        RemapConnections(
+            origEvents, eventCount, tmpl.scrollEvents,
+            [&](const EventConnection& ec) noexcept {
+                return (isScrollNode(ec.source) || isScrollNode(ec.target)) &&
+                       isKnownEndpoint(ec.source) && isKnownEndpoint(ec.target);
+            },
+            remapCapturedPtr);
 
-    tmpl.scrollLinks.clear();
-    for (size_t i = 0; i < linkCount; ++i) {
-        const auto& lc = origLinks[i];
-        if ((isScrollNode(lc.source) || isScrollNode(lc.target)) &&
-            isKnownEndpoint(lc.source) && isKnownEndpoint(lc.target)) {
-            fb::LinkConnection remapped = lc;
-            remapped.source = remapCapturedPtr(lc.source);
-            remapped.target = remapCapturedPtr(lc.target);
-            if (remapped.source && remapped.target) {
-                tmpl.scrollLinks.push_back(remapped);
-            }
-        }
+        tmpl.scrollLinks.clear();
+        RemapConnections(
+            origLinks, linkCount, tmpl.scrollLinks,
+            [&](const fb::LinkConnection& lc) noexcept {
+                return (isScrollNode(lc.source) || isScrollNode(lc.target)) &&
+                       isKnownEndpoint(lc.source) && isKnownEndpoint(lc.target);
+            },
+            remapCapturedPtr);
     }
-    ReleaseSRWLockExclusive(&g_scrollTemplateLock);
 
     g_hasScrollTemplate.store(true, std::memory_order_release);
 }
@@ -1148,28 +1234,23 @@ void SynthesizeGameplayScrollSchematic(
         return;
     }
 
-    AcquireSRWLockShared(&g_scrollTemplateLock);
+    ru::SrwSharedLock lock(g_scrollTemplateLock);
     const DisplayScrollTemplate& tmpl = *g_displayScrollTemplate.get();
 
-    void* const gpVec    = CloneDataContainerSeh(tmpl.vecBuilder, 0x30);
-    void* const gpMath   = CloneDataContainerSeh(tmpl.mathOp, 0x28);
-    void* const gpCast   = CloneDataContainerSeh(tmpl.propCast, 0x38);
-    void* const gpLogic  = IsValidDataContainerSeh(tmpl.logicRef) ? CloneDataContainerSeh(tmpl.logicRef, 0x90) : nullptr;
-    void* const gpFloatA = tmpl.floatA      ? CloneDataContainerSeh(tmpl.floatA, 0x28)      : nullptr;
-    void* const gpFloatB = tmpl.floatB      ? CloneDataContainerSeh(tmpl.floatB, 0x28)      : nullptr;
-    void* const gpNotTop = tmpl.notTop      ? CloneDataContainerSeh(tmpl.notTop, 0x20)      : nullptr;
-    void* const gpNotBot = tmpl.notBot      ? CloneDataContainerSeh(tmpl.notBot, 0x20)      : nullptr;
-    void* const gpTopArr = tmpl.topArrow    ? CloneDataContainerSeh(tmpl.topArrow, 0x110)   : nullptr;
-    void* const gpBotArr = tmpl.bottomArrow ? CloneDataContainerSeh(tmpl.bottomArrow, 0x110): nullptr;
-
-    if (!gpVec || !gpMath || !gpCast) {
-        ReleaseSRWLockShared(&g_scrollTemplateLock);
+    void* gpNodes[kScrollNodeCount]{};
+    for (size_t i = 0; i < kScrollNodeCount; ++i) {
+        if (tmpl.nodes[i] &&
+            (!kScrollNodeSpecs[i].validateOnSynth || IsValidDataContainerSeh(tmpl.nodes[i]))) {
+            gpNodes[i] = CloneDataContainerSeh(tmpl.nodes[i], kScrollNodeSpecs[i].byteSize);
+        }
+    }
+    if (!gpNodes[kScrollVecBuilder] || !gpNodes[kScrollMathOp] || !gpNodes[kScrollPropCast]) {
         return;
     }
 
     // Deep-copy MathOpEntityData::Operators (+0x20) so it never points into DisplayWidget's EBX array.
-    if (tmpl.mathOp && !DeepCopyMathOpOperators(tmpl.mathOp, gpMath)) {
-        ReleaseSRWLockShared(&g_scrollTemplateLock);
+    if (tmpl.nodes[kScrollMathOp] &&
+        !DeepCopyMathOpOperators(tmpl.nodes[kScrollMathOp], gpNodes[kScrollMathOp])) {
         return;
     }
 
@@ -1180,29 +1261,23 @@ void SynthesizeGameplayScrollSchematic(
         }
         if (p == tmpl.subMenuObj) return gpSubMenu;
         if (p == tmpl.seqEntity)  return const_cast<fb::DataContainer*>(seqEntityData);
-        if (p == tmpl.vecBuilder) return static_cast<fb::DataContainer*>(gpVec);
-        if (p == tmpl.mathOp)     return static_cast<fb::DataContainer*>(gpMath);
-        if (p == tmpl.propCast)   return static_cast<fb::DataContainer*>(gpCast);
-        if (p == tmpl.logicRef)   return static_cast<fb::DataContainer*>(gpLogic);
-        if (p == tmpl.floatA)     return static_cast<fb::DataContainer*>(gpFloatA);
-        if (p == tmpl.floatB)     return static_cast<fb::DataContainer*>(gpFloatB);
-        if (p == tmpl.notTop)     return static_cast<fb::DataContainer*>(gpNotTop);
-        if (p == tmpl.notBot)     return static_cast<fb::DataContainer*>(gpNotBot);
-        if (p == tmpl.topArrow)   return static_cast<fb::DataContainer*>(gpTopArr);
-        if (p == tmpl.bottomArrow)return static_cast<fb::DataContainer*>(gpBotArr);
+        for (size_t i = 0; i < kScrollNodeCount; ++i) {
+            if (p == tmpl.nodes[i]) {
+                return static_cast<fb::DataContainer*>(gpNodes[i]);
+            }
+        }
         return p;
     };
 
-    for (void* c : {gpLogic, gpFloatA, gpFloatB, gpMath, gpCast, gpNotTop, gpNotBot, gpVec}) {
-        if (c) {
-            ioComps.push_back(c);
+    for (size_t idx : kScrollCompPushOrder) {
+        if (gpNodes[idx]) {
+            ioComps.push_back(gpNodes[idx]);
         }
     }
-    if (gpTopArr) {
-        ioElems.push_back(gpTopArr);
-    }
-    if (gpBotArr) {
-        ioElems.push_back(gpBotArr);
+    for (size_t i = 0; i < kScrollNodeCount; ++i) {
+        if (kScrollNodeSpecs[i].isElement && gpNodes[i]) {
+            ioElems.push_back(gpNodes[i]);
+        }
     }
 
     // Merge DisplayWidget TextureMappings (SharedEasyDriveTextureMap) so TopArrow/BottomArrow draw cleanly.
@@ -1226,18 +1301,12 @@ void SynthesizeGameplayScrollSchematic(
         }
     }
 
-    for (const auto& pc : tmpl.scrollProps) {
-        fb::PropertyConnection mapped = pc;
-        mapped.source = remapPtr(pc.source);
-        mapped.target = remapPtr(pc.target);
-        if (mapped.source && mapped.target) {
-            ioProps.push_back(mapped);
-        }
-    }
+    auto keepAll = [](const auto&) noexcept { return true; };
+    RemapConnections(tmpl.scrollProps.data(), tmpl.scrollProps.size(), ioProps, keepAll, remapPtr);
     for (fb::DataContainer* row : orderedRows) {
         if (row) {
             ioProps.push_back(fb::PropertyConnection{
-                static_cast<fb::DataContainer*>(gpVec),
+                static_cast<fb::DataContainer*>(gpNodes[kScrollVecBuilder]),
                 row,
                 kProp_Vec3,
                 kProp_PositionOffset,
@@ -1245,24 +1314,8 @@ void SynthesizeGameplayScrollSchematic(
             });
         }
     }
-    for (const auto& ec : tmpl.scrollEvents) {
-        EventConnection mapped = ec;
-        mapped.source = remapPtr(ec.source);
-        mapped.target = remapPtr(ec.target);
-        if (mapped.source && mapped.target) {
-            ioEvents.push_back(mapped);
-        }
-    }
-    for (const auto& lc : tmpl.scrollLinks) {
-        fb::LinkConnection mapped = lc;
-        mapped.source = remapPtr(lc.source);
-        mapped.target = remapPtr(lc.target);
-        if (mapped.source && mapped.target) {
-            ioLinks.push_back(mapped);
-        }
-    }
-
-    ReleaseSRWLockShared(&g_scrollTemplateLock);
+    RemapConnections(tmpl.scrollEvents.data(), tmpl.scrollEvents.size(), ioEvents, keepAll, remapPtr);
+    RemapConnections(tmpl.scrollLinks.data(), tmpl.scrollLinks.size(), ioLinks, keepAll, remapPtr);
 }
 
 void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
@@ -1397,11 +1450,12 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         }
     }
 
-    AcquireSRWLockExclusive(&g_uiLock);
-    for (size_t i = 0; i < 4; ++i) {
-        g_selectorIfaceDataPtrs[static_cast<size_t>(kGameplaySelectors[i].kind)] = selectorIfaces[i];
+    {
+        ru::SrwExclusiveLock lock(g_uiLock);
+        for (size_t i = 0; i < 4; ++i) {
+            g_selectorIfaceDataPtrs[static_cast<size_t>(kGameplaySelectors[i].kind)] = selectorIfaces[i];
+        }
     }
-    ReleaseSRWLockExclusive(&g_uiLock);
     if (stickDzIface) {
         g_stickDeadzoneIfaceData.store(stickDzIface, std::memory_order_release);
     }
@@ -1442,71 +1496,41 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         }
     }
 
-    otherLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(impulseRef),
-        static_cast<fb::DataContainer*>(impulseIface),
-        kLink_Interface,
-        0,
-    });
+    SubMenuPatchBuilder builder;
+    builder.links.reserve(menuItemLinks.size() + otherLinks.size() + 5);
+    builder.links.insert(builder.links.end(), menuItemLinks.begin(), menuItemLinks.end());
+    builder.links.insert(builder.links.end(), otherLinks.begin(), otherLinks.end());
+    builder.AddInterfaceLink(impulseRef, impulseIface);
     if (stickDzRef && stickDzIface) {
-        otherLinks.push_back(fb::LinkConnection{
-            static_cast<fb::DataContainer*>(stickDzRef),
-            static_cast<fb::DataContainer*>(stickDzIface),
-            kLink_Interface,
-            0,
-        });
+        builder.AddInterfaceLink(stickDzRef, stickDzIface);
     }
-    otherLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(skipIntroRef),
-        static_cast<fb::DataContainer*>(skipIntroIface),
-        kLink_Interface,
-        0,
-    });
-    otherLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(spPauseRef),
-        static_cast<fb::DataContainer*>(spPauseIface),
-        kLink_Interface,
-        0,
-    });
-    otherLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(discordRpRef),
-        static_cast<fb::DataContainer*>(discordRpIface),
-        kLink_Interface,
-        0,
-    });
+    builder.AddInterfaceLink(skipIntroRef, skipIntroIface);
+    builder.AddInterfaceLink(spPauseRef, spPauseIface);
+    builder.AddInterfaceLink(discordRpRef, discordRpIface);
 
-    std::vector<fb::LinkConnection> newLinks;
-    newLinks.reserve(menuItemLinks.size() + otherLinks.size());
-    newLinks.insert(newLinks.end(), menuItemLinks.begin(), menuItemLinks.end());
-    newLinks.insert(newLinks.end(), otherLinks.begin(), otherLinks.end());
-
-    std::vector<void*> newElems(layerElems, layerElems + elemCount);
-    newElems.push_back(impulseRef);
+    builder.elems.assign(layerElems, layerElems + elemCount);
+    builder.elems.push_back(impulseRef);
     if (stickDzRef && stickDzIface) {
-        newElems.push_back(stickDzRef);
+        builder.elems.push_back(stickDzRef);
     }
-    newElems.push_back(skipIntroRef);
-    newElems.push_back(spPauseRef);
-    newElems.push_back(discordRpRef);
+    builder.elems.push_back(skipIntroRef);
+    builder.elems.push_back(spPauseRef);
+    builder.elems.push_back(discordRpRef);
 
-    std::vector<void*> newComps(comps, comps + compCount);
-    newComps.push_back(impulseIface);
+    builder.comps.assign(comps, comps + compCount);
+    builder.comps.push_back(impulseIface);
     if (stickDzRef && stickDzIface) {
-        newComps.push_back(stickDzIface);
+        builder.comps.push_back(stickDzIface);
     }
-    newComps.push_back(skipIntroIface);
-    newComps.push_back(spPauseIface);
-    newComps.push_back(discordRpIface);
+    builder.comps.push_back(skipIntroIface);
+    builder.comps.push_back(spPauseIface);
+    builder.comps.push_back(discordRpIface);
 
-    std::vector<fb::PropertyConnection> newProps;
-    newProps.reserve(propCount + menuItemLinks.size() * 2);
+    builder.props.reserve(propCount + menuItemLinks.size() * 2);
     for (size_t i = 0; i < propCount; ++i) {
-        const auto& pc = origProps[i];
-        if (seqEntityData && pc.source == seqEntityData &&
-            (pc.targetFieldId == kProp_Flash || pc.targetFieldId == kProp_Alpha || pc.targetFieldId == kProp_WidgetAlpha)) {
-            continue;
+        if (!SubMenuPatchBuilder::IsCascadeTrackProp(seqEntityData, origProps[i])) {
+            builder.props.push_back(origProps[i]);
         }
-        newProps.push_back(pc);
     }
 
     std::vector<fb::DataContainer*> orderedGameplayRows;
@@ -1516,37 +1540,23 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
             orderedGameplayRows.push_back(lc.target);
         }
     }
-    AppendCascadeSequenceConnections(seqEntityData, orderedGameplayRows, newProps);
+    AppendCascadeSequenceConnections(seqEntityData, orderedGameplayRows, builder.props);
 
-    std::vector<EventConnection> newEvents;
     if (eventCount > 0 && origEvents) {
-        newEvents.assign(origEvents, origEvents + eventCount);
+        builder.events.assign(origEvents, origEvents + eventCount);
     }
     SynthesizeGameplayScrollSchematic(
         subMenuObj,
         seqEntityData,
         orderedGameplayRows,
-        newElems,
-        newComps,
-        newLinks,
-        newProps,
-        newEvents);
+        builder.elems,
+        builder.comps,
+        builder.links,
+        builder.props,
+        builder.events);
 
-    void** elemsArr = AllocFbArray(newElems.data(), newElems.size());
-    void** compsArr = AllocFbArray(newComps.data(), newComps.size());
-    fb::LinkConnection* linksArr = AllocFbArray(newLinks.data(), newLinks.size());
-    fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
-    EventConnection* eventsArr = !newEvents.empty() ? AllocFbArray(newEvents.data(), newEvents.size()) : nullptr;
-    if (!elemsArr || !compsArr || !linksArr || !propsArr || (!newEvents.empty() && !eventsArr)) {
+    if (!builder.Commit(bpAddr, subMenuObj, buttonsLayerAddr, true)) {
         return;
-    }
-
-    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, elemsArr);
-    WriteFieldSafe<void**>(subMenuObj + 0x30, compsArr);
-    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
-    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
-    if (eventsArr) {
-        WriteFieldSafe<EventConnection*>(bpAddr + 0x38, eventsArr);
     }
 
     log::Debug(
@@ -1827,17 +1837,18 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         return;
     }
 
-    AcquireSRWLockExclusive(&g_uiLock);
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::WindowMode)]      = windowModeIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::VSync)]           = vsyncIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::LimitFps)]        = fpsIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiLag2)]        = antiLag2Iface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::NvidiaReflex)]    = nvidiaReflexIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::UpscalerPreset)]  = upscalerPresetIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::GraphicsPreset)]  = presetIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiAliasing)]    = aaIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::Tonemapper)]      = tonemapIface;
-    ReleaseSRWLockExclusive(&g_uiLock);
+    {
+        ru::SrwExclusiveLock lock(g_uiLock);
+        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::WindowMode)]      = windowModeIface;
+        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::VSync)]           = vsyncIface;
+        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::LimitFps)]        = fpsIface;
+        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiLag2)]        = antiLag2Iface;
+        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::NvidiaReflex)]    = nvidiaReflexIface;
+        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::UpscalerPreset)]  = upscalerPresetIface;
+        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::GraphicsPreset)]  = presetIface;
+        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiAliasing)]    = aaIface;
+        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::Tonemapper)]      = tonemapIface;
+    }
     g_resScaleIfaceData.store(resScaleIface, std::memory_order_release);
     g_sharpnessIfaceData.store(sharpnessIface, std::memory_order_release);
 
@@ -1857,7 +1868,9 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         addedComps.push_back(nvidiaReflexIface);
     }
 
-    std::vector<fb::PropertyConnection> newProps;
+    SubMenuPatchBuilder builder;
+    std::vector<fb::PropertyConnection>& newProps = builder.props;
+    std::vector<EventConnection>& newEvents = builder.events;
     newProps.reserve(propCount + 56);
     for (size_t i = 0; i < propCount; ++i) {
         const auto& pc = origProps[i];
@@ -1870,14 +1883,12 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
             (gammaOldFloatEnt && (pc.source == gammaOldFloatEnt || pc.target == gammaOldFloatEnt))) {
             continue;
         }
-        if (seqEntityData && pc.source == seqEntityData &&
-            (pc.targetFieldId == kProp_Flash || pc.targetFieldId == kProp_Alpha || pc.targetFieldId == kProp_WidgetAlpha)) {
+        if (SubMenuPatchBuilder::IsCascadeTrackProp(seqEntityData, pc)) {
             continue;
         }
         newProps.push_back(pc);
     }
 
-    std::vector<EventConnection> newEvents;
     newEvents.reserve(eventCount + 64);
     for (size_t i = 0; i < eventCount; ++i) {
         // Disconnect vanilla full_screen OnOff/FullscreenEnabled and gamma_correction
@@ -2108,7 +2119,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         rowReset,                                            // 22. Reset to Default
     };
 
-    std::vector<fb::LinkConnection> finalLinks;
+    std::vector<fb::LinkConnection>& finalLinks = builder.links;
     finalLinks.reserve(std::size(desiredRows) + nonMenuLinks.size());
     std::vector<fb::DataContainer*> orderedDisplayRows;
     std::vector<bool> displayRowHidden;
@@ -2136,12 +2147,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         orderedDisplayRows.push_back(row);
         displayRowHidden.push_back(isHiddenRow);
         displayRowVisibleIdx.push_back(rowVisIdx);
-        finalLinks.push_back(fb::LinkConnection{
-            reinterpret_cast<fb::DataContainer*>(subMenuObj),
-            row,
-            kLink_MenuItems,
-            0,
-        });
+        builder.AddMenuRowLink(subMenuObj, row);
     }
     finalLinks.insert(finalLinks.end(), nonMenuLinks.begin(), nonMenuLinks.end());
 
@@ -2160,59 +2166,47 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     g_upscalerPresetRowRef.store(upscalerPresetRef, std::memory_order_release);
     g_resScaleRowRef.store(resScaleRef, std::memory_order_release);
     g_sharpnessRowRef.store(sharpnessRef, std::memory_order_release);
-    AcquireSRWLockExclusive(&g_uiLock);
-    g_displayOrderedRowRefs.fill(nullptr);
-    g_displayCascadeFlashTracks.fill(nullptr);
-    g_displayCascadeAlphaTracks.fill(nullptr);
-    const size_t copyRowCount = std::min(orderedDisplayRows.size(), kMaxDisplayMenuRows);
-    for (size_t i = 0; i < copyRowCount; ++i) {
-        g_displayOrderedRowRefs[i] = orderedDisplayRows[i];
-        g_displayCascadeFlashTracks[i] = cascadeFlashTracks[i];
-        g_displayCascadeAlphaTracks[i] = cascadeAlphaTracks[i];
+    {
+        ru::SrwExclusiveLock lock(g_uiLock);
+        g_displayOrderedRowRefs.fill(nullptr);
+        g_displayCascadeFlashTracks.fill(nullptr);
+        g_displayCascadeAlphaTracks.fill(nullptr);
+        const size_t copyRowCount = std::min(orderedDisplayRows.size(), kMaxDisplayMenuRows);
+        for (size_t i = 0; i < copyRowCount; ++i) {
+            g_displayOrderedRowRefs[i] = orderedDisplayRows[i];
+            g_displayCascadeFlashTracks[i] = cascadeFlashTracks[i];
+            g_displayCascadeAlphaTracks[i] = cascadeAlphaTracks[i];
+        }
+        g_displayOrderedRowCount = copyRowCount;
     }
-    g_displayOrderedRowCount = copyRowCount;
-    ReleaseSRWLockExclusive(&g_uiLock);
 
     // Keep TopArrow & BottomArrow (the last 2 bitmap elements in Buttons.Elements) on top at the end
-    std::vector<void*> newElems;
-    newElems.reserve(elemCount + addedElemRefs.size());
+    builder.elems.reserve(elemCount + addedElemRefs.size());
     const size_t insertBeforeArrows = (elemCount >= 2) ? (elemCount - 2) : elemCount;
     for (size_t i = 0; i < insertBeforeArrows; ++i) {
         if (layerElems[i] == rowGamma) {
             continue;
         }
-        newElems.push_back(layerElems[i]);
+        builder.elems.push_back(layerElems[i]);
     }
-    newElems.insert(newElems.end(), addedElemRefs.begin(), addedElemRefs.end());
+    builder.elems.insert(builder.elems.end(), addedElemRefs.begin(), addedElemRefs.end());
     for (size_t i = insertBeforeArrows; i < elemCount; ++i) {
-        newElems.push_back(layerElems[i]);
+        builder.elems.push_back(layerElems[i]);
     }
 
-    std::vector<void*> newComps;
-    newComps.reserve(compCount + addedComps.size());
+    builder.comps.reserve(compCount + addedComps.size());
     for (size_t i = 0; i < compCount; ++i) {
         if (comps[i] == templateSliderIface ||
             (gammaOldFloatEnt && comps[i] == gammaOldFloatEnt)) {
             continue;
         }
-        newComps.push_back(comps[i]);
+        builder.comps.push_back(comps[i]);
     }
-    newComps.insert(newComps.end(), addedComps.begin(), addedComps.end());
+    builder.comps.insert(builder.comps.end(), addedComps.begin(), addedComps.end());
 
-    void** elemsArr = AllocFbArray(newElems.data(), newElems.size());
-    void** compsArr = AllocFbArray(newComps.data(), newComps.size());
-    fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
-    fb::LinkConnection* linksArr = AllocFbArray(finalLinks.data(), finalLinks.size());
-    EventConnection* eventsArr = AllocFbArray(newEvents.data(), newEvents.size());
-    if (!elemsArr || !compsArr || !propsArr || !linksArr || !eventsArr) {
+    if (!builder.Commit(bpAddr, subMenuObj, buttonsLayerAddr, true)) {
         return;
     }
-
-    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, elemsArr);
-    WriteFieldSafe<void**>(subMenuObj + 0x30, compsArr);
-    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
-    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
-    WriteFieldSafe<EventConnection*>(bpAddr + 0x38, eventsArr);
 
     log::Debug(
         "SettingsMenuMod: rebuilt PC SETTINGS with %zu ordered rows.",
@@ -2369,9 +2363,10 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
     *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(speakersRef) + 0x119) = 1;
     *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(speakersRef) + 0x11A) = 1;
 
-    AcquireSRWLockExclusive(&g_uiLock);
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AudioSpeakers)] = speakersIface;
-    ReleaseSRWLockExclusive(&g_uiLock);
+    {
+        ru::SrwExclusiveLock lock(g_uiLock);
+        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AudioSpeakers)] = speakersIface;
+    }
     g_masterVolIfaceData.store(masterVolIface, std::memory_order_release);
 
     ApplyAudioSettingsLive();
@@ -2388,10 +2383,10 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
         rowReset,                                      // 8. Reset to Default
     };
 
+    SubMenuPatchBuilder builder;
     std::vector<fb::DataContainer*> orderedWin32Rows;
     orderedWin32Rows.reserve(std::size(desiredWin32Rows));
-    std::vector<fb::LinkConnection> finalLinks;
-    finalLinks.reserve(origMenuRows.size() + 2 + nonMenuLinks.size() + 2);
+    builder.links.reserve(origMenuRows.size() + 2 + nonMenuLinks.size() + 2);
 
     size_t visibleIdx = 0;
     for (fb::DataContainer* row : desiredWin32Rows) {
@@ -2401,12 +2396,7 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
         const float offsetY = 4.0f + 72.0f * static_cast<float>(visibleIdx++);
         WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(row) + 0x138, offsetY);
         orderedWin32Rows.push_back(row);
-        finalLinks.push_back(fb::LinkConnection{
-            reinterpret_cast<fb::DataContainer*>(subMenuObj),
-            row,
-            kLink_MenuItems,
-            0,
-        });
+        builder.AddMenuRowLink(subMenuObj, row);
     }
 
     // Preserve any hidden console-only rows (soundtrack, shuffle_music, voice_enable) at tail
@@ -2419,42 +2409,23 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
             }
         }
         if (!alreadyPlaced) {
-            finalLinks.push_back(fb::LinkConnection{
-                reinterpret_cast<fb::DataContainer*>(subMenuObj),
-                origRow,
-                kLink_MenuItems,
-                0,
-            });
+            builder.AddMenuRowLink(subMenuObj, origRow);
         }
     }
 
-    nonMenuLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(masterVolRef),
-        static_cast<fb::DataContainer*>(masterVolIface),
-        kLink_Interface,
-        0,
-    });
-    nonMenuLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(speakersRef),
-        static_cast<fb::DataContainer*>(speakersIface),
-        kLink_Interface,
-        0,
-    });
-    finalLinks.insert(finalLinks.end(), nonMenuLinks.begin(), nonMenuLinks.end());
+    builder.AddInterfaceLink(masterVolRef, masterVolIface);
+    builder.AddInterfaceLink(speakersRef, speakersIface);
+    builder.links.insert(builder.links.end(), nonMenuLinks.begin(), nonMenuLinks.end());
 
-    std::vector<fb::PropertyConnection> newProps;
-    newProps.reserve(propCount + orderedWin32Rows.size() * 2 + 2);
+    builder.props.reserve(propCount + orderedWin32Rows.size() * 2 + 2);
     for (size_t i = 0; i < propCount; ++i) {
-        const auto& pc = origProps[i];
-        if (seqEntityData && pc.source == seqEntityData &&
-            (pc.targetFieldId == kProp_Flash || pc.targetFieldId == kProp_Alpha || pc.targetFieldId == kProp_WidgetAlpha)) {
-            continue;
+        if (!SubMenuPatchBuilder::IsCascadeTrackProp(seqEntityData, origProps[i])) {
+            builder.props.push_back(origProps[i]);
         }
-        newProps.push_back(pc);
     }
     if (vecBuilderData) {
         for (void* rowRef : {masterVolRef, speakersRef}) {
-            newProps.push_back(fb::PropertyConnection{
+            builder.props.push_back(fb::PropertyConnection{
                 vecBuilderData,
                 static_cast<fb::DataContainer*>(rowRef),
                 kProp_Vec3,
@@ -2463,28 +2434,19 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
             });
         }
     }
-    AppendCascadeSequenceConnections(seqEntityData, orderedWin32Rows, newProps);
+    AppendCascadeSequenceConnections(seqEntityData, orderedWin32Rows, builder.props);
 
-    std::vector<void*> newElems(layerElems, layerElems + elemCount);
-    newElems.push_back(masterVolRef);
-    newElems.push_back(speakersRef);
+    builder.elems.assign(layerElems, layerElems + elemCount);
+    builder.elems.push_back(masterVolRef);
+    builder.elems.push_back(speakersRef);
 
-    std::vector<void*> newComps(comps, comps + compCount);
-    newComps.push_back(masterVolIface);
-    newComps.push_back(speakersIface);
+    builder.comps.assign(comps, comps + compCount);
+    builder.comps.push_back(masterVolIface);
+    builder.comps.push_back(speakersIface);
 
-    void** elemsArr = AllocFbArray(newElems.data(), newElems.size());
-    void** compsArr = AllocFbArray(newComps.data(), newComps.size());
-    fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
-    fb::LinkConnection* linksArr = AllocFbArray(finalLinks.data(), finalLinks.size());
-    if (!elemsArr || !compsArr || !propsArr || !linksArr) {
+    if (!builder.Commit(bpAddr, subMenuObj, buttonsLayerAddr, false)) {
         return;
     }
-
-    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, elemsArr);
-    WriteFieldSafe<void**>(subMenuObj + 0x30, compsArr);
-    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
-    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
 
     log::Debug(
         "SettingsMenuMod: rebuilt AUDIO settings with Master Volume & Speakers (%zu Win32 rows).",
@@ -2495,46 +2457,44 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
 // Blueprint Dispatch & Container Pre-Walk
 // ============================================================================
 
-bool MatchSuffixIgnoreCaseWithLen(const char* str, size_t sLen, const char* suffix, size_t xLen) noexcept {
-    if (sLen < xLen) {
-        return false;
-    }
-    const char* tail = str + (sLen - xLen);
-    for (size_t i = 0; i < xLen; ++i) {
-        unsigned char a = static_cast<unsigned char>(tail[i]);
-        unsigned char b = static_cast<unsigned char>(suffix[i]);
-        if (a >= 'A' && a <= 'Z') {
-            a = static_cast<unsigned char>(a - 'A' + 'a');
-        }
-        if (b >= 'A' && b <= 'Z') {
-            b = static_cast<unsigned char>(b - 'A' + 'a');
-        }
-        if (a != b) {
-            return false;
-        }
-    }
-    return true;
-}
+void PatchSubMenuSettingsContainerChildren(uintptr_t containerBpAddr);
 
-bool IsSettingsMenuTargetName(const char* name) noexcept {
-    if (!name) {
-        return false;
+enum class BlueprintDispatchKind : uint8_t {
+    CacheOnly,
+    WalkChildren,
+    DirectIdempotent,
+    PatchOnce,
+};
+
+struct BlueprintDispatchEntry {
+    const char*           suffix;
+    BlueprintDispatchKind kind;
+    void                (*handler)(uintptr_t bpAddr);
+};
+
+constexpr BlueprintDispatchEntry kBlueprintDispatchTable[] = {
+    {"UI/Menu/Settings/Manual/SubMenuManualGettingStartedWidget", BlueprintDispatchKind::CacheOnly,        nullptr},
+    {"UI/Menu/Settings/SubMenuSettingsContainerWidget",           BlueprintDispatchKind::WalkChildren,     &PatchSubMenuSettingsContainerChildren},
+    {"UI/Menu/Settings/SubMenuSettingsControlsWidget",            BlueprintDispatchKind::WalkChildren,     &PatchSubMenuSettingsContainerChildren},
+    {"UI/Menu/Settings/SubMenuSettingsXBOX360Widget",             BlueprintDispatchKind::DirectIdempotent, &PatchSubMenuSettingsXBOX360Widget},
+    {"UI/Menu/Settings/SubMenuSettingsWidget",                    BlueprintDispatchKind::PatchOnce,        &PatchSubMenuSettingsWidget},
+    {"UI/Menu/Settings/SubMenuSettingsGameplayWidget",            BlueprintDispatchKind::PatchOnce,        &PatchSubMenuSettingsGameplayWidget},
+    {"UI/Menu/Settings/SubMenuSettingsDisplayWidget",             BlueprintDispatchKind::PatchOnce,        &PatchSubMenuSettingsDisplayWidget},
+    {"UI/Menu/Settings/SubMenuSettingsAudioWidget",               BlueprintDispatchKind::PatchOnce,        &PatchSubMenuSettingsAudioWidget},
+    {"UI/Menu/Settings/SubMenuExtraWidget",                       BlueprintDispatchKind::PatchOnce,        &PatchSubMenuExtraWidget},
+    {"UI/Menu/Settings/SubMenuExtraContainerWidget",              BlueprintDispatchKind::PatchOnce,        &PatchSubMenuExtraContainerWidget},
+};
+
+const BlueprintDispatchEntry* FindBlueprintDispatchEntry(const char* name) noexcept {
+    if (!name || !MatchSuffixIgnoreCase(name, "Widget")) {
+        return nullptr;
     }
-    const size_t len = std::strlen(name);
-    // Shortest target is "UI/Menu/Settings/SubMenuExtraWidget" (35 chars) and every target ends with "Widget".
-    if (len < 35u || !MatchSuffixIgnoreCaseWithLen(name, len, "Widget", 6u)) {
-        return false;
+    for (const auto& entry : kBlueprintDispatchTable) {
+        if (MatchSuffixIgnoreCase(name, entry.suffix)) {
+            return &entry;
+        }
     }
-    return MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/Manual/SubMenuManualGettingStartedWidget", 57u) ||
-           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsContainerWidget", 47u) ||
-           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsControlsWidget", 46u) ||
-           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsXBOX360Widget", 45u) ||
-           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsWidget", 38u) ||
-           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsGameplayWidget", 46u) ||
-           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsDisplayWidget", 45u) ||
-           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsAudioWidget", 43u) ||
-           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuExtraWidget", 35u) ||
-           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuExtraContainerWidget", 44u);
+    return nullptr;
 }
 
 void PatchSubMenuSettingsContainerChildren(uintptr_t containerBpAddr) {
@@ -2590,31 +2550,20 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
         return;
     }
     const char* name = nullptr;
-    if (!SafeReadCStr(bpAddr + 0x10, name) || !IsSettingsMenuTargetName(name)) {
+    if (!SafeReadCStr(bpAddr + 0x10, name)) {
+        return;
+    }
+    const BlueprintDispatchEntry* entry = FindBlueprintDispatchEntry(name);
+    if (!entry) {
         return;
     }
 
-    if (MatchSuffixIgnoreCase(name, "UI/Menu/Settings/Manual/SubMenuManualGettingStartedWidget")) {
+    if (entry->kind == BlueprintDispatchKind::CacheOnly) {
         CacheGettingStartedBlueprint(reinterpret_cast<void*>(bpAddr));
         return;
     }
 
     ScopedBlueprintCs cs;
-
-    const bool isContainer    = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsContainerWidget");
-    const bool isControls     = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsControlsWidget");
-    const bool isXbox360      = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsXBOX360Widget");
-    const bool isHub          = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsWidget");
-    const bool isGameplay     = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsGameplayWidget");
-    const bool isDisplay      = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsDisplayWidget");
-    const bool isAudio        = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsAudioWidget");
-    const bool isExtra        = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraWidget");
-    const bool isExtraCont    = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraContainerWidget");
-
-    if (!isContainer && !isControls && !isXbox360 && !isHub &&
-        !isGameplay && !isDisplay && !isAudio && !isExtra && !isExtraCont) {
-        return;
-    }
 
     // Verify vtable is a valid .rdata pointer before mutating
     uintptr_t vft = 0;
@@ -2622,17 +2571,10 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
         return;
     }
 
-    // Container / Controls blueprints do not replace their own LinkConnections; always walk children so
-    // streamed compartment reloads (Hideout <-> Driving) verify each child blueprint.
-    if (isContainer || isControls) {
-        PatchSubMenuSettingsContainerChildren(bpAddr);
-        return;
-    }
-
-    // SubMenuSettingsXBOX360Widget has an empty LinkConnections array; patch directly & idempotently
-    // without caching in g_patchedBlueprints so Hideout <-> Driving reloads never skip it.
-    if (isXbox360) {
-        PatchSubMenuSettingsXBOX360Widget(bpAddr);
+    // Container / Controls always walk children; XBOX360 patches idempotently without caching.
+    if (entry->kind == BlueprintDispatchKind::WalkChildren ||
+        entry->kind == BlueprintDispatchKind::DirectIdempotent) {
+        entry->handler(bpAddr);
         return;
     }
 
@@ -2645,19 +2587,7 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
         return;
     }
 
-    if (isHub) {
-        PatchSubMenuSettingsWidget(bpAddr);
-    } else if (isDisplay) {
-        PatchSubMenuSettingsDisplayWidget(bpAddr);
-    } else if (isGameplay) {
-        PatchSubMenuSettingsGameplayWidget(bpAddr);
-    } else if (isAudio) {
-        PatchSubMenuSettingsAudioWidget(bpAddr);
-    } else if (isExtra) {
-        PatchSubMenuExtraWidget(bpAddr);
-    } else if (isExtraCont) {
-        PatchSubMenuExtraContainerWidget(bpAddr);
-    }
+    entry->handler(bpAddr);
 
     uintptr_t postLinks = 0;
     if (SafeReadPtr(bpAddr + 0x20, postLinks) && postLinks != 0 && postLinks != liveLinks) {
@@ -2670,7 +2600,7 @@ void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName) {
     if (!g_installed.load(std::memory_order_acquire)) {
         return;
     }
-    if (rawAssetName != nullptr && !IsSettingsMenuTargetName(rawAssetName)) {
+    if (rawAssetName != nullptr && !FindBlueprintDispatchEntry(rawAssetName)) {
         return;
     }
     EnsureBlueprintPatchedOnce(reinterpret_cast<uintptr_t>(dataBusPtr));

@@ -44,9 +44,6 @@ constexpr uint8_t kExpectedMasterPatchSpeakerBytes[11] = {
 using FnSoundGetMasterPatch = void*(__fastcall*)(void*);
 using FnPatchSetParamFloat  = void(__fastcall*)(void*, uint32_t, float);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-
 std::atomic<bool> g_headphonesSlotPatched{false};
 ru::NoDestruct<SafetyHookInline> g_updateMasterPatchHook{};
 ru::NoDestruct<SafetyHookMid>    g_masterPatchSpeakerHook{};

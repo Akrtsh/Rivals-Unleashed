@@ -6,6 +6,7 @@
 #include "core/Config.h"
 #include "frostbite/EngineSettings.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -221,8 +222,6 @@ using FnResolutionGetModes          = void(__fastcall*)(void**, uint32_t*);
 using FnWidgetAction                = void(__fastcall*)(void*);
 using FnSubMenuIndexAction          = void(__fastcall*)(void*, uint64_t);
 using FnMenuItemSetSelected         = void(__fastcall*)(void*, int8_t);
-
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 
 ru::NoDestruct<SafetyHookInline> g_getStringByIdHook{};
 ru::NoDestruct<SafetyHookInline> g_locMgrVt17Hook{};
@@ -876,88 +875,180 @@ void SyncCustomSliderWidgetVisuals(
     }
 }
 
-bool IsCustomResScaleSliderWidgetSeh(const void* sliderWidget, uintptr_t* outIfaceData = nullptr) noexcept {
-    return IsCustomSliderWidgetSeh(sliderWidget, g_resScaleIfaceData, "ID_RU_RESOLUTION_SCALE", outIfaceData);
-}
+enum class CustomSliderKind : size_t {
+    ResScale = 0,
+    Sharpness,
+    MasterVol,
+    StickDeadzone,
+    Count,
+};
 
-void SyncResScaleSliderWidgetVisuals(void* sliderWidget, int scalePercent, bool locked) noexcept {
-    SyncCustomSliderWidgetVisuals(
-        sliderWidget, g_resScaleIfaceData, "ID_RU_RESOLUTION_SCALE",
-        ScalePercentToNormalized(scalePercent), true, !locked);
-}
+struct CustomSliderDesc {
+    std::atomic<void*>*                        ifaceData;
+    std::array<void*, kMaxTrackedWidgetSlots>* trackedWidgets;
+    const char*                                sid;
+    bool                                       syncAlpha;
+    bool                                       hideWhenLocked;
+    float                                    (*getNormAndLocked)(bool& outLocked) noexcept;
+    bool                                     (*step)(void* widget, uintptr_t ifaceAddr, bool decrease) noexcept;
+};
+
+void RefreshTrackedSliders(CustomSliderKind kind) noexcept;
 
 void RefreshTrackedResScaleSlidersSeh() noexcept {
-    std::array<void*, kMaxTrackedWidgetSlots> sliderWidgets{};
-    int scale = 100;
-    bool locked = false;
-    AcquireSRWLockShared(&g_uiLock);
-    sliderWidgets = g_activeResScaleSliderWidgets;
-    scale = ResolveDisplayedResolutionScale(g_stagedDisplay);
-    locked = IsResolutionScaleLocked(g_stagedDisplay);
-    ReleaseSRWLockShared(&g_uiLock);
-
-    if (void* resIface = g_resScaleIfaceData.load(std::memory_order_acquire); resIface != nullptr) {
-        WriteFieldSafe<float>(
-            reinterpret_cast<uintptr_t>(resIface) + 0x30,
-            ScalePercentToNormalized(scale));
-    }
-    for (void* sliderWidget : sliderWidgets) {
-        if (sliderWidget) {
-            SyncResScaleSliderWidgetVisuals(sliderWidget, scale, locked);
-        }
-    }
-}
-
-bool IsCustomSharpnessSliderWidgetSeh(const void* sliderWidget, uintptr_t* outIfaceData = nullptr) noexcept {
-    return IsCustomSliderWidgetSeh(sliderWidget, g_sharpnessIfaceData, "ID_RU_SHARPNESS", outIfaceData);
-}
-
-void SyncSharpnessSliderWidgetVisuals(void* sliderWidget, float sharpness, bool locked) noexcept {
-    SyncCustomSliderWidgetVisuals(
-        sliderWidget, g_sharpnessIfaceData, "ID_RU_SHARPNESS",
-        SharpnessToSliderNorm(sharpness), true, !locked);
+    RefreshTrackedSliders(CustomSliderKind::ResScale);
 }
 
 void RefreshTrackedSharpnessSlidersSeh() noexcept {
-    std::array<void*, kMaxTrackedWidgetSlots> sliderWidgets{};
-    float sharpness = 0.50f;
-    bool locked = false;
-    AcquireSRWLockShared(&g_uiLock);
-    sliderWidgets = g_activeSharpnessSliderWidgets;
-    sharpness = g_stagedDisplay.upscalerSharpness;
-    locked = IsSharpnessLocked(g_stagedDisplay);
-    ReleaseSRWLockShared(&g_uiLock);
+    RefreshTrackedSliders(CustomSliderKind::Sharpness);
+}
 
-    if (void* sharpIface = g_sharpnessIfaceData.load(std::memory_order_acquire); sharpIface != nullptr) {
-        WriteFieldSafe<float>(
-            reinterpret_cast<uintptr_t>(sharpIface) + 0x30,
-            SharpnessToSliderNorm(sharpness));
+float GetResScaleNormAndLocked(bool& outLocked) noexcept {
+    ru::SrwSharedLock lock(g_uiLock);
+    outLocked = IsResolutionScaleLocked(g_stagedDisplay);
+    return ScalePercentToNormalized(ResolveDisplayedResolutionScale(g_stagedDisplay));
+}
+
+float GetSharpnessNormAndLocked(bool& outLocked) noexcept {
+    ru::SrwSharedLock lock(g_uiLock);
+    outLocked = IsSharpnessLocked(g_stagedDisplay);
+    return SharpnessToSliderNorm(g_stagedDisplay.upscalerSharpness);
+}
+
+float GetMasterVolNormAndLocked(bool& outLocked) noexcept {
+    outLocked = false;
+    return MasterVolumeToSliderNorm(Config::Get().masterVolume);
+}
+
+float GetStickDeadzoneNormAndLocked(bool& outLocked) noexcept {
+    outLocked = false;
+    return StickDeadzoneToSliderNorm(Config::Get().stickDeadzone);
+}
+
+bool StepMasterVolSlider(void* widget, uintptr_t /*ifaceAddr*/, bool decrease) noexcept {
+    Config cfg = Config::Get();
+    const int curVol = std::clamp(cfg.masterVolume, 0, 100);
+    const int newVol = StepSliderValue(curVol, 0, 100, 5, decrease);
+    if (newVol != curVol) {
+        cfg.masterVolume = newVol;
+        Config::Update(cfg);
+        ApplyMasterVolumeLiveSeh(newVol);
+        SyncCustomSliderWidgetVisuals(
+            widget, g_masterVolIfaceData, "ID_MENU_CONTENT_AUDIO_MASTERVOL",
+            MasterVolumeToSliderNorm(newVol), false, true);
+    }
+    return true;
+}
+
+bool StepStickDeadzoneSlider(void* widget, uintptr_t /*ifaceAddr*/, bool decrease) noexcept {
+    Config cfg = Config::Get();
+    const int curDz = std::clamp(cfg.stickDeadzone, 0, 30);
+    const int newDz = StepSliderValue(curDz, 0, 30, 2, decrease);
+    if (newDz != curDz) {
+        cfg.stickDeadzone = newDz;
+        Config::Update(cfg);
+        frostbite::RequestImmediateSettingsSync();
+        SyncCustomSliderWidgetVisuals(
+            widget, g_stickDeadzoneIfaceData, "ID_RU_STICK_DEADZONE",
+            StickDeadzoneToSliderNorm(newDz), false, true);
+    }
+    return true;
+}
+
+bool StepSharpnessSlider(void* widget, uintptr_t ifaceAddr, bool decrease) noexcept {
+    StagedDisplayState stagedCopy{};
+    {
+        ru::SrwSharedLock lock(g_uiLock);
+        stagedCopy = g_stagedDisplay;
+    }
+    if (IsSharpnessLocked(stagedCopy)) {
+        SyncCustomSliderWidgetVisuals(
+            widget, g_sharpnessIfaceData, "ID_RU_SHARPNESS",
+            SharpnessToSliderNorm(stagedCopy.upscalerSharpness), true, false);
+        return false;
+    }
+    const int curPct = SharpnessToPercent(stagedCopy.upscalerSharpness);
+    const int newPct = StepSliderValue(curPct, 0, 100, 5, decrease);
+    if (newPct != curPct) {
+        const float newSharp = static_cast<float>(newPct) / 100.0f;
+        {
+            ru::SrwExclusiveLock lock(g_uiLock);
+            g_stagedDisplay.upscalerSharpness = newSharp;
+        }
+        SyncCustomSliderWidgetVisuals(
+            widget, g_sharpnessIfaceData, "ID_RU_SHARPNESS",
+            SharpnessToSliderNorm(newSharp), true, true);
+        if (IsPlausibleUserPtr(ifaceAddr)) {
+            FireEntityEventOnSelfSeh(
+                reinterpret_cast<void*>(ifaceAddr),
+                static_cast<uint32_t>(decrease ? kEvent_SliderDecrease : kEvent_SliderIncrease));
+        }
+    }
+    return true;
+}
+
+bool StepResScaleSlider(void* widget, uintptr_t ifaceAddr, bool decrease) noexcept {
+    StagedDisplayState stagedCopy{};
+    {
+        ru::SrwSharedLock lock(g_uiLock);
+        stagedCopy = g_stagedDisplay;
+    }
+    if (IsResolutionScaleLocked(stagedCopy)) {
+        const int presetScale = ResolveDisplayedResolutionScale(stagedCopy);
+        SyncCustomSliderWidgetVisuals(
+            widget, g_resScaleIfaceData, "ID_RU_RESOLUTION_SCALE",
+            ScalePercentToNormalized(presetScale), true, false);
+        return false;
+    }
+    const int minScale = GetMinManualResolutionScale(stagedCopy.antiAliasing);
+    const int curScale = std::clamp(stagedCopy.resolutionScale, minScale, 150);
+    const int newScale = StepSliderValue(curScale, minScale, 150, 5, decrease);
+    if (newScale != curScale) {
+        {
+            ru::SrwExclusiveLock lock(g_uiLock);
+            g_stagedDisplay.resolutionScale = newScale;
+        }
+        SyncCustomSliderWidgetVisuals(
+            widget, g_resScaleIfaceData, "ID_RU_RESOLUTION_SCALE",
+            ScalePercentToNormalized(newScale), true, true);
+        if (IsConditionalFsr1Mode(stagedCopy.antiAliasing) && ((curScale < 100) != (newScale < 100))) {
+            RefreshTrackedSharpnessSlidersSeh();
+            SyncDisplayConditionalRowsVisibilitySeh();
+        }
+        if (IsPlausibleUserPtr(ifaceAddr)) {
+            FireEntityEventOnSelfSeh(
+                reinterpret_cast<void*>(ifaceAddr),
+                static_cast<uint32_t>(decrease ? kEvent_SliderDecrease : kEvent_SliderIncrease));
+        }
+    }
+    return true;
+}
+
+const CustomSliderDesc kCustomSliders[static_cast<size_t>(CustomSliderKind::Count)] = {
+    {&g_resScaleIfaceData,      &g_activeResScaleSliderWidgets,      "ID_RU_RESOLUTION_SCALE",          true,  true,  &GetResScaleNormAndLocked,      &StepResScaleSlider},
+    {&g_sharpnessIfaceData,     &g_activeSharpnessSliderWidgets,     "ID_RU_SHARPNESS",                 true,  true,  &GetSharpnessNormAndLocked,     &StepSharpnessSlider},
+    {&g_masterVolIfaceData,     &g_activeMasterVolSliderWidgets,     "ID_MENU_CONTENT_AUDIO_MASTERVOL", false, false, &GetMasterVolNormAndLocked,     &StepMasterVolSlider},
+    {&g_stickDeadzoneIfaceData, &g_activeStickDeadzoneSliderWidgets, "ID_RU_STICK_DEADZONE",            false, false, &GetStickDeadzoneNormAndLocked, &StepStickDeadzoneSlider},
+};
+
+void RefreshTrackedSliders(CustomSliderKind kind) noexcept {
+    const auto& desc = kCustomSliders[static_cast<size_t>(kind)];
+    std::array<void*, kMaxTrackedWidgetSlots> sliderWidgets{};
+    {
+        ru::SrwSharedLock lock(g_uiLock);
+        sliderWidgets = *desc.trackedWidgets;
+    }
+    bool locked = false;
+    const float norm = desc.getNormAndLocked(locked);
+    if (void* iface = desc.ifaceData->load(std::memory_order_acquire); iface != nullptr) {
+        WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(iface) + 0x30, norm);
     }
     for (void* sliderWidget : sliderWidgets) {
         if (sliderWidget) {
-            SyncSharpnessSliderWidgetVisuals(sliderWidget, sharpness, locked);
+            SyncCustomSliderWidgetVisuals(
+                sliderWidget, *desc.ifaceData, desc.sid, norm, desc.syncAlpha, !locked);
         }
     }
-}
-
-bool IsCustomMasterVolSliderWidgetSeh(const void* sliderWidget, uintptr_t* outIfaceData = nullptr) noexcept {
-    return IsCustomSliderWidgetSeh(sliderWidget, g_masterVolIfaceData, "ID_MENU_CONTENT_AUDIO_MASTERVOL", outIfaceData);
-}
-
-void SyncMasterVolSliderWidgetVisuals(void* sliderWidget, int volPercent) noexcept {
-    SyncCustomSliderWidgetVisuals(
-        sliderWidget, g_masterVolIfaceData, "ID_MENU_CONTENT_AUDIO_MASTERVOL",
-        MasterVolumeToSliderNorm(volPercent), false, true);
-}
-
-bool IsCustomStickDeadzoneSliderWidgetSeh(const void* sliderWidget, uintptr_t* outIfaceData = nullptr) noexcept {
-    return IsCustomSliderWidgetSeh(sliderWidget, g_stickDeadzoneIfaceData, "ID_RU_STICK_DEADZONE", outIfaceData);
-}
-
-void SyncStickDeadzoneSliderWidgetVisuals(void* sliderWidget, int deadzonePercent) noexcept {
-    SyncCustomSliderWidgetVisuals(
-        sliderWidget, g_stickDeadzoneIfaceData, "ID_RU_STICK_DEADZONE",
-        StickDeadzoneToSliderNorm(deadzonePercent), false, true);
 }
 
 template <size_t N>
@@ -1371,319 +1462,325 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     }
 }
 
-int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexcept {
-    if (kind == CustomSelectorKind::ImpulseTriggers) {
-        outCount = 2;
-        return Config::Get().enableImpulseTriggers ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
-    }
-    if (kind == CustomSelectorKind::SkipIntro) {
-        outCount = 2;
-        return Config::Get().skipIntro ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
-    }
-    if (kind == CustomSelectorKind::SinglePlayerPause) {
-        outCount = 2;
-        return Config::IsSinglePlayerPauseEnabled() ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
-    }
-    if (kind == CustomSelectorKind::DiscordRichPresence) {
-        outCount = 2;
-        return Config::Get().enableDiscordRichPresence ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
-    }
-    if (kind == CustomSelectorKind::GraphicsPreset) {
-        outCount = 5; // 0..4 = Low..Unleashed; 5 = Custom (CanPrev = true, CanNext = false)
-        return DetectCurrentGraphicsPreset();
-    }
-    if (kind == CustomSelectorKind::AudioSpeakers) {
-        outCount = 4; // 0 = Stereo, 1 = Headphones, 2 = 5.1 Surround, 3 = 7.1 Surround
-        return std::clamp(static_cast<int>(Config::Get().speakers), 0, 3);
-    }
+struct CustomSelectorDesc {
+    CustomSelectorKind kind;
+    int              (*getIndexAndCount)(int& outCount) noexcept;
+    void             (*step)(int delta) noexcept;
+    void             (*format)(int idx, char* outBuf, uint32_t bufCap) noexcept;
+};
 
-    AcquireSRWLockShared(&g_uiLock);
-    int curIdx = 0;
-    switch (kind) {
-    case CustomSelectorKind::WindowMode:
-        outCount = 3;
-        curIdx = std::clamp(static_cast<int>(g_stagedDisplay.windowMode), 0, 2);
-        break;
-    case CustomSelectorKind::VSync:
-        outCount = 2;
-        curIdx = g_stagedDisplay.vsyncOn ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
-        break;
-    case CustomSelectorKind::LimitFps:
-        outCount = static_cast<int>(g_fpsChoiceCount);
-        curIdx = (outCount > 0) ? std::clamp(g_stagedDisplay.fpsIndex, 0, outCount - 1) : 0;
-        break;
-    case CustomSelectorKind::AntiLag2:
-        outCount = 2;
-        curIdx = g_stagedDisplay.antiLag2 ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
-        break;
-    case CustomSelectorKind::NvidiaReflex:
-        outCount = 3;
-        curIdx = std::clamp(static_cast<int>(g_stagedDisplay.nvidiaReflex), 0, 2); // 0=Off, 1=On, 2=On+Boost
-        break;
-    case CustomSelectorKind::UpscalerPreset:
-        if (IsUpscalerPresetLocked(g_stagedDisplay)) {
-            outCount = 1;
-            curIdx = 0;
-        } else {
-            outCount = 5; // 0=UltraPerformance, 1=Performance, 2=Balanced, 3=Quality, 4=NativeAA
-            curIdx = UpscalerPresetToUiIndex(g_stagedDisplay.upscalerPreset);
-        }
-        break;
-    case CustomSelectorKind::AntiAliasing:
-        outCount = static_cast<int>(g_aaChoiceCount);
-        curIdx = (outCount > 0) ? std::clamp(g_stagedDisplay.aaIndex, 0, outCount - 1) : 0;
-        break;
-    case CustomSelectorKind::Tonemapper:
-        outCount = 3;
-        curIdx = std::clamp(static_cast<int>(g_stagedDisplay.tonemapper), 0, 2); // 0=Default, 1=AgX, 2=GT7
-        break;
-    default:
-        outCount = 1;
-        curIdx = 0;
-        break;
+void FormatOnOffSelector(int idx, char* outBuf, uint32_t bufCap) noexcept {
+    LocalizeSidToBuffer(
+        idx == 0 ? "ID_MENU_CONTENT_SETTINGS_ON" : "ID_MENU_CONTENT_SETTINGS_OFF",
+        outBuf, bufCap);
+}
+
+template <const char* const* Sids, int Count>
+void FormatSidTableSelector(int idx, char* outBuf, uint32_t bufCap) noexcept {
+    LocalizeSidToBuffer(Sids[std::clamp(idx, 0, Count - 1)], outBuf, bufCap);
+}
+
+template <bool Config::* Field>
+int GetConfigBoolSelector(int& outCount) noexcept {
+    outCount = 2;
+    return (Config::Get().*Field) ? 0 : 1;
+}
+
+template <bool Config::* Field>
+void StepConfigBoolSelector(int delta) noexcept {
+    Config cfg = Config::Get();
+    cfg.*Field = (StepOnOffBool(cfg.*Field, delta) == 0);
+    Config::Update(cfg);
+}
+
+template <bool StagedDisplayState::* Field>
+int GetStagedBoolSelector(int& outCount) noexcept {
+    outCount = 2;
+    ru::SrwSharedLock lock(g_uiLock);
+    return (g_stagedDisplay.*Field) ? 0 : 1;
+}
+
+template <bool StagedDisplayState::* Field>
+void StepStagedBoolSelector(int delta) noexcept {
+    ru::SrwExclusiveLock lock(g_uiLock);
+    g_stagedDisplay.*Field = (StepOnOffBool(g_stagedDisplay.*Field, delta) == 0);
+}
+
+template <typename EnumT, EnumT StagedDisplayState::* Field, int MaxIdx, bool RefreshPreset>
+int GetStagedEnumSelector(int& outCount) noexcept {
+    outCount = MaxIdx + 1;
+    ru::SrwSharedLock lock(g_uiLock);
+    return std::clamp(static_cast<int>(g_stagedDisplay.*Field), 0, MaxIdx);
+}
+
+template <typename EnumT, EnumT StagedDisplayState::* Field, int MaxIdx, bool RefreshPreset>
+void StepStagedEnumSelector(int delta) noexcept {
+    {
+        ru::SrwExclusiveLock lock(g_uiLock);
+        g_stagedDisplay.*Field = static_cast<EnumT>(
+            std::clamp(static_cast<int>(g_stagedDisplay.*Field) + delta, 0, MaxIdx));
     }
-    ReleaseSRWLockShared(&g_uiLock);
-    return curIdx;
+    if constexpr (RefreshPreset) {
+        RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
+    }
+}
+
+static constexpr const char* kReflexSids[3] = {
+    "ID_MENU_CONTENT_SETTINGS_OFF", "ID_MENU_CONTENT_SETTINGS_ON", "ID_RU_REFLEX_ON_BOOST",
+};
+static constexpr const char* kWindowModeSids[3] = {
+    "ID_RU_WM_WINDOWED", "ID_RU_WM_BORDERLESS", "ID_RU_WM_FULLSCREEN",
+};
+static constexpr const char* kUpscalerPresetSids[5] = {
+    "ID_RU_UPSCALER_PRESET_ULTRA_PERF",
+    "ID_RU_UPSCALER_PRESET_PERF",
+    "ID_RU_UPSCALER_PRESET_BALANCED",
+    "ID_RU_UPSCALER_PRESET_QUALITY",
+    "ID_RU_UPSCALER_PRESET_NATIVE_AA",
+};
+static constexpr const char* kTonemapperSids[3] = {
+    "ID_RU_TONEMAPPER_DEFAULT", "ID_RU_TONEMAPPER_AGX", "ID_RU_TONEMAPPER_GT7",
+};
+static constexpr const char* kGraphicsPresetSids[5] = {
+    "ID_MENU_CONTENT_SETTINGS_LOW",
+    "ID_MENU_CONTENT_SETTINGS_MEDIUM",
+    "ID_MENU_CONTENT_SETTINGS_HIGH",
+    "ID_MENU_CONTENT_SETTINGS_ULTRA",
+    "ID_RU_UNLEASHED",
+};
+static constexpr const char* kAudioSpeakerSids[4] = {
+    "ID_RU_AUDIO_STEREO",
+    "ID_MENU_AUDIO_SPEAKERS_HEADPHONES",
+    "ID_RU_AUDIO_SURROUND_51",
+    "ID_RU_AUDIO_SURROUND_71",
+};
+
+constexpr CustomSelectorDesc kCustomSelectors[kSelectorKindCount] = {
+    // 0: ImpulseTriggers
+    {CustomSelectorKind::ImpulseTriggers, &GetConfigBoolSelector<&Config::enableImpulseTriggers>, &StepConfigBoolSelector<&Config::enableImpulseTriggers>, &FormatOnOffSelector},
+    // 1: SkipIntro
+    {CustomSelectorKind::SkipIntro, &GetConfigBoolSelector<&Config::skipIntro>, &StepConfigBoolSelector<&Config::skipIntro>, &FormatOnOffSelector},
+    // 2: WindowMode
+    {CustomSelectorKind::WindowMode, &GetStagedEnumSelector<WindowMode, &StagedDisplayState::windowMode, 2, false>, &StepStagedEnumSelector<WindowMode, &StagedDisplayState::windowMode, 2, false>, &FormatSidTableSelector<kWindowModeSids, 3>},
+    // 3: VSync
+    {CustomSelectorKind::VSync, &GetStagedBoolSelector<&StagedDisplayState::vsyncOn>, &StepStagedBoolSelector<&StagedDisplayState::vsyncOn>, &FormatOnOffSelector},
+    // 4: LimitFps
+    {
+        CustomSelectorKind::LimitFps,
+        [](int& outCount) noexcept {
+            ru::SrwSharedLock lock(g_uiLock);
+            outCount = static_cast<int>(g_fpsChoiceCount);
+            return (outCount > 0) ? std::clamp(g_stagedDisplay.fpsIndex, 0, outCount - 1) : 0;
+        },
+        [](int delta) noexcept {
+            ru::SrwExclusiveLock lock(g_uiLock);
+            if (g_fpsChoiceCount > 0) {
+                const int maxIdx = static_cast<int>(g_fpsChoiceCount) - 1;
+                const int nxt = std::clamp(g_stagedDisplay.fpsIndex + delta, 0, maxIdx);
+                g_stagedDisplay.fpsIndex = nxt;
+                g_stagedDisplay.maxFps = g_fpsChoices[static_cast<size_t>(nxt)].storedMaxFps;
+            }
+        },
+        [](int idx, char* outBuf, uint32_t bufCap) noexcept {
+            FpsChoice choice{};
+            {
+                ru::SrwSharedLock lock(g_uiLock);
+                if (g_fpsChoiceCount > 0) {
+                    choice = g_fpsChoices[static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(g_fpsChoiceCount) - 1))];
+                }
+            }
+            if (choice.displayHz <= 0) {
+                LocalizeSidToBuffer("ID_RU_FPS_UNLIMITED", outBuf, bufCap);
+            } else {
+                std::snprintf(outBuf, bufCap, "%s", choice.label);
+            }
+        },
+    },
+    // 5: AntiAliasing
+    {
+        CustomSelectorKind::AntiAliasing,
+        [](int& outCount) noexcept {
+            ru::SrwSharedLock lock(g_uiLock);
+            outCount = static_cast<int>(g_aaChoiceCount);
+            return (outCount > 0) ? std::clamp(g_stagedDisplay.aaIndex, 0, outCount - 1) : 0;
+        },
+        [](int delta) noexcept {
+            bool changed = false;
+            {
+                ru::SrwExclusiveLock lock(g_uiLock);
+                if (g_aaChoiceCount > 0) {
+                    const int maxIdx = static_cast<int>(g_aaChoiceCount) - 1;
+                    const int nxt = std::clamp(g_stagedDisplay.aaIndex + delta, 0, maxIdx);
+                    if (nxt != g_stagedDisplay.aaIndex) {
+                        g_stagedDisplay.aaIndex = nxt;
+                        g_stagedDisplay.antiAliasing = g_aaChoices[static_cast<size_t>(nxt)].mode;
+                        g_stagedDisplay.resolutionScale = ClampResolutionScaleStep(
+                            g_stagedDisplay.resolutionScale, g_stagedDisplay.antiAliasing);
+                        if (IsFidelityFxTemporalUpscaler(g_stagedDisplay.antiAliasing)) {
+                            g_stagedDisplay.upscalerPreset = NormalizeFidelityFxPreset(g_stagedDisplay.upscalerPreset);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) {
+                RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::UpscalerPreset);
+                RefreshTrackedResScaleSlidersSeh();
+                RefreshTrackedSharpnessSlidersSeh();
+                SyncDisplayConditionalRowsVisibilitySeh();
+                RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
+            }
+        },
+        [](int idx, char* outBuf, uint32_t bufCap) noexcept {
+            const char* sid = "ID_RU_AA_SMAA";
+            {
+                ru::SrwSharedLock lock(g_uiLock);
+                if (g_aaChoiceCount > 0) {
+                    sid = g_aaChoices[static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(g_aaChoiceCount) - 1))].stringId;
+                }
+            }
+            LocalizeSidToBuffer(sid, outBuf, bufCap);
+        },
+    },
+    // 6: GraphicsPreset
+    {
+        CustomSelectorKind::GraphicsPreset,
+        [](int& outCount) noexcept {
+            outCount = 5; // 0..4 = Low..Unleashed; 5 = Custom
+            return DetectCurrentGraphicsPreset();
+        },
+        [](int delta) noexcept {
+            const int cur = DetectCurrentGraphicsPreset();
+            const int target = (delta < 0) ? std::clamp(cur - 1, 0, 4) : std::clamp(cur + 1, 0, 4);
+            ApplyGraphicsPreset(target);
+        },
+        [](int idx, char* outBuf, uint32_t bufCap) noexcept {
+            const char* sid = (idx >= 0 && idx < 5) ? kGraphicsPresetSids[idx] : "ID_RU_PRESET_CUSTOM";
+            LocalizeSidToBuffer(sid, outBuf, bufCap);
+        },
+    },
+    // 7: AudioSpeakers
+    {
+        CustomSelectorKind::AudioSpeakers,
+        [](int& outCount) noexcept {
+            outCount = 4;
+            return std::clamp(static_cast<int>(Config::Get().speakers), 0, 3);
+        },
+        [](int delta) noexcept {
+            Config cfg = Config::Get();
+            const int curIdx = std::clamp(static_cast<int>(cfg.speakers), 0, 3);
+            const int nextIdx = std::clamp(curIdx + delta, 0, 3);
+            cfg.speakers = static_cast<AudioSpeakersMode>(nextIdx);
+            Config::Update(cfg);
+            static constexpr const char* kSpeakerLabels[4] = {
+                "Stereo", "Headphones", "5.1 Surround", "7.1 Surround",
+            };
+            log::Info("SettingsMenuMod: speakers changed to %s.", kSpeakerLabels[nextIdx]);
+            log::Flush();
+            ApplyAudioSpeakersLiveSeh(cfg.speakers);
+        },
+        &FormatSidTableSelector<kAudioSpeakerSids, 4>,
+    },
+    // 8: SinglePlayerPause
+    {
+        CustomSelectorKind::SinglePlayerPause,
+        [](int& outCount) noexcept {
+            outCount = 2;
+            return Config::IsSinglePlayerPauseEnabled() ? 0 : 1;
+        },
+        [](int delta) noexcept {
+            Config::SetSinglePlayerPauseEnabled(StepOnOffBool(Config::IsSinglePlayerPauseEnabled(), delta) == 0);
+        },
+        &FormatOnOffSelector,
+    },
+    // 9: DiscordRichPresence
+    {CustomSelectorKind::DiscordRichPresence, &GetConfigBoolSelector<&Config::enableDiscordRichPresence>, &StepConfigBoolSelector<&Config::enableDiscordRichPresence>, &FormatOnOffSelector},
+    // 10: AntiLag2
+    {CustomSelectorKind::AntiLag2, &GetStagedBoolSelector<&StagedDisplayState::antiLag2>, &StepStagedBoolSelector<&StagedDisplayState::antiLag2>, &FormatOnOffSelector},
+    // 11: NvidiaReflex
+    {CustomSelectorKind::NvidiaReflex, &GetStagedEnumSelector<ReflexMode, &StagedDisplayState::nvidiaReflex, 2, false>, &StepStagedEnumSelector<ReflexMode, &StagedDisplayState::nvidiaReflex, 2, false>, &FormatSidTableSelector<kReflexSids, 3>},
+    // 12: Tonemapper
+    {CustomSelectorKind::Tonemapper, &GetStagedEnumSelector<TonemapperMode, &StagedDisplayState::tonemapper, 2, true>, &StepStagedEnumSelector<TonemapperMode, &StagedDisplayState::tonemapper, 2, true>, &FormatSidTableSelector<kTonemapperSids, 3>},
+    // 13: UpscalerPreset
+    {
+        CustomSelectorKind::UpscalerPreset,
+        [](int& outCount) noexcept {
+            ru::SrwSharedLock lock(g_uiLock);
+            if (IsUpscalerPresetLocked(g_stagedDisplay)) {
+                outCount = 1;
+                return 0;
+            }
+            outCount = 5;
+            return UpscalerPresetToUiIndex(g_stagedDisplay.upscalerPreset);
+        },
+        [](int delta) noexcept {
+            bool changed = false;
+            {
+                ru::SrwExclusiveLock lock(g_uiLock);
+                if (!IsUpscalerPresetLocked(g_stagedDisplay)) {
+                    const int cur = UpscalerPresetToUiIndex(g_stagedDisplay.upscalerPreset);
+                    const int nxt = std::clamp(cur + delta, 0, 4);
+                    if (nxt != cur) {
+                        g_stagedDisplay.upscalerPreset = UiIndexToUpscalerPreset(nxt);
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) {
+                RefreshTrackedResScaleSlidersSeh();
+                RefreshTrackedSharpnessSlidersSeh();
+                SyncDisplayConditionalRowsVisibilitySeh();
+                RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
+            }
+        },
+        [](int idx, char* outBuf, uint32_t bufCap) noexcept {
+            bool locked = false;
+            {
+                ru::SrwSharedLock lock(g_uiLock);
+                locked = IsUpscalerPresetLocked(g_stagedDisplay);
+            }
+            const char* sid = locked ? "ID_RU_UPSCALER_PRESET_NA" : kUpscalerPresetSids[std::clamp(idx, 0, 4)];
+            LocalizeSidToBuffer(sid, outBuf, bufCap);
+        },
+    },
+};
+
+constexpr bool VerifyCustomSelectorTable() noexcept {
+    for (size_t i = 0; i < kSelectorKindCount; ++i) {
+        if (static_cast<size_t>(kCustomSelectors[i].kind) != i) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(VerifyCustomSelectorTable(), "kCustomSelectors order must match CustomSelectorKind");
+
+int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexcept {
+    const size_t idx = static_cast<size_t>(kind);
+    if (idx >= kSelectorKindCount) {
+        outCount = 1;
+        return 0;
+    }
+    return kCustomSelectors[idx].getIndexAndCount(outCount);
 }
 
 void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
-    if (kind == CustomSelectorKind::ImpulseTriggers) {
-        Config cfg = Config::Get();
-        const bool enabled = (StepOnOffBool(cfg.enableImpulseTriggers, delta) == 0);
-        cfg.enableImpulseTriggers = enabled;
-        Config::Update(cfg);
-        return;
-    }
-    if (kind == CustomSelectorKind::SkipIntro) {
-        Config cfg = Config::Get();
-        const bool enabled = (StepOnOffBool(cfg.skipIntro, delta) == 0);
-        cfg.skipIntro = enabled;
-        Config::Update(cfg);
-        return;
-    }
-    if (kind == CustomSelectorKind::SinglePlayerPause) {
-        Config::SetSinglePlayerPauseEnabled(StepOnOffBool(Config::IsSinglePlayerPauseEnabled(), delta) == 0);
-        return;
-    }
-    if (kind == CustomSelectorKind::DiscordRichPresence) {
-        Config cfg = Config::Get();
-        const bool enabled = (StepOnOffBool(cfg.enableDiscordRichPresence, delta) == 0);
-        cfg.enableDiscordRichPresence = enabled;
-        Config::Update(cfg);
-        return;
-    }
-    if (kind == CustomSelectorKind::GraphicsPreset) {
-        const int cur = DetectCurrentGraphicsPreset();
-        const int target = (delta < 0) ? std::clamp(cur - 1, 0, 4) : std::clamp(cur + 1, 0, 4);
-        ApplyGraphicsPreset(target);
-        return;
-    }
-    if (kind == CustomSelectorKind::AudioSpeakers) {
-        Config cfg = Config::Get();
-        const int curIdx = std::clamp(static_cast<int>(cfg.speakers), 0, 3);
-        const int nextIdx = std::clamp(curIdx + delta, 0, 3);
-        cfg.speakers = static_cast<AudioSpeakersMode>(nextIdx);
-        Config::Update(cfg);
-        static constexpr const char* kSpeakerLabels[4] = {
-            "Stereo", "Headphones", "5.1 Surround", "7.1 Surround",
-        };
-        log::Info("SettingsMenuMod: speakers changed to %s.", kSpeakerLabels[nextIdx]);
-        log::Flush();
-        ApplyAudioSpeakersLiveSeh(cfg.speakers);
-        return;
-    }
-
-    bool refreshPresetDependents = false;
-    bool refreshAaDependents     = false;
-
-    AcquireSRWLockExclusive(&g_uiLock);
-    switch (kind) {
-    case CustomSelectorKind::WindowMode:
-        g_stagedDisplay.windowMode = static_cast<WindowMode>(
-            std::clamp(static_cast<int>(g_stagedDisplay.windowMode) + delta, 0, 2));
-        break;
-    case CustomSelectorKind::VSync:
-        g_stagedDisplay.vsyncOn = (StepOnOffBool(g_stagedDisplay.vsyncOn, delta) == 0);
-        break;
-    case CustomSelectorKind::LimitFps:
-        if (g_fpsChoiceCount > 0) {
-            const int maxIdx = static_cast<int>(g_fpsChoiceCount) - 1;
-            const int nxt = std::clamp(g_stagedDisplay.fpsIndex + delta, 0, maxIdx);
-            g_stagedDisplay.fpsIndex = nxt;
-            g_stagedDisplay.maxFps = g_fpsChoices[static_cast<size_t>(nxt)].storedMaxFps;
-        }
-        break;
-    case CustomSelectorKind::AntiLag2:
-        g_stagedDisplay.antiLag2 = (StepOnOffBool(g_stagedDisplay.antiLag2, delta) == 0);
-        break;
-    case CustomSelectorKind::NvidiaReflex:
-        g_stagedDisplay.nvidiaReflex = static_cast<ReflexMode>(
-            std::clamp(static_cast<int>(g_stagedDisplay.nvidiaReflex) + delta, 0, 2));
-        break;
-    case CustomSelectorKind::UpscalerPreset:
-        if (!IsUpscalerPresetLocked(g_stagedDisplay)) {
-            const int cur = UpscalerPresetToUiIndex(g_stagedDisplay.upscalerPreset);
-            const int nxt = std::clamp(cur + delta, 0, 4);
-            if (nxt != cur) {
-                g_stagedDisplay.upscalerPreset = UiIndexToUpscalerPreset(nxt);
-                refreshPresetDependents = true;
-            }
-        }
-        break;
-    case CustomSelectorKind::AntiAliasing:
-        if (g_aaChoiceCount > 0) {
-            const int maxIdx = static_cast<int>(g_aaChoiceCount) - 1;
-            const int nxt = std::clamp(g_stagedDisplay.aaIndex + delta, 0, maxIdx);
-            if (nxt != g_stagedDisplay.aaIndex) {
-                g_stagedDisplay.aaIndex = nxt;
-                g_stagedDisplay.antiAliasing = g_aaChoices[static_cast<size_t>(nxt)].mode;
-                g_stagedDisplay.resolutionScale = ClampResolutionScaleStep(
-                    g_stagedDisplay.resolutionScale, g_stagedDisplay.antiAliasing);
-                if (IsFidelityFxTemporalUpscaler(g_stagedDisplay.antiAliasing)) {
-                    g_stagedDisplay.upscalerPreset = NormalizeFidelityFxPreset(g_stagedDisplay.upscalerPreset);
-                }
-                refreshAaDependents = true;
-            }
-        }
-        break;
-    case CustomSelectorKind::Tonemapper:
-        g_stagedDisplay.tonemapper = static_cast<TonemapperMode>(
-            std::clamp(static_cast<int>(g_stagedDisplay.tonemapper) + delta, 0, 2));
-        break;
-    default:
-        break;
-    }
-    ReleaseSRWLockExclusive(&g_uiLock);
-
-    if (refreshAaDependents) {
-        RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::UpscalerPreset);
-        RefreshTrackedResScaleSlidersSeh();
-        RefreshTrackedSharpnessSlidersSeh();
-        SyncDisplayConditionalRowsVisibilitySeh();
-        RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
-    } else if (refreshPresetDependents) {
-        RefreshTrackedResScaleSlidersSeh();
-        RefreshTrackedSharpnessSlidersSeh();
-        SyncDisplayConditionalRowsVisibilitySeh();
-        RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
-    } else if (kind == CustomSelectorKind::Tonemapper) {
-        RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
+    const size_t idx = static_cast<size_t>(kind);
+    if (idx < kSelectorKindCount) {
+        kCustomSelectors[idx].step(delta);
     }
 }
 
 const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
-    static constexpr const char* kReflexSids[3] = {
-        "ID_MENU_CONTENT_SETTINGS_OFF", "ID_MENU_CONTENT_SETTINGS_ON", "ID_RU_REFLEX_ON_BOOST",
-    };
-    static constexpr const char* kWindowModeSids[3] = {
-        "ID_RU_WM_WINDOWED", "ID_RU_WM_BORDERLESS", "ID_RU_WM_FULLSCREEN",
-    };
-    static constexpr const char* kUpscalerPresetSids[5] = {
-        "ID_RU_UPSCALER_PRESET_ULTRA_PERF",
-        "ID_RU_UPSCALER_PRESET_PERF",
-        "ID_RU_UPSCALER_PRESET_BALANCED",
-        "ID_RU_UPSCALER_PRESET_QUALITY",
-        "ID_RU_UPSCALER_PRESET_NATIVE_AA",
-    };
-    static constexpr const char* kTonemapperSids[3] = {
-        "ID_RU_TONEMAPPER_DEFAULT", "ID_RU_TONEMAPPER_AGX", "ID_RU_TONEMAPPER_GT7",
-    };
-    static constexpr const char* kGraphicsPresetSids[5] = {
-        "ID_MENU_CONTENT_SETTINGS_LOW",
-        "ID_MENU_CONTENT_SETTINGS_MEDIUM",
-        "ID_MENU_CONTENT_SETTINGS_HIGH",
-        "ID_MENU_CONTENT_SETTINGS_ULTRA",
-        "ID_RU_UNLEASHED",
-    };
-    static constexpr const char* kAudioSpeakerSids[4] = {
-        "ID_RU_AUDIO_STEREO",
-        "ID_MENU_AUDIO_SPEAKERS_HEADPHONES",
-        "ID_RU_AUDIO_SURROUND_51",
-        "ID_RU_AUDIO_SURROUND_71",
-    };
-
-    char* outBuf = g_selectorValueBufs[static_cast<size_t>(kind)].data();
-    constexpr uint32_t kBufCap = 64U;
-
+    const size_t kindIdx = static_cast<size_t>(kind);
+    if (kindIdx >= kSelectorKindCount) {
+        return "";
+    }
+    char* outBuf = g_selectorValueBufs[kindIdx].data();
     int count = 0;
-    const int idx = GetCustomSelectorIndexAndCount(kind, count);
-
-    switch (kind) {
-    case CustomSelectorKind::ImpulseTriggers:
-    case CustomSelectorKind::SkipIntro:
-    case CustomSelectorKind::SinglePlayerPause:
-    case CustomSelectorKind::DiscordRichPresence:
-    case CustomSelectorKind::VSync:
-    case CustomSelectorKind::AntiLag2:
-        LocalizeSidToBuffer(
-            idx == 0 ? "ID_MENU_CONTENT_SETTINGS_ON" : "ID_MENU_CONTENT_SETTINGS_OFF",
-            outBuf,
-            kBufCap);
-        return outBuf;
-
-    case CustomSelectorKind::NvidiaReflex:
-        LocalizeSidToBuffer(kReflexSids[std::clamp(idx, 0, 2)], outBuf, kBufCap);
-        return outBuf;
-
-    case CustomSelectorKind::WindowMode:
-        LocalizeSidToBuffer(kWindowModeSids[std::clamp(idx, 0, 2)], outBuf, kBufCap);
-        return outBuf;
-
-    case CustomSelectorKind::LimitFps: {
-        FpsChoice choice{};
-        AcquireSRWLockShared(&g_uiLock);
-        if (g_fpsChoiceCount > 0) {
-            choice = g_fpsChoices[static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(g_fpsChoiceCount) - 1))];
-        }
-        ReleaseSRWLockShared(&g_uiLock);
-
-        if (choice.displayHz <= 0) {
-            LocalizeSidToBuffer("ID_RU_FPS_UNLIMITED", outBuf, kBufCap);
-        } else {
-            std::snprintf(outBuf, kBufCap, "%s", choice.label);
-        }
-        return outBuf;
-    }
-
-    case CustomSelectorKind::UpscalerPreset: {
-        bool locked = false;
-        AcquireSRWLockShared(&g_uiLock);
-        locked = IsUpscalerPresetLocked(g_stagedDisplay);
-        ReleaseSRWLockShared(&g_uiLock);
-        const char* sid = locked ? "ID_RU_UPSCALER_PRESET_NA" : kUpscalerPresetSids[std::clamp(idx, 0, 4)];
-        LocalizeSidToBuffer(sid, outBuf, kBufCap);
-        return outBuf;
-    }
-
-    case CustomSelectorKind::AntiAliasing: {
-        const char* sid = "ID_RU_AA_SMAA";
-        AcquireSRWLockShared(&g_uiLock);
-        if (g_aaChoiceCount > 0) {
-            sid = g_aaChoices[static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(g_aaChoiceCount) - 1))].stringId;
-        }
-        ReleaseSRWLockShared(&g_uiLock);
-        LocalizeSidToBuffer(sid, outBuf, kBufCap);
-        return outBuf;
-    }
-
-    case CustomSelectorKind::Tonemapper:
-        LocalizeSidToBuffer(kTonemapperSids[std::clamp(idx, 0, 2)], outBuf, kBufCap);
-        return outBuf;
-
-    case CustomSelectorKind::GraphicsPreset: {
-        const char* sid = (idx >= 0 && idx < 5) ? kGraphicsPresetSids[idx] : "ID_RU_PRESET_CUSTOM";
-        LocalizeSidToBuffer(sid, outBuf, kBufCap);
-        return outBuf;
-    }
-
-    case CustomSelectorKind::AudioSpeakers:
-        LocalizeSidToBuffer(kAudioSpeakerSids[std::clamp(idx, 0, 3)], outBuf, kBufCap);
-        return outBuf;
-
-    default:
-        outBuf[0] = '\0';
-        return outBuf;
-    }
+    const int idx = kCustomSelectors[kindIdx].getIndexAndCount(count);
+    kCustomSelectors[kindIdx].format(idx, outBuf, 64U);
+    return outBuf;
 }
 
 // ============================================================================
@@ -2174,92 +2271,46 @@ void __fastcall Hooked_SubMenuStaticOnEnter(void* self, void* arg2, uint32_t* se
 
 void __fastcall Hooked_SliderWidgetOnInit(void* widget) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
-    if (void* resIface = g_resScaleIfaceData.load(std::memory_order_acquire); resIface != nullptr) {
-        int scale = 100;
-        AcquireSRWLockShared(&g_uiLock);
-        scale = ResolveDisplayedResolutionScale(g_stagedDisplay);
-        ReleaseSRWLockShared(&g_uiLock);
-        WriteFieldSafe<float>(
-            reinterpret_cast<uintptr_t>(resIface) + 0x30,
-            ScalePercentToNormalized(scale));
-    }
-    if (void* sharpIface = g_sharpnessIfaceData.load(std::memory_order_acquire); sharpIface != nullptr) {
-        float sharpness = 0.50f;
-        AcquireSRWLockShared(&g_uiLock);
-        sharpness = g_stagedDisplay.upscalerSharpness;
-        ReleaseSRWLockShared(&g_uiLock);
-        WriteFieldSafe<float>(
-            reinterpret_cast<uintptr_t>(sharpIface) + 0x30,
-            SharpnessToSliderNorm(sharpness));
-    }
-    if (void* masterIface = g_masterVolIfaceData.load(std::memory_order_acquire); masterIface != nullptr) {
-        WriteFieldSafe<float>(
-            reinterpret_cast<uintptr_t>(masterIface) + 0x30,
-            MasterVolumeToSliderNorm(Config::Get().masterVolume));
-    }
-    if (void* dzIface = g_stickDeadzoneIfaceData.load(std::memory_order_acquire); dzIface != nullptr) {
-        WriteFieldSafe<float>(
-            reinterpret_cast<uintptr_t>(dzIface) + 0x30,
-            StickDeadzoneToSliderNorm(Config::Get().stickDeadzone));
+    for (const auto& desc : kCustomSliders) {
+        if (void* iface = desc.ifaceData->load(std::memory_order_acquire); iface != nullptr) {
+            bool locked = false;
+            WriteFieldSafe<float>(
+                reinterpret_cast<uintptr_t>(iface) + 0x30,
+                desc.getNormAndLocked(locked));
+        }
     }
 
     g_sliderWidgetOnInitHook->call<void>(widget);
 
-    if (IsCustomMasterVolSliderWidgetSeh(widget)) {
-        AcquireSRWLockExclusive(&g_uiLock);
-        RegisterEntitySlotLocked(g_activeMasterVolSliderWidgets, widget, kVtableSliderWidget);
-        ReleaseSRWLockExclusive(&g_uiLock);
-
-        SyncMasterVolSliderWidgetVisuals(widget, Config::Get().masterVolume);
-        return;
-    }
-
-    if (IsCustomStickDeadzoneSliderWidgetSeh(widget)) {
-        AcquireSRWLockExclusive(&g_uiLock);
-        RegisterEntitySlotLocked(g_activeStickDeadzoneSliderWidgets, widget, kVtableSliderWidget);
-        ReleaseSRWLockExclusive(&g_uiLock);
-
-        SyncStickDeadzoneSliderWidgetVisuals(widget, Config::Get().stickDeadzone);
-        return;
-    }
-
-    if (IsCustomSharpnessSliderWidgetSeh(widget)) {
-        float sharpness = 0.50f;
+    for (const auto& desc : kCustomSliders) {
+        if (!IsCustomSliderWidgetSeh(widget, *desc.ifaceData, desc.sid)) {
+            continue;
+        }
+        {
+            ru::SrwExclusiveLock lock(g_uiLock);
+            RegisterEntitySlotLocked(*desc.trackedWidgets, widget, kVtableSliderWidget);
+        }
         bool locked = false;
-        AcquireSRWLockExclusive(&g_uiLock);
-        RegisterEntitySlotLocked(g_activeSharpnessSliderWidgets, widget, kVtableSliderWidget);
-        sharpness = g_stagedDisplay.upscalerSharpness;
-        locked = IsSharpnessLocked(g_stagedDisplay);
-        ReleaseSRWLockExclusive(&g_uiLock);
-
-        SyncSharpnessSliderWidgetVisuals(widget, sharpness, locked);
-        ApplyMenuItemVisibilitySeh(widget, !locked);
+        const float norm = desc.getNormAndLocked(locked);
+        SyncCustomSliderWidgetVisuals(
+            widget, *desc.ifaceData, desc.sid, norm, desc.syncAlpha, !locked);
+        if (desc.hideWhenLocked) {
+            ApplyMenuItemVisibilitySeh(widget, !locked);
+        }
         return;
     }
-
-    if (!IsCustomResScaleSliderWidgetSeh(widget)) {
-        return;
-    }
-
-    int scale = 100;
-    bool locked = false;
-    AcquireSRWLockExclusive(&g_uiLock);
-    RegisterEntitySlotLocked(g_activeResScaleSliderWidgets, widget, kVtableSliderWidget);
-    scale = ResolveDisplayedResolutionScale(g_stagedDisplay);
-    locked = IsResolutionScaleLocked(g_stagedDisplay);
-    ReleaseSRWLockExclusive(&g_uiLock);
-
-    SyncResScaleSliderWidgetVisuals(widget, scale, locked);
-    ApplyMenuItemVisibilitySeh(widget, !locked);
 }
 
 bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
-    const bool isMasterVol     = IsCustomMasterVolSliderWidgetSeh(widget);
-    const bool isStickDeadzone = !isMasterVol && IsCustomStickDeadzoneSliderWidgetSeh(widget);
-    const bool isSharpness     = !isMasterVol && !isStickDeadzone && IsCustomSharpnessSliderWidgetSeh(widget);
-    const bool isResScale      = !isMasterVol && !isStickDeadzone && !isSharpness && IsCustomResScaleSliderWidgetSeh(widget);
-    if (!isMasterVol && !isStickDeadzone && !isSharpness && !isResScale) {
+    const CustomSliderDesc* matched = nullptr;
+    for (const auto& desc : kCustomSliders) {
+        if (IsCustomSliderWidgetSeh(widget, *desc.ifaceData, desc.sid)) {
+            matched = &desc;
+            break;
+        }
+    }
+    if (!matched) {
         return g_sliderWidgetOnInputHook->call<bool>(widget, action);
     }
 
@@ -2277,104 +2328,7 @@ bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
     if (action != decAction && action != incAction) {
         return false;
     }
-    const bool decrease = (action == decAction);
-
-    if (isMasterVol) {
-        Config cfg = Config::Get();
-        const int curVol = std::clamp(cfg.masterVolume, 0, 100);
-        const int newVol = StepSliderValue(curVol, 0, 100, 5, decrease);
-        if (newVol != curVol) {
-            cfg.masterVolume = newVol;
-            Config::Update(cfg);
-            ApplyMasterVolumeLiveSeh(newVol);
-            SyncMasterVolSliderWidgetVisuals(widget, newVol);
-        }
-        return true;
-    }
-
-    if (isStickDeadzone) {
-        Config cfg = Config::Get();
-        const int curDz = std::clamp(cfg.stickDeadzone, 0, 30);
-        const int newDz = StepSliderValue(curDz, 0, 30, 2, decrease);
-        if (newDz != curDz) {
-            cfg.stickDeadzone = newDz;
-            Config::Update(cfg);
-            frostbite::RequestImmediateSettingsSync();
-            SyncStickDeadzoneSliderWidgetVisuals(widget, newDz);
-        }
-        return true;
-    }
-
-    StagedDisplayState stagedCopy{};
-    AcquireSRWLockShared(&g_uiLock);
-    stagedCopy = g_stagedDisplay;
-    ReleaseSRWLockShared(&g_uiLock);
-
-    if (isSharpness) {
-        if (IsSharpnessLocked(stagedCopy)) {
-            SyncSharpnessSliderWidgetVisuals(widget, stagedCopy.upscalerSharpness, true);
-            return false;
-        }
-        const int curPct = SharpnessToPercent(stagedCopy.upscalerSharpness);
-        const int newPct = StepSliderValue(curPct, 0, 100, 5, decrease);
-        if (newPct != curPct) {
-            const float newSharp = static_cast<float>(newPct) / 100.0f;
-            AcquireSRWLockExclusive(&g_uiLock);
-            g_stagedDisplay.upscalerSharpness = newSharp;
-            ReleaseSRWLockExclusive(&g_uiLock);
-
-            SyncSharpnessSliderWidgetVisuals(widget, newSharp, false);
-            if (IsPlausibleUserPtr(ifaceAddr)) {
-                FireEntityEventOnSelfSeh(
-                    reinterpret_cast<void*>(ifaceAddr),
-                    static_cast<uint32_t>(decrease ? kEvent_SliderDecrease : kEvent_SliderIncrease));
-            }
-        }
-        return true;
-    }
-
-    if (IsResolutionScaleLocked(stagedCopy)) {
-        const int presetScale = ResolveDisplayedResolutionScale(stagedCopy);
-        SyncResScaleSliderWidgetVisuals(widget, presetScale, true);
-        return false;
-    }
-
-    const int minScale = GetMinManualResolutionScale(stagedCopy.antiAliasing);
-    const int maxScale = 150;
-    const int curScale = std::clamp(stagedCopy.resolutionScale, minScale, maxScale);
-    const int newScale = StepSliderValue(curScale, minScale, maxScale, 5, decrease);
-    const uint32_t firedEventId = static_cast<uint32_t>(decrease ? kEvent_SliderDecrease : kEvent_SliderIncrease);
-
-    if (newScale != curScale) {
-        AcquireSRWLockExclusive(&g_uiLock);
-        g_stagedDisplay.resolutionScale = newScale;
-        ReleaseSRWLockExclusive(&g_uiLock);
-
-        SyncResScaleSliderWidgetVisuals(widget, newScale, false);
-        if (IsConditionalFsr1Mode(stagedCopy.antiAliasing) && ((curScale < 100) != (newScale < 100))) {
-            RefreshTrackedSharpnessSlidersSeh();
-            SyncDisplayConditionalRowsVisibilitySeh();
-        }
-        if (IsPlausibleUserPtr(ifaceAddr) && firedEventId != 0) {
-            FireEntityEventOnSelfSeh(reinterpret_cast<void*>(ifaceAddr), firedEventId);
-        }
-    }
-    return true;
-}
-
-void RefreshTrackedSliderArraySeh(
-    const std::array<void*, kMaxTrackedWidgetSlots>& globalSlots,
-    int value,
-    void (*syncFn)(void*, int)) noexcept {
-    std::array<void*, kMaxTrackedWidgetSlots> copy{};
-    AcquireSRWLockShared(&g_uiLock);
-    copy = globalSlots;
-    ReleaseSRWLockShared(&g_uiLock);
-    for (void* sliderWidget : copy) {
-        if (sliderWidget) {
-            syncFn(sliderWidget, value);
-        }
-    }
+    return matched->step(widget, ifaceAddr, action == decAction);
 }
 
 void HandleGameplayRestoreDefault() noexcept {
@@ -2393,8 +2347,7 @@ void HandleGameplayRestoreDefault() noexcept {
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SkipIntro);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SinglePlayerPause);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::DiscordRichPresence);
-    RefreshTrackedSliderArraySeh(
-        g_activeStickDeadzoneSliderWidgets, shipped.stickDeadzone, &SyncStickDeadzoneSliderWidgetVisuals);
+    RefreshTrackedSliders(CustomSliderKind::StickDeadzone);
 }
 
 void HandleAudioRestoreDefault() noexcept {
@@ -2408,8 +2361,7 @@ void HandleAudioRestoreDefault() noexcept {
     ApplyAudioSpeakersLiveSeh(shipped.speakers);
 
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::AudioSpeakers);
-    RefreshTrackedSliderArraySeh(
-        g_activeMasterVolSliderWidgets, shipped.masterVolume, &SyncMasterVolSliderWidgetVisuals);
+    RefreshTrackedSliders(CustomSliderKind::MasterVol);
 }
 
 void HandleDisplayAnchorEvent(fb::s32 evId) noexcept {
@@ -2569,21 +2521,6 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
          evId == kEvent_Revert || evId == kEvent_RestoreDefault)) {
         RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
     }
-}
-
-template <typename FnPtr>
-bool InstallVerifiedInline(
-    uintptr_t targetAddr,
-    FnPtr detour,
-    ru::NoDestruct<SafetyHookInline>& outHook,
-    const char* label,
-    const uint8_t (&expectedProlog)[16],
-    uintptr_t expectedEnd = 0,
-    bool exactEnd = false) {
-    const uintptr_t pdataEnd = (expectedEnd != 0) ? expectedEnd : targetAddr;
-    return ru::hooks::InstallInlineHookVerified(
-        outHook, targetAddr, pdataEnd, expectedProlog, sizeof(expectedProlog),
-        reinterpret_cast<void*>(detour), label, exactEnd);
 }
 
 template <typename EnumT>
@@ -2935,62 +2872,27 @@ void InstallSettingsMenuMod() {
     (void)EnsureHeadphonesDacSlotPatchedSeh();
     ApplyAudioSettingsLive();
 
-    size_t hooked = 0;
-    hooked += InstallVerifiedInline(
-        kAddrGetStringById, &Hooked_GetStringById, g_getStringByIdHook,
-        "UILocalization_GetStringById", kPrologGetStringById) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrLocMgrGetStringVt17, &Hooked_LocMgrGetStringVt17, g_locMgrVt17Hook,
-        "LocalizationManager::vt[17]", kPrologLocMgrVt17) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrProfileOptionsSaveSettings, &Hooked_ProfileOptionsSaveSettings, g_saveSettingsHook,
-        "ProfileOptionsManager::saveSettings", kPrologSaveSettings) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrSelectorListGetValue, &Hooked_SelectorListGetValue, g_selectorGetValueHook,
-        "SelectorListIface::getValue", kPrologSelectorGetValue) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrSelectorListCanPrev, &Hooked_SelectorListCanPrev, g_selectorCanPrevHook,
-        "SelectorListIface::canPrev", kPrologSelectorCanPrev) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrSelectorListCanNext, &Hooked_SelectorListCanNext, g_selectorCanNextHook,
-        "SelectorListIface::canNext", kPrologSelectorCanNext) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrSelectorListSelPrev, &Hooked_SelectorListSelPrev, g_selectorSelPrevHook,
-        "SelectorListIface::selPrev", kPrologSelectorSelPrev) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrSelectorListSelNext, &Hooked_SelectorListSelNext, g_selectorSelNextHook,
-        "SelectorListIface::selNext", kPrologSelectorSelNext) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrSelectorIfaceOnPropChanged, &Hooked_SelectorIfaceOnPropChanged, g_selectorIfaceOnPropChangedHook,
-        "SelectorIface::onPropertyChanged", kPrologSelectorIfaceOnPropChanged) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrSelectorWidgetOnInit, &Hooked_SelectorWidgetOnInit, g_selectorWidgetOnInitHook,
-        "SelectorWidget::onInit", kPrologSelectorWidgetOnInit) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrSubMenuStaticOnEnter, &Hooked_SubMenuStaticOnEnter, g_subMenuStaticOnEnterHook,
-        "SubMenuStatic::onEnterSubMenu", kPrologSubMenuStaticOnEnter,
-        kAddrSubMenuStaticOnEnterEnd, true) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrSliderWidgetOnInput, &Hooked_SliderWidgetOnInput, g_sliderWidgetOnInputHook,
-        "SliderWidget::onInput", kPrologSliderWidgetOnInput) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrSliderWidgetOnInit, &Hooked_SliderWidgetOnInit, g_sliderWidgetOnInitHook,
-        "SliderWidget::onInit", kPrologSliderWidgetOnInit) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrProfileOptionBoolOnEvent, &Hooked_ProfileOptionBoolOnEvent, g_profileOptionBoolOnEventHook,
-        "ProfileOptionBool::onEvent", kPrologProfileOptionBoolOnEvent) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrProfileOptionBoolSyncOut, &Hooked_ProfileOptionBoolSyncOutput, g_profileOptionBoolSyncOutHook,
-        "ProfileOptionBool::syncOutput", kPrologProfileOptionBoolSyncOut) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrProfileOptionResCtor, &Hooked_ProfileOptionResCtor, g_profileOptionResCtorHook,
-        "ProfileOptionRes::ctor", kPrologProfileOptionResCtor) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrProfileOptionResOnEvent, &Hooked_ProfileOptionResOnEvent, g_profileOptionResOnEventHook,
-        "ProfileOptionRes::onEvent", kPrologProfileOptionResOnEvent) ? 1 : 0;
-    hooked += InstallVerifiedInline(
-        kAddrProfileOptionEnumSyncOut, &Hooked_ProfileOptionEnumSyncOutput, g_profileOptionEnumSyncOutHook,
-        "ProfileOptionEnum::syncOutput", kPrologProfileOptionEnumSyncOut) ? 1 : 0;
+    const ru::hooks::InlineHookSpec kInlineSpecs[] = {
+        {&g_getStringByIdHook, kAddrGetStringById, kAddrGetStringById, kPrologGetStringById, sizeof(kPrologGetStringById), reinterpret_cast<void*>(&Hooked_GetStringById), "UILocalization_GetStringById", false},
+        {&g_locMgrVt17Hook, kAddrLocMgrGetStringVt17, kAddrLocMgrGetStringVt17, kPrologLocMgrVt17, sizeof(kPrologLocMgrVt17), reinterpret_cast<void*>(&Hooked_LocMgrGetStringVt17), "LocalizationManager::vt[17]", false},
+        {&g_saveSettingsHook, kAddrProfileOptionsSaveSettings, kAddrProfileOptionsSaveSettings, kPrologSaveSettings, sizeof(kPrologSaveSettings), reinterpret_cast<void*>(&Hooked_ProfileOptionsSaveSettings), "ProfileOptionsManager::saveSettings", false},
+        {&g_selectorGetValueHook, kAddrSelectorListGetValue, kAddrSelectorListGetValue, kPrologSelectorGetValue, sizeof(kPrologSelectorGetValue), reinterpret_cast<void*>(&Hooked_SelectorListGetValue), "SelectorListIface::getValue", false},
+        {&g_selectorCanPrevHook, kAddrSelectorListCanPrev, kAddrSelectorListCanPrev, kPrologSelectorCanPrev, sizeof(kPrologSelectorCanPrev), reinterpret_cast<void*>(&Hooked_SelectorListCanPrev), "SelectorListIface::canPrev", false},
+        {&g_selectorCanNextHook, kAddrSelectorListCanNext, kAddrSelectorListCanNext, kPrologSelectorCanNext, sizeof(kPrologSelectorCanNext), reinterpret_cast<void*>(&Hooked_SelectorListCanNext), "SelectorListIface::canNext", false},
+        {&g_selectorSelPrevHook, kAddrSelectorListSelPrev, kAddrSelectorListSelPrev, kPrologSelectorSelPrev, sizeof(kPrologSelectorSelPrev), reinterpret_cast<void*>(&Hooked_SelectorListSelPrev), "SelectorListIface::selPrev", false},
+        {&g_selectorSelNextHook, kAddrSelectorListSelNext, kAddrSelectorListSelNext, kPrologSelectorSelNext, sizeof(kPrologSelectorSelNext), reinterpret_cast<void*>(&Hooked_SelectorListSelNext), "SelectorListIface::selNext", false},
+        {&g_selectorIfaceOnPropChangedHook, kAddrSelectorIfaceOnPropChanged, kAddrSelectorIfaceOnPropChanged, kPrologSelectorIfaceOnPropChanged, sizeof(kPrologSelectorIfaceOnPropChanged), reinterpret_cast<void*>(&Hooked_SelectorIfaceOnPropChanged), "SelectorIface::onPropertyChanged", false},
+        {&g_selectorWidgetOnInitHook, kAddrSelectorWidgetOnInit, kAddrSelectorWidgetOnInit, kPrologSelectorWidgetOnInit, sizeof(kPrologSelectorWidgetOnInit), reinterpret_cast<void*>(&Hooked_SelectorWidgetOnInit), "SelectorWidget::onInit", false},
+        {&g_subMenuStaticOnEnterHook, kAddrSubMenuStaticOnEnter, kAddrSubMenuStaticOnEnterEnd, kPrologSubMenuStaticOnEnter, sizeof(kPrologSubMenuStaticOnEnter), reinterpret_cast<void*>(&Hooked_SubMenuStaticOnEnter), "SubMenuStatic::onEnterSubMenu", true},
+        {&g_sliderWidgetOnInputHook, kAddrSliderWidgetOnInput, kAddrSliderWidgetOnInput, kPrologSliderWidgetOnInput, sizeof(kPrologSliderWidgetOnInput), reinterpret_cast<void*>(&Hooked_SliderWidgetOnInput), "SliderWidget::onInput", false},
+        {&g_sliderWidgetOnInitHook, kAddrSliderWidgetOnInit, kAddrSliderWidgetOnInit, kPrologSliderWidgetOnInit, sizeof(kPrologSliderWidgetOnInit), reinterpret_cast<void*>(&Hooked_SliderWidgetOnInit), "SliderWidget::onInit", false},
+        {&g_profileOptionBoolOnEventHook, kAddrProfileOptionBoolOnEvent, kAddrProfileOptionBoolOnEvent, kPrologProfileOptionBoolOnEvent, sizeof(kPrologProfileOptionBoolOnEvent), reinterpret_cast<void*>(&Hooked_ProfileOptionBoolOnEvent), "ProfileOptionBool::onEvent", false},
+        {&g_profileOptionBoolSyncOutHook, kAddrProfileOptionBoolSyncOut, kAddrProfileOptionBoolSyncOut, kPrologProfileOptionBoolSyncOut, sizeof(kPrologProfileOptionBoolSyncOut), reinterpret_cast<void*>(&Hooked_ProfileOptionBoolSyncOutput), "ProfileOptionBool::syncOutput", false},
+        {&g_profileOptionResCtorHook, kAddrProfileOptionResCtor, kAddrProfileOptionResCtor, kPrologProfileOptionResCtor, sizeof(kPrologProfileOptionResCtor), reinterpret_cast<void*>(&Hooked_ProfileOptionResCtor), "ProfileOptionRes::ctor", false},
+        {&g_profileOptionResOnEventHook, kAddrProfileOptionResOnEvent, kAddrProfileOptionResOnEvent, kPrologProfileOptionResOnEvent, sizeof(kPrologProfileOptionResOnEvent), reinterpret_cast<void*>(&Hooked_ProfileOptionResOnEvent), "ProfileOptionRes::onEvent", false},
+        {&g_profileOptionEnumSyncOutHook, kAddrProfileOptionEnumSyncOut, kAddrProfileOptionEnumSyncOut, kPrologProfileOptionEnumSyncOut, sizeof(kPrologProfileOptionEnumSyncOut), reinterpret_cast<void*>(&Hooked_ProfileOptionEnumSyncOutput), "ProfileOptionEnum::syncOutput", false},
+    };
+    size_t hooked = ru::hooks::InstallInlineHookTable(kInlineSpecs, sizeof(kInlineSpecs) / sizeof(kInlineSpecs[0]));
     hooked += InstallAudioSettingsHooks();
     hooked += InstallControlsSettingsHooks();
 

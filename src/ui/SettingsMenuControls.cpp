@@ -86,8 +86,6 @@ using FnLinkHandleDtor         = void(__fastcall*)(void*);
 using FnGetTypeInfo            = const void*(__fastcall*)(const void*);
 using FnButtonListRefreshList  = void(__fastcall*)(void*, uint32_t, uint32_t);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-
 std::atomic<uint32_t> g_lastSyncedL3State{0xFFFFFFFFU};
 
 ru::NoDestruct<SafetyHookInline> g_raceTextFieldDrawHook{};

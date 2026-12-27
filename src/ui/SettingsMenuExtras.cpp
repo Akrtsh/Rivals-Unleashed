@@ -306,7 +306,6 @@ bool EnsureXbox360L3LeaderDots(uintptr_t l3TemplateElem, bool l3Active) noexcept
     }
 
     constexpr uintptr_t fillVft = kVtableRaceFillEntityData;
-    const char* const emptyCStr = GetEmptyFbCString();
 
     bool allAllocated = true;
     std::array<void*, kXbox360L3DotCount> built{};
@@ -322,32 +321,11 @@ bool EnsureXbox360L3LeaderDots(uintptr_t l3TemplateElem, bool l3Active) noexcept
         const auto& spec = kXbox360L3DotSpecs[i];
         const float dotAlpha = l3Active ? (i == 0 ? 1.0f : 0.92f) : 0.0f;
 
-        *reinterpret_cast<uintptr_t*>(dAddr + 0x00ULL)   = fillVft;
-        *reinterpret_cast<uint32_t*>(dAddr + 0x10ULL)    = 0U;                     // Flags
-        *reinterpret_cast<const char**>(dAddr + 0x18ULL) = spec.name;              // InstanceName
-        *reinterpret_cast<const char**>(dAddr + 0x48ULL) = emptyCStr;              // Transform.PropertyName
-        *reinterpret_cast<float*>(dAddr + 0x50ULL)       = 1.0f;                   // Color.Rgb.x
-        *reinterpret_cast<float*>(dAddr + 0x54ULL)       = 1.0f;                   // Color.Rgb.y
-        *reinterpret_cast<float*>(dAddr + 0x58ULL)       = 1.0f;                   // Color.Rgb.z
-        *reinterpret_cast<float*>(dAddr + 0x60ULL)       = dotAlpha;               // Color.Alpha (live-read)
-        *reinterpret_cast<const char**>(dAddr + 0x68ULL) = emptyCStr;              // Color.PropertyName
-        *reinterpret_cast<uint32_t*>(dAddr + 0x90ULL)    = Fnv1Hash32(spec.name);  // InstanceNameHash
-        *reinterpret_cast<float*>(dAddr + 0x94ULL)       = spec.w;                 // Size.X
-        *reinterpret_cast<float*>(dAddr + 0x98ULL)       = spec.h;                 // Size.Y
-        *reinterpret_cast<int32_t*>(dAddr + 0x9CULL)     = 0;                      // UILayoutMode_AnchorOffset
-        *reinterpret_cast<float*>(dAddr + 0xA0ULL)       = spec.x;                 // Offset.X
-        *reinterpret_cast<float*>(dAddr + 0xA4ULL)       = spec.y;                 // Offset.Y
-        *reinterpret_cast<float*>(dAddr + 0xA8ULL)       = 0.0f;                   // Anchor.X
-        *reinterpret_cast<float*>(dAddr + 0xACULL)       = 0.0f;                   // Anchor.Y
-        *reinterpret_cast<uint8_t*>(dAddr + 0xC8ULL)     = 1U;                     // Visible = true
-        *reinterpret_cast<float*>(dAddr + 0xD0ULL)       = 1.0f;                   // Tint.x
-        *reinterpret_cast<float*>(dAddr + 0xD4ULL)       = 1.0f;                   // Tint.y
-        *reinterpret_cast<float*>(dAddr + 0xD8ULL)       = 1.0f;                   // Tint.z
-        *reinterpret_cast<float*>(dAddr + 0xE0ULL)       = 1.0f;                   // Scale.x
-        *reinterpret_cast<float*>(dAddr + 0xE4ULL)       = 1.0f;                   // Scale.y
-        *reinterpret_cast<float*>(dAddr + 0xE8ULL)       = 1.0f;                   // Scale.z
-        *reinterpret_cast<float*>(dAddr + 0xF0ULL)       = 1.0f;                   // RaceUIElementEntityData::Alpha
-        *reinterpret_cast<int32_t*>(dAddr + 0xF4ULL)     = 1;                      // UIElementBlendType_AlphaBlend
+        ru::frostbite::InitUIElementBase(
+            dAddr, fillVft, spec.name, spec.x, spec.y, spec.w, spec.h, true, 0.0f, 0.0f, 0.0f);
+        ru::frostbite::InitRaceUIElementPart(dAddr, 1.0f, 1.0f, 1.0f, 1.0f, 1);
+        *reinterpret_cast<uint32_t*>(dAddr + 0x10ULL) = 0U;
+        *reinterpret_cast<float*>(dAddr + 0x60ULL)    = dotAlpha;
         built[i] = dot;
     }
 

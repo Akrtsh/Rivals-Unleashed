@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "core/Time.h"
 
 #include <windows.h>
 
@@ -257,8 +258,6 @@ struct MovieAdvanceSlot {
     uint64_t  lastUseSeq  = 0u;
 };
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-
 ru::NoDestruct<SafetyHookMid> g_beginGradAllocHook{};
 ru::NoDestruct<SafetyHookMid> g_beginGradLoopHook{};
 ru::NoDestruct<SafetyHookMid> g_declDictHook{};
@@ -484,9 +483,7 @@ void OnUiRenderAdvanceMid(SafetyHookContext& ctx) {
         return;
     }
 
-    LARGE_INTEGER qpcNow{};
-    QueryPerformanceCounter(&qpcNow);
-    const int64_t nowQpc = qpcNow.QuadPart;
+    const int64_t nowQpc = ru::time::NowQpc();
 
     bool              isNew = false;
     MovieAdvanceSlot* slot  = FindMovieAdvanceSlot(movie, isNew);
@@ -898,59 +895,26 @@ void InstallScaleformFix() {
     }
 
     // 2. Scaleform::GASActionBuffer::ProcessDeclDict pre-CreateString bounds check
-    if (hooks::VerifyFunctionPdataContaining(kAddrDeclDictLoopSite, kAddrDeclDictBegin, kAddrDeclDictEnd, "Scaleform::ProcessDeclDict", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
-        if (tx.AddMidVerified(g_declDictHook, kAddrDeclDictLoopSite, kSigDeclDictLoop, sizeof(kSigDeclDictLoop), &OnProcessDeclDictLoopMid, "Scaleform::ProcessDeclDict(NulBounds)")) {
-            tx.Commit();
-            log::Debug("ScaleformFix: installed GASActionBuffer::ProcessDeclDict pre-CreateString NUL/bounds guard.");
-        }
-    }
-
     // 3. Context-aware 60 Hz driving HUD GFxMovieRoot::Advance pacing
-    LARGE_INTEGER qpcFreq{};
-    if (QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0) {
-        g_movieStaleTicks = static_cast<int64_t>(static_cast<double>(qpcFreq.QuadPart) * kMovieStaleGapSec);
-    } else {
-        g_movieStaleTicks = 0;
-    }
+    const int64_t qpcFreq = ru::time::QpcFreq();
+    g_movieStaleTicks = (qpcFreq > 0)
+        ? static_cast<int64_t>(static_cast<double>(qpcFreq) * kMovieStaleGapSec)
+        : 0;
     g_movieAdvanceSlots.fill(MovieAdvanceSlot{});
     g_movieUseSeq = 0u;
 
-    if (hooks::VerifyFunctionPdataContaining(
-            kAddrUiRenderAdvanceCall, kAddrUiRenderScreensBegin, kAddrUiRenderScreensEnd, "UISystemRender::renderScreens", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
-        if (tx.AddMidVerified(
-                g_uiRenderAdvanceHook,
-                kAddrUiRenderAdvanceCall,
-                kSigUiRenderAdvanceCall,
-                sizeof(kSigUiRenderAdvanceCall),
-                &OnUiRenderAdvanceMid,
-                "UISystemRender::renderScreens(AdvancePace)")) {
-            tx.Commit();
-            log::Debug("ScaleformFix: installed context-aware 60 Hz driving HUD GFxMovieRoot::Advance pacing (menus stay native FPS).");
-        }
-    }
+    const ru::hooks::MidHookSpec kIndependentMidSpecs[] = {
+        {&g_declDictHook, kAddrDeclDictLoopSite, kAddrDeclDictBegin, kAddrDeclDictEnd, kSigDeclDictLoop, sizeof(kSigDeclDictLoop), &OnProcessDeclDictLoopMid, "Scaleform::ProcessDeclDict(NulBounds)", true},
+        {&g_uiRenderAdvanceHook, kAddrUiRenderAdvanceCall, kAddrUiRenderScreensBegin, kAddrUiRenderScreensEnd, kSigUiRenderAdvanceCall, sizeof(kSigUiRenderAdvanceCall), &OnUiRenderAdvanceMid, "UISystemRender::renderScreens(AdvancePace)", true},
+        {&g_drawFillBoxVertHook, kAddrDrawFillBoxVertSite, kAddrDrawFillBoxBegin, kAddrDrawFillBoxEnd, kSigDrawFillBoxVert, sizeof(kSigDrawFillBoxVert), &OnDrawFillBoxVertMid, "RaceUI::drawFillBox(VertHairline)", true},
+        {&g_bitmapSeqGuardHook, kAddrBitmapSeqReadSite, kAddrBitmapSeqBegin, kAddrBitmapSeqEnd, kSigBitmapSeqRead, sizeof(kSigBitmapSeqRead), &OnBitmapSeqReadGuardMid, "BitmapSequence::render(EmptyGuard)", true},
+        {&g_truncTextLoopGuardHook, kAddrTruncTextCmpSite, kAddrTruncTextBegin, kAddrTruncTextEnd, kSigTruncTextCmp, sizeof(kSigTruncTextCmp), &OnTruncTextLoopGuardMid, "TruncatableTextField::syncTruncatedText(LoopCap)", true},
+        {&g_uiEndDepthGuardHook, kAddrUiEndDepthSite, kAddrUiEndDepthBegin, kAddrUiEndDepthEnd, kSigUiEndDepth, sizeof(kSigUiEndDepth), &OnUiEndDepthTestedGuardMid, "UIRender::endDepthTestedUI(UnderflowGuard)", true},
+    };
+    const size_t midCount = ru::hooks::InstallMidHookTable(kIndependentMidSpecs, sizeof(kIndependentMidSpecs) / sizeof(kIndependentMidSpecs[0]));
+    log::Debug("ScaleformFix: installed %zu/%zu independent mid hooks.", midCount, sizeof(kIndependentMidSpecs) / sizeof(kIndependentMidSpecs[0]));
 
-    // 4. RaceUI::drawFillBox vertical hairline & ThreatLocatorWidget mirror height
-    bool fillBoxOk = false;
-    if (hooks::VerifyFunctionPdataContaining(
-            kAddrDrawFillBoxVertSite, kAddrDrawFillBoxBegin, kAddrDrawFillBoxEnd, "RaceUI::drawFillBox", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
-        if (tx.AddMidVerified(
-                g_drawFillBoxVertHook,
-                kAddrDrawFillBoxVertSite,
-                kSigDrawFillBoxVert,
-                sizeof(kSigDrawFillBoxVert),
-                &OnDrawFillBoxVertMid,
-                "RaceUI::drawFillBox(VertHairline)")) {
-            tx.Commit();
-            fillBoxOk = true;
-        }
-    }
-
+    // 4. ThreatLocatorWidget mirror height
     bool threatLocOk = false;
     if (hooks::VerifyFunctionPdataContaining(
             kAddrThreatLocY1Store, kAddrThreatLocChunkBegin, kAddrThreatLocChunkEnd, "ClientUIThreatLocatorWidget::render_chunk2", true)) {
@@ -960,86 +924,8 @@ void InstallScaleformFix() {
             threatLocOk = true;
         }
     }
-    log::Debug("ScaleformFix: RaceUI layout fixes installed (drawFillBoxVert=%d, threatLocatorHeight=%d).", fillBoxOk ? 1 : 0, threatLocOk ? 1 : 0);
-
-    // 5. BitmapSequence OOB crash & TruncatableTextField infinite loop
-    bool bitmapSeqOk = false;
-    if (hooks::VerifyFunctionPdataContaining(
-            kAddrBitmapSeqReadSite, kAddrBitmapSeqBegin, kAddrBitmapSeqEnd, "ClientRaceUIElementBitmapSequenceEntity::render", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
-        if (tx.AddMidVerified(
-                g_bitmapSeqGuardHook,
-                kAddrBitmapSeqReadSite,
-                kSigBitmapSeqRead,
-                sizeof(kSigBitmapSeqRead),
-                &OnBitmapSeqReadGuardMid,
-                "BitmapSequence::render(EmptyGuard)")) {
-            tx.Commit();
-            bitmapSeqOk = true;
-        }
-    }
-
-    bool truncTextOk = false;
-    if (hooks::VerifyFunctionPdataContaining(
-            kAddrTruncTextCmpSite, kAddrTruncTextBegin, kAddrTruncTextEnd, "ClientRaceUIElementTruncatableTextFieldEntity::syncTruncatedText", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
-        if (tx.AddMidVerified(
-                g_truncTextLoopGuardHook,
-                kAddrTruncTextCmpSite,
-                kSigTruncTextCmp,
-                sizeof(kSigTruncTextCmp),
-                &OnTruncTextLoopGuardMid,
-                "TruncatableTextField::syncTruncatedText(LoopCap)")) {
-            tx.Commit();
-            truncTextOk = true;
-        }
-    }
-    log::Debug("ScaleformFix: BitmapSequence/TruncatableTextField guards installed (bitmapSeq=%d, truncText=%d).", bitmapSeqOk ? 1 : 0, truncTextOk ? 1 : 0);
 
     // 6. UISystem::onViewportResize & setSafeArea SmartRef UAF
-    bool resizeOk = false;
-    if (hooks::VerifyFunctionPdataAndPrologue(
-            kAddrUiViewportResizeBegin, kAddrUiViewportResizeEnd, kSigUiViewportResize, sizeof(kSigUiViewportResize),
-            "UISystem::onViewportResize")) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
-        if (tx.AddInlineVerified(
-                g_uiViewportResizeHook,
-                kAddrUiViewportResizeBegin,
-                kAddrUiViewportResizeEnd,
-                kSigUiViewportResize,
-                sizeof(kSigUiViewportResize),
-                reinterpret_cast<void*>(&Hooked_UISystemOnViewportResize),
-                "UISystem::onViewportResize(PinLayer0)",
-                true)) {
-            tx.Commit();
-            resizeOk = true;
-        }
-    }
-
-    bool safeAreaOk = false;
-    if (hooks::VerifyFunctionPdataAndPrologue(
-            kAddrUiSetSafeAreaBegin, kAddrUiSetSafeAreaEnd, kSigUiSetSafeArea, sizeof(kSigUiSetSafeArea),
-            "UISystem::setSafeArea")) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
-        if (tx.AddInlineVerified(
-                g_uiSetSafeAreaHook,
-                kAddrUiSetSafeAreaBegin,
-                kAddrUiSetSafeAreaEnd,
-                kSigUiSetSafeArea,
-                sizeof(kSigUiSetSafeArea),
-                reinterpret_cast<void*>(&Hooked_UISystemSetSafeArea),
-                "UISystem::setSafeArea(PinLayer0)",
-                true)) {
-            tx.Commit();
-            safeAreaOk = true;
-        }
-    }
-    log::Debug("ScaleformFix: viewport/safe-area SmartRef guards installed (onViewportResize=%d, setSafeArea=%d).", resizeOk ? 1 : 0, safeAreaOk ? 1 : 0);
-
     // 7. UIRenderBackend state dirty bits, RT batch flush/guards & depth underflow
     bool uiBlendOk = false;
     bool uiStencilOk = false;
@@ -1065,67 +951,26 @@ void InstallScaleformFix() {
         "UIRender::flushBatch");
     g_uiFlushBatchVerified.store(flushVerified, std::memory_order_release);
 
+    const ru::hooks::InlineHookSpec kBaseInlineSpecs[] = {
+        {&g_uiViewportResizeHook, kAddrUiViewportResizeBegin, kAddrUiViewportResizeEnd, kSigUiViewportResize, sizeof(kSigUiViewportResize), reinterpret_cast<void*>(&Hooked_UISystemOnViewportResize), "UISystem::onViewportResize(PinLayer0)", true},
+        {&g_uiSetSafeAreaHook, kAddrUiSetSafeAreaBegin, kAddrUiSetSafeAreaEnd, kSigUiSetSafeArea, sizeof(kSigUiSetSafeArea), reinterpret_cast<void*>(&Hooked_UISystemSetSafeArea), "UISystem::setSafeArea(PinLayer0)", true},
+        {&g_uiPopRtHook, kAddrUiPopRtBegin, kAddrUiPopRtEnd, kSigUiPopRt, sizeof(kSigUiPopRt), reinterpret_cast<void*>(&Hooked_UiPopRenderTarget), "UIRenderer::popRenderTarget(Flush+Guard)", true},
+        {&g_uiUploadRingBuffersHook, kAddrUiUploadRingBegin, kAddrUiUploadRingEnd, kSigUiUploadRing, sizeof(kSigUiUploadRing), reinterpret_cast<void*>(&Hooked_UiUploadRingBuffers), "UIRenderBackend::uploadRingBuffers(Incremental)", true},
+    };
+    const size_t baseInlineCount = ru::hooks::InstallInlineHookTable(kBaseInlineSpecs, sizeof(kBaseInlineSpecs) / sizeof(kBaseInlineSpecs[0]));
+
     bool setRtOk = false;
-    if (flushVerified &&
-        hooks::VerifyFunctionPdataAndPrologue(
-            kAddrUiSetRtBegin, kAddrUiSetRtEnd, kSigUiSetRt, sizeof(kSigUiSetRt),
-            "UIRenderer::setRenderTarget")) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
-        if (tx.AddInlineVerified(
-                g_uiSetRtHook, kAddrUiSetRtBegin, kAddrUiSetRtEnd, kSigUiSetRt, sizeof(kSigUiSetRt),
-                reinterpret_cast<void*>(&Hooked_UiSetRenderTarget), "UIRenderer::setRenderTarget(Flush)", true)) {
-            tx.Commit();
-            setRtOk = true;
-        }
+    if (flushVerified) {
+        const ru::hooks::InlineHookSpec kSetRtSpec{
+            &g_uiSetRtHook, kAddrUiSetRtBegin, kAddrUiSetRtEnd, kSigUiSetRt, sizeof(kSigUiSetRt),
+            reinterpret_cast<void*>(&Hooked_UiSetRenderTarget), "UIRenderer::setRenderTarget(Flush)", true,
+        };
+        setRtOk = ru::hooks::InstallInlineHookTable(&kSetRtSpec, 1u) == 1u;
     }
 
-    bool popRtOk = false;
-    if (hooks::VerifyFunctionPdataAndPrologue(
-            kAddrUiPopRtBegin, kAddrUiPopRtEnd, kSigUiPopRt, sizeof(kSigUiPopRt),
-            "UIRenderer::popRenderTarget")) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
-        if (tx.AddInlineVerified(
-                g_uiPopRtHook, kAddrUiPopRtBegin, kAddrUiPopRtEnd, kSigUiPopRt, sizeof(kSigUiPopRt),
-                reinterpret_cast<void*>(&Hooked_UiPopRenderTarget), "UIRenderer::popRenderTarget(Flush+Guard)", true)) {
-            tx.Commit();
-            popRtOk = true;
-        }
-    }
-
-    bool endDepthOk = false;
-    if (hooks::VerifyFunctionPdataContaining(
-            kAddrUiEndDepthSite, kAddrUiEndDepthBegin, kAddrUiEndDepthEnd, "UIRender::endDepthTestedUI", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
-        if (tx.AddMidVerified(
-                g_uiEndDepthGuardHook, kAddrUiEndDepthSite, kSigUiEndDepth, sizeof(kSigUiEndDepth),
-                &OnUiEndDepthTestedGuardMid, "UIRender::endDepthTestedUI(UnderflowGuard)")) {
-            tx.Commit();
-            endDepthOk = true;
-        }
-    }
-
-    // 8. UIRenderBackend::uploadRingBuffers incremental WRITE_NO_OVERWRITE
-    bool ringUploadOk = false;
-    if (hooks::VerifyFunctionPdataAndPrologue(
-            kAddrUiUploadRingBegin, kAddrUiUploadRingEnd, kSigUiUploadRing, sizeof(kSigUiUploadRing),
-            "UIRenderBackend::uploadRingBuffers")) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
-        if (tx.AddInlineVerified(
-                g_uiUploadRingBuffersHook, kAddrUiUploadRingBegin, kAddrUiUploadRingEnd,
-                kSigUiUploadRing, sizeof(kSigUiUploadRing),
-                reinterpret_cast<void*>(&Hooked_UiUploadRingBuffers),
-                "UIRenderBackend::uploadRingBuffers(Incremental)", true)) {
-            tx.Commit();
-            ringUploadOk = true;
-        }
-    }
-    log::Debug("ScaleformFix: UIRenderBackend fixes installed (blendBits=%d, stencilBit=%d, setRt=%d, popRt=%d, endDepth=%d, ringUpload=%d).",
-              uiBlendOk ? 1 : 0, uiStencilOk ? 1 : 0, setRtOk ? 1 : 0, popRtOk ? 1 : 0,
-              endDepthOk ? 1 : 0, ringUploadOk ? 1 : 0);
+    log::Debug("ScaleformFix: layout/UI backend fixes installed (threatLoc=%d, blendBits=%d, stencilBit=%d, inline=%zu/%zu, setRt=%d).",
+              threatLocOk ? 1 : 0, uiBlendOk ? 1 : 0, uiStencilOk ? 1 : 0,
+              baseInlineCount, sizeof(kBaseInlineSpecs) / sizeof(kBaseInlineSpecs[0]), setRtOk ? 1 : 0);
 
     // Upgrade Scaleform GFxFontCacheManager atlas & raster scale for 4K UI (2048x2048x3,
     // MaxSlotHeight=184, TexUpd=512x512, MaxVectorCacheSize=1024, MaxRasterScale=1.25f).
