@@ -1496,6 +1496,9 @@ void __fastcall Hooked_ShutdownResourceManager() {
 void __fastcall Hooked_CasBundleUpdate(void* self) {
     ScopedLoadingHookCall activeGuard;
     if (g_casWorkerStop.load(std::memory_order_acquire)) {
+        if (*g_casBundleUpdateHook) {
+            g_casBundleUpdateHook->call<void>(self);
+        }
         return;
     }
 

@@ -570,7 +570,7 @@ constexpr uint32_t kBlazeRedirectorPortNbo   =
 static_assert(kBlazeRedirectorPortNbo == 0x8FA4u, "Unexpected NBO port for TCP 42127!");
 
 struct RedirectorProbeContext {
-    std::atomic<LONG> refCount{2}; // 1 held by subsystem + 1 held by submitted TP_WORK
+    std::atomic<LONG> refCount{1}; // Held by submitted TP_WORK
     std::atomic<bool> cancelled{false};
     std::atomic<bool> finished{false};
 };
@@ -1024,8 +1024,7 @@ VOID CALLBACK DetectCustomRedirectorWorkCallback(
         ProbeCustomBlazeRedirector(*ctx);
     }
 
-    // Mark finished only after all LoadLibraryW / FreeLibrary / Winsock calls return so
-    // ShutdownStartupPopupBypassHook never blocks on LdrpLoaderLock inside DllMain.
+    // Mark finished after all LoadLibraryW / FreeLibrary / Winsock calls return.
     ctx->finished.store(true, std::memory_order_release);
     g_redirectorProbeCompleted.store(true, std::memory_order_release);
     if (ctx->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -1361,6 +1360,7 @@ void InstallOnlineNetworkFix() {
             if (PTP_WORK work = CreateThreadpoolWork(&DetectCustomRedirectorWorkCallback, ctx, nullptr)) {
                 g_redirectorProbeStarted.store(true, std::memory_order_release);
                 SubmitThreadpoolWork(work);
+                CloseThreadpoolWork(work);
             } else {
                 delete ctx;
                 log::Warn("OnlineNetworkFix: CreateThreadpoolWork failed (err=%lu); defaulting to Blaze skip.", GetLastError());
