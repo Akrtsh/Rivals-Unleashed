@@ -928,7 +928,6 @@ ru::NoDestruct<SafetyHookMid> g_menuRenderRateInputMidHook{};
 ru::NoDestruct<SafetyHookMid> g_uiInputRepeatMidHook{};
 ru::NoDestruct<SafetyHookMid> g_hudBarRenderMidHook{};
 ru::NoDestruct<SafetyHookMid> g_hudMeterRenderMidHook{};
-ru::NoDestruct<SafetyHookMid> g_hudRotBarRenderMidHook{};
 ru::NoDestruct<SafetyHookMid> g_hudTexBarClipMidHook{};
 ru::NoDestruct<SafetyHookMid> g_rigidMeshProcAnimMidHook{};
 ru::NoDestruct<SafetyHookMid> g_rigidMeshProcAnimSimpleMidHook{};
@@ -1778,10 +1777,6 @@ void InstallUiAndWorldInterpolation() {
             0xF3, 0x0F, 0x11, 0x44, 0x24, 0x28, // movss dword ptr [rsp + 0x28], xmm0
             0x4C, 0x89, 0x4C, 0x24, 0x20,       // mov qword ptr [rsp + 0x20], r9
         };
-        static constexpr uint8_t kSigHudRotBarRender[11] = {
-            0xE8, 0x34, 0xBB, 0xFF, 0xFF, // call 0x14090edb0
-            0x8B, 0x93, 0xF4, 0x00, 0x00, 0x00, // mov edx, dword ptr [rbx + 0xf4]
-        };
         static constexpr uint8_t kSigHudTexBarClip[11] = {
             0x48, 0x63, 0x83, 0x00, 0x01, 0x00, 0x00, // movsxd rax, dword ptr [rbx + 0x100]
             0xF3, 0x0F, 0x5C, 0xF0,                   // subss xmm6, xmm0
@@ -1818,22 +1813,6 @@ void InstallUiAndWorldInterpolation() {
             "HudMeterRenderSmooth",
             kSigHudMeterRender,
             sizeof(kSigHudMeterRender));
-
-        TryInstallVerifiedMidHook(
-            0x140913277ULL,
-            0x140913220ULL,
-            0x1409132FDULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
-                    return;
-                }
-                ctx.xmm3.f32[0] = SmoothHudGaugeValue(ctx.rax, ctx.xmm3.f32[0]);
-            },
-            g_hudRotBarRenderMidHook,
-            "HudRotBarRenderSmooth",
-            kSigHudRotBarRender,
-            sizeof(kSigHudRotBarRender));
 
         TryInstallVerifiedMidHook(
             0x140909E95ULL,
@@ -2534,7 +2513,7 @@ void InstallUiAndWorldInterpolation() {
     }
 
     ru::log::Debug(
-        "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, UiRepeat=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/skipVel=%d/skipShard=%d/budget=%d/debrisOrder=%d).",
+        "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, UiRepeat=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/skipVel=%d/skipShard=%d/budget=%d/debrisOrder=%d).",
         static_cast<bool>(*g_targetSlotUpdateHook) ? 1 : 0,
         static_cast<bool>(*g_menuRenderRateInputMidHook) ? 1 : 0,
         static_cast<bool>(*g_uiInputRepeatMidHook) ? 1 : 0,
@@ -2545,7 +2524,6 @@ void InstallUiAndWorldInterpolation() {
         static_cast<bool>(*g_uiMapPanMidHook) ? 1 : 0,
         static_cast<bool>(*g_hudBarRenderMidHook) ? 1 : 0,
         static_cast<bool>(*g_hudMeterRenderMidHook) ? 1 : 0,
-        static_cast<bool>(*g_hudRotBarRenderMidHook) ? 1 : 0,
         static_cast<bool>(*g_hudTexBarClipMidHook) ? 1 : 0,
         static_cast<bool>(*g_rigidMeshProcAnimMidHook) ? 1 : 0,
         static_cast<bool>(*g_rigidMeshProcAnimSimpleMidHook) ? 1 : 0,
