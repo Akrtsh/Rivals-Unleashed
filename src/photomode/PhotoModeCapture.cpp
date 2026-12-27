@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "photomode/PhotoModeCapture.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "frostbite/EngineSettings.h"
 #include "core/HookTransaction.h"
@@ -1689,6 +1690,10 @@ DWORD WINAPI CaptureWorkerThreadProc(LPVOID /*param*/) {
         bool haveJob = false;
 
         AcquireSRWLockExclusive(&g_queueLock);
+        if (g_shuttingDown.load(std::memory_order_acquire)) {
+            ReleaseSRWLockExclusive(&g_queueLock);
+            break;
+        }
         if (!g_encodeQueue->empty()) {
             job = std::move(g_encodeQueue->front());
             g_encodeQueue->pop_front();
@@ -1702,12 +1707,18 @@ DWORD WINAPI CaptureWorkerThreadProc(LPVOID /*param*/) {
             continue;
         }
 
-        if (g_workerStop.load(std::memory_order_acquire)) {
+        if (g_workerStop.load(std::memory_order_acquire) ||
+            g_shuttingDown.load(std::memory_order_acquire)) {
             break;
         }
 
         HANDLE wakeEvent = nullptr;
         AcquireSRWLockExclusive(&g_queueLock);
+        if (g_workerStop.load(std::memory_order_acquire) ||
+            g_shuttingDown.load(std::memory_order_acquire)) {
+            ReleaseSRWLockExclusive(&g_queueLock);
+            break;
+        }
         wakeEvent = g_workerWakeEvent;
         ReleaseSRWLockExclusive(&g_queueLock);
 
@@ -1966,6 +1977,54 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
     }
 }
 
+void ShutdownPhotoModeCapture() noexcept {
+    g_shuttingDown.store(true, std::memory_order_release);
+    g_workerStop.store(true, std::memory_order_release);
+
+    HANDLE workerThread = nullptr;
+    AcquireSRWLockExclusive(&g_queueLock);
+    workerThread = g_workerThread;
+    g_workerThread = nullptr;
+    HANDLE wakeEvent = g_workerWakeEvent;
+    if (wakeEvent) {
+        SetEvent(wakeEvent);
+    }
+    ReleaseSRWLockExclusive(&g_queueLock);
+
+    if (workerThread == nullptr) {
+        return;
+    }
+
+    if (GetThreadId(workerThread) == GetCurrentThreadId()) {
+        AcquireSRWLockExclusive(&g_queueLock);
+        g_workerThread = workerThread;
+        ReleaseSRWLockExclusive(&g_queueLock);
+        log::Warn("PhotoModeCapture: shutdown called on worker thread; skipping self-wait.");
+        return;
+    }
+
+    const DWORD waitResult = WaitForSingleObject(workerThread, 2000U);
+    if (waitResult == WAIT_OBJECT_0) {
+        CloseHandle(workerThread);
+        HANDLE eventToClose = nullptr;
+        AcquireSRWLockExclusive(&g_queueLock);
+        eventToClose = g_workerWakeEvent;
+        g_workerWakeEvent = nullptr;
+        g_encodeQueue->clear();
+        g_pendingEncodeCount.store(0U, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_queueLock);
+        if (eventToClose) {
+            CloseHandle(eventToClose);
+        }
+    } else {
+        AcquireSRWLockExclusive(&g_queueLock);
+        g_workerThread = workerThread;
+        ReleaseSRWLockExclusive(&g_queueLock);
+        log::Warn("PhotoModeCapture: worker thread did not exit within 2000 ms (wait=0x%lX); retaining handles.",
+                  static_cast<unsigned long>(waitResult));
+    }
+}
+
 } // namespace
 
 void InstallPhotoModeCapture() noexcept {
@@ -2049,6 +2108,7 @@ void InstallPhotoModeCapture() noexcept {
         return;
     }
     tx.Commit();
+    ru::events::RegisterOnCleanExit(&ShutdownPhotoModeCapture);
 
     log::Debug("PhotoModeCapture: armed WorldRenderer::drawView pre-resample mid-hook @ 0x%llX + WIC lossless PNG worker.",
               static_cast<unsigned long long>(kAddrDrawViewPreResample));

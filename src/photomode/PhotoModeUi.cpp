@@ -2,6 +2,7 @@
 #include "photomode/PhotoModeUi.h"
 #include "photomode/PhotoModeUiInternal.h"
 
+#include "core/Callbacks.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
@@ -2521,6 +2522,11 @@ bool TryInstallInlineHook(
     return ru::hooks::InstallInlineHook(outHook, targetAddr, reinterpret_cast<void*>(detour), label);
 }
 
+void ShutdownPhotoModeUi() noexcept {
+    g_shuttingDown.store(true, std::memory_order_release);
+    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+}
+
 } // namespace
 
 } // namespace ru::photomode::detail
@@ -2621,6 +2627,8 @@ void InstallPhotoModeUi() {
             sizeof(kBytesEntityFactoryActiveCheck),
             "EntityFactory::activeFlag");
     g_entityFactoryFlagVerified.store(factoryFlagVerified, std::memory_order_release);
+
+    ru::events::RegisterOnCleanExit(&ShutdownPhotoModeUi);
 
     log::Debug(
         "PhotoModeUi: active (%zu/8 inline Frostbite UI hooks + persistent FadePrefab screen injector, nativeUiAudio=%s, factoryGuard=%s).",

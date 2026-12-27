@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/NvidiaReflex.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/RuntimeState.h"
 #include "frostbite/EngineSettings.h"
@@ -165,6 +166,8 @@ constexpr ULONGLONG    kPostTransitionSleepGraceMs = 1500ULL;
 
 // PCLStats ETW & PC_Latency_Stats_Ping thread state
 SRWLOCK               g_pclLock = SRWLOCK_INIT;
+std::atomic<bool>     g_cleanExitRegistered{false};
+std::atomic<bool>     g_shuttingDown{false};
 std::atomic<bool>     g_pclStatsEnabled{false};
 std::atomic<UINT>     g_pclPingMessage{0u};
 bool                  g_pclProviderRegistered = false;
@@ -397,14 +400,23 @@ const char* DescribeReflexMode(ReflexMode mode) noexcept {
 
 void EmitPclStatsMarker(uint32_t markerType, uint64_t frameId) noexcept {
     // PCLStats deprecates INPUT_SAMPLE (6); emit all standard Reflex/PCL pipeline markers + PC_LATENCY_PING (8).
-    if (frameId == 0u || markerType == kMarkerInputSample || !g_pclStatsEnabled.load(std::memory_order_acquire)) {
+    if (frameId == 0u ||
+        markerType == kMarkerInputSample ||
+        g_shuttingDown.load(std::memory_order_acquire) ||
+        !g_pclStatsEnabled.load(std::memory_order_acquire)) {
         return;
     }
-    TraceLoggingWrite(
-        g_pclStatsProvider,
-        "PCLStatsEvent",
-        TraceLoggingUInt32(markerType, "Marker"),
-        TraceLoggingUInt64(frameId, "FrameID"));
+    AcquireSRWLockShared(&g_pclLock);
+    if (g_pclProviderRegistered &&
+        !g_shuttingDown.load(std::memory_order_acquire) &&
+        g_pclStatsEnabled.load(std::memory_order_acquire)) {
+        TraceLoggingWrite(
+            g_pclStatsProvider,
+            "PCLStatsEvent",
+            TraceLoggingUInt32(markerType, "Marker"),
+            TraceLoggingUInt64(frameId, "FrameID"));
+    }
+    ReleaseSRWLockShared(&g_pclLock);
 }
 
 void WINAPI PclStatsProviderCallback(
@@ -417,16 +429,20 @@ void WINAPI PclStatsProviderCallback(
     PVOID /*callbackContext*/) noexcept {
     switch (controlCode) {
         case EVENT_CONTROL_CODE_ENABLE_PROVIDER:
-            g_pclStatsEnabled.store(true, std::memory_order_release);
+            if (!g_shuttingDown.load(std::memory_order_acquire)) {
+                g_pclStatsEnabled.store(true, std::memory_order_release);
+            }
             break;
         case EVENT_CONTROL_CODE_DISABLE_PROVIDER:
             g_pclStatsEnabled.store(false, std::memory_order_release);
             break;
         case EVENT_CONTROL_CODE_CAPTURE_STATE:
-            TraceLoggingWrite(
-                g_pclStatsProvider,
-                "PCLStatsFlags",
-                TraceLoggingUInt32(0u, "Flags"));
+            if (!g_shuttingDown.load(std::memory_order_acquire)) {
+                TraceLoggingWrite(
+                    g_pclStatsProvider,
+                    "PCLStatsFlags",
+                    TraceLoggingUInt32(0u, "Flags"));
+            }
             break;
         default:
             break;
@@ -451,6 +467,9 @@ DWORD WINAPI PclStatsPingThreadProc(LPVOID param) noexcept {
         if (!quitEvent || WaitForSingleObject(quitEvent, waitMs) != WAIT_TIMEOUT) {
             break;
         }
+        if (g_shuttingDown.load(std::memory_order_acquire)) {
+            break;
+        }
         if (!g_pclStatsEnabled.load(std::memory_order_acquire)) {
             continue;
         }
@@ -464,7 +483,7 @@ DWORD WINAPI PclStatsPingThreadProc(LPVOID param) noexcept {
         }
         DWORD fgPid = 0u;
         (void)GetWindowThreadProcessId(fgHwnd, &fgPid);
-        if (fgPid == GetCurrentProcessId()) {
+        if (fgPid == GetCurrentProcessId() && !g_shuttingDown.load(std::memory_order_acquire)) {
             TraceLoggingWrite(
                 g_pclStatsProvider,
                 "PCLStatsInput",
@@ -477,7 +496,7 @@ DWORD WINAPI PclStatsPingThreadProc(LPVOID param) noexcept {
 
 void StartPclStatsOnce() noexcept {
     AcquireSRWLockExclusive(&g_pclLock);
-    if (g_pclProviderRegistered) {
+    if (g_pclProviderRegistered || g_shuttingDown.load(std::memory_order_acquire)) {
         ReleaseSRWLockExclusive(&g_pclLock);
         return;
     }
@@ -564,6 +583,58 @@ void DisableAndReleaseDevice(ID3D11Device* dev, bool disableSleepMode) noexcept 
         (void)CallSetSleepModeSeh(g_setSleepMode, dev, &offParams);
     }
     SafeReleaseDeviceSeh(dev);
+}
+
+void ShutdownNvidiaReflex() noexcept {
+    g_shuttingDown.store(true, std::memory_order_release);
+    g_available.store(false, std::memory_order_release);
+    ru::state::SetNvidiaReflexAvailable(false);
+    g_mainFrameId.store(0u, std::memory_order_release);
+    g_pclStatsEnabled.store(false, std::memory_order_release);
+    g_pclPingMessage.store(0u, std::memory_order_release);
+    ClearRenderFrameFifo();
+
+    HANDLE pingThread = nullptr;
+    HANDLE quitEvent  = nullptr;
+    AcquireSRWLockExclusive(&g_pclLock);
+    pingThread      = g_pclPingThread;
+    g_pclPingThread = nullptr;
+    quitEvent       = g_pclQuitEvent;
+    g_pclQuitEvent  = nullptr;
+    if (quitEvent != nullptr) {
+        SetEvent(quitEvent);
+    }
+    ReleaseSRWLockExclusive(&g_pclLock);
+
+    bool joined = true;
+    if (pingThread != nullptr) {
+        if (GetThreadId(pingThread) == GetCurrentThreadId()) {
+            joined = false;
+        } else {
+            const DWORD waitRes = WaitForSingleObject(pingThread, 1000u);
+            joined = (waitRes == WAIT_OBJECT_0);
+        }
+        if (joined) {
+            CloseHandle(pingThread);
+        }
+    }
+    if (quitEvent != nullptr && joined) {
+        CloseHandle(quitEvent);
+    }
+
+    if (joined) {
+        AcquireSRWLockExclusive(&g_pclLock);
+        const bool shouldUnregister = g_pclProviderRegistered;
+        g_pclProviderRegistered = false;
+        if (shouldUnregister) {
+            TraceLoggingUnregister(g_pclStatsProvider);
+        }
+        ReleaseSRWLockExclusive(&g_pclLock);
+    }
+
+    if (ID3D11Device* dev = DetachActiveDevice()) {
+        SafeReleaseDeviceSeh(dev);
+    }
 }
 
 void __fastcall Hooked_ClientUpdateInput(void* self, float deltaTime, uint8_t isSimTick) {
@@ -893,8 +964,11 @@ void InstallReflexMarkerHooksOnce() noexcept {
 } // namespace
 
 bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
-    if (!IsLowLatencyHookArmed() || !pDevice) {
+    if (!IsLowLatencyHookArmed() || !pDevice || g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
+    }
+    if (!g_cleanExitRegistered.exchange(true, std::memory_order_acq_rel)) {
+        ru::events::RegisterOnCleanExit(&ShutdownNvidiaReflex);
     }
 
     ID3D11Device* candidateDev = QueryD3d11DeviceSeh(pDevice);
@@ -1024,10 +1098,21 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
     }
 
     ID3D11Device* prevDev = nullptr;
+    bool abortedForShutdown = false;
     AcquireSRWLockExclusive(&g_deviceLock);
-    prevDev  = g_device;
-    g_device = candidateDev;
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        abortedForShutdown = true;
+    } else {
+        prevDev  = g_device;
+        g_device = candidateDev;
+    }
     ReleaseSRWLockExclusive(&g_deviceLock);
+
+    if (abortedForShutdown) {
+        ReleaseSRWLockExclusive(&g_initLock);
+        SafeReleaseDeviceSeh(candidateDev);
+        return false;
+    }
 
     g_appliedStateValid    = false;
     g_appliedMode          = ReflexMode::Off;

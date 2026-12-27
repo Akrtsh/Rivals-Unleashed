@@ -139,7 +139,6 @@ using SettingsGetContainerFn = void*(__fastcall*)(uintptr_t settingsMgr, const f
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 std::atomic<bool>     g_installed{false};
-std::atomic<uint32_t> g_activeDxgiCalls{0};
 ru::NoDestruct<SafetyHookInline> g_createDXGIFactoryHook{};
 ru::NoDestruct<SafetyHookInline> g_createDXGIFactory1Hook{};
 ru::NoDestruct<SafetyHookInline> g_createSwapChainHook{};
@@ -154,14 +153,15 @@ ru::NoDestruct<SafetyHookMid>    g_postMonitorSwitchFsMidHook{};
 bool g_postEnterFsHooked = false;
 bool g_driverErrorHooked = false;
 
-bool InstallInlineHookStartDisabled(
+bool InstallDisplayHubInlineHook(
     void* target,
     void* detour,
-    ru::NoDestruct<SafetyHookInline>& outHook) noexcept {
+    ru::NoDestruct<SafetyHookInline>& outHook,
+    const char* label) noexcept {
     if (!target || !detour) {
         return false;
     }
-    return ru::hooks::InstallInlineHook(outHook, reinterpret_cast<uintptr_t>(target), detour, "DisplayHub");
+    return ru::hooks::InstallInlineHook(outHook, reinterpret_cast<uintptr_t>(target), detour, label);
 }
 
 bool CreateApiHook(
@@ -169,6 +169,7 @@ bool CreateApiHook(
     const char* procName,
     void* detour,
     ru::NoDestruct<SafetyHookInline>& outHook,
+    const char* label,
     bool allowLoadLibrary = false) noexcept {
     HMODULE mod = GetModuleHandleW(moduleName);
     if (!mod && allowLoadLibrary) {
@@ -181,7 +182,7 @@ bool CreateApiHook(
     if (!proc) {
         return false;
     }
-    return InstallInlineHookStartDisabled(reinterpret_cast<void*>(proc), detour, outHook);
+    return InstallDisplayHubInlineHook(reinterpret_cast<void*>(proc), detour, outHook, label);
 }
 
 std::atomic<bool> g_loggedPresentVsync{false};
@@ -739,6 +740,22 @@ void ClearPendingAsyncWindowPos() noexcept {
     AcquireSRWLockExclusive(&g_windowPosLock);
     g_hasPendingWindowPos = false;
     ReleaseSRWLockExclusive(&g_windowPosLock);
+}
+
+void ShutdownDisplayHub() noexcept {
+    g_shuttingDownWindowWorker.store(true, std::memory_order_release);
+
+    AcquireSRWLockExclusive(&g_windowPosLock);
+    g_hasPendingWindowPos = false;
+    g_windowWorkerActive  = false;
+    PTP_WORK work         = g_windowPosWork;
+    g_windowPosWork       = nullptr;
+    ReleaseSRWLockExclusive(&g_windowPosLock);
+
+    if (work != nullptr) {
+        WaitForThreadpoolWorkCallbacks(work, TRUE);
+        CloseThreadpoolWork(work);
+    }
 }
 
 VOID CALLBACK ApplyWindowPosWorkCallback(
@@ -1646,10 +1663,10 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
     void* resizeTargetSlot14 = vtable[14];
 
     bool ok = true;
-    ok = InstallInlineHookStartDisabled(presentTarget, reinterpret_cast<void*>(&Hooked_Present), g_presentHook) && ok;
-    ok = InstallInlineHookStartDisabled(setFsTarget, reinterpret_cast<void*>(&Hooked_SetFullscreenState), g_setFullscreenStateHook) && ok;
-    ok = InstallInlineHookStartDisabled(resizeBuffersSlot13, reinterpret_cast<void*>(&Hooked_ResizeBuffers), g_resizeBuffersHook) && ok;
-    ok = InstallInlineHookStartDisabled(resizeTargetSlot14, reinterpret_cast<void*>(&Hooked_ResizeTarget), g_resizeTargetHook) && ok;
+    ok = InstallDisplayHubInlineHook(presentTarget, reinterpret_cast<void*>(&Hooked_Present), g_presentHook, "DisplayHub::Present") && ok;
+    ok = InstallDisplayHubInlineHook(setFsTarget, reinterpret_cast<void*>(&Hooked_SetFullscreenState), g_setFullscreenStateHook, "DisplayHub::SetFullscreenState") && ok;
+    ok = InstallDisplayHubInlineHook(resizeBuffersSlot13, reinterpret_cast<void*>(&Hooked_ResizeBuffers), g_resizeBuffersHook, "DisplayHub::ResizeBuffers") && ok;
+    ok = InstallDisplayHubInlineHook(resizeTargetSlot14, reinterpret_cast<void*>(&Hooked_ResizeTarget), g_resizeTargetHook, "DisplayHub::ResizeTarget") && ok;
 
     g_swapChainVtableHooked = true;
     if (ok) {
@@ -1888,8 +1905,11 @@ void HookFactoryVtable(void* pFactory) {
     }
 
     void* createSwapChainTarget = vtable[10];
-    if (InstallInlineHookStartDisabled(
-            createSwapChainTarget, reinterpret_cast<void*>(&Hooked_CreateSwapChain), g_createSwapChainHook)) {
+    if (InstallDisplayHubInlineHook(
+            createSwapChainTarget,
+            reinterpret_cast<void*>(&Hooked_CreateSwapChain),
+            g_createSwapChainHook,
+            "DisplayHub::CreateSwapChain")) {
         g_factoryVtableHooked = true;
         ru::log::Debug("DisplayHub: Hooked IDXGIFactory::CreateSwapChain.");
     } else {
@@ -1930,6 +1950,7 @@ void InstallDisplayHub() {
         return;
     }
     g_shuttingDownWindowWorker.store(false, std::memory_order_release);
+    ru::events::RegisterOnCleanExit(&ShutdownDisplayHub);
 
     if (!g_dpiFixApplied.load(std::memory_order_acquire)) {
         ApplyDpiFixInternal(true);
@@ -1943,6 +1964,7 @@ void InstallDisplayHub() {
                 "CreateDXGIFactory",
                 reinterpret_cast<void*>(&Hooked_CreateDXGIFactory),
                 g_createDXGIFactoryHook,
+                "DisplayHub::CreateDXGIFactory",
                 true)) {
             ru::log::Debug("DisplayHub: Hooked dxgi.dll!CreateDXGIFactory.");
         } else {
@@ -1954,6 +1976,7 @@ void InstallDisplayHub() {
                 "CreateDXGIFactory1",
                 reinterpret_cast<void*>(&Hooked_CreateDXGIFactory1),
                 g_createDXGIFactory1Hook,
+                "DisplayHub::CreateDXGIFactory1",
                 true)) {
             ru::log::Debug("DisplayHub: Hooked dxgi.dll!CreateDXGIFactory1.");
         } else {
@@ -1974,10 +1997,11 @@ void InstallDisplayHub() {
                 reinterpret_cast<const void*>(kAddrApplyWindowedMove),
                 kSigApplyWindowedMove,
                 sizeof(kSigApplyWindowedMove)) == 0) {
-            if (InstallInlineHookStartDisabled(
+            if (InstallDisplayHubInlineHook(
                     reinterpret_cast<void*>(kAddrApplyWindowedMove),
                     reinterpret_cast<void*>(&Hooked_ApplyWindowedMove),
-                    g_applyWindowedMoveHook)) {
+                    g_applyWindowedMoveHook,
+                    "DisplayHub::ApplyWindowedMove")) {
                 g_windowedMoveHooked = true;
                 ru::log::Debug("DisplayHub: Hooked vanilla windowed MoveWindow helper at 0x%llX.",
                               static_cast<unsigned long long>(kAddrApplyWindowedMove));
@@ -2004,10 +2028,11 @@ void InstallDisplayHub() {
                 reinterpret_cast<const void*>(kAddrDxRendererDriverError),
                 kSigDriverError,
                 sizeof(kSigDriverError)) == 0) {
-            if (InstallInlineHookStartDisabled(
+            if (InstallDisplayHubInlineHook(
                     reinterpret_cast<void*>(kAddrDxRendererDriverError),
                     reinterpret_cast<void*>(&Hooked_DxRendererDriverError),
-                    g_driverErrorHook)) {
+                    g_driverErrorHook,
+                    "DisplayHub::DxRendererDriverError")) {
                 g_driverErrorHooked = true;
                 ru::log::Debug("DisplayHub: Hooked DxRenderer::driverError at 0x%llX.",
                               static_cast<unsigned long long>(kAddrDxRendererDriverError));

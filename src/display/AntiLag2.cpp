@@ -76,10 +76,12 @@ constexpr uint32_t  kTransitionDrainMs     = 50u;
 SRWLOCK g_initLock    = SRWLOCK_INIT;
 SRWLOCK g_apiCallLock = SRWLOCK_INIT;
 std::atomic<bool> g_hookInstalled{false};
+std::atomic<bool> g_shuttingDown{false};
 std::atomic<bool> g_initAttempted{false};
 std::atomic<bool> g_asyncInitLaunched{false};
 std::atomic<bool> g_available{false};
 std::atomic<IAmdDxExtAntiLagApi*> g_api{nullptr};
+HANDLE g_initThread = nullptr;
 std::atomic<bool> g_presentOccluded{false};
 std::atomic<bool> g_windowActive{true};
 std::atomic<uint32_t> g_swapChainTransitionDepth{0u};
@@ -394,6 +396,48 @@ void __fastcall Hooked_ClientUpdate(void* self, void* updateInfo) {
     }
 }
 
+void ShutdownAntiLag2() noexcept {
+    g_shuttingDown.store(true, std::memory_order_release);
+    g_available.store(false, std::memory_order_release);
+    ru::state::SetAntiLag2Available(false);
+
+    HANDLE initThread = nullptr;
+    AcquireSRWLockExclusive(&g_initLock);
+    initThread   = g_initThread;
+    g_initThread = nullptr;
+    ReleaseSRWLockExclusive(&g_initLock);
+
+    bool workerDone = true;
+    if (initThread != nullptr) {
+        if (GetThreadId(initThread) == GetCurrentThreadId()) {
+            workerDone = false;
+        } else {
+            const DWORD waitRes = WaitForSingleObject(initThread, 1000u);
+            workerDone = (waitRes == WAIT_OBJECT_0);
+        }
+        if (workerDone) {
+            CloseHandle(initThread);
+        }
+    }
+
+    if (!workerDone) {
+        return;
+    }
+
+    IAmdDxExtAntiLagApi* api = nullptr;
+    AcquireSRWLockExclusive(&g_apiCallLock);
+    g_appliedStateValid.store(false, std::memory_order_release);
+    g_appliedEnabled.store(false, std::memory_order_release);
+    g_appliedMaxFps.store(0u, std::memory_order_release);
+    g_stateTransitionPending.store(false, std::memory_order_release);
+    api = g_api.exchange(nullptr, std::memory_order_acq_rel);
+    ReleaseSRWLockExclusive(&g_apiCallLock);
+
+    if (api != nullptr) {
+        (void)CallReleaseAntiLagSeh(api);
+    }
+}
+
 } // namespace
 
 bool IsLowLatencyHookArmed() noexcept {
@@ -481,6 +525,7 @@ void InstallAntiLag2() {
 
     tx.Commit();
     g_hookInstalled.store(true, std::memory_order_release);
+    ru::events::RegisterOnCleanExit(&ShutdownAntiLag2);
     ru::log::Debug("AntiLag2: armed Client::update pre-input hook @ 0x140281470 (awaiting DX11 driver probe).");
 }
 
@@ -494,6 +539,10 @@ struct AsyncAntiLagInitParams {
 AsyncAntiLagInitParams g_asyncInitParams{};
 
 bool FinalizeAntiLag2Init(const AsyncAntiLagInitParams& params, bool notifySettingsSync) noexcept {
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return false;
+    }
+
     IAmdDxExtAntiLagApi* api = nullptr;
     HRESULT hr = CallAmdDxExtCreate11Seh(params.createExt, api);
     const uintptr_t apiVal = reinterpret_cast<uintptr_t>(api);
@@ -504,6 +553,11 @@ bool FinalizeAntiLag2Init(const AsyncAntiLagInitParams& params, bool notifySetti
         ru::log::Debug(
             "AntiLag2: AmdDxExtCreate11 did not provide Anti-Lag 2 DX11 interface (hr=0x%08lX).",
             static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        (void)CallReleaseAntiLagSeh(api);
         return false;
     }
 
@@ -529,6 +583,11 @@ bool FinalizeAntiLag2Init(const AsyncAntiLagInitParams& params, bool notifySetti
     }
 
     AcquireSRWLockExclusive(&g_initLock);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_initLock);
+        (void)CallReleaseAntiLagSeh(api);
+        return false;
+    }
     if (g_available.load(std::memory_order_acquire)) {
         ReleaseSRWLockExclusive(&g_initLock);
         (void)CallReleaseAntiLagSeh(api);
@@ -555,19 +614,23 @@ bool FinalizeAntiLag2Init(const AsyncAntiLagInitParams& params, bool notifySetti
         params.adapterName,
         params.vendorId,
         params.deviceId);
-    if (notifySettingsSync) {
+    if (notifySettingsSync && !g_shuttingDown.load(std::memory_order_acquire)) {
         ru::frostbite::RequestImmediateSettingsSync();
     }
     return true;
 }
 
 DWORD WINAPI AntiLag2InitWorkerProc(LPVOID /*param*/) noexcept {
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return 0u;
+    }
     (void)FinalizeAntiLag2Init(g_asyncInitParams, true);
     return 0u;
 }
 
 bool StartAsyncInitAntiLag2(IUnknown* pDevice) noexcept {
-    if (!g_hookInstalled.load(std::memory_order_acquire) || !pDevice) {
+    if (!g_hookInstalled.load(std::memory_order_acquire) || !pDevice ||
+        g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
     if (g_available.load(std::memory_order_acquire)) {
@@ -619,17 +682,25 @@ bool StartAsyncInitAntiLag2(IUnknown* pDevice) noexcept {
     g_asyncInitParams.deviceId  = deviceId;
     std::memcpy(g_asyncInitParams.adapterName, adapterName, sizeof(adapterName));
 
+    AcquireSRWLockExclusive(&g_initLock);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_initLock);
+        return false;
+    }
     HANDLE hThread = CreateThread(nullptr, 0u, &AntiLag2InitWorkerProc, nullptr, 0u, nullptr);
     if (hThread != nullptr) {
-        CloseHandle(hThread);
+        g_initThread = hThread;
+        ReleaseSRWLockExclusive(&g_initLock);
         return true;
     }
+    ReleaseSRWLockExclusive(&g_initLock);
 
     return FinalizeAntiLag2Init(g_asyncInitParams, true);
 }
 
 bool TryInitAntiLag2(IUnknown* pDevice) noexcept {
-    if (!g_hookInstalled.load(std::memory_order_acquire)) {
+    if (!g_hookInstalled.load(std::memory_order_acquire) ||
+        g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
     if (g_available.load(std::memory_order_acquire)) {
@@ -640,6 +711,10 @@ bool TryInitAntiLag2(IUnknown* pDevice) noexcept {
     }
 
     AcquireSRWLockExclusive(&g_initLock);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_initLock);
+        return false;
+    }
     if (g_available.load(std::memory_order_acquire)) {
         ReleaseSRWLockExclusive(&g_initLock);
         return true;
@@ -721,6 +796,12 @@ bool TryInitAntiLag2(IUnknown* pDevice) noexcept {
         ru::log::Debug(
             "AntiLag2: initial UpdateAntiLagStateDx11 probe failed (hr=0x%08lX); driver does not support Anti-Lag 2.",
             static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_initLock);
+        (void)CallReleaseAntiLagSeh(api);
         return false;
     }
 

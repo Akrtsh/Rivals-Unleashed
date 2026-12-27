@@ -58,7 +58,7 @@ constexpr size_t kMaxPostProcessCallbacks      = 16u;
 constexpr size_t kMaxConfigChangedCallbacks    = 24u;
 constexpr size_t kMaxPreTransparentCallbacks   = 8u;
 constexpr size_t kMaxWndProcObservers          = 8u;
-constexpr size_t kMaxCleanExitCallbacks        = 32u;
+constexpr size_t kMaxCleanExitCallbacks        = 64u;
 constexpr size_t kMaxLifecycleCallbacks        = 8u;
 
 CallbackList<VoidCallback, kMaxPresentCallbacks>                           g_presentCallbacks{"PresentFrame"};

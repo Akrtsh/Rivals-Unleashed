@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "core/HangDebugger.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -40,6 +41,8 @@ std::atomic<int64_t>  g_lastPresentQpc{0};
 std::atomic<uintptr_t> g_gameHwnd{0};
 int64_t               g_qpcFreq = 0;
 
+SRWLOCK                                g_watchdogLock               = SRWLOCK_INIT;
+bool                                    g_watchdogShutdownStarted    = false;
 HANDLE                                  g_stopEvent                  = nullptr;
 HANDLE                                  g_watchdogThread             = nullptr;
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
@@ -877,6 +880,49 @@ DWORD WINAPI HangWatchdogThreadProc(LPVOID) {
     return 0;
 }
 
+void ShutdownHangDebugger() noexcept {
+    HANDLE hThread = nullptr;
+    AcquireSRWLockExclusive(&g_watchdogLock);
+    if (g_watchdogShutdownStarted) {
+        ReleaseSRWLockExclusive(&g_watchdogLock);
+        return;
+    }
+    g_watchdogShutdownStarted = true;
+    hThread = g_watchdogThread;
+    g_watchdogThread = nullptr;
+    if (g_stopEvent != nullptr) {
+        SetEvent(g_stopEvent);
+    }
+    ReleaseSRWLockExclusive(&g_watchdogLock);
+
+    bool joined = false;
+    if (hThread != nullptr) {
+        if (GetCurrentThreadId() != GetThreadId(hThread)) {
+            const DWORD waitRes = WaitForSingleObject(hThread, 1000u);
+            if (waitRes == WAIT_OBJECT_0) {
+                joined = true;
+                CloseHandle(hThread);
+            } else {
+                log::Warn(
+                    "HangDebugger: watchdog thread did not exit within 1000 ms (wait=0x%lX); skipping handle close.",
+                    static_cast<unsigned long>(waitRes));
+            }
+        }
+    } else {
+        joined = true;
+    }
+
+    if (joined) {
+        AcquireSRWLockExclusive(&g_watchdogLock);
+        HANDLE eventToClose = g_stopEvent;
+        g_stopEvent = nullptr;
+        ReleaseSRWLockExclusive(&g_watchdogLock);
+        if (eventToClose != nullptr) {
+            CloseHandle(eventToClose);
+        }
+    }
+}
+
 } // namespace
 
 void InstallHangDebugger() {
@@ -894,13 +940,21 @@ void InstallHangDebugger() {
     const bool crashHooked = InstallUnhandledCrashFilterHook();
 
     if (Config::Get().hangWatchdog) {
+        bool watchdogStarted = false;
+        AcquireSRWLockExclusive(&g_watchdogLock);
         g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (g_stopEvent) {
             g_watchdogThread = CreateThread(nullptr, 0, &HangWatchdogThreadProc, nullptr, 0, nullptr);
-            if (!g_watchdogThread) {
+            if (g_watchdogThread) {
+                watchdogStarted = true;
+            } else {
                 CloseHandle(g_stopEvent);
                 g_stopEvent = nullptr;
             }
+        }
+        ReleaseSRWLockExclusive(&g_watchdogLock);
+        if (watchdogStarted) {
+            ru::events::RegisterOnCleanExit(&ShutdownHangDebugger);
         }
         log::Info(
             "HangDebugger: active (stall watchdog=4.0s, crash handler=%s).",
