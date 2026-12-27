@@ -1536,7 +1536,7 @@ void InstallSlowMoPhysicsFixes() {
         g_physicsFixesInstalled.store(false, std::memory_order_release);
     }
 
-    ru::log::Info(
+    ru::log::Debug(
         "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, damperClamp=%d, forceField=%d, forceFieldCoM=%d, projAttach=%d, physModTf=%d, physModDiv=%d, contactDecay=%d, shoveScale=%d, wpnFfDt=%d, debrisFfDt=%d, hardKf=%d, wheelSpin=%d, nosDt=%d, simpleUpdaters=%u/%zu).",
         suspOk ? 1 : 0, suspDamperClampOk ? 1 : 0, forceFieldOk ? 1 : 0, forceFieldVehPosOk ? 1 : 0, projAttachSyncOk ? 1 : 0,
         physModImpulseTfOk ? 1 : 0, physModImpulseDivOk ? 1 : 0, contactDecayOk ? 1 : 0, shoveApplyOk ? 1 : 0,
@@ -1854,7 +1854,7 @@ void InstallVehicleInterpolation() {
     }
 
     g_vehicleInterpActive.store(true, std::memory_order_release);
-    ru::log::Info(
+    ru::log::Debug(
         "VehicleInterpolation: applied prediction/replication (%s) worldTransform + chassis/body(+0x7D0)/RPM interpolation.",
         repPatched ? "OK" : "SKIPPED");
 

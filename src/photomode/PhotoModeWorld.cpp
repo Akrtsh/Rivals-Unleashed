@@ -1302,7 +1302,7 @@ int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
 
     if (result >= 0 && g_todOverrideActive.load(std::memory_order_acquire) &&
         !g_loggedTodSunApplyOnce.exchange(true, std::memory_order_acq_rel)) {
-        ru::log::Info(
+        ru::log::Debug(
             "PhotoModeWorld: ToD sun/moon track eval (found=%d, hours=%.2f, sunRotX=%.2f, sunRotY=%.2f).",
             evaluatedSun ? 1 : 0,
             static_cast<double>(clampedTarget),
@@ -3690,7 +3690,7 @@ void InstallPhotoModeWorld() noexcept {
     g_valTrackHelpersVerified.store(okValTrack, std::memory_order_release);
 
     g_worldHooksInstalled.store(true, std::memory_order_release);
-    ru::log::Info(
+    ru::log::Debug(
         "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d carCull=%d/%d carLod=%d stencil=%d seq=%d floatTrack=%d valTrack=%d).",
         okTodUpd ? 1 : 0, okTodBlend ? 1 : 0, okWeather ? 1 : 0,
         okDriver ? 1 : 0, okLight ? 1 : 0,
@@ -3727,7 +3727,7 @@ void OnVemUpdateStatesPostHook(void* vem) noexcept {
         g_lastVanillaVeCarWetness.store(vanillaCarWet, std::memory_order_release);
     } else if (applied) {
         if (!g_loggedWetVeApplyOnce.exchange(true, std::memory_order_acq_rel)) {
-            ru::log::Info(
+            ru::log::Debug(
                 "PhotoModeWorld: Live GPU Car Wetness active (VEM ShaderParams %u->%u [upserted=%u: WetCarAmount/rainIntensity], carWet=%.2f, rainInt=%.2f).",
                 diag.shaderParamCountBefore,
                 diag.shaderParamCountAfter,
@@ -3890,7 +3890,7 @@ void OnPhotoModeExitWorld() noexcept {
     if (hiddenCount > 0) {
         int liveDriverCount = 0;
         const int restored = RestoreAllDriversSeh(hiddenCopy, hiddenCount, &liveDriverCount);
-        ru::log::Info("PhotoModeWorld: Local driver restored on exit (restored=%d/%d, liveDrivers=%d).",
+        ru::log::Debug("PhotoModeWorld: Local driver restored on exit (restored=%d/%d, liveDrivers=%d).",
                       restored, hiddenCount, liveDriverCount);
     }
 
@@ -3899,7 +3899,7 @@ void OnPhotoModeExitWorld() noexcept {
     SetStagedAeroOverrides(nullptr, 0, false);
     if (restoreAero && car != nullptr) {
         const AeroApplyStats aeroStats = RestoreAeroFromSnapshot(car, aeroCopy);
-        ru::log::Info(
+        ru::log::Debug(
             "PhotoModeWorld: Active Aero -> Auto on exit (comps=%d, trackers=%d, seqs=%d, updated=%d).",
             aeroStats.compsFound,
             aeroStats.trackersUpdated,
@@ -4030,7 +4030,7 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
             ReleaseSRWLockExclusive(&g_worldLock);
             needVemDirty = true;
             if (!g_loggedTodApplyOnce.exchange(true, std::memory_order_acq_rel)) {
-                ru::log::Info("PhotoModeWorld: ToD override active (target=%.2fh, orig=%.2fh, soloSp=%d).",
+                ru::log::Debug("PhotoModeWorld: ToD override active (target=%.2fh, orig=%.2fh, soloSp=%d).",
                               static_cast<double>(clampedTod),
                               static_cast<double>(todSnap.valid ? todSnap.currentTime : -1.0f),
                               isSoloSp ? 1 : 0);
@@ -4103,7 +4103,7 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
             ReleaseSRWLockExclusive(&g_worldLock);
             needVemDirty = true;
             if (!g_loggedWeatherApplyOnce.exchange(true, std::memory_order_acq_rel)) {
-                ru::log::Info("PhotoModeWorld: Weather override applied (entities=%d, rain=%.2f, snow=%.2f, carWet=%.2f; VEM Car Wetness ShaderParams hooked).",
+                ru::log::Debug("PhotoModeWorld: Weather override applied (entities=%d, rain=%.2f, snow=%.2f, carWet=%.2f; VEM Car Wetness ShaderParams hooked).",
                               updated, static_cast<double>(cRain),
                               static_cast<double>(cSnow), static_cast<double>(cWet));
             }
@@ -4176,7 +4176,7 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
         }
         if (driverToggleChanged || (!g_loggedDriverHideOnce.load(std::memory_order_acquire) && newlyCount > 0)) {
             g_loggedDriverHideOnce.store(true, std::memory_order_release);
-            ru::log::Info(
+            ru::log::Debug(
                 "PhotoModeWorld: Local driver hidden (hasLocalCar=%d, driverComps=%d, driverEntities=%d, newlyHidden=%d, totalHidden=%d, firstVt=0x%llX, visFlags=0x%02X->0x%02X, entFlags=0x%08X->0x%08X).",
                 stats.hasLocalVehicle,
                 stats.driverCompCount,
@@ -4202,13 +4202,13 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
         if (restoreCount > 0) {
             int liveDriverCount = 0;
             const int restored = RestoreAllDriversSeh(toRestore, restoreCount, &liveDriverCount);
-            ru::log::Info(
+            ru::log::Debug(
                 "PhotoModeWorld: Local driver shown (restored=%d/%d, liveDrivers=%d).",
                 restored,
                 restoreCount,
                 liveDriverCount);
         } else if (driverToggleChanged && hasPrev) {
-            ru::log::Info("PhotoModeWorld: Local driver shown (no hidden drivers tracked).");
+            ru::log::Debug("PhotoModeWorld: Local driver shown (no hidden drivers tracked).");
         }
         if (driverToggleChanged) {
             g_loggedDriverHideOnce.store(false, std::memory_order_release);
@@ -4280,7 +4280,7 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                 AcquireSRWLockExclusive(&g_worldLock);
                 g_aeroWasOverridden = false;
                 ReleaseSRWLockExclusive(&g_worldLock);
-                ru::log::Info(
+                ru::log::Debug(
                     "PhotoModeWorld: Active Aero -> Auto (comps=%d, trackers=%d, seqs=%d, updated=%d).",
                     stats.compsFound,
                     stats.trackersUpdated,
@@ -4302,7 +4302,7 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                 g_aeroWasOverridden = true;
                 ReleaseSRWLockExclusive(&g_worldLock);
             }
-            ru::log::Info(
+            ru::log::Debug(
                 "PhotoModeWorld: Active Aero -> %s (comps=%d, trackers=%d, seqs=%d, updated=%d).",
                 GetAeroModeLabel(state.aeroMode),
                 stats.compsFound,

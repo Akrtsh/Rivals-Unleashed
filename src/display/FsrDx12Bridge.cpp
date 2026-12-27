@@ -892,7 +892,7 @@ bool EnsureAmdxcVerifyBypassLocked(HMODULE hAmdxcffx) noexcept {
 
     g_amdxcVerifyHookedModule = hAmdxcffx;
     const uintptr_t rva = validatorAddr - reinterpret_cast<uintptr_t>(hAmdxcffx);
-    log::Info("FsrDx12Bridge: installed amdxcffx64.dll signature-check bypass at RVA 0x%llX.",
+    log::Debug("FsrDx12Bridge: installed amdxcffx64.dll signature-check bypass at RVA 0x%llX.",
               static_cast<unsigned long long>(rva));
     return true;
 }
@@ -1626,10 +1626,10 @@ void LatchBridgeFailureLocked(FsrBridgeState& b, const char* reason, HRESULT hr 
     if (!b.loggedDeviceFail) {
         b.loggedDeviceFail = true;
         if (hr != S_OK) {
-            log::Error("FsrDx12Bridge: %s (hr=0x%08lX); disabling DX12 FSR bridge.",
-                       reason, static_cast<unsigned long>(hr));
+            log::Warn("FsrDx12Bridge: %s (hr=0x%08lX); disabling DX12 FSR bridge.",
+                      reason, static_cast<unsigned long>(hr));
         } else {
-            log::Error("FsrDx12Bridge: %s; disabling DX12 FSR bridge.", reason);
+            log::Warn("FsrDx12Bridge: %s; disabling DX12 FSR bridge.", reason);
         }
     }
 }
@@ -1643,11 +1643,11 @@ void LatchFamilyFailureLocked(FsrBridgeState& b, AntiAliasingMode mode, const ch
     }
     PublishFsrSupportStateLocked();
     if (hr != S_OK) {
-        log::Error("FsrDx12Bridge: %s for %s (hr=0x%08lX); disabling this version.",
-                   reason, GetFsrDisplayName(mode), static_cast<unsigned long>(hr));
+        log::Warn("FsrDx12Bridge: %s for %s (hr=0x%08lX); disabling this version.",
+                  reason, GetFsrDisplayName(mode), static_cast<unsigned long>(hr));
     } else {
-        log::Error("FsrDx12Bridge: %s for %s; disabling this version.",
-                   reason, GetFsrDisplayName(mode));
+        log::Warn("FsrDx12Bridge: %s for %s; disabling this version.",
+                  reason, GetFsrDisplayName(mode));
     }
 }
 
@@ -1804,7 +1804,7 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
 
     if (!b.loggedActive) {
         b.loggedActive = true;
-        log::Info("FsrDx12Bridge: initialized D3D11/D3D12 interop bridge on %ls (vendor=0x%04X, colorFmt=%s).",
+        log::Debug("FsrDx12Bridge: initialized D3D11/D3D12 interop bridge on %ls (vendor=0x%04X, colorFmt=%s).",
                   adapterDesc.Description, adapterDesc.VendorId,
                   b.useR11G11B10 ? "R11G11B10_FLOAT" : "RGBA16F");
     }
@@ -2099,13 +2099,10 @@ bool EnsureContextAndResourcesLocked(
     b.contextHasDebugCheck = wantDebugCheck;
     b.r11TestedForCtx      = !b.useR11G11B10;
 
-    log::Info("FsrDx12Bridge: created %s context (id=0x%llX, %ux%u -> %ux%u, fmt=%s, dbgCheck=%d, dbgViz=%d).",
+    log::Info("FsrDx12Bridge: %s active (%ux%u -> %ux%u, %s).",
               GetFsrDisplayName(mode),
-              static_cast<unsigned long long>(targetVersionId),
               intW, intH, dspW, dspH,
-              b.useR11G11B10 ? "R11G11B10_FLOAT" : "RGBA16F",
-              wantDebugCheck ? 1 : 0,
-              wantDebugViz ? 1 : 0);
+              b.useR11G11B10 ? "R11G11B10_FLOAT" : "RGBA16F");
     return true;
 }
 
@@ -2319,7 +2316,7 @@ const FsrDx12CapabilityReport& ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device)
                         uint32_t minor = 0u;
                         uint32_t patch = 0u;
                         ParseVersionTuple(rawName, versionIds[i], major, minor, patch);
-                        log::Info("FsrDx12Bridge: enumerated provider[%llu]: id=0x%llX name='%s' (major=%u, minor=%u, patch=%u).",
+                        log::Debug("FsrDx12Bridge: enumerated provider[%llu]: id=0x%llX name='%s' (major=%u, minor=%u, patch=%u).",
                                   static_cast<unsigned long long>(i),
                                   static_cast<unsigned long long>(versionIds[i]),
                                   rawName,

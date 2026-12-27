@@ -352,7 +352,7 @@ const MappedFileView* GetOrCreateMappedView(HANDLE hFile) noexcept {
     if (!inserted) {
         UnmapViewOfFile(viewBase);
     } else if (mappedCount <= 16u) {
-        log::Info("CasBundleCacheFix: mapped read-only archive view #%u (%.1f MiB).",
+        log::Debug("CasBundleCacheFix: mapped read-only archive view #%u (%.1f MiB).",
                   mappedCount,
                   static_cast<double>(fileSize) / (1024.0 * 1024.0));
     }
@@ -740,7 +740,7 @@ void* __fastcall hkCasBundleBufferDtor(void* buf, uint32_t flags) {
         if (deferDelete) {
             const uint32_t n = g_deferredEvictCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (n <= 4u) {
-                log::Info("CasBundleCacheFix: deferred eviction of pinned CasBundleBuffer %p (#%u).", buf, n);
+                log::Debug("CasBundleCacheFix: deferred eviction of pinned CasBundleBuffer %p (#%u).", buf, n);
             }
             return buf;
         }
@@ -1533,7 +1533,7 @@ void InstallCasBundleCacheFix() {
         if (origNatGetPos != nullptr) {
             g_origNativeFileGetPos.store(reinterpret_cast<FnNativeFileGetPos>(origNatGetPos), std::memory_order_release);
         }
-        log::Info("CasBundleCacheFix: armed (refcounted CAS eviction deferral + isolated SubStream/NativeFile offset I/O + mapped read-only archive views%s).",
+        log::Debug("CasBundleCacheFix: armed (refcounted CAS eviction deferral + isolated SubStream/NativeFile offset I/O + mapped read-only archive views%s).",
                   g_prefetchVirtualMemory.load(std::memory_order_acquire) != nullptr ? " + PrefetchVirtualMemory" : "");
     } else {
         tx.Rollback();

@@ -174,7 +174,7 @@ BOOL CALLBACK InitPoolOnce(PINIT_ONCE, PVOID, PVOID*) {
 
     g_callerScratch = callerBuf;
     g_workerCount   = started;
-    log::Info("Lz4FastDecoder: started %u CAS decompress worker thread(s) (%u-way parallel runSync).",
+    log::Debug("Lz4FastDecoder: started %u CAS decompress worker thread(s) (%u-way parallel runSync).",
               started, started + 1u);
     return TRUE;
 }
@@ -310,7 +310,7 @@ void InstallLz4FastDecoder() {
                 true)) {
             tx.Commit();
             lz4Ok = true;
-            log::Info("Lz4FastDecoder: armed %s LZ4 block decompressor at 0x%llX.",
+            log::Debug("Lz4FastDecoder: armed %s LZ4 block decompressor at 0x%llX.",
                       useSsse3 ? "MASM SSSE3" : "SSE2",
                       static_cast<unsigned long long>(kAddrLz4DecompressSafe));
         } else {
@@ -353,7 +353,7 @@ void InstallLz4FastDecoder() {
             true)) {
         txRun.Commit();
         ru::events::RegisterOnCleanExit(&ShutdownLz4FastDecoder);
-        log::Info("Lz4FastDecoder: armed parallel CasDecompressJob::runSync hook at 0x%llX (minBlocks=%u).",
+        log::Debug("Lz4FastDecoder: armed parallel CasDecompressJob::runSync hook at 0x%llX (minBlocks=%u).",
                   static_cast<unsigned long long>(kAddrCasJobRunSync),
                   kMinParallelBlocks);
     } else {

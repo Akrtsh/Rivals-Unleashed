@@ -190,7 +190,7 @@ void ApplyAnimatedDriverPatches() {
     tx.Commit();
     g_animatedDriverPatched.store(true, std::memory_order_release);
 
-    ru::log::Info(
+    ru::log::Debug(
         "DriverAndAeroInterpolation: applied ClientAnimatedDriverComponent PreAnimation/PostAnimation & deferred-spawn fixes.");
 }
 
@@ -519,7 +519,7 @@ void ApplyActiveAeroPatches() {
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotReqFI) != kFnReturnFalse ||
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotPostPhys) != kExpectedAnimPostPhys ||
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotOnFI) != kFnNoopStub) {
-        ru::log::Error("DriverAndAeroInterpolation: ClientAnimationComponent vtable @ 0x14154E620 failed verification; skipping active aero patch.");
+        ru::log::Warn("DriverAndAeroInterpolation: ClientAnimationComponent vtable @ 0x14154E620 failed verification; skipping active aero patch.");
         return;
     }
 
@@ -552,7 +552,7 @@ void ApplyActiveAeroPatches() {
     g_origAnimDtor.store(reinterpret_cast<AnimDeletingDtorFn>(origDtor), std::memory_order_release);
 
     g_activeAeroPatched.store(true, std::memory_order_release);
-    ru::log::Info("DriverAndAeroInterpolation: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");
+    ru::log::Debug("DriverAndAeroInterpolation: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");
 }
 
 // ============================================================================
@@ -644,7 +644,7 @@ void ApplyLoosePartWindFlutterFix() {
 
     tx.Commit();
     g_loosePartPatched.store(true, std::memory_order_release);
-    ru::log::Info("DriverAndAeroInterpolation: scaled LoosePartConstraintState::stepHingePendulum wind flutter by dt*30Hz.");
+    ru::log::Debug("DriverAndAeroInterpolation: scaled LoosePartConstraintState::stepHingePendulum wind flutter by dt*30Hz.");
 }
 
 } // namespace

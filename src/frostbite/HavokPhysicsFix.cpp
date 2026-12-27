@@ -292,7 +292,7 @@ void PatchPhysicsSettingsWorkersField(uintptr_t physicsSettingsAddr, uintptr_t f
         return;
     }
     if (ru::seh::WriteFieldSafeNoProtect<uint32_t>(physicsSettingsAddr + fieldOffset, target)) {
-        log::Info("HavokPhysicsFix: enabled %s Havok world workers 0 -> %u (jobWorkers=%u).",
+        log::Debug("HavokPhysicsFix: enabled %s Havok world workers 0 -> %u (jobWorkers=%u).",
                   worldLabel, target, GetConfiguredJobWorkerCount());
     }
 }
@@ -399,7 +399,7 @@ void OnEffectWorldQualityTableMid(SafetyHookContext& ctx) noexcept {
         ok = ru::seh::WriteFieldSafeNoProtect<uint8_t>(dispatcher + p.offset, p.value) && ok;
     }
     if (ok) {
-        log::Info("HavokPhysicsFix: patched Client EffectWorld m_collisionQualityTable "
+        log::Debug("HavokPhysicsFix: patched Client EffectWorld m_collisionQualityTable "
                   "((3,1)/(1,3)/(3,9)/(9,3) -> 2 (DEBRIS_SIMPLE_TOI) for shards; "
                   "slot 8 (8,0)/(0,8) -> 3 (MOVING), (8,4)/(8,5)/(8,8) -> 1 (DISCRETE) for whole props).");
     } else {
@@ -616,11 +616,11 @@ void InstallHavokPhysicsFix() {
         }
     }
     if (velCount > 0u) {
-        log::Info("HavokPhysicsFix: patched %u/4 hkMotionUtil runaway-velocity guards to zero instead of (1,0,0,0).", velCount);
+        log::Debug("HavokPhysicsFix: patched %u/4 hkMotionUtil runaway-velocity guards to zero instead of (1,0,0,0).", velCount);
     }
 
     if (ApplyVerifiedCodePatch(kToiQueueSizePatch)) {
-        log::Info("HavokPhysicsFix: raised hkpWorldCinfo::m_sizeOfToiEventQueue from 250 to 1024.");
+        log::Debug("HavokPhysicsFix: raised hkpWorldCinfo::m_sizeOfToiEventQueue from 250 to 1024.");
     }
 
     uint32_t ttasCount = 0u;
@@ -630,7 +630,7 @@ void InstallHavokPhysicsFix() {
         }
     }
     if (ttasCount > 0u) {
-        log::Info("HavokPhysicsFix: patched %u/6 HavokAsyncStepper lock-xadd spin polls to TTAS loads.", ttasCount);
+        log::Debug("HavokPhysicsFix: patched %u/6 HavokAsyncStepper lock-xadd spin polls to TTAS loads.", ttasCount);
     }
 
     // Enable multi-threaded Client/Server Havok worlds ONLY if both contact-listener
@@ -681,7 +681,7 @@ void InstallHavokPhysicsFix() {
 
         if (mtOk) {
             mtTx.Commit();
-            log::Info("HavokPhysicsFix: armed MT Client/Server Havok world workers (target=%u) with serialized contact listeners.",
+            log::Debug("HavokPhysicsFix: armed MT Client/Server Havok world workers (target=%u) with serialized contact listeners.",
                       targetWorkers);
         } else {
             mtTx.Rollback();
@@ -724,7 +724,7 @@ void InstallHavokPhysicsFix() {
         if (qualityOk) {
             qualityTx.Commit();
             g_dynamicModelSweptEnabled.store(true, std::memory_order_release);
-            log::Info("HavokPhysicsFix: armed Client EffectWorld split quality table "
+            log::Debug("HavokPhysicsFix: armed Client EffectWorld split quality table "
                       "((3,1)/(1,3)/(3,9)/(9,3) -> 2 (DEBRIS_SIMPLE_TOI) for shards; "
                       "slot 8 (8,0)/(8,1)/(8,9) = 3 (MOVING), (8,4)/(8,5)/(8,8) = 1 (DISCRETE) for whole ClientDynamicModelEntity props), "
                       "50.3 rad/s spin cap, 0.5/1.5 damping floors, and zeroed vehicle secondaryBody friction/restitution.");

@@ -328,7 +328,7 @@ void SyncPrebakedSamplers(uintptr_t selfAddr, float appliedBias) noexcept {
         ReleaseSRWLockExclusive(&g_samplerSyncLock);
 
         if (rebuiltCount > 0u && !g_loggedFirstRebuild.exchange(true, std::memory_order_acq_rel)) {
-            log::Info(
+            log::Debug(
                 "SamplerBiasFix: rebuilt pre-baked samplers once per change (bias=%.3f, dbs=%zu/%zu).",
                 static_cast<double>(appliedBias),
                 rebuiltCount,
@@ -449,7 +449,7 @@ void OnBindSamplersRebuildDesc(SafetyHookContext& ctx) {
 
     if ((res.maxAnisotropy != res.rawTier || std::fabs(res.newMipBias - res.oldMipBias) > 1e-4f) &&
         !g_loggedFirstFix.exchange(true, std::memory_order_acq_rel)) {
-        log::Info(
+        log::Debug(
             "SamplerBiasFix: translated per-view sampler rebuild (rawTier=%u -> MaxAnisotropy=%u, MipLODBias=%.3f -> %.3f).",
             res.rawTier,
             res.maxAnisotropy,
@@ -525,7 +525,7 @@ void InstallSamplerBiasFix() {
     }
     tx.Commit();
 
-    log::Info(
+    log::Debug(
         "SamplerBiasFix: armed beginFrame sampler sync @ 0x%llX and rebuild desc mid-hook @ 0x%llX.",
         static_cast<unsigned long long>(kAddrBeginFrame),
         static_cast<unsigned long long>(kAddrBindSamplersHook));

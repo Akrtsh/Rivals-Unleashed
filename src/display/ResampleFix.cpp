@@ -431,7 +431,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         return false;
     }
 
-    log::Info("ResampleFix: compiled 1-pass same-sign bilinear shaders (vs_5_0 + ps_5_0 3x3/4x4).");
+    log::Debug("ResampleFix: compiled 1-pass same-sign bilinear shaders (vs_5_0 + ps_5_0 3x3/4x4).");
     return true;
 }
 
@@ -755,7 +755,7 @@ bool RenderSignedBilinearSinc(
         g_lastLoggedSrcH = srcH;
         g_lastLoggedDstW = dstW;
         g_lastLoggedDstH = dstH;
-        log::Info("ResampleFix: active 1-pass Same-Sign Bilinear %s (%ux%u -> %ux%u, scale=%.2fx%.2f, p=%.2fx%.2f).",
+        log::Debug("ResampleFix: active 1-pass Same-Sign Bilinear %s (%ux%u -> %ux%u, scale=%.2fx%.2f, p=%.2fx%.2f).",
                   snap.use3x3 ? "3x3" : "4x4",
                   srcW, srcH, dstW, dstH,
                   snap.scaleX, snap.scaleY,
@@ -959,7 +959,7 @@ void ReleaseResampleCache() noexcept {
     ReleaseLutLocked();
     ReleaseSRWLockExclusive(&g_d3dLock);
     if (releasedAny) {
-        log::Info("ResampleFix: released cached bilinear LUT (%ux%u).", releasedW, releasedH);
+        log::Debug("ResampleFix: released cached bilinear LUT (%ux%u).", releasedW, releasedH);
     }
 }
 
@@ -1068,7 +1068,7 @@ void InstallResampleFix() noexcept {
     PrecompileHlslShaderAsync("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
                               "ResampleFixSignedBilin.hlsl", "PS_Resample3x3", "ps_5_0", nullptr, kD3dCompileOptLevel3, resHighPrio);
 
-    log::Info("ResampleFix: hooked PostProcessSystem::drawRenderScaleResampleLanczos @ 0x%llX.",
+    log::Debug("ResampleFix: hooked PostProcessSystem::drawRenderScaleResampleLanczos @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawRenderScaleResampleLanczos));
 }
 

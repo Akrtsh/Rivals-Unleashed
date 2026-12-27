@@ -1661,7 +1661,7 @@ void ProcessEncodeJob(EncodeJob& job) noexcept {
             ok = WriteLosslessPngWic(outPath, outW, outH, bgrData, job.exif, job.captureTime);
             if (ok && !g_shuttingDown.load(std::memory_order_acquire)) {
                 const std::string utf8Path = ru::mem::WideToUtf8(outPath);
-                log::Info("PhotoModeCapture: saved lossless PNG with EXIF (%ux%u) -> %s",
+                log::Info("PhotoModeCapture: saved PNG (%ux%u) -> %s",
                           outW, outH, utf8Path.empty() ? "<path>" : utf8Path.c_str());
             }
         } else if (!g_shuttingDown.load(std::memory_order_acquire)) {
@@ -2050,7 +2050,7 @@ void InstallPhotoModeCapture() noexcept {
     }
     tx.Commit();
 
-    log::Info("PhotoModeCapture: armed WorldRenderer::drawView pre-resample mid-hook @ 0x%llX + WIC lossless PNG worker.",
+    log::Debug("PhotoModeCapture: armed WorldRenderer::drawView pre-resample mid-hook @ 0x%llX + WIC lossless PNG worker.",
               static_cast<unsigned long long>(kAddrDrawViewPreResample));
 }
 

@@ -3100,7 +3100,7 @@ void InstallSinglePlayerPauseFix() {
 
     SetPostUISystemUpdateCallback(&OnPostUISystemUpdate);
 
-    log::Info("SinglePlayerPauseFix: Installed native Single-Player simulation pause (Enabled=%d).",
+    log::Debug("SinglePlayerPauseFix: installed (enabled=%d).",
               Config::IsSinglePlayerPauseEnabled() ? 1 : 0);
 }
 

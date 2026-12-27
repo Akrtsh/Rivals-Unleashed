@@ -1023,7 +1023,7 @@ bool RecordZeroCopyMetadataSeh(uint32_t slice) noexcept {
     ReleaseSRWLockExclusive(&g_cacheLock);
 
     if (ok && !g_loggedActive.exchange(true, std::memory_order_acq_rel)) {
-        log::Info(
+        log::Debug(
             "ShadowCascadeCache: active zero-copy direct-render caching (C2/C3, res=%ux%u, fmt=%u, slices=%u, trans=%d).",
             logW,
             logH,
@@ -1207,7 +1207,7 @@ bool SnapshotRefreshedSliceSeh(uint32_t slice, uintptr_t viewAddr, uintptr_t ren
     SafeRelease(dev);
 
     if (ok && !g_loggedActive.exchange(true, std::memory_order_acq_rel)) {
-        log::Info(
+        log::Debug(
             "ShadowCascadeCache: active far-cascade caching (copy fallback, C2/C3, res=%ux%u, fmt=%u, slices=%u, trans=%d).",
             depthTd.Width,
             depthTd.Height,
@@ -1997,7 +1997,7 @@ void InstallShadowCascadeCache() noexcept {
                 &OnSetupSunShadowSlicesMid,
                 "WorldRenderer::setupSunShadowSlices unjitter")) {
             unjitTx.Commit();
-            log::Info("ShadowCascadeCache: armed unjittered sun-cascade frustum hook @ 0x%llX.",
+            log::Debug("ShadowCascadeCache: armed unjittered sun-cascade frustum hook @ 0x%llX.",
                       static_cast<unsigned long long>(kAddrSetupSunShadowSlicesMid));
         } else {
             unjitTx.Rollback();
@@ -2006,7 +2006,7 @@ void InstallShadowCascadeCache() noexcept {
         }
     }
 
-    log::Info("ShadowCascadeCache: armed Sun CSM far-cascade (C2/C3) caching hooks (Default + Unleashed).");
+    log::Debug("ShadowCascadeCache: armed Sun CSM far-cascade (C2/C3) caching hooks (Default + Unleashed).");
 }
 
 } // namespace ru::display

@@ -56,7 +56,7 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
             constexpr auto kPerMonitorAwareV2 = static_cast<intptr_t>(-4);
             if (setContext(reinterpret_cast<DPI_AWARENESS_CONTEXT>(kPerMonitorAwareV2))) {
                 g_dpiFixApplied.store(true, std::memory_order_release);
-                ru::log::Info("DisplayHub: SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) succeeded.");
+                ru::log::Debug("DisplayHub: SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) succeeded.");
                 return;
             }
             const DWORD err = GetLastError();
@@ -81,7 +81,7 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
             const HRESULT hr = setAwareness(kProcessPerMonitorDpiAware);
             if (SUCCEEDED(hr) || hr == E_ACCESSDENIED) {
                 g_dpiFixApplied.store(true, std::memory_order_release);
-                ru::log::Info("DisplayHub: Shcore!SetProcessDpiAwareness(PER_MONITOR) succeeded (hr=0x%08lX).",
+                ru::log::Debug("DisplayHub: Shcore!SetProcessDpiAwareness(PER_MONITOR) succeeded (hr=0x%08lX).",
                               static_cast<unsigned long>(hr));
                 return;
             }
@@ -94,7 +94,7 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
             GetProcAddress(user32, "SetProcessDPIAware"));
         if (setAware && setAware()) {
             g_dpiFixApplied.store(true, std::memory_order_release);
-            ru::log::Info("DisplayHub: user32!SetProcessDPIAware() fallback succeeded.");
+            ru::log::Debug("DisplayHub: user32!SetProcessDPIAware() fallback succeeded.");
             return;
         }
     }
@@ -316,7 +316,7 @@ void ClaimInitialBootFocusOnOwnerThread(HWND hwnd) noexcept {
 
     if (GetForegroundWindow() == hwnd) {
         g_initialBootFocusDone.store(true, std::memory_order_release);
-        ru::log::Info(
+        ru::log::Debug(
             "DisplayHub: Claimed initial foreground focus on boot (HWND=0x%p, attempt=%u, attach=%d).",
             static_cast<void*>(hwnd),
             attempt,
@@ -592,7 +592,7 @@ void EnsureGameWindowSubclassed(HWND hwnd) noexcept {
             g_origGameWndProc   = reinterpret_cast<WNDPROC>(prev);
             g_subclassedUnicode = isUnicode;
             ru::state::SetGameWindowHwnd(hwnd);
-            ru::log::Info(
+            ru::log::Debug(
                 "DisplayHub: Subclassed game HWND 0x%p WndProc (%s) for Photo Mode raw mouse input.",
                 static_cast<void*>(hwnd),
                 isUnicode ? "Unicode" : "ANSI");
@@ -1075,8 +1075,8 @@ void ApplyWindowedMode(
         outerH,
         swpFlags);
 
-    ru::log::Info("DisplayHub: Applied centered Windowed mode (%dx%d client, outer %dx%d at %d,%d).",
-                  reqW, reqH, outerW, outerH, posX, posY);
+    ru::log::Info("DisplayHub: applied centered Windowed mode (%dx%d at %d,%d).",
+                  reqW, reqH, posX, posY);
 }
 
 void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
@@ -1246,7 +1246,7 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
         } else {
             ru::frostbite::ForceRefreshEngineSettings(ResolveGameWindowHwnd());
         }
-        ru::log::Info(
+        ru::log::Debug(
             "DisplayHub: Rejected SetFullscreenState(TRUE) in %s mode (returning DXGI_ERROR_NOT_CURRENTLY_AVAILABLE; exitHr=0x%08lX).",
             mode == WindowMode::Borderless ? "Borderless" : "Windowed",
             static_cast<unsigned long>(exitHr));
@@ -1524,7 +1524,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         SyncWindowedDx11ScreenDimensionsSeh(
             pSwapChain, cachedHwnd, triggeredResize, oldW, oldH, newW, newH);
         if (triggeredResize) {
-            ru::log::Info(
+            ru::log::Debug(
                 "DisplayHub: Armed Dx11Screen resize sync (%ux%u -> %ux%u) to keep backbuffer and UI viewport aligned.",
                 oldW, oldH, newW, newH);
         }
@@ -1554,8 +1554,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     if ((Flags & DXGI_PRESENT_TEST) == 0) {
         if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
             ru::log::Info(
-                "DisplayHub: Enforcing VSync=%u (SyncInterval=%u, gameRequested=%u) in IDXGISwapChain::Present.",
-                desiredSyncInterval,
+                "DisplayHub: enforcing VSync=%u (game requested %u).",
                 desiredSyncInterval,
                 SyncInterval);
         }
@@ -1572,7 +1571,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         Flags |= DXGI_PRESENT_ALLOW_TEARING;
         addedTearingFlag = true;
         if (!g_loggedTearingPresent.exchange(true, std::memory_order_relaxed)) {
-            ru::log::Info("DisplayHub: Presenting with DXGI_PRESENT_ALLOW_TEARING (VSync=0, Flip Model).");
+            ru::log::Info("DisplayHub: tearing enabled (VSync=0, Flip Model).");
         }
     }
 
@@ -1654,7 +1653,7 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
 
     g_swapChainVtableHooked = true;
     if (ok) {
-        ru::log::Info("DisplayHub: Hooked IDXGISwapChain (Present/SetFullscreenState/ResizeBuffers/ResizeTarget; honest windowed state).");
+        ru::log::Debug("DisplayHub: hooked IDXGISwapChain (Present/SetFullscreenState/ResizeBuffers/ResizeTarget).");
     } else {
         ru::log::Warn("DisplayHub: Partial failure hooking IDXGISwapChain vtable slots.");
     }
@@ -1687,7 +1686,7 @@ void ConfigureDxgiMaxFrameLatency(IUnknown* pDevice) noexcept {
     const HRESULT hr = dxgiDevice1->SetMaximumFrameLatency(2u);
     dxgiDevice1->Release();
     if (SUCCEEDED(hr)) {
-        ru::log::Info("DisplayHub: Set IDXGIDevice1::SetMaximumFrameLatency(2).");
+        ru::log::Debug("DisplayHub: Set IDXGIDevice1::SetMaximumFrameLatency(2).");
     } else {
         ru::log::Debug("DisplayHub: IDXGIDevice1::SetMaximumFrameLatency(2) returned hr=0x%08lX.",
                        static_cast<unsigned long>(hr));
@@ -1735,7 +1734,6 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
 
     {
         DXGI_SWAP_CHAIN_DESC localDesc = *pDesc;
-        const bool wasExclusive = !localDesc.Windowed;
 
         if (mode != WindowMode::Fullscreen) {
             // Keep DXGI windowed in Borderless and Windowed modes.
@@ -1843,14 +1841,13 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                                         ? "borderless windowed"
                                         : (mode == WindowMode::Windowed ? "windowed" : "fullscreen");
             ru::log::Info(
-                "DisplayHub: Created %s swapchain (%ux%u, buffers=%u, swapEffect=%s, tearing=%d, gameRequestedWindowed=%d).",
+                "DisplayHub: created %s swapchain (%ux%u, buffers=%u, %s, tearing=%d).",
                 modeLabel,
                 localDesc.BufferDesc.Width,
                 localDesc.BufferDesc.Height,
                 localDesc.BufferCount,
                 usedFlipModel ? "FLIP_DISCARD" : "DISCARD",
-                usedAllowTearing ? 1 : 0,
-                wasExclusive ? 0 : 1);
+                usedAllowTearing ? 1 : 0);
         }
     }
 
@@ -1894,7 +1891,7 @@ void HookFactoryVtable(void* pFactory) {
     if (InstallInlineHookStartDisabled(
             createSwapChainTarget, reinterpret_cast<void*>(&Hooked_CreateSwapChain), g_createSwapChainHook)) {
         g_factoryVtableHooked = true;
-        ru::log::Info("DisplayHub: Hooked IDXGIFactory::CreateSwapChain.");
+        ru::log::Debug("DisplayHub: Hooked IDXGIFactory::CreateSwapChain.");
     } else {
         ru::log::Warn("DisplayHub: Failed to hook IDXGIFactory::CreateSwapChain.");
     }
@@ -1947,7 +1944,7 @@ void InstallDisplayHub() {
                 reinterpret_cast<void*>(&Hooked_CreateDXGIFactory),
                 g_createDXGIFactoryHook,
                 true)) {
-            ru::log::Info("DisplayHub: Hooked dxgi.dll!CreateDXGIFactory.");
+            ru::log::Debug("DisplayHub: Hooked dxgi.dll!CreateDXGIFactory.");
         } else {
             ru::log::Warn("DisplayHub: Failed to hook dxgi.dll!CreateDXGIFactory.");
         }
@@ -1958,7 +1955,7 @@ void InstallDisplayHub() {
                 reinterpret_cast<void*>(&Hooked_CreateDXGIFactory1),
                 g_createDXGIFactory1Hook,
                 true)) {
-            ru::log::Info("DisplayHub: Hooked dxgi.dll!CreateDXGIFactory1.");
+            ru::log::Debug("DisplayHub: Hooked dxgi.dll!CreateDXGIFactory1.");
         } else {
             ru::log::Warn("DisplayHub: Failed to hook dxgi.dll!CreateDXGIFactory1.");
         }
@@ -1982,7 +1979,7 @@ void InstallDisplayHub() {
                     reinterpret_cast<void*>(&Hooked_ApplyWindowedMove),
                     g_applyWindowedMoveHook)) {
                 g_windowedMoveHooked = true;
-                ru::log::Info("DisplayHub: Hooked vanilla windowed MoveWindow helper at 0x%llX.",
+                ru::log::Debug("DisplayHub: Hooked vanilla windowed MoveWindow helper at 0x%llX.",
                               static_cast<unsigned long long>(kAddrApplyWindowedMove));
             } else {
                 ru::log::Warn("DisplayHub: Failed to hook MoveWindow helper at 0x%llX.",
@@ -2062,7 +2059,7 @@ void InstallDisplayHub() {
                     "Dx11RenderDevice::presentScreens(postMonitorSwitchFs)");
             }
             if (ok) {
-                ru::log::Info("DisplayHub: Armed post-SetFullscreenState(TRUE) Flip Model ResizeBuffers hooks (enter=1, monSwitch=%d).",
+                ru::log::Debug("DisplayHub: Armed post-SetFullscreenState(TRUE) Flip Model ResizeBuffers hooks (enter=1, monSwitch=%d).",
                               ok2 ? 1 : 0);
             } else {
                 ru::log::Warn("DisplayHub: Failed to arm post-SetFullscreenState(TRUE) mid-hook at 0x%llX.",
@@ -2205,7 +2202,7 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
             RequestFullscreenTaskbarStyleOnOwnerThread(hwnd);
         }
     }
-    ru::log::Info("DisplayHub: Staged Exclusive Fullscreen (%ux%u) for Dx11Render transition.", resW, resH);
+    ru::log::Info("DisplayHub: switching to Exclusive Fullscreen (%ux%u).", resW, resH);
     ru::log::Flush();
     ru::frostbite::RequestImmediateSettingsSync();
 }

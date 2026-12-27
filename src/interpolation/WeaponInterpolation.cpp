@@ -163,7 +163,7 @@ void InstallWeaponInterpolation() {
         !ru::mem::IsMemoryReadable(kAddrWeaponPostPhysicsMid, 16) ||
         !ru::hooks::VerifyFunctionPdataContaining(
             kAddrWeaponPostPhysicsMid, 0x1408FFD17ULL, 0x1408FFFBFULL, "WeaponInterpolation::postPhysicsMid", true)) {
-        ru::log::Error("WeaponInterpolation: target mid-hook .pdata bounds mismatch; skipping.");
+        ru::log::Warn("WeaponInterpolation: target mid-hook .pdata bounds mismatch; skipping.");
         return;
     }
 
@@ -175,7 +175,7 @@ void InstallWeaponInterpolation() {
         *reinterpret_cast<const uintptr_t*>(kSlotWeaponSub58) != kExpectedWeaponSub58 ||
         *reinterpret_cast<const uintptr_t*>(kSlotWeaponSubB0) != kExpectedWeaponSubB0 ||
         *reinterpret_cast<const uintptr_t*>(kSlotWeaponSubC8) != kExpectedWeaponSubC8) {
-        ru::log::Error("WeaponInterpolation: ClientVehicleWeaponEntity vtable verification failed; skipping.");
+        ru::log::Warn("WeaponInterpolation: ClientVehicleWeaponEntity vtable verification failed; skipping.");
         return;
     }
 
@@ -193,7 +193,7 @@ void InstallWeaponInterpolation() {
         void** outOrig,
         const char* label) -> bool {
         if (*reinterpret_cast<const uintptr_t*>(slotAddr) != expectedFunc) {
-            ru::log::Error("WeaponInterpolation: vtable slot 0x%llX mismatch for %s.",
+            ru::log::Warn("WeaponInterpolation: vtable slot 0x%llX mismatch for %s.",
                            static_cast<unsigned long long>(slotAddr), label);
             return false;
         }
@@ -350,7 +350,7 @@ void InstallWeaponInterpolation() {
     o_weaponOnDeinit.store(reinterpret_cast<WeaponOnDeinitFn>(origOnDeinit), std::memory_order_release);
     o_weaponDtor.store(reinterpret_cast<WeaponDtorFn>(origDtor), std::memory_order_release);
 
-    ru::log::Info("WeaponInterpolation: installed (arena-safe ClientVehicleWeaponEntity SideTable + MI dtor hooks active).");
+    ru::log::Debug("WeaponInterpolation: installed (ClientVehicleWeaponEntity SideTable + dtor hooks).");
 }
 
 } // namespace ru::interp

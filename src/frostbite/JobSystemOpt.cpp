@@ -534,7 +534,7 @@ void InstallJobSystemOpt() noexcept {
         }
     }
 
-    ru::log::Info(
+    ru::log::Debug(
         "JobSystemOpt: MaxProcessorCount 6 -> %d (hwCpus=%d, targetWorkers=%u), JobThreadPriority -1 -> 0%s, waitBackoff=%d, mutexBackoff=%d, resetSkip=%d, selectiveWake=%d",
         targetMaxProc,
         hwCpus,

@@ -867,12 +867,12 @@ void Config::FlushLoadDiagnostics() noexcept {
             snap.maxFps);
     } else if (report.outcome == IniLoadOutcome::NotFound) {
         log::Info(
-            "RivalsUnleashed.ini not found; using built-in defaults (LogLevel=%s, MaxFps=%d).",
+            "Config: RivalsUnleashed.ini not found; using defaults (LogLevel=%s, MaxFps=%d).",
             log::FormatLogLevel(snap.logLevel),
             snap.maxFps);
     } else {
         log::Info(
-            "Loaded configuration from %s (LogLevel=%s).",
+            "Config: loaded %s (LogLevel=%s).",
             pathStr,
             log::FormatLogLevel(snap.logLevel));
     }

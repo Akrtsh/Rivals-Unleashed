@@ -1726,7 +1726,7 @@ void InstallCameraShakeFixes() {
         g_torusSpring2Hook, kAddrTorusSpringSite2, kAddrTorusSpringStart, kAddrTorusSpringEnd,
         kSigTorusSpring2, sizeof(kSigTorusSpring2), &OnTorusSpringAlphaMid<kAddrTorusSpringResume2>, "TorusTransposer spring 2");
 
-    ru::log::Info(
+    ru::log::Debug(
         "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d, torusDt=%d, extSpring=%d, extLerp=%d, extFov=%d, collDt=%d, pitchGrad=%d/%d/%d, shake=%d/%d, fovDiv=%d, hitchLerp=%d/%d, damperDiv=%d, camCloud=%d, torusSpring=%d/%d).",
         bounceOk ? 1 : 0, impactOk ? 1 : 0, hsOk ? 1 : 0, wobbleOk ? 1 : 0, gameplayOk ? 1 : 0, torusOk ? 1 : 0,
         extSpringOk ? 1 : 0, extLerpOk ? 1 : 0, extFovOk ? 1 : 0,
@@ -1834,7 +1834,7 @@ void InstallCameraInterpolation() {
         *reinterpret_cast<const uintptr_t*>(kCinebotCameraVtPostSimUpdate) != kExpectedVtPostSimUpdate ||
         *reinterpret_cast<const uintptr_t*>(kCinebotCameraVtOnActivate) != kExpectedVtOnActivate ||
         *reinterpret_cast<const uintptr_t*>(kCinebotCameraVtOnDeactivate) != kExpectedVtOnDeactivate) {
-        ru::log::Error("CameraInterpolation: CinebotCamera vtable verification failed; skipping camera interpolation.");
+        ru::log::Warn("CameraInterpolation: CinebotCamera vtable verification failed; skipping camera interpolation.");
         return;
     }
 
@@ -1903,7 +1903,7 @@ void InstallCameraInterpolation() {
 
     InstallCameraShakeFixes();
 
-    ru::log::Info("CameraInterpolation: installed (Cinebot SideTable + Hideout camera state fix + Photo Mode hook active).");
+    ru::log::Debug("CameraInterpolation: installed (Cinebot SideTable + Hideout camera state fix + Photo Mode hook active).");
 }
 
 bool IsActiveCameraTimelineCutscene() noexcept {

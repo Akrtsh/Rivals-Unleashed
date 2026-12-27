@@ -248,7 +248,7 @@ void OnSubsystemPostInit() noexcept {
             api->registerWndProcObserver(&ProfilerWndProcObserver);
         }
     }
-    ru::log::Info("Profiler: standalone RivalsProfiler.asi attached (F7 buffer viewer, Ctrl+F7 Halton jitter, F8 overlay, F9 CSV dump).");
+    ru::log::Info("Profiler: RivalsProfiler.asi attached (F7 buffer viewer, Ctrl+F7 jitter, F8 overlay, F9 CSV dump).");
     ru::log::Flush();
 }
 

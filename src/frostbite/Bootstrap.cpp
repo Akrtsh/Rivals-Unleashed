@@ -232,7 +232,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     SetTerrainVtSlotWaitFrames(waitFrames);
 
     if (cfg.maxFps == 0) {
-        log::Info("Bootstrap: Framerate MaxFps=0 -> unlimited framerate active.");
+        log::Debug("Bootstrap: Framerate MaxFps=0 -> unlimited framerate active.");
     }
 
     args.emplace_back("-disable-client-correction");
@@ -400,9 +400,9 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     ctx.rdx = static_cast<uintptr_t>(g_persistedArgStrings->size());
     ctx.r8 = reinterpret_cast<uintptr_t>(g_persistedArgv->data());
 
-    log::Info("Bootstrap: applied ExecutionContext arguments (%zu tokens).", g_persistedArgStrings->size());
+    log::Debug("Bootstrap: applied ExecutionContext arguments (%zu tokens).", g_persistedArgStrings->size());
     if (!detectedDataPath.empty()) {
-        log::Info("Bootstrap: ExecutionContext preserving -dataPath '%s'.", detectedDataPath.c_str());
+        log::Info("Bootstrap: preserving -dataPath '%s'.", detectedDataPath.c_str());
     }
     log::Debug("Bootstrap: ExecutionContext args: %s", summary.c_str());
     log::Flush();
@@ -412,7 +412,7 @@ void FireEngineReadyInternal(const char* triggerSource) {
     std::call_once(g_engineReadyOnce, [triggerSource]() {
         RestoreEarlyIatHooks();
 
-        log::Info("Bootstrap: engine unpack barrier passed via %s; installing hooks.", triggerSource ? triggerSource : "unknown");
+        log::Debug("Bootstrap: engine unpack barrier passed via %s; installing hooks.", triggerSource ? triggerSource : "unknown");
 
         // Pre-warm SafetyHook's global allocator on this single bootstrap thread before
         // installing any hook (mitigates /Zc:threadSafeInit- static init races).
@@ -468,7 +468,7 @@ void FireEngineReadyInternal(const char* triggerSource) {
                     &OnExecutionContextCtor,
                     "fb::ExecutionContext::ctor")) {
                 tx.Commit();
-                log::Info("Bootstrap: installed ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
+                log::Debug("Bootstrap: installed ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
             } else {
                 tx.Rollback();
                 log::Error("Bootstrap: failed to install ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
@@ -592,9 +592,9 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
     ReleaseSRWLockExclusive(&g_iatHookLock);
 
     if (logDiagnostics) {
-        log::Info("Bootstrap: armed %d early IAT hook(s).", totalArmed);
+        log::Debug("Bootstrap: armed %d early IAT hook(s).", totalArmed);
     } else if (newlyArmed > 0) {
-        log::Info("Bootstrap: armed %d deferred IAT hook(s) (total=%d).", newlyArmed, totalArmed);
+        log::Debug("Bootstrap: armed %d deferred IAT hook(s) (total=%d).", newlyArmed, totalArmed);
     }
 
     return totalArmed;

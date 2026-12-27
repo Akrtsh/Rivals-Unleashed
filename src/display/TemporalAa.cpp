@@ -2086,7 +2086,7 @@ void InitTemporalAa() noexcept {
         "Copy.hlsl", "PS_Copy", "ps_5_0", nullptr, kD3dCompileOptLevel3, false);
 
     ru::events::RegisterOnCleanExit(&ShutdownTemporalAa);
-    log::Info("TemporalAa: armed drawRootView/drawFinalPost/worldOverlay hooks.");
+    log::Debug("TemporalAa: armed drawRootView/drawFinalPost/worldOverlay hooks.");
 }
 
 void ShutdownTemporalAa() noexcept {

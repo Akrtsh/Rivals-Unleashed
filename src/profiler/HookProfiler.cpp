@@ -22,7 +22,7 @@ namespace ru::profiler {
 namespace {
 
 constexpr size_t kMaxMidSlots   = 384u;
-constexpr size_t kMaxHookRecs   = 512u;
+constexpr size_t kMaxHookRecs   = 1024u;
 
 #pragma warning(push)
 #pragma warning(disable: 4324)
@@ -65,6 +65,7 @@ bool IsUltraHotWorkerMidTarget(uintptr_t target) noexcept {
 MidSlot             g_midSlots[kMaxMidSlots]{};
 std::atomic<size_t> g_midSlotCount{0};
 std::atomic<bool>   g_loggedOverflow{false};
+std::atomic<bool>   g_loggedRecOverflow{false};
 
 SRWLOCK             g_hookRecLock = SRWLOCK_INIT;
 InstalledHookRecord g_hookRecs[kMaxHookRecs]{};
@@ -191,6 +192,9 @@ void RecordInstalledHook(uint8_t kind, uintptr_t target, const char* label) noex
             target,
             (label != nullptr) ? label : "",
         };
+    } else if (!g_loggedRecOverflow.exchange(true, std::memory_order_relaxed)) {
+        ru::log::Warn("HookProfiler: installed-hook table full (%zu slots); dropping remaining records.",
+                      kMaxHookRecs);
     }
     ReleaseSRWLockExclusive(&g_hookRecLock);
 }

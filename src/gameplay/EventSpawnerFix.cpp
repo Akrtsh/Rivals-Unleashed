@@ -315,7 +315,7 @@ void __fastcall Hooked_SpawnerOnAiSpawnSucceeded(void* spawner, void* spawnedAiV
         CaptureSpawnerFallbackStartPosSeh(spawnerAddr);
         bool spawnedEmpty = false;
         if (ApplySpawnerFreeRoamWaitOverrideSeh(spawnerAddr, spawnedEmpty)) {
-            log::Info(
+            log::Debug(
                 "EventSpawnerFix: armed FreeRoam-independent AI wait on spawner 0x%llX for HP launcher 0x%llX (spawnedAiEmpty=%d).",
                 static_cast<unsigned long long>(spawnerAddr),
                 static_cast<unsigned long long>(hpAddr),
@@ -342,7 +342,7 @@ void __fastcall Hooked_SpawnerOnAiSpawnFailed(void* spawner) {
             origSucceeded(spawner, emptyAiVec);
             bool spawnedEmpty = false;
             ApplySpawnerFreeRoamWaitOverrideSeh(spawnerAddr, spawnedEmpty);
-            log::Info(
+            log::Debug(
                 "EventSpawnerFix: bypassed AI-budget spawn failure in WaitingForAiSpawnState (HP=0x%llX, spawner=0x%llX).",
                 static_cast<unsigned long long>(hpAddr),
                 static_cast<unsigned long long>(spawnerAddr));
@@ -351,7 +351,7 @@ void __fastcall Hooked_SpawnerOnAiSpawnFailed(void* spawner) {
 
         // Gate B fallback: WaitingForAiAliveState (+0x588) 15.0s timeout @ 0x140B7A488 -> advance to Countdown (+0x628).
         if (spawnerState == (spawnerAddr + 0x588ULL) && AdvanceSpawnerToCountdownSeh(spawner, spawnerAddr)) {
-            log::Info(
+            log::Debug(
                 "EventSpawnerFix: advanced spawner 0x%llX past WaitingForAiAlive timeout for HP launcher 0x%llX.",
                 static_cast<unsigned long long>(spawnerAddr),
                 static_cast<unsigned long long>(hpAddr));
@@ -378,7 +378,7 @@ bool __fastcall Hooked_AiWaypointRacerCanSpawn(void* listener, void* pendingPlay
     uintptr_t spawnerState = 0;
     const uintptr_t hpAddr = ResolveActiveHotPursuitLauncherFromSpawnerSeh(spawnerAddr, spawnerState);
     if (hpAddr != 0 && spawnerState == (spawnerAddr + 0x4E8ULL)) {
-        log::Info(
+        log::Debug(
             "EventSpawnerFix: overrode singleplayer AI-racer pre-check veto under full AI budget (HP=0x%llX, spawner=0x%llX).",
             static_cast<unsigned long long>(hpAddr),
             static_cast<unsigned long long>(spawnerAddr));
@@ -401,7 +401,7 @@ bool __fastcall Hooked_AiHpCopCanSpawn(void* listener, void* pendingPlayersSet, 
     uintptr_t spawnerState = 0;
     const uintptr_t hpAddr = ResolveActiveHotPursuitLauncherFromSpawnerSeh(spawnerAddr, spawnerState);
     if (hpAddr != 0 && spawnerState == (spawnerAddr + 0x4E8ULL)) {
-        log::Info(
+        log::Debug(
             "EventSpawnerFix: overrode HP AI-cop pre-check veto under full AI budget (HP=0x%llX, spawner=0x%llX).",
             static_cast<unsigned long long>(hpAddr),
             static_cast<unsigned long long>(spawnerAddr));
@@ -431,7 +431,7 @@ bool __fastcall Hooked_AiWaypointRacerDoSpawn(void* listener, void* pendingPlaye
         // 0x140B7A794, insert @ 0x140B7A7A9) instead of launching with 0 participants.
         uintptr_t emptyAiVec[4] = {0, 0, 0, 0};
         Hooked_SpawnerOnAiSpawnSucceeded(reinterpret_cast<void*>(spawnerAddr), emptyAiVec);
-        log::Info(
+        log::Debug(
             "EventSpawnerFix: promoted synchronous 0-slot AI-racer spawn to solo HP launch (HP=0x%llX, spawner=0x%llX).",
             static_cast<unsigned long long>(hpAddr),
             static_cast<unsigned long long>(spawnerAddr));
@@ -465,7 +465,7 @@ void OnHpSpawnerEmptyCopList(SafetyHookContext& ctx) {
     // registers ebx=1 & r13=spawner match 0x140B7DE10: jne 0x140B7DE21).
     CaptureSpawnerFallbackStartPosSeh(ctx.r13);
     ctx.rip = kAddrSpawnerCreateCopGameMode;
-    log::Info(
+    log::Debug(
         "EventSpawnerFix: proceeding with Hot Pursuit launch (HP=0x%llX, spawner=0x%llX) with 0 initial AI participants; ambient pursuit & LateJoin active.",
         static_cast<unsigned long long>(hpAddr),
         static_cast<unsigned long long>(ctx.r13));
@@ -646,7 +646,7 @@ void InstallEventSpawnerFix() {
     g_origRaceGameModeInit.store(reinterpret_cast<FnRaceGameModeInit>(origRaceInit), std::memory_order_release);
     g_hooksInstalled.store(true, std::memory_order_release);
 
-    log::Info(
+    log::Debug(
         "EventSpawnerFix: armed Hot Pursuit launcher hooks (vtSpawnOk=0x%llX, vtSpawnFail=0x%llX, vtRacerAi=0x%llX/0x%llX, vtCopAi=0x%llX, vtRaceInit=0x%llX, emptyCopMid=0x%llX -> 0x%llX).",
         static_cast<unsigned long long>(kVtableSlotSpawnerOnAiSpawnSucceeded),
         static_cast<unsigned long long>(kVtableSlotSpawnerOnAiSpawnFailed),

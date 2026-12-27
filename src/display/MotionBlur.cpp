@@ -1446,7 +1446,7 @@ void InstallMotionBlur() {
     }
     StartAsyncShaderPrecompile();
     ru::events::RegisterOnCleanExit(&OnCleanExitMotionBlur);
-    log::Info("MotionBlur: installed Stage 20 scatter-as-gather subsystem.");
+    log::Debug("MotionBlur: installed post-AA tile motion blur hooks.");
 }
 
 void SetPhotoModeMotionBlurParams(const PhotoModeMotionBlurParams& params) noexcept {
@@ -1878,7 +1878,6 @@ bool ExecuteDeferredMotionBlur(
 
     const uint32_t logTw = v.tileW;
     const uint32_t logTh = v.tileH;
-    const bool logRadial = p.useRadial;
     SafeRelease(p.mvSrv);
     SafeRelease(p.linearDepthSrv);
     ReleaseSRWLockExclusive(&g_mb->lock);
@@ -1886,9 +1885,8 @@ bool ExecuteDeferredMotionBlur(
 
     if (!g_loggedFirstDraw.exchange(true, std::memory_order_acq_rel)) {
         log::Info(
-            "MotionBlur: post-AA active (%ux%u, tiles=%ux%u, maxPx=%.1f, radial=%u, srgbIn=%u, srgbOut=%u).",
-            colorWidth, colorHeight, logTw, logTh, maxBlurPx,
-            logRadial ? 1u : 0u, decodeSrgbInput ? 1u : 0u, encodeSrgbOutput ? 1u : 0u);
+            "MotionBlur: active (%ux%u, tiles=%ux%u, maxPx=%.1f).",
+            colorWidth, colorHeight, logTw, logTh, maxBlurPx);
     }
     return true;
 }

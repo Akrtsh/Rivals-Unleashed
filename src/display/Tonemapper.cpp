@@ -716,7 +716,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         return failLocked();
     }
 
-    log::Info("Tonemapper: compiled fused 64^3 3D LUT (%s) GT7 / AgX DX11 Combine pipeline.",
+    log::Debug("Tonemapper: compiled fused 64^3 3D LUT (%s) GT7 / AgX DX11 Combine pipeline.",
               (g_fusedLutFormat == DXGI_FORMAT_R10G10B10A2_UNORM) ? "R10G10B10A2" : "RGBA8");
     return true;
 }
@@ -1231,12 +1231,10 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
     const int modeTag = static_cast<int>(mode);
     const int prevLogged = g_lastLoggedActiveMode.exchange(modeTag, std::memory_order_acq_rel);
     if (prevLogged != modeTag) {
-        log::Info("Tonemapper: %s active (vp=%.0fx%.0f, flags=0x%02X, path=%s).",
-                  useAgx ? "AgX" : "GT7 (Rec.2020)",
+        log::Info("Tonemapper: %s active (%.0fx%.0f).",
+                  useAgx ? "AgX" : "GT7",
                   vp.Width,
-                  vp.Height,
-                  flags,
-                  useFast07 ? "fused64-fast07" : "fused64-uber");
+                  vp.Height);
     }
     return true;
 }
@@ -1277,7 +1275,7 @@ void __fastcall Hooked_DrawTonemap(void* ppDrawCtx, const void* tonemapParams) {
         } else {
             const int prevLogged = g_lastLoggedActiveMode.exchange(0, std::memory_order_acq_rel);
             if (prevLogged > 0) {
-                log::Info("Tonemapper: switched back to vanilla Frostbite tonemapper.");
+                log::Info("Tonemapper: switched back to default Frostbite tonemapper.");
             }
         }
     }
@@ -1361,7 +1359,7 @@ void InstallTonemapper() noexcept {
     PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
                               "TonemapCombine.hlsl", "PS_TonemapFusedUber", "ps_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
 
-    log::Info("Tonemapper: hooked PostProcessSystem::drawTonemap @ 0x%llX (mode=%s).",
+    log::Debug("Tonemapper: hooked PostProcessSystem::drawTonemap @ 0x%llX (mode=%s).",
               static_cast<unsigned long long>(kAddrDrawTonemap), modeName);
 }
 

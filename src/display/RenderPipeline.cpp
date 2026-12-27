@@ -38,7 +38,7 @@ void InstallRenderPipeline() noexcept {
     }
     ru::events::RegisterOnPreTransparentBeforeRadial(&OnPreTransparentBeforeRadial);
     ru::events::RegisterOnPreTransparentAfterRadial(&OnPreTransparentAfterRadial);
-    log::Info("RenderPipeline: registered Stage 21 pre-transparent pass coordinators.");
+    log::Debug("RenderPipeline: registered Stage 21 pre-transparent pass coordinators.");
 }
 
 void NotifyPipelineDofPassthrough(uint32_t viewIndex, bool passthrough) noexcept {

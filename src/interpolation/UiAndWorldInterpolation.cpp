@@ -2533,7 +2533,7 @@ void InstallUiAndWorldInterpolation() {
         }
     }
 
-    ru::log::Info(
+    ru::log::Debug(
         "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, UiRepeat=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/skipVel=%d/skipShard=%d/budget=%d/debrisOrder=%d).",
         static_cast<bool>(*g_targetSlotUpdateHook) ? 1 : 0,
         static_cast<bool>(*g_menuRenderRateInputMidHook) ? 1 : 0,

@@ -290,7 +290,7 @@ bool EnsureGpuContext(void* swapChainPtr) noexcept {
         }
     }
     g_gpuOwnerTid.store(tid, std::memory_order_release);
-    ru::log::Info("Profiler: initialized D3D11 GPU profiler on thread %u.", tid);
+    ru::log::Debug("Profiler: initialized D3D11 GPU profiler on thread %u.", tid);
     return true;
 }
 
@@ -705,7 +705,7 @@ void InstallGpuPassProbes() noexcept {
         }
     }
 
-    ru::log::Info("Profiler: installed %d GPU pass probe(s).", ok);
+    ru::log::Debug("Profiler: installed %d GPU pass probe(s).", ok);
 }
 
 void OnGpuFrameBegin(void* swapChainPtr) noexcept {

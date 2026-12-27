@@ -176,7 +176,7 @@ void InstallHudScalingFix() {
                     "UICppScreen::setupViewport scale-up")) {
                 tx.Commit();
                 g_uiViewportScaleHooked = true;
-                ru::log::Info("HudScalingFix: Installed UICppScreen::setupViewport 4K/16:10 scaling fix at 0x%llX.",
+                ru::log::Debug("HudScalingFix: Installed UICppScreen::setupViewport 4K/16:10 scaling fix at 0x%llX.",
                               static_cast<unsigned long long>(kAddrUICppScreenSetupSite));
             } else {
                 tx.Rollback();
@@ -213,7 +213,7 @@ void InstallHudScalingFix() {
                     "WorldRenderer::prepareView HUD overlay RT")) {
                 tx.Commit();
                 g_prepareViewHudRtHooked = true;
-                ru::log::Info(
+                ru::log::Debug(
                     "HudScalingFix: Installed WorldRenderer::prepareView native-res HUD RT fix at 0x%llX.",
                     static_cast<unsigned long long>(kAddrPrepareViewHudOverlayRtSite));
             } else {
@@ -250,7 +250,7 @@ void InstallHudScalingFix() {
                     "PostProcessSystem::drawTonemap Chromostereopsis CA")) {
                 tx.Commit();
                 g_drawTonemapCaHooked = true;
-                ru::log::Info("HudScalingFix: Installed drawTonemap Chromostereopsis CA resolution-scaling fix at 0x%llX.",
+                ru::log::Debug("HudScalingFix: Installed drawTonemap Chromostereopsis CA resolution-scaling fix at 0x%llX.",
                               static_cast<unsigned long long>(kAddrDrawTonemapCaSite));
             } else {
                 tx.Rollback();

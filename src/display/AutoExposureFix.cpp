@@ -1030,7 +1030,7 @@ void OnDrawFinalPostAutoExposureMid(SafetyHookContext& ctx) {
     }
 
     if (!g_loggedFirstActive.exchange(true, std::memory_order_relaxed)) {
-        ru::log::Info(
+        ru::log::Debug(
             "AutoExposureFix: Active full-coverage FP32 CS luminance metering (%ux%u, rect=[%u,%u..%u,%u], logAvg=%u).",
             texW,
             texH,
@@ -1213,7 +1213,7 @@ void InstallAutoExposureFix() noexcept {
     PrecompileHlslShaderAsync("AutoExposureFix", kAutoExposureReduce2Hlsl, std::strlen(kAutoExposureReduce2Hlsl),
                               "AutoExposureReduce2.hlsl", "CS_LogLumaReduce2", "cs_5_0");
 
-    ru::log::Info(
+    ru::log::Debug(
         "AutoExposureFix: Installed full-coverage CS metering, exponential adaptation, camera-cut reset, and tryMap guard (tryMap=%d).",
         tryMapOk ? 1 : 0);
 }

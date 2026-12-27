@@ -550,7 +550,7 @@ void LoadShaderCacheAtInit(ShaderCacheState* state) noexcept {
                                   ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
                                      static_cast<double>(freq.QuadPart))
                                   : 0.0;
-            log::Info("D3d11Helpers: loaded %u cached DXBC shader(s) from disk (%.2f ms).", loaded, ms);
+            log::Debug("D3d11Helpers: loaded %u cached DXBC shader(s) from disk (%.2f ms).", loaded, ms);
         }
     } catch (...) {
         // Non-fatal: missing or unreadable cache simply falls back to HLSL compilation.
@@ -949,7 +949,7 @@ DWORD WINAPI ShaderPrecompileWorkerProc(LPVOID param) {
     }
 
     if (totalCompiled > 0u) {
-        log::Info("D3d11Helpers: background precompiled %u HLSL shader(s) into DXBC cache (%u worker(s)).",
+        log::Debug("D3d11Helpers: background precompiled %u HLSL shader(s) into DXBC cache (%u worker(s)).",
                   totalCompiled,
                   peakWorkers);
     }

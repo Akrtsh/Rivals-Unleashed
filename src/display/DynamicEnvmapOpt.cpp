@@ -1830,7 +1830,7 @@ void OnDrawEnvPostLoopMid(SafetyHookContext& ctx) {
 
     const int curResInt = static_cast<int>(res.colorDesc.Width);
     if (allCachedNow && g_lastLoggedRes.exchange(curResInt, std::memory_order_acq_rel) != curResInt) {
-        log::Info(
+        log::Debug(
             "DynamicEnvmapOpt: active zero-copy depth + deferred color copy + SPD mipgen (%ux%u, mips=%u, fmt=%u, depthFmt=%u).",
             res.colorDesc.Width,
             res.colorDesc.Height,
@@ -2046,7 +2046,7 @@ void InstallDynamicEnvmapOpt() noexcept {
                 "WorldRenderer::createDynamicEnvmapTargets depth mipCount=1");
         if (targetPatchOk) {
             targetPatchTx.Commit();
-            log::Info("DynamicEnvmapOpt: enabled color cubemap UAV, depth cubemap SRV, and depth mipCount = 1.");
+            log::Debug("DynamicEnvmapOpt: enabled color cubemap UAV, depth cubemap SRV, and depth mipCount = 1.");
         } else {
             targetPatchTx.Rollback();
             log::Warn("DynamicEnvmapOpt: cubemap target bind/mip patch verification failed; rolled back.");
@@ -2062,7 +2062,7 @@ void InstallDynamicEnvmapOpt() noexcept {
     PrecompileHlslShaderAsync("DynamicEnvmapOpt", kEnvOptHlsl, sizeof(kEnvOptHlsl) - 1u,
                               "DynamicEnvmapOpt.hlsl", "CS_DownsampleTail", "cs_5_0");
 
-    log::Info("DynamicEnvmapOpt: armed 3 sides/frame (half-rate) amortization + depth-guided cubemap parallax reprojection.");
+    log::Debug("DynamicEnvmapOpt: armed 3 sides/frame (half-rate) amortization + depth-guided cubemap parallax reprojection.");
 }
 
 } // namespace ru::display

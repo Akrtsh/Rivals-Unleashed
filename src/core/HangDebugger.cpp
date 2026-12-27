@@ -903,10 +903,10 @@ void InstallHangDebugger() {
             }
         }
         log::Info(
-            "HangDebugger active (4.0s frame-stall profiler & UnhandledExceptionFilter crash unwinder=%d).",
-            crashHooked ? 1 : 0);
+            "HangDebugger: active (stall watchdog=4.0s, crash handler=%s).",
+            crashHooked ? "on" : "off");
     } else if (crashHooked) {
-        log::Info("HangDebugger: UnhandledExceptionFilter crash unwinder armed (frame-stall watchdog disabled).");
+        log::Info("HangDebugger: crash handler active (stall watchdog disabled).");
     }
 }
 

@@ -353,7 +353,7 @@ void InstallEaAudioCoreFix() {
     // 1. Esp0Decoder::decodeBlock unsigned packet length fix (movsx -> movzx)
     if (hooks::VerifyFunctionPdataContaining(kAddrEsp0MovsxSite, kAddrEsp0MovsxBegin, kAddrEsp0MovsxEnd, "Esp0Decoder::decodeBlock(movzx)", true) &&
         mem::PatchBytesVerified(kAddrEsp0MovsxSite, kExpectedEsp0Movsx, kPatchedEsp0Movzx, sizeof(kExpectedEsp0Movsx), "Esp0Decoder::decodeBlock(movzx)")) {
-        log::Info("EaAudioCoreFix: patched Esp0Decoder::decodeBlock Speex packet length movsx -> movzx.");
+        log::Debug("EaAudioCoreFix: patched Esp0Decoder::decodeBlock Speex packet length movsx -> movzx.");
     }
 
     // 2. Registered EAAudioCore decoder ring-queue NULL guards (L32P, PFN0, Xas1, P6B0, Esp0)
@@ -381,7 +381,7 @@ void InstallEaAudioCoreFix() {
         tryInstall(g_esp0NullHook,     kAddrEsp0NullSite,     kAddrEsp0NullBegin, kAddrEsp0NullEnd, kSigEsp0Null,     sizeof(kSigEsp0Null),     &OnEsp0NullMid,     "EaAudioCore::Esp0Decoder(NullRing)");
 
         if (decInstalled > 0u) {
-            log::Info("EaAudioCoreFix: installed %u/5 registered EAAudioCore decoder empty-ring NULL guards.", decInstalled);
+            log::Debug("EaAudioCoreFix: installed %u/5 registered EAAudioCore decoder empty-ring NULL guards.", decInstalled);
         }
     }
 
@@ -391,7 +391,7 @@ void InstallEaAudioCoreFix() {
         tx.SetDrainCounter(&g_activeAudioCoreCalls, 200);
         if (tx.AddMidVerified(g_setStrategyHook, kAddrSetStrategySite, kSigSetStrategy, sizeof(kSigSetStrategy), &OnSetScopeStrategyMid, "SoundScopeManager::setScopeStrategy")) {
             tx.Commit();
-            log::Info("EaAudioCoreFix: installed SoundScopeManager::setScopeStrategy NULL guard.");
+            log::Debug("EaAudioCoreFix: installed SoundScopeManager::setScopeStrategy NULL guard.");
         }
     }
 
@@ -402,7 +402,7 @@ void InstallEaAudioCoreFix() {
         if (tx.AddMidVerified(g_scopeUpdateCsHook, kAddrScopeUpdateCsSite, kSigScopeUpdateCsSite, sizeof(kSigScopeUpdateCsSite), &OnScopeUpdateInsideCsMid, "SoundScopeManager::update(ScopeCS)")) {
             if (mem::PatchBytesVerified(kAddrScopeUpdateNopSite, kExpectedScopeUpdateUnlocked, kPatchedScopeUpdateNop13, sizeof(kExpectedScopeUpdateUnlocked), "SoundScopeManager::update(UnlockedAdd)")) {
                 tx.Commit();
-                log::Info("EaAudioCoreFix: moved SoundScopeManager::update m_elapsedSec increment inside ScopeCS.");
+                log::Debug("EaAudioCoreFix: moved SoundScopeManager::update m_elapsedSec increment inside ScopeCS.");
             }
         }
     }
@@ -413,7 +413,7 @@ void InstallEaAudioCoreFix() {
         tx.SetDrainCounter(&g_activeAudioCoreCalls, 200);
         if (tx.AddMidVerified(g_spsCtorHook, kAddrSpsCtorSite, kSigSpsCtor, sizeof(kSigSpsCtor), &OnHwStreamSpsCtorMid, "HwStreamSpsReader::ctor")) {
             tx.Commit();
-            log::Info("EaAudioCoreFix: installed HwStreamSpsReader::ctor NULL fileName guard.");
+            log::Debug("EaAudioCoreFix: installed HwStreamSpsReader::ctor NULL fileName guard.");
         }
     }
 
@@ -422,7 +422,7 @@ void InstallEaAudioCoreFix() {
         tx.SetDrainCounter(&g_activeAudioCoreCalls, 200);
         if (tx.AddMidVerified(g_fftGrowHook, kAddrFftGrowSite, kSigFftGrow, sizeof(kSigFftGrow), &OnFftGrowAllocMid, "FftConvolutionReverb::growSignalIRBuffer")) {
             tx.Commit();
-            log::Info("EaAudioCoreFix: installed FftConvolutionReverb::growSignalIRBuffer OOM guard.");
+            log::Debug("EaAudioCoreFix: installed FftConvolutionReverb::growSignalIRBuffer OOM guard.");
         }
     }
 }

@@ -721,7 +721,7 @@ void OnBeginRootView(
              internalWidth != prevRenderW ||
              displayWidth != prevDisplayW ||
              fromDriver != prevFromDriver)) {
-            log::Info(
+            log::Debug(
                 "Upscaler: jitter phase count = %u (source=%s, %ux%u -> %ux%u, mipBias=%.2f).",
                 appliedPeriod,
                 sourceTag,
@@ -856,7 +856,7 @@ void InitUpscaler() noexcept {
         "Upscaler", kHlslFsr1Rcas, sizeof(kHlslFsr1Rcas) - 1u,
         "Fsr1Rcas.hlsl", "PS_Fsr1Rcas", "ps_5_0", nullptr, kD3dCompileOptLevel3, fsr1HighPrio);
 
-    log::Info("Upscaler: registered DX12 FSR 3/4 bridge and conditional FSR 1 EASU/RCAS.");
+    log::Debug("Upscaler: registered DX12 FSR 3/4 bridge and conditional FSR 1 EASU/RCAS.");
 }
 
 void ShutdownUpscaler() noexcept {
@@ -1145,7 +1145,7 @@ bool DispatchFsr1Spatial(
     SafeRelease(vs);
 
     if (logFirst) {
-        log::Info("Upscaler: active conditional FSR 1 EASU/RCAS (%ux%u -> %ux%u, sharp=%.2f).",
+        log::Info("Upscaler: FSR 1 active (%ux%u -> %ux%u, sharpness=%.2f).",
                   srcW, srcH, dstW, dstH, static_cast<double>(clampedSharp));
     }
     return true;

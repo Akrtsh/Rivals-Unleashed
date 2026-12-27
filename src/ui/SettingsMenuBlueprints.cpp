@@ -310,6 +310,7 @@ void LeaveBlueprintCs() noexcept {
 }
 
 void LogOnceOrDebug(std::atomic<bool>& flag, const char* fmt, ...) noexcept {
+    (void)flag;
     if (!fmt) {
         return;
     }
@@ -322,11 +323,7 @@ void LogOnceOrDebug(std::atomic<bool>& flag, const char* fmt, ...) noexcept {
         return;
     }
     buf[sizeof(buf) - 1] = '\0';
-    if (!flag.exchange(true, std::memory_order_acq_rel)) {
-        log::Info("%s", buf);
-    } else {
-        log::Debug("%s", buf);
-    }
+    log::Debug("%s", buf);
 }
 
 void* CloneWidgetRef(const void* templateWidgetRef, const char* instanceName, void* overrideBp) noexcept {

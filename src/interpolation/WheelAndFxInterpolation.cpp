@@ -383,7 +383,7 @@ void ApplyWheelNfsPatches() {
                     &OnWheelSteerSmoothMid,
                     "RaceVehicle::updateWheelVisuals(FL/FR steer smoothing)")) {
                 tx.Commit();
-                ru::log::Info("WheelAndFxInterpolation: installed per-wheel FL/FR steer smoothing fix at 0x%llX.",
+                ru::log::Debug("WheelAndFxInterpolation: installed per-wheel FL/FR steer smoothing fix at 0x%llX.",
                               static_cast<unsigned long long>(kAddrWheelSteerSmoothSite));
             } else {
                 tx.Rollback();
@@ -936,7 +936,7 @@ void ApplyEmitterRibbonPatches() {
     }
 
     tx.Commit();
-    ru::log::Info(
+    ru::log::Debug(
         "WheelAndFxInterpolation: applied ribbonSpawnRate (%s), lifetime30Hz (%s), normTimeClamp (%s/%s/%s), and TurboAccessoryActive (%s) fixes.",
         ribbonOk ? "OK" : "SKIPPED",
         lifetimeOk ? "OK" : "SKIPPED",
@@ -1347,7 +1347,7 @@ void ApplyHighFpsParticleFixes() {
         "EmitterQuadRenderer::dispatchVisibleWorkers(MotionStretch)");
 
     tx.Commit();
-    ru::log::Info(
+    ru::log::Debug(
         "WheelAndFxInterpolation: high-FPS particle fixes installed (lifetimeFrames=%d, bboxEma=%d/%d/%d, turbNoise0=%d/%d/%d, motionStretch=%d).",
         lifetimeOk ? 1 : 0,
         ribbonEmaOk ? 1 : 0, quadEmaOk ? 1 : 0, meshEmaOk ? 1 : 0,
@@ -1866,7 +1866,7 @@ void ApplyContactTrailSkidMarkInterpolation() {
     g_origContactTrailDtor.store(reinterpret_cast<FnContactTrailDtor>(origDtor), std::memory_order_release);
     g_origContactTrailOnDeinit.store(reinterpret_cast<FnContactTrailOnDeinit>(origDeinit), std::memory_order_release);
     g_origContactTrailUpdaterUpdate.store(reinterpret_cast<FnContactTrailUpdaterUpdate>(origUpdate), std::memory_order_release);
-    ru::log::Info("WheelAndFxInterpolation: ContactTrailManagerEntity tire skidmark head interpolation installed.");
+    ru::log::Debug("WheelAndFxInterpolation: ContactTrailManagerEntity tire skidmark head interpolation installed.");
 }
 
 } // namespace
@@ -1880,7 +1880,7 @@ void InstallWheelAndFxInterpolation() {
     ApplyFxComponentPatches();
     ApplyContactTrailSkidMarkInterpolation();
 
-    ru::log::Info("WheelAndFxInterpolation: applied null-guarded WheelNFS, ClientRaceLightComponent, and ClientFxComponent hooks.");
+    ru::log::Debug("WheelAndFxInterpolation: applied null-guarded WheelNFS, ClientRaceLightComponent, and ClientFxComponent hooks.");
 }
 
 } // namespace ru::interp

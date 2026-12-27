@@ -1581,7 +1581,7 @@ void InstallHelicopterInterpolation() {
             "ClientAttackHeliEntity::pidAlphaClamp");
     }
 
-    ru::log::Info(
+    ru::log::Debug(
         "HelicopterInterpolation: enabled physics-isolated frame interpolation on "
         "ClientVehicleWeaponProjectileEntity (0x%llX) + ClientAttackHeliEntity (0x%llX) + "
         "ClientVehicleHeliProjectileReplicationComponent::vt[42] (0x%llX) [pidHitchClamp=%d].",

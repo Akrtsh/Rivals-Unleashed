@@ -319,7 +319,7 @@ void InstallVegetationFix() {
         }
     }
 
-    ru::log::Info(
+    ru::log::Debug(
         "VegetationFix: installed (dissolve=%d, simLeak=%d, breakPart=%d).",
         dissolveOk ? 1 : 0, simLeakOk ? 1 : 0, breakPartOk ? 1 : 0);
 }

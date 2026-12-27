@@ -980,7 +980,7 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
         g_initAttempted.store(true, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_initLock);
         SafeReleaseDeviceSeh(candidateDev);
-        ru::log::Info(
+        ru::log::Debug(
             "NvidiaReflex: GPU/driver does not support Reflex DX11 (vendor=0x%04X, device=0x%04X, '%s', status=%d); feature hidden.",
             vendorId,
             deviceId,
@@ -1016,10 +1016,10 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
     }
 
     ru::log::Info(
-        "NvidiaReflex: NVIDIA Reflex DX11 detected and initialized via nvapi64.dll (vendor=0x%04X, device=0x%04X, '%s', fullMarkers=%d, pclStats=%d).",
+        "NvidiaReflex: initialized on '%s' (vendor=0x%04X, device=0x%04X, markers=%d, pclStats=%d).",
+        adapterName,
         vendorId,
         deviceId,
-        adapterName,
         g_markerPipelineReady.load(std::memory_order_acquire) ? 1 : 0,
         g_pclProviderRegistered ? 1 : 0);
     return true;
@@ -1069,19 +1069,16 @@ bool StepNvidiaReflexBeforeInput() noexcept {
                 const unsigned int targetFps = ResolveDriverTargetFps(cfg);
                 if (wantMinIntervalUs == 0u || targetFps == 0u) {
                     ru::log::Info(
-                        "NvidiaReflex: mode=%s (FPS limit=Unlimited; Frostbite FPS cap bypassed, markerOpt=%u).",
-                        DescribeReflexMode(wantMode),
-                        static_cast<unsigned int>(params.bUseMarkersToOptimize));
+                        "NvidiaReflex: mode=%s (uncapped; Frostbite FPS cap bypassed).",
+                        DescribeReflexMode(wantMode));
                 } else {
                     ru::log::Info(
-                        "NvidiaReflex: mode=%s (FPS limit=%u, interval=%u us; using Reflex frame limiter, markerOpt=%u).",
+                        "NvidiaReflex: mode=%s (maxFPS=%u; using Reflex frame limiter).",
                         DescribeReflexMode(wantMode),
-                        targetFps,
-                        wantMinIntervalUs,
-                        static_cast<unsigned int>(params.bUseMarkersToOptimize));
+                        targetFps);
                 }
             } else {
-                ru::log::Info("NvidiaReflex: mode=Off (restored Frostbite frame limiter; PCLStats latency reporting stays active).");
+                ru::log::Info("NvidiaReflex: mode=Off (restored Frostbite frame limiter).");
             }
         } else {
             ru::log::Warn(

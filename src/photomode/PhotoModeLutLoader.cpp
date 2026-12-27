@@ -1110,8 +1110,8 @@ int LoadShippedLutsInternal() noexcept {
         }
 
         const ULONGLONG elapsedMs = GetTickCount64() - tStart;
-        ru::log::Info(
-            "PhotoModeLutLoader: loaded %d/%d native Redview County 32x32x32 RGBA8 3D LUTs in %llu ms.",
+        ru::log::Debug(
+            "PhotoModeLutLoader: loaded %d/%d 3D LUTs in %llu ms.",
             loadedCount, kShippedLutCount, static_cast<unsigned long long>(elapsedMs));
         return loadedCount;
     } catch (const std::exception& e) {

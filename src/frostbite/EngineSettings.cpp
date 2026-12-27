@@ -496,7 +496,7 @@ double GetTargetDisplayRefreshRateDouble(HWND hwnd, bool forceRequery = false) {
     ReleaseSRWLockExclusive(&g_refreshRateCacheLock);
 
     if (changed) {
-        log::Info("EngineSettings: MaxFps=-1 -> detected active display refresh rate %.2f Hz.", queriedHz);
+        log::Info("EngineSettings: detected display refresh rate %.2f Hz (MaxFps=-1).", queriedHz);
     }
     return queriedHz;
 }
@@ -980,7 +980,7 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
 
     if (changed || !g_loggedVisualTerrainClamp) {
         g_loggedVisualTerrainClamp = true;
-        log::Info(
+        log::Debug(
             "%s: enforced VisualTerrainSettings (SkipMipSpeed=%.0f, AtlasFactor=%ux%u, RenderJobs=%u/%u, ClodFrames=%u, StreamInstBuf=%u, CompressJobs=%u, SlotWait=%u, PatchSlots=%u)",
             sourceTag ? sourceTag : "SettingsManager",
             *reinterpret_cast<const float*>(bytes + g_settingsMeta.offVtTextureSkipMipSpeed),
@@ -1020,7 +1020,7 @@ void ClampTerrainStreamingSettingsLocked(uint8_t* bytes) {
 
     if (changed || !g_loggedTerrainStreamingClamp) {
         g_loggedTerrainStreamingClamp = true;
-        log::Info(
+        log::Debug(
             "EngineSettings: enforced TerrainStreamingSettings (ActiveFreeLoadJobs=%u, HeightAtlas=%ux%u, MaskAtlas=%ux%u, ColorAtlas=%ux%u)",
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsActiveFreeDataLoadJobCount),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsHeightfieldAtlasXFactor),
@@ -1051,7 +1051,7 @@ void ClampAudioSettingsLocked(uint8_t* bytes) {
 
     if (changed || !g_loggedAudioSettingsClamp) {
         g_loggedAudioSettingsClamp = true;
-        log::Info(
+        log::Debug(
             "EngineSettings: enforced AudioSettings (DataManagerMaxReadIssue=%u, DataManagerMaxReadActive=%u)",
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offAudioDataMgrMaxReadIssue),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offAudioDataMgrMaxReadActive));
@@ -1097,13 +1097,13 @@ void ApplySettingsToContainer(
                                      ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offMaxVariableFps)
                                      : -1.0f;
             if (cfg.maxFps == 0) {
-                log::Info(
+                log::Debug(
                     "EngineSettings: live GameTimeSettings (MaxVariableFps=Unlimited[%.0f], MaxSimFps=%.1f, ForceSimRate=%u)",
                     curVar,
                     curSim,
                     curForce);
             } else {
-                log::Info(
+                log::Debug(
                     "EngineSettings: live GameTimeSettings (MaxVariableFps=%.2f, MaxSimFps=%.1f, ForceSimRate=%u)",
                     curVar,
                     curSim,
@@ -1170,7 +1170,7 @@ void ApplySettingsToContainer(
             auto* dntPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDoubleNoTickWait);
             if (*dntPtr != 0u) {
                 *dntPtr = 0u;
-                log::Info("EngineSettings: set GameTimeSettings.DoubleNoTickWait=0");
+                log::Debug("EngineSettings: set GameTimeSettings.DoubleNoTickWait=0");
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -1196,7 +1196,7 @@ void ApplySettingsToContainer(
             const float curDzA = (g_settingsMeta.offPcGamepadDeadZoneAxis != 0)
                                      ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneAxis)
                                      : 0.15f;
-            log::Info(
+            log::Debug(
                 "EngineSettings: live ClientSettings (VisualFrameInterpolation=%u, VsyncEnable=%u, PCGamepadDeadZoneCenter=%.2f, PCGamepadDeadZoneAxis=%.2f)",
                 curVfi,
                 curVs,
@@ -1208,7 +1208,7 @@ void ApplySettingsToContainer(
             auto* vfiPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offVisualFrameInterp);
             if (*vfiPtr != 1) {
                 *vfiPtr = 1;
-                log::Info("EngineSettings: enabled ClientSettings.VisualFrameInterpolation=1");
+                log::Debug("EngineSettings: enabled ClientSettings.VisualFrameInterpolation=1");
             }
         }
         // ClientSettings.VsyncEnable (+0xC9) has zero runtime readers in NFS14.exe;
@@ -1230,7 +1230,7 @@ void ApplySettingsToContainer(
             }
         }
         if (deadzoneChanged) {
-            log::Info(
+            log::Debug(
                 "EngineSettings: set ClientSettings stick deadzone (Center=%.2f, Axis=%.3f, %d%%)",
                 wantDeadzoneCenter,
                 wantDeadzoneAxis,
@@ -1296,14 +1296,14 @@ void ApplySettingsToContainer(
             auto* ipPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offInterpolatePoses);
             if (*ipPtr != 0) {
                 *ipPtr = 0;
-                log::Info("EngineSettings: set AntSettings.InterpolatePoses=0");
+                log::Debug("EngineSettings: set AntSettings.InterpolatePoses=0");
             }
         }
         if (g_settingsMeta.offForcePoseUpdate != 0) {
             auto* fpPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offForcePoseUpdate);
             if (*fpPtr != 1) {
                 *fpPtr = 1;
-                log::Info("EngineSettings: set AntSettings.ForcePoseUpdate=1");
+                log::Debug("EngineSettings: set AntSettings.ForcePoseUpdate=1");
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -1318,14 +1318,14 @@ void ApplySettingsToContainer(
             auto* bordersPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offBordersEnable);
             if (*bordersPtr != wantBorders) {
                 *bordersPtr = wantBorders;
-                log::Info("EngineSettings: set WindowSettings.BordersEnable=%u", static_cast<unsigned>(wantBorders));
+                log::Debug("EngineSettings: set WindowSettings.BordersEnable=%u", static_cast<unsigned>(wantBorders));
             }
         }
         if (g_settingsMeta.offFullscreenAutoSize != 0) {
             auto* fsAutoPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offFullscreenAutoSize);
             if (*fsAutoPtr != wantFsAuto) {
                 *fsAutoPtr = wantFsAuto;
-                log::Info("EngineSettings: set WindowSettings.FullscreenAutoSize=%u", static_cast<unsigned>(wantFsAuto));
+                log::Debug("EngineSettings: set WindowSettings.FullscreenAutoSize=%u", static_cast<unsigned>(wantFsAuto));
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -1339,14 +1339,14 @@ void ApplySettingsToContainer(
                 auto* fsModePtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreenModeEnable);
                 if (*fsModePtr != 0) {
                     *fsModePtr = 0;
-                    log::Info("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=0");
+                    log::Debug("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=0");
                 }
             }
             if (g_settingsMeta.offDxFullscreen != 0) {
                 auto* fsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreen);
                 if (*fsPtr != 0) {
                     *fsPtr = 0;
-                    log::Info("EngineSettings: set DxDisplaySettings.Fullscreen=0");
+                    log::Debug("EngineSettings: set DxDisplaySettings.Fullscreen=0");
                 }
             }
         } else if (enforceFullscreenFlags) {
@@ -1354,14 +1354,14 @@ void ApplySettingsToContainer(
                 auto* fsModePtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreenModeEnable);
                 if (*fsModePtr != 1u) {
                     *fsModePtr = 1u;
-                    log::Info("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=1");
+                    log::Debug("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=1");
                 }
             }
             if (g_settingsMeta.offDxFullscreen != 0) {
                 auto* fsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreen);
                 if (*fsPtr != 1u) {
                     *fsPtr = 1u;
-                    log::Info("EngineSettings: set DxDisplaySettings.Fullscreen=1");
+                    log::Debug("EngineSettings: set DxDisplaySettings.Fullscreen=1");
                 }
             }
         }
@@ -1370,7 +1370,7 @@ void ApplySettingsToContainer(
             auto* vsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxVsyncEnable);
             if (*vsPtr != want) {
                 *vsPtr = want;
-                log::Info("EngineSettings: set DxDisplaySettings.VSyncEnable=%u", static_cast<unsigned>(want));
+                log::Debug("EngineSettings: set DxDisplaySettings.VSyncEnable=%u", static_cast<unsigned>(want));
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -1389,7 +1389,7 @@ void ApplySettingsToContainer(
             if (!std::isfinite(*scalePtr) || std::fabs(*scalePtr - desiredScale) > 0.001f) {
                 const float prevScale = *scalePtr;
                 *scalePtr = desiredScale;
-                log::Info("EngineSettings: set GameRenderSettings.ResolutionScale: %.2f -> %.2f%s",
+                log::Debug("EngineSettings: set GameRenderSettings.ResolutionScale: %.2f -> %.2f%s",
                           prevScale,
                           desiredScale,
                           isTempOverride ? " (temporary override)" : "");
@@ -1400,13 +1400,13 @@ void ApplySettingsToContainer(
                 auto* rfsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderFullscreen);
                 if (*rfsPtr != 0) {
                     *rfsPtr = 0;
-                    log::Info("EngineSettings: set GameRenderSettings.Fullscreen=0");
+                    log::Debug("EngineSettings: set GameRenderSettings.Fullscreen=0");
                 }
             } else if (enforceFullscreenFlags) {
                 auto* rfsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderFullscreen);
                 if (*rfsPtr != 1u) {
                     *rfsPtr = 1u;
-                    log::Info("EngineSettings: set GameRenderSettings.Fullscreen=1");
+                    log::Debug("EngineSettings: set GameRenderSettings.Fullscreen=1");
                 }
             }
         }
@@ -1414,7 +1414,7 @@ void ApplySettingsToContainer(
             auto* fvsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offForceVsyncEnable);
             if (*fvsPtr != 0) {
                 *fvsPtr = 0;
-                log::Info("EngineSettings: cleared GameRenderSettings.ForceVSyncEnable=0");
+                log::Debug("EngineSettings: cleared GameRenderSettings.ForceVSyncEnable=0");
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -1462,7 +1462,7 @@ void ApplySettingsToContainer(
                 const bool targetChanged = (desiredAa != g_lastLoggedAaTarget);
                 g_lastLoggedAaTarget = desiredAa;
                 if (targetChanged) {
-                    log::Info("EngineSettings: set WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
+                    log::Debug("EngineSettings: set WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
                 } else {
                     log::Debug("EngineSettings: re-applied WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
                 }
@@ -1528,7 +1528,7 @@ void ApplySettingsToContainer(
                 const bool modeChanged = (g_lastLoggedShadowMode != 1);
                 g_lastLoggedShadowMode = 1;
                 if (modeChanged) {
-                    log::Info(
+                    log::Debug(
                         "EngineSettings: configured WorldRenderSettings for Unleashed shadows "
                         "(Sun=%u D24S8, ViewDist=%.0fm, FirstSlice=%.2f, Spot=%u D24S8)",
                         kUnleashedSunShadowResolution,
@@ -1589,7 +1589,7 @@ void ApplySettingsToContainer(
                 const bool modeChanged = (g_lastLoggedShadowMode != 0);
                 g_lastLoggedShadowMode = 0;
                 if (modeChanged) {
-                    log::Info("EngineSettings: restored stock WorldRenderSettings shadow targets (D16, FirstSlice=0.25, Spot=512)");
+                    log::Debug("EngineSettings: restored stock WorldRenderSettings shadow targets (D16, FirstSlice=0.25, Spot=512)");
                 } else {
                     log::Debug("EngineSettings: re-applied stock shadow targets.");
                 }
@@ -1612,7 +1612,7 @@ void ApplySettingsToContainer(
             if (*qualPtr != wantQuality) {
                 const uint32_t prevQual = *qualPtr;
                 *qualPtr = wantQuality;
-                log::Info("EngineSettings: fixed WorldRenderSettings.ShadowmapQuality: %u -> %u (res=%u)",
+                log::Debug("EngineSettings: fixed WorldRenderSettings.ShadowmapQuality: %u -> %u (res=%u)",
                           prevQual, wantQuality, curRes);
             }
         }
@@ -1666,7 +1666,7 @@ void ApplySettingsToContainer(
                 const bool modeChanged = (g_lastLoggedReflectionMode != 1);
                 g_lastLoggedReflectionMode = 1;
                 if (modeChanged) {
-                    log::Info(
+                    log::Debug(
                         "EngineSettings: configured WorldRenderSettings for Unleashed reflections "
                         "(DynamicEnvmap=%u, EnvmapShadow=%u)",
                         kUnleashedDynamicEnvmapResolution,
@@ -1690,7 +1690,7 @@ void ApplySettingsToContainer(
                 const bool modeChanged = (g_lastLoggedReflectionMode != 0);
                 g_lastLoggedReflectionMode = 0;
                 if (modeChanged) {
-                    log::Info(
+                    log::Debug(
                         "EngineSettings: restored stock WorldRenderSettings reflection targets (DynamicEnvmap<=%u)",
                         kStockMaxDynamicEnvmapResolution);
                 } else {
@@ -1721,7 +1721,7 @@ void ApplySettingsToContainer(
                     envmapTargetsChanged = true;
                     if (!g_loggedEnvmapShadowResFix) {
                         g_loggedEnvmapShadowResFix = true;
-                        log::Info(
+                        log::Debug(
                             "EngineSettings: restored WorldRenderSettings.DynamicEnvmapShadowResolution: %u -> %u (Game.cfg High/Ultra parity)",
                             prevRes,
                             kRestoredDynamicEnvmapShadowResolution);
@@ -1807,7 +1807,7 @@ void ApplySettingsToContainer(
                     const bool modeChanged = (g_lastLoggedAoMode != 2);
                     g_lastLoggedAoMode = 2;
                     if (modeChanged) {
-                        log::Info("EngineSettings: configured GlobalPostProcessSettings for GTAO (DynamicAOEnable=1, Method=HBAO, HbaoHalfResEnable=0)");
+                        log::Debug("EngineSettings: configured GlobalPostProcessSettings for GTAO (DynamicAOEnable=1, Method=HBAO, HbaoHalfResEnable=0)");
                     } else {
                         log::Debug("EngineSettings: re-applied GlobalPostProcessSettings for GTAO.");
                     }
@@ -1822,7 +1822,7 @@ void ApplySettingsToContainer(
                         const bool modeChanged = (g_lastLoggedAoMode != 1);
                         g_lastLoggedAoMode = 1;
                         if (modeChanged) {
-                            log::Info("EngineSettings: set GlobalPostProcessSettings.HbaoHalfResEnable=0 (HBAO Full)");
+                            log::Debug("EngineSettings: set GlobalPostProcessSettings.HbaoHalfResEnable=0 (HBAO Full)");
                         } else {
                             log::Debug("EngineSettings: re-applied GlobalPostProcessSettings.HbaoHalfResEnable=0 (HBAO Full).");
                         }
@@ -1835,7 +1835,7 @@ void ApplySettingsToContainer(
                     const bool modeChanged = (g_lastLoggedAoMode != 0);
                     g_lastLoggedAoMode = 0;
                     if (modeChanged) {
-                        log::Info("EngineSettings: restored GlobalPostProcessSettings.HbaoHalfResEnable=1 (HBAO)");
+                        log::Debug("EngineSettings: restored GlobalPostProcessSettings.HbaoHalfResEnable=1 (HBAO)");
                     } else {
                         log::Debug("EngineSettings: re-applied GlobalPostProcessSettings.HbaoHalfResEnable=1 (HBAO).");
                     }
@@ -2277,7 +2277,7 @@ void InstallLuaOptionSetFlushHooks() {
         g_consoleFlushCommandsHook,
         "Console::flushQueuedCommands");
 
-    log::Info(
+    log::Debug(
         "EngineSettings: armed flush hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX).",
         okLuaFlush ? 1 : 0,
         static_cast<unsigned long long>(kAddrLuaOptionSetFlush),
@@ -2321,7 +2321,7 @@ void InstallEngineSettings() {
 
     // Metadata resolution and SettingsManager container sync run lazily on Present once
     // Frostbite's SettingsManager is live (no inline hook on SettingsManager::getContainer 0x14016FAC0).
-    log::Info("EngineSettings: armed deferred SettingsManager container sync.");
+    log::Debug("EngineSettings: armed deferred SettingsManager container sync.");
 }
 
 void RefreshEngineSettings(void* hwnd) {

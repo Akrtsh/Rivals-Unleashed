@@ -1084,9 +1084,9 @@ DWORD WINAPI WgiVibrationWorkerProc(LPVOID /*param*/) {
             initialProbeDone = true;
             if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, GetMonotonicTimeMs())) {
                 pad->Release();
-                ru::log::Info("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
+                ru::log::Debug("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
             } else {
-                ru::log::Info("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
+                ru::log::Debug("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
             }
         }
     } else if (g_wgiReady.load(std::memory_order_acquire)) {
@@ -1107,9 +1107,9 @@ DWORD WINAPI WgiVibrationWorkerProc(LPVOID /*param*/) {
                     initialProbeDone = true;
                     if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, nowMs)) {
                         pad->Release();
-                        ru::log::Info("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
+                        ru::log::Debug("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
                     } else {
-                        ru::log::Info("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
+                        ru::log::Debug("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
                     }
                 }
             }
@@ -1320,10 +1320,8 @@ bool TryApplyWgiVibration(
 
     if (logFirstActive) {
         ru::log::Info(
-            "ImpulseTriggerFix: WGI 4-motor vibration active on controller slot %u (LT=%.2f, RT=%.2f).",
-            userIndex,
-            lt,
-            rt);
+            "ImpulseTriggerFix: active on controller slot %u.",
+            userIndex);
     }
 
     return true;
@@ -1403,7 +1401,7 @@ void __fastcall hkVehicleContinuousRumble(
     RawNativeTransmissionState trans{};
     ReadNativeTransmissionStateSeh(props.compPtr, &trans);
     if (trans.valid && !g_loggedNativeTrans.exchange(true, std::memory_order_acq_rel)) {
-        ru::log::Info("ImpulseTriggerFix: native RaceVehicleTransmissionController FSM attached.");
+        ru::log::Debug("ImpulseTriggerFix: transmission controller attached.");
     }
 
     const float sFL       = fb::SanitizeFinite(props.slipFL);
@@ -1875,20 +1873,20 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
             kNopPadRumbleFloorLoad,
             sizeof(kSigPadRumbleFloorLoad),
             "PadRumble::addRumble(floor=0.0f)")) {
-        ru::log::Info("ImpulseTriggerFix: patched PadRumble::addRumble at 0x%llX to remove 10%% cross-motor floor.",
+        ru::log::Debug("ImpulseTriggerFix: patched PadRumble::addRumble at 0x%llX to remove 10%% cross-motor floor.",
                       static_cast<unsigned long long>(kAddrPadRumbleFloorLoad));
     } else {
         ru::log::Warn("ImpulseTriggerFix: skipped PadRumble::addRumble floor patch due to .pdata/signature mismatch.");
     }
 
     if (!enableImpulseTriggers) {
-        ru::log::Info("ImpulseTriggerFix: hooks armed in standby (EnableImpulseTriggers=false; ready for live toggle).");
+        ru::log::Debug("ImpulseTriggerFix: hooks armed in standby (EnableImpulseTriggers=false; ready for live toggle).");
         return;
     }
 
     (void)EnsureWgiWorkerStarted();
 
-    ru::log::Info(
+    ru::log::Debug(
         "ImpulseTriggerFix: installed Windows.Gaming.Input 4-motor Impulse Trigger support "
         "(slipScale=%.3f, shiftAmp=%.3f, shiftMs=%llu, async WinRT init queued).",
         kTriggerRumbleFromLongSlipScale,
@@ -1907,12 +1905,12 @@ void SetImpulseTriggersEnabled(bool enabled) {
         (void)EnsureWgiWorkerStarted();
         WakeWgiWorker();
         if (!prev) {
-            ru::log::Info("ImpulseTriggerFix: enabled at runtime.");
+            ru::log::Info("ImpulseTriggerFix: enabled.");
         }
     } else {
         if (prev) {
             ZeroAllWgiMotorsAndHandBackToXInput();
-            ru::log::Info("ImpulseTriggerFix: disabled at runtime; zeroed WGI 4-motor vibration and handed back to XInput.");
+            ru::log::Info("ImpulseTriggerFix: disabled (restored XInput rumble).");
         }
     }
 }

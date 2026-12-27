@@ -1988,11 +1988,10 @@ bool RenderGtao(const GtaoDrawInputs& in) noexcept {
 
     const int prevLogged = g_lastLoggedState.exchange(1, std::memory_order_acq_rel);
     if (prevLogged != 1) {
-        log::Info("Gtao: active (full-res %ux%u %s, multiBounce=%d, R=%.2f, thick=%.2f, pow=%.2f).",
+        log::Info("Gtao: active (%ux%u, %s, multi-bounce=%s).",
                   w, h,
-                  runTemporalPass ? "3x4+LDS3x3 TAA" : "4x4+LDS5x5",
-                  (in.gb1Srv != nullptr) ? 1 : 0,
-                  gtaoCb.effectRadius, gtaoCb.thickness, gtaoCb.powerExponent);
+                  runTemporalPass ? "temporal" : "static",
+                  (in.gb1Srv != nullptr) ? "on" : "off");
     }
     return true;
 }
@@ -2076,7 +2075,7 @@ void __fastcall Hooked_HbaoSystemInit(void* arena, void* assetPtr, uint32_t view
         AcquireSRWLockExclusive(&g_hbaoSystemLock);
         g_hbaoDestroyHook->call<void>();
         ReleaseSRWLockExclusive(&g_hbaoSystemLock);
-        log::Info("Gtao: deferred stock HbaoSystem render targets (%ux%u, %u view(s)) while GTAO is active.",
+        log::Debug("Gtao: deferred stock HbaoSystem render targets (%ux%u, %u view(s)) while GTAO is active.",
                   sizes[0].width, sizes[0].height, viewCount);
         return;
     }
@@ -2130,7 +2129,7 @@ void* EnsureStockHbaoSystemAllocated() noexcept {
 
     uintptr_t created = 0;
     if (ru::seh::SafeReadPtr(kGlobalHbaoSystem, created) && created != 0) {
-        log::Info("Gtao: lazily allocated stock HbaoSystem render targets (%ux%u, %u view(s)) for stock HBAO.",
+        log::Debug("Gtao: lazily allocated stock HbaoSystem render targets (%ux%u, %u view(s)) for stock HBAO.",
                   copy.sizes[0].width, copy.sizes[0].height, copy.viewCount);
         return reinterpret_cast<void*>(created);
     }
@@ -2163,7 +2162,7 @@ void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t 
                         AcquireSRWLockExclusive(&g_hbaoSystemLock);
                         g_hbaoDestroyHook->call<void>();
                         ReleaseSRWLockExclusive(&g_hbaoSystemLock);
-                        log::Info("Gtao: released stock HbaoSystem render targets after switching to GTAO.");
+                        log::Debug("Gtao: released stock HbaoSystem render targets after switching to GTAO.");
                     }
                 }
                 return;
@@ -2171,7 +2170,7 @@ void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t 
         } else {
             const int prevLogged = g_lastLoggedState.exchange(0, std::memory_order_acq_rel);
             if (prevLogged == 1) {
-                log::Info("Gtao: switched back to Frostbite HBAO; releasing GTAO scratch targets.");
+                log::Info("Gtao: switched back to Frostbite HBAO.");
                 AcquireSRWLockExclusive(&g_captureLock);
                 g_capturedView = {};
                 ReleaseSRWLockExclusive(&g_captureLock);
@@ -2319,7 +2318,7 @@ void InstallGtao() noexcept {
         if (lazyOk) {
             lazyTx.Commit();
             g_lazyHbaoArmed.store(true, std::memory_order_release);
-            log::Info("Gtao: lazy HbaoSystem RT deferral armed (init=0x%llX, destroy=0x%llX).",
+            log::Debug("Gtao: lazy HbaoSystem RT deferral armed (init=0x%llX, destroy=0x%llX).",
                       static_cast<unsigned long long>(kAddrHbaoInit),
                       static_cast<unsigned long long>(kAddrHbaoDestroy));
         } else {
@@ -2343,7 +2342,7 @@ void InstallGtao() noexcept {
     PrecompileHlslShaderAsync("Gtao", kGtaoCompositePsHlsl, sizeof(kGtaoCompositePsHlsl) - 1,
                               "PS_GtaoComposite", "PS_GtaoComposite", "ps_5_0", nullptr, kD3dCompileOptLevel3, enabled);
 
-    log::Info("Gtao: hooked drawView(HBAO) @ 0x%llX, drawHbao @ 0x%llX (enabled=%d).",
+    log::Debug("Gtao: hooked drawView(HBAO) @ 0x%llX, drawHbao @ 0x%llX (enabled=%d).",
               static_cast<unsigned long long>(kAddrDrawViewHbaoMid),
               static_cast<unsigned long long>(kAddrDrawHbao),
               enabled ? 1 : 0);

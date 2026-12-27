@@ -424,7 +424,7 @@ bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
         return false;
     }
 
-    log::Info("ArOverlayFix: compiled on-demand de-jittered AR SV_Depth resample shaders (vs_5_0 + ps_5_0).");
+    log::Debug("ArOverlayFix: compiled on-demand de-jittered AR SV_Depth resample shaders (vs_5_0 + ps_5_0).");
     return true;
 }
 
@@ -661,7 +661,7 @@ void ResampleArDepthBuffer(
     ReleaseArDepthResampleResources(&res);
 
     if (!g_loggedFirstArDepthResample.exchange(true, std::memory_order_relaxed)) {
-        log::Info(
+        log::Debug(
             "ArOverlayFix: AR SV_Depth resample pass active (%ux%u -> %ux%u, jitter=%d).",
             srcW,
             srcH,
@@ -868,7 +868,7 @@ void InstallUiBillboardNanGuard() {
             &OnUiBillboardRightNormMid,
             "ClientUIScreenRenderEntity::billboardRightNorm")) {
         tx.Commit();
-        log::Info("ArOverlayFix: ClientUIScreenRenderEntity 3D billboard 1/sqrt(0) NaN guards installed.");
+        log::Debug("ArOverlayFix: ClientUIScreenRenderEntity 3D billboard 1/sqrt(0) NaN guards installed.");
     } else {
         tx.Rollback();
         log::Warn("ArOverlayFix: ClientUIScreenRenderEntity billboard NaN guard verification failed; rolled back.");
@@ -958,7 +958,7 @@ void InstallArOverlayFix() {
         return;
     }
 
-    log::Info(
+    log::Debug(
         "ArOverlayFix: armed RacingFeatures::drawAROverlays viewport sync, AR de-jitter & SV_Depth resample hook @ 0x%llX..0x%llX (updateMatrices=%d, setJitterOffset=%d).",
         static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays),
         static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlaysEnd),

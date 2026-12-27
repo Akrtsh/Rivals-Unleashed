@@ -1653,7 +1653,7 @@ void InstallMotionVectors() {
 
     tx.Commit();
     ru::events::RegisterOnCleanExit(&OnCleanExitMotionVectors);
-    log::Info("MotionVectors: Stage A, Stage B, and reactive mask hooks installed.");
+    log::Debug("MotionVectors: Stage A, Stage B, and reactive mask hooks installed.");
 }
 
 } // namespace ru::display

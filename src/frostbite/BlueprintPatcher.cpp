@@ -702,8 +702,8 @@ void EnsureCatalogReady() {
         return;
     }
 
-    log::Info(
-        "BlueprintPatcher catalog: %zu ITypedObject vtables (%zu DataBusData, %zu PrefabBp, %zu RefObj), "
+    log::Debug(
+        "BlueprintPatcher: catalog %zu ITypedObject vtables (%zu DataBusData, %zu PrefabBp, %zu RefObj), "
         "PropertyConnections=+0x%zX (stride=0x%zX), RefObj::Blueprint=+0x%zX, PrefabBp::Objects=+0x%zX",
         g_vtableToClassInfo->size(),
         g_dataBusVtables->size(),
@@ -1220,7 +1220,7 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
                 logFirst = g_loggedRewiredAssets->emplace("ui/easeoutanimation:stopwatch_postframe").second;
                 ReleaseSRWLockExclusive(&g_stateLock);
                 if (logFirst) {
-                    log::Info("BlueprintPatcher: moved %zu StopWatchEntityData in '%s' to UpdatePass_PostFrame.",
+                    log::Debug("BlueprintPatcher: moved %zu StopWatchEntityData in '%s' to UpdatePass_PostFrame.",
                               stopWatchPatched, assetName);
                 }
             }
@@ -1250,7 +1250,7 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
     ReleaseSRWLockExclusive(&g_stateLock);
 
     if (patchedCount > 0 && firstTimeLogged) {
-        log::Info("BlueprintPatcher: rewired %zu PropertyConnection(s) in '%s'", patchedCount, assetName);
+        log::Debug("BlueprintPatcher: rewired %zu PropertyConnection(s) in '%s'", patchedCount, assetName);
     }
 
     if (!shouldTraverseChildren) {
@@ -1571,7 +1571,7 @@ void EnsurePreEntityBusHooksInstalled() {
     ReleaseSRWLockExclusive(&g_installHooksLock);
 
     if (anyHookInstalled) {
-        log::Info("BlueprintPatcher: active (pre-FullEntityBus + ReferenceObject zero-syscall hooks).");
+        log::Debug("BlueprintPatcher: active (pre-FullEntityBus + ReferenceObject hooks).");
     } else {
         log::Error("BlueprintPatcher: all pre-EntityBus hooks failed to install; leaving hooksInstalled=false.");
     }

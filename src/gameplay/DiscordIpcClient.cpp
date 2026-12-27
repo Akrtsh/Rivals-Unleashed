@@ -498,7 +498,7 @@ struct DiscordIpcClient::Impl {
         hdrFilled = 0u;
 
         if (hdr.length > kMaxRxPayloadBytes) {
-            Log(logWarn, "DiscordIPC: invalid frame length (%u); reconnecting.", hdr.length);
+            Log(logWarn, "DiscordIpcClient: invalid frame length (%u); reconnecting.", hdr.length);
             return false;
         }
 
@@ -512,7 +512,7 @@ struct DiscordIpcClient::Impl {
         pingInFlight = false;
 
         if (hdr.opcode == kOpClose) {
-            Log(logInfo, "DiscordIPC: received CLOSE frame (%s); reconnecting.", payload.c_str());
+            Log(logDebug, "DiscordIpcClient: received CLOSE frame (%s); reconnecting.", payload.c_str());
             return false;
         }
         if (hdr.opcode == kOpPing) {
@@ -526,7 +526,7 @@ struct DiscordIpcClient::Impl {
         }
         if (hdr.opcode == kOpFrame) {
             if (JsonHasStringField(payload, "evt", "ERROR")) {
-                Log(logWarn, "DiscordIPC: Discord returned ERROR frame: %s", payload.c_str());
+                Log(logWarn, "DiscordIpcClient: Discord returned ERROR frame: %s", payload.c_str());
             }
         }
         return true;
@@ -564,7 +564,7 @@ struct DiscordIpcClient::Impl {
                 return true;
             }
             if (!IsPipeGoneError(err)) {
-                Log(logDebug, "DiscordIPC: ReadFile failed (err=%lu).", err);
+                Log(logDebug, "DiscordIpcClient: ReadFile failed (err=%lu).", err);
             }
             return false;
         }
@@ -632,7 +632,7 @@ struct DiscordIpcClient::Impl {
                 pingInFlight      = false;
                 hasSentInitial    = false;
                 loggedWaitingOnce = false;
-                Log(logInfo, "DiscordIPC: connected on pipe slot %u (client_id=%s).", slot, clientId.c_str());
+                Log(logInfo, "DiscordIpcClient: connected on pipe slot %u (client_id=%s).", slot, clientId.c_str());
                 return true;
             }
         }
@@ -674,7 +674,7 @@ struct DiscordIpcClient::Impl {
         if (!WriteFrame(kOpFrame, frame, ioTimeoutMs)) {
             return false;
         }
-        Log(logDebug, "DiscordIPC: sent SET_ACTIVITY (details=\"%.*s\").",
+        Log(logDebug, "DiscordIpcClient: sent SET_ACTIVITY (details=\"%.*s\").",
             static_cast<int>(details.size()), details.data());
         return true;
     }
@@ -700,7 +700,7 @@ struct DiscordIpcClient::Impl {
             if (!TryConnectAnySlot(sawBusy)) {
                 if (!loggedWaitingOnce) {
                     loggedWaitingOnce = true;
-                    Log(logInfo, "DiscordIPC: Discord not running; waiting in background to auto-connect.");
+                    Log(logDebug, "DiscordIpcClient: Discord not running; waiting in background to auto-connect.");
                 }
 
                 const uint32_t waitMs = sawBusy
@@ -741,7 +741,7 @@ struct DiscordIpcClient::Impl {
                 // Check keepalive deadline.
                 if (pingInFlight) {
                     if (now >= pingSentMs + keepaliveTimeoutMs) {
-                        Log(logInfo, "DiscordIPC: keepalive PONG timeout; reconnecting.");
+                        Log(logDebug, "DiscordIpcClient: keepalive PONG timeout; reconnecting.");
                         break;
                     }
                 } else if (now >= lastRxMs + keepaliveIntervalMs) {
@@ -843,7 +843,7 @@ struct DiscordIpcClient::Impl {
                 return;
             }
 
-            Log(logInfo, "DiscordIPC: disconnected from Discord; will reconnect automatically.");
+            Log(logDebug, "DiscordIpcClient: disconnected from Discord; will reconnect automatically.");
             CloseConnection();
         }
     }

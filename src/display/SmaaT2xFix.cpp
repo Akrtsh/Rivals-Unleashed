@@ -946,7 +946,7 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
         return false;
     }
 
-    log::Info("SmaaT2xFix: compiled optimized GatherAlpha lazy-pred SMAA edge + branchless T2x resolve shaders.");
+    log::Debug("SmaaT2xFix: compiled SMAA edge detection and temporal resolve shaders.");
     return true;
 }
 
@@ -1046,7 +1046,7 @@ bool ExecuteCustomEdgeDetectionSeh(
 
         ok = true;
         if (!g_loggedFirstEdgeDraw.exchange(true, std::memory_order_relaxed)) {
-            log::Info("SmaaT2xFix: optimized GatherAlpha lazy-pred SMAA edge detection active (pred=%d).",
+            log::Debug("SmaaT2xFix: SMAA edge detection active (depthPred=%d).",
                       depthTex != nullptr ? 1 : 0);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1308,13 +1308,9 @@ bool ExecuteCustomTemporalReprojectionSeh(
 
             ok = true;
             if (!g_loggedFirstCustomDraw.exchange(true, std::memory_order_relaxed)) {
-                log::Info("SmaaT2xFix: active on %ux%u (mv=%d, reactive=%d, reversedZ=%d, static=%d, cut=%d).",
+                log::Info("SmaaT2xFix: active (%ux%u, motionVectors=%s).",
                           frame.width, frame.height,
-                          useMvPath ? 1 : 0,
-                          (useMvPath && reactiveSrvLocal != nullptr) ? 1 : 0,
-                          frame.reversedZ ? 1 : 0,
-                          useStaticFastPath ? 1 : 0,
-                          effectiveCut ? 1 : 0);
+                          useMvPath ? "on" : "off");
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1653,7 +1649,7 @@ void InstallSmaaT2xFix() {
     PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
                               "SmaaT2xReprojection.hlsl", "main_cut", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
 
-    log::Info("SmaaT2xFix: armed view-capture @ 0x%llX, edge @ 0x%llX (active=%d), and temporal reprojection @ 0x%llX.",
+    log::Debug("SmaaT2xFix: armed view-capture @ 0x%llX, edge @ 0x%llX (active=%d), and temporal reprojection @ 0x%llX.",
               static_cast<unsigned long long>(kAddrWorldRendererSmaaT2xHook),
               static_cast<unsigned long long>(kAddrDrawSmaaEdgeDetection),
               (*g_drawSmaaEdgeHook) ? 1 : 0,

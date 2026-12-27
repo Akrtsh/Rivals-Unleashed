@@ -576,7 +576,7 @@ void InstallPathfindingFix() {
         ++spinPatched;
     }
 
-    log::Info(
+    log::Debug(
         "PathfindingFix: installed NavPower .bfx shadow-lifetime hooks (Add=0x%llX, RemoveByPtr=0x%llX, RemoveHandle=0x%llX, aiSpinTTAS=%u/2).",
         static_cast<unsigned long long>(kAddrBfxSpaceAddResource),
         static_cast<unsigned long long>(kAddrBfxSpaceRemoveByPtr),

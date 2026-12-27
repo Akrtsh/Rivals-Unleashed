@@ -1789,10 +1789,9 @@ void PollHeadphoneBinauralDiagnostics() noexcept {
     if (firstPack != 0u && !g_loggedFirstHrtf.exchange(true, std::memory_order_acq_rel)) {
         try {
             log::Info(
-                "HeadphoneBinauralFix: first active binaural block (inCh=%u, outCh=%u, tier2=%u).",
+                "HeadphoneBinauralFix: active (%u -> %u ch).",
                 static_cast<unsigned>((firstPack >> 8u) & 0xFFu),
-                static_cast<unsigned>((firstPack >> 16u) & 0xFFu),
-                static_cast<unsigned>((firstPack >> 24u) & 0x1u));
+                static_cast<unsigned>((firstPack >> 16u) & 0xFFu));
         } catch (...) {
         }
     }
@@ -1809,7 +1808,7 @@ void PollHeadphoneBinauralDiagnostics() noexcept {
                 g_lastLoggedSpeakerDiagSeq.compare_exchange_strong(
                     expected, sp1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                 try {
-                    log::Info(
+                    log::Debug(
                         "HeadphoneBinauralFix: Dac::SetSpeakerMode req=%u old=%u new=%u ch=%u->%u fastPath=%u hrtfReady=%u.",
                         static_cast<unsigned>(snap.reqMode),
                         static_cast<unsigned>(snap.oldMode),
@@ -2002,7 +2001,7 @@ void InstallHeadphoneBinauralFix() {
                   static_cast<unsigned long long>(kAddrDacReleaseDsBuffers));
     }
 
-    log::Info(
+    log::Debug(
         "HeadphoneBinauralFix: installed (HrtfEncoder::Process=0x%llX, Send::Process=%s, SetSpeakerMode=%d, ReleaseDsBufs=%d).",
         static_cast<unsigned long long>(kAddrHrtfEncoderProcess),
         sendHookActive ? "0x14103C750" : "inactive",

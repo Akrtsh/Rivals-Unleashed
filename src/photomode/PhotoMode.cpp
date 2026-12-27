@@ -1856,14 +1856,10 @@ void EnterPhotoModeLocked(
     }
 
     ru::log::Info(
-        "PhotoMode: Entered (soloPauseEligible=%d, cop=%d, aero=%d, airbrake=%d, initialFov=%.1f, prime=%.0fmm, tod=%.2fh).",
-        pauseEligible ? 1 : 0,
-        g_isPlayerCop ? 1 : 0,
-        g_playerAeroCaps.hasActiveAero ? 1 : 0,
-        g_playerAeroCaps.hasAirbrake ? 1 : 0,
+        "PhotoMode: entered (pause=%s, fov=%.1f, lens=%.0fmm).",
+        pauseEligible ? "on" : "off",
         initialFovDeg,
-        g_camera->GetFocalLengthMm(),
-        g_initialTodHours);
+        g_camera->GetFocalLengthMm());
 }
 
 // Caller MUST hold g_lifecycleLock exclusively.
@@ -1916,7 +1912,7 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
     OnPhotoModeExitWorld();
     OnPhotoModeExitEffects();
 
-    ru::log::Info("PhotoMode: Exited (%s).", reason ? reason : "user");
+    ru::log::Info("PhotoMode: exited (%s).", reason ? reason : "user");
 }
 
 
@@ -2917,7 +2913,7 @@ void InstallPhotoMode() noexcept {
     ru::interp::SetPhotoModeCameraCallback(&OnCameraPostFrameUpdate);
 
     const Config cfg = ru::Config::Get();
-    ru::log::Info(
+    ru::log::Debug(
         "PhotoMode: Installed core controller (Enabled=%d, KB=0x%02X, Pad=L3, CaptureScale=%d, CropToGuide=%d).",
         cfg.enablePhotoMode ? 1 : 0,
         static_cast<unsigned int>(GetConfiguredKeyboardToggleDik()),

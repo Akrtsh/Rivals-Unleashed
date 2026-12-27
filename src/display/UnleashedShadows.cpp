@@ -2482,20 +2482,17 @@ void OnDrawShadowAccumSliceMid(SafetyHookContext& ctx) {
             if (prevLogged != wantState) {
                 if (wantState == 1) {
                     log::Info(
-                        "UnleashedShadows: active tiered PCSS (C0 half-res %s + 5-tap cross R16F bilateral @ %ux%u, "
-                        "C1 %s, C2 4-tap %s, C3 1-tap, transSlot=%d, slices=%u).",
-                        temporalTaa ? "10x14 TAA" : "16x24",
+                        "UnleashedShadows: active (%ux%u, %s, %u cascades).",
                         depthW, depthH,
-                        temporalTaa ? "3x3+9-Vogel TAA" : "3x3+4x4 tent-PCSS",
-                        temporalTaa ? "rotated-RGSS" : "RGSS",
-                        sc.transEnable ? 1 : 0, sc.sliceCount);
+                        temporalTaa ? "temporal" : "static",
+                        sc.sliceCount);
                 } else if (wantState == 2) {
                     log::Info(
-                        "UnleashedShadows: active single-pass PCSS fallback (transSlot=%d, slices=%u).",
-                        sc.transEnable ? 1 : 0, sc.sliceCount);
+                        "UnleashedShadows: active (single-pass fallback, %u cascades).",
+                        sc.sliceCount);
                 } else {
-                    log::Info(
-                        "UnleashedShadows: active stock 5x5 tent fast path (removed retail 25-iter icb[25] loop, transSlot=%d).",
+                    log::Debug(
+                        "UnleashedShadows: active stock 5x5 tent shader (transSlot=%d).",
                         sc.transEnable ? 1 : 0);
                 }
             }
@@ -2588,7 +2585,7 @@ void InstallUnleashedShadows() noexcept {
         PrecompilePcssShadowShadersAsync();
     }
 
-    log::Info("UnleashedShadows: hooked LightRenderer::drawShadowAccumSlice @ 0x%llX (enabled=%d, c0Compute=%d).",
+    log::Debug("UnleashedShadows: hooked LightRenderer::drawShadowAccumSlice @ 0x%llX (enabled=%d, c0Compute=%d).",
               static_cast<unsigned long long>(kAddrDrawShadowAccumMid),
               enabled ? 1 : 0,
               flushOk ? 1 : 0);

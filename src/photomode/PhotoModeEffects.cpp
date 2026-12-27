@@ -512,7 +512,7 @@ void ApplyGlobalSpriteDofPerfFix() noexcept {
     ReleaseSRWLockExclusive(&g_effectsLock);
 
     if (shouldLog) {
-        ru::log::Info(
+        ru::log::Debug(
             "PhotoModeEffects: Applied global SpriteDof pyramid fix (MinR1=%.1f->%.1f, MinR2=%.1f->%.1f).",
             logOrigR1, kSpriteDofMinRadiusLayer1,
             logOrigR2, kSpriteDofMinRadiusLayer2);
@@ -1408,7 +1408,7 @@ void InstallPhotoModeEffects() noexcept {
         "VisualEnvironmentManager::updateStates");
 
     g_hooksInstalled.store(true, std::memory_order_release);
-    ru::log::Info(
+    ru::log::Debug(
         "PhotoModeEffects: installed hooks (cgu=%d cguLock=%d cguUnlock=%d vem=%d lutReady=%d).",
         okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0, okVem ? 1 : 0,
         g_lutHooksReady.load(std::memory_order_acquire) ? 1 : 0);

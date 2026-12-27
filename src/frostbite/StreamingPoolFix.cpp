@@ -544,7 +544,7 @@ bool __fastcall hkTsmResizeBackendPool(
         const uint32_t logHeadroomMiB = newHeadroomKiB >> 10u;
         if (g_lastLoggedPoolMiB.exchange(logPoolMiB, std::memory_order_relaxed) != logPoolMiB ||
             g_lastLoggedHeadroomMiB.exchange(logHeadroomMiB, std::memory_order_relaxed) != logHeadroomMiB) {
-            log::Info("StreamingPoolFix: resized texture pool 0 (vram=%llu MiB, pool=%u MiB, headroom=%u MiB).",
+            log::Debug("StreamingPoolFix: resized texture pool 0 (vram=%llu MiB, pool=%u MiB, headroom=%u MiB).",
                       static_cast<unsigned long long>(vramBytes >> 20u),
                       logPoolMiB,
                       logHeadroomMiB);
@@ -555,7 +555,7 @@ bool __fastcall hkTsmResizeBackendPool(
     if (poolIndex == 2 && self != nullptr &&
         poolSizeBytes > 0u && poolSizeBytes < kOnDemandPoolBytes) {
         if (!g_loggedOnDemandPoolResize.exchange(true, std::memory_order_relaxed)) {
-            log::Info("StreamingPoolFix: resized on-demand texture pool 2 (%u KiB -> %u KiB).",
+            log::Debug("StreamingPoolFix: resized on-demand texture pool 2 (%u KiB -> %u KiB).",
                       poolSizeBytes >> 10u,
                       kOnDemandPoolBytes >> 10u);
         }
@@ -1183,7 +1183,7 @@ void InstallStreamingPoolFix() {
 
     if (ok) {
         tx.Commit();
-        log::Info("StreamingPoolFix: armed (TSM 8192-slot guard/compaction + MSM 2048-slot/pendingStreamIn guards).");
+        log::Debug("StreamingPoolFix: armed (TSM 8192-slot guard/compaction + MSM 2048-slot/pendingStreamIn guards).");
     } else {
         tx.Rollback();
         log::Warn("StreamingPoolFix: verification or hook install failed; rolled back.");
@@ -1216,7 +1216,7 @@ void InstallStreamingPoolFix() {
                 "TSM::resizeBackendPool",
                 true)) {
             resizeTx.Commit();
-            log::Info("StreamingPoolFix: VRAM-aware texture pool 0 sizing armed.");
+            log::Debug("StreamingPoolFix: VRAM-aware texture pool 0 sizing armed.");
         } else {
             resizeTx.Rollback();
             log::Warn("StreamingPoolFix: resizeBackendPool verification failed; rolled back.");
@@ -1252,7 +1252,7 @@ void InstallStreamingPoolFix() {
 
         if (uploadOk) {
             uploadTx.Commit();
-            log::Info("StreamingPoolFix: DMA token-bucket + async backlog backpressure armed (load=unlimited, driving=192 MiB/s, burst=4 MiB, maxInFlight=%u, 1.0 ms).",
+            log::Debug("StreamingPoolFix: DMA token-bucket + async backlog backpressure armed (load=unlimited, driving=192 MiB/s, burst=4 MiB, maxInFlight=%u, 1.0 ms).",
                       kDrivingMaxAsyncInFlight);
         } else {
             uploadTx.Rollback();
@@ -1265,7 +1265,7 @@ void InstallStreamingPoolFix() {
         mipTx.SetDrainCounter(&g_activePoolCalls, 200);
         if (mipTx.AddMidVerified(g_tsmMipStepHook, kAddrTsmMipStepMid, kSigTsmMipStepMid, sizeof(kSigTsmMipStepMid), &OnTsmMipStepMid, "TSM::directMipJump")) {
             mipTx.Commit();
-            log::Info("StreamingPoolFix: direct-to-wanted mip stepping + 75%% opportunistic soft cap armed at 0x%llX.",
+            log::Debug("StreamingPoolFix: direct-to-wanted mip stepping + 75%% opportunistic soft cap armed at 0x%llX.",
                       static_cast<unsigned long long>(kAddrTsmMipStepMid));
         } else {
             mipTx.Rollback();
@@ -1289,7 +1289,7 @@ void InstallStreamingPoolFix() {
         if (msmTx.AddMidVerified(g_msmPollEntryHook, kAddrMsmPollEntryMid, kSigMsmPollEntry, sizeof(kSigMsmPollEntry), &OnMsmPollEntryMid, "MSM::pollEntry") &&
             msmTx.AddMidVerified(g_msmPollCommitHook, kAddrMsmPollCommitMid, kSigMsmPollCommit, sizeof(kSigMsmPollCommit), &OnMsmPollCommitGateMid, "MSM::pollCommitGate")) {
             msmTx.Commit();
-            log::Info("StreamingPoolFix: mesh LOD commit pacing armed (load=unlimited, driving=0.75 ms / 2 MiB, >=1 LOD).");
+            log::Debug("StreamingPoolFix: mesh LOD commit pacing armed (load=unlimited, driving=0.75 ms / 2 MiB, >=1 LOD).");
         } else {
             msmTx.Rollback();
             log::Warn("StreamingPoolFix: pollCompletedReads pacing verification failed; rolled back.");
@@ -1341,7 +1341,7 @@ void InstallStreamingPoolFix() {
                 &OnMsmFlushCommitGateMid,
                 "MSM::flushCommitGate")) {
             flushTx.Commit();
-            log::Info("StreamingPoolFix: render-thread mesh flush pacing armed (load=unlimited, driving=0.75 ms / 2 MiB / %u slots, >=1 slot).",
+            log::Debug("StreamingPoolFix: render-thread mesh flush pacing armed (load=unlimited, driving=0.75 ms / 2 MiB / %u slots, >=1 slot).",
                       kDrivingMsmMaxSlotsPerFrame);
         } else {
             flushTx.Rollback();
@@ -1401,7 +1401,7 @@ void InstallStreamingPoolFix() {
                 "UIScreenTexCache::evictTtl");
         if (uiOk) {
             uiStreamTx.Commit();
-            log::Info("StreamingPoolFix: UI on-demand texture streaming fixes armed (pool2->Shard1Q1, maxConcurrent=%u, cacheTtl=60s garage / 15s world, loadGuard=10s).",
+            log::Debug("StreamingPoolFix: UI on-demand texture streaming fixes armed (pool2->Shard1Q1, maxConcurrent=%u, cacheTtl=60s garage / 15s world, loadGuard=10s).",
                       kUiStreamMaxConcurrentLoads);
         } else {
             uiStreamTx.Rollback();

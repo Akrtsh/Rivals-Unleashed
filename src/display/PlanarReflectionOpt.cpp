@@ -575,7 +575,7 @@ void OnSetupViewPlanarPlaneMid(SafetyHookContext& ctx) noexcept {
          ru::display::GetJitterViewState(0u).mode != JitterMode::Off)) {
         if (ClearPlanarReflectionViewportOffsetSeh(viewPtr) &&
             !g_loggedFirstUnjitter.exchange(true, std::memory_order_relaxed)) {
-            log::Info("PlanarReflectionOpt: cleared subpixel jitter viewportOffset on planar reflection views.");
+            log::Debug("PlanarReflectionOpt: cleared subpixel jitter viewportOffset on planar reflection views.");
         }
     }
 
@@ -603,7 +603,7 @@ void OnSetupViewPlanarPlaneMid(SafetyHookContext& ctx) noexcept {
                 if (WriteViewPlanarPtrs(viewPtr, target)) {
                     slot.usingLow = wantLow;
                     if (wantLow && !g_loggedFirstLowRes.exchange(true, std::memory_order_relaxed)) {
-                        log::Info("PlanarReflectionOpt: engaged dry-inland 0.2x planar reflection scale (%ux%u vs stock %ux%u).",
+                        log::Debug("PlanarReflectionOpt: engaged dry-inland 0.2x planar reflection scale (%ux%u vs stock %ux%u).",
                                   slot.lowW, slot.lowH, slot.fullW, slot.fullH);
                     }
                 }
@@ -679,7 +679,7 @@ void InstallPlanarReflectionOpt() noexcept {
 
     if (ok) {
         tx.Commit();
-        log::Info("PlanarReflectionOpt: armed weather/zone-aware 0.2x dry-inland / 0.4x wet-water-garage planar scaling.");
+        log::Debug("PlanarReflectionOpt: armed weather/zone-aware 0.2x dry-inland / 0.4x wet-water-garage planar scaling.");
     } else {
         tx.Rollback();
         g_installed.store(false, std::memory_order_release);

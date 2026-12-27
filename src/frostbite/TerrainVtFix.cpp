@@ -230,7 +230,7 @@ void OnTerrainIndirInitComplete(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
     const uint32_t count = SanitizeTerrainIndirCascadesSeh(ctx.rsi);
     if (count > 0u) {
-        log::Info("TerrainVtFix: initialized %u TerrainIndirectionTexture cascades (zeroed CPU mip buffers + finite origin sentinels).",
+        log::Debug("TerrainVtFix: initialized %u TerrainIndirectionTexture cascades (zeroed CPU mip buffers + finite origin sentinels).",
                   count);
     }
 }
@@ -574,7 +574,7 @@ void InstallTerrainVtFix() {
         }
     }
 
-    log::Info(
+    log::Debug(
         "TerrainVtFix: hooks armed (Retire1=%d @ 0x%llX, Retire2=%d @ 0x%llX, StreamRetire=%d @ 0x%llX, ApplySettings=%d @ 0x%llX, IndirInit=%d @ 0x%llX, IndirNanGuard=%d @ 0x%llX, VelEma/Extrap=%d, HbaoTemporal=%d, CommitPacing=%d, initialWaitFrames=%u).",
         static_cast<bool>(*g_terrainVtRetire1Hook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrTerrainVtRetire1Hook),

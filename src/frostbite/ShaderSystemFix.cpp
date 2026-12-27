@@ -539,7 +539,7 @@ void InstallShaderSystemFix() {
 
     if (ok) {
         tx.Commit();
-        log::Info("ShaderSystemFix: incremental surface solution updates and mutex-safe pruneUnusedDatabases armed.");
+        log::Debug("ShaderSystemFix: incremental surface solution updates and mutex-safe pruneUnusedDatabases armed.");
     } else {
         tx.Rollback();
         ResetTrackingState();

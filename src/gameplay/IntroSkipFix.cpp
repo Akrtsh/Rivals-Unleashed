@@ -8,9 +8,6 @@
 #include "core/Memory.h"
 #include "core/SehMemory.h"
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <iphlpapi.h>
 #include <windows.h>
 
 #include "frostbite/BlueprintPatcher.h"
@@ -936,7 +933,7 @@ void OnPreInstantiateBootflowBlueprint(void* dataBusPtr, const char* rawAssetNam
         if (g_skipIntroEnabled.load(std::memory_order_acquire) &&
             RewireSplashFlowBypassAttractScreenSeh(reinterpret_cast<uintptr_t>(dataBusPtr))) {
             bypassed = true;
-            log::Info("IntroSkipFix: Rewired '%s' BootLogo.OnMovieDone -> native AttractScreen bypass (0xBCB68BC6).",
+            log::Debug("IntroSkipFix: Rewired '%s' BootLogo.OnMovieDone -> native AttractScreen bypass (0xBCB68BC6).",
                       rawAssetName);
         }
         g_splashFlowBypassedAttract.store(bypassed, std::memory_order_release);
@@ -949,7 +946,7 @@ void OnPreInstantiateBootflowBlueprint(void* dataBusPtr, const char* rawAssetNam
         uintptr_t delayDataAddr = 0;
         if (FindAndPatchAttractDelaySeh(reinterpret_cast<uintptr_t>(dataBusPtr), targetDelay, delayDataAddr)) {
             g_cachedAttractDelayData.store(delayDataAddr, std::memory_order_release);
-            log::Info("IntroSkipFix: Set UI/Bootflow/AttractScreen initial delay to %.1fs (manualIntroSkip=%d).",
+            log::Debug("IntroSkipFix: Set UI/Bootflow/AttractScreen initial delay to %.1fs (manualIntroSkip=%d).",
                       targetDelay,
                       skipWait ? 1 : 0);
         }
@@ -1112,7 +1109,7 @@ void __fastcall Hooked_PlayVideoEvent(void* self, void* entityEvent) {
         ReleaseSRWLockExclusive(&g_splashStateLock);
 
         if (g_skipIntroEnabled.load(std::memory_order_relaxed)) {
-            log::Info("IntroSkipFix: Auto-skipping startup movie '%s' (firing OnStarted + OnMovieDone).",
+            log::Debug("IntroSkipFix: Auto-skipping startup movie '%s' (firing OnStarted + OnMovieDone).",
                       DescribeMovieKind(kind));
 
             // Execute Frostbite's exact native null-movie completion sequence
@@ -1288,14 +1285,14 @@ void PreUpdateUISystemVideoSkip(void* uiSystem, float deltaTime) {
                 g_trackedPlayingDataId = activeIntroId;
                 g_prevInput            = curInput;
             } else if (isForeground && HasRisingEdgeInput(g_prevInput, curInput)) {
-                log::Info("IntroSkipFix: Skipping startup movie '%s' on user input.",
+                log::Debug("IntroSkipFix: Skipping startup movie '%s' on user input.",
                           DescribeMovieKind(activeKind));
 
                 if (activeKind == IntroMovieKind::BootLogo) {
                     g_bootLogoManuallySkipped.store(true, std::memory_order_release);
                     if (const uintptr_t cachedDelay = g_cachedAttractDelayData.load(std::memory_order_acquire)) {
                         if (PatchAttractDelayEntityDataSeh(cachedDelay, 0.0f)) {
-                            log::Info("IntroSkipFix: Zeroed pre-instantiated AttractScreen 4.0s wait after manual intro skip.");
+                            log::Debug("IntroSkipFix: Zeroed pre-instantiated AttractScreen 4.0s wait after manual intro skip.");
                         }
                     }
                 }
@@ -1537,7 +1534,7 @@ void InstallIntroSkipFix(bool skipIntro, bool skippableWithAnyKey) {
     frostbite::RegisterPreInstantiateCallback(&OnPreInstantiateBootflowBlueprint);
     frostbite::InstallBlueprintPatcher();
 
-    log::Info("IntroSkipFix: Installed startup intro hooks (SkipIntro=%d, SkippableAnyKey=%d).",
+    log::Debug("IntroSkipFix: Installed startup intro hooks (SkipIntro=%d, SkippableAnyKey=%d).",
               skipIntro ? 1 : 0, skippableWithAnyKey ? 1 : 0);
 }
 

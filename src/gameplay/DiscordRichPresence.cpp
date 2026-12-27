@@ -661,7 +661,7 @@ void InstallDiscordRichPresence(bool enabled, const char* clientIdOverride) noex
         ReleaseSRWLockExclusive(&g_toggleLock);
 
         if (started) {
-            ru::log::Info(
+            ru::log::Debug(
                 "DiscordRichPresence: active (client_id=%s, formatVerified=%d, fallbackLocVerified=%d).",
                 g_clientId->c_str(),
                 formatOk ? 1 : 0,
@@ -671,7 +671,7 @@ void InstallDiscordRichPresence(bool enabled, const char* clientIdOverride) noex
         }
     } else {
         g_enabled.store(false, std::memory_order_release);
-        ru::log::Info(
+        ru::log::Debug(
             "DiscordRichPresence: hooks installed (currently disabled via config; formatVerified=%d, fallbackLocVerified=%d).",
             formatOk ? 1 : 0,
             locOk ? 1 : 0);

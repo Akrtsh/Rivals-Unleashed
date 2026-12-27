@@ -820,7 +820,7 @@ void HandleNullSaveThreadFallback(void* memCardMgr, const char* slotPtr) {
         *reinterpret_cast<void* const*>(mgrBytes + kOffSaveThread) != nullptr) {
         return;
     }
-    log::Error("SaveIntegrityFix: SaveThread creation returned null; executing save synchronously.");
+    log::Warn("SaveIntegrityFix: SaveThread creation returned null; executing save synchronously.");
     auto* hdr  = reinterpret_cast<SaveBuf*>(mgrBytes + kOffHeaderBuf);
     auto* body = reinterpret_cast<SaveBuf*>(mgrBytes + kOffBodyBuf);
     auto* prof = reinterpret_cast<SaveBuf*>(mgrBytes + kOffProfileBuf);
@@ -877,7 +877,7 @@ void ExecuteSaveRequestSynchronously(void* memCardMgr, const QueuedSaveRequest& 
     if (ok && profile.size > 0) {
         ok = Hooked_WriteProfileBlob(memCardMgr, req.slotName.c_str(), &profile);
     }
-    log::Info("SaveIntegrityFix: flushed queued save id=%u slot='%s' synchronously during teardown (ok=%d).",
+    log::Debug("SaveIntegrityFix: flushed queued save id=%u slot='%s' synchronously during teardown (ok=%d).",
               req.requestId,
               req.slotName.c_str(),
               ok ? 1 : 0);
@@ -1217,7 +1217,7 @@ void __fastcall Hooked_OnMessage(void* listener, const void* msg) {
             g_pendingSaveCount.store(depth, std::memory_order_release);
             ReleaseSRWLockExclusive(&g_queueLock);
 
-            log::Info(
+            log::Debug(
                 "SaveIntegrityFix: queued overlapping save request id=%u slot='%s' while SaveThread active (queue=%zu).",
                 *reinterpret_cast<const uint32_t*>(msgBytes + 0x28),
                 slotPtr ? slotPtr : "<null>",
@@ -1258,7 +1258,7 @@ void __fastcall Hooked_Update(void* self) {
     if (*(mgrBytes + kOffIsSaving) == 0 && !g_inDrain.load(std::memory_order_acquire)) {
         QueuedSaveRequest nextReq{};
         if (PopPendingSave(nextReq)) {
-            log::Info("SaveIntegrityFix: dispatching queued save request id=%u slot='%s'.",
+            log::Debug("SaveIntegrityFix: dispatching queued save request id=%u slot='%s'.",
                       nextReq.requestId,
                       nextReq.slotName.c_str());
             DispatchQueuedSaveToVanilla(self, nextReq);
@@ -1295,7 +1295,7 @@ void InstallSaveIntegrityFix() {
             static_cast<uint32_t>(sizeof(kTestVec) - 1u));
         const uint32_t localCrc = ComputeSaveCrc32Local(kTestVec, sizeof(kTestVec) - 1u);
         if (gameCrc != localCrc) {
-            log::Error("SaveIntegrityFix: local CRC32 (0x%08X) != retail CRC32 (0x%08X); aborting install.",
+            log::Error("SaveIntegrityFix: local CRC32 (0x%08X) != game CRC32 (0x%08X); aborting install.",
                        localCrc,
                        gameCrc);
             g_installed.store(false, std::memory_order_release);
@@ -1347,7 +1347,7 @@ void InstallSaveIntegrityFix() {
     }
 
     tx.Commit();
-    log::Info("SaveIntegrityFix: armed atomic saves (.ru_tmp/.backup), CRC32 load validation, concurrent save queue, and SaveThread sync hooks.");
+    log::Debug("SaveIntegrityFix: armed atomic saves (.ru_tmp/.backup), CRC32 load validation, concurrent save queue, and SaveThread sync hooks.");
 }
 
 } // namespace ru::gameplay

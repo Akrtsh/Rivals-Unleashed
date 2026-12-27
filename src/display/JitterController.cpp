@@ -244,7 +244,7 @@ void OnSetupViewsJitterCheck(SafetyHookContext& ctx) {
 
         if (state.mode != JitterMode::Off &&
             !g_loggedFirstJitter.exchange(true, std::memory_order_acq_rel)) {
-            log::Info(
+            log::Debug(
                 "JitterController: applied jitter (mode=%u, view=%u, %ux%u, px=(%.3f, %.3f), period=%u).",
                 static_cast<unsigned>(state.mode),
                 viewIndex,
@@ -346,7 +346,7 @@ void InstallJitterController() {
         }
     });
 
-    log::Info(
+    log::Debug(
         "JitterController: armed setupViews jitter mid-hook @ 0x%llX.",
         static_cast<unsigned long long>(kAddrSetupViewsJitterHook));
 }

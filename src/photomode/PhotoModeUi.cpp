@@ -2337,8 +2337,8 @@ void __fastcall Hooked_ScreenRenderOnEvent(void* self, const void* evt) {
         g_photoModeScreenEntity.store(persistentEnt, std::memory_order_release);
         g_persistentScreenReady.store(true, std::memory_order_release);
         UnlockScreenState();
-        log::Info(
-            "PhotoModeUi: enabled persistent Freedrive PhotoModeRootWidget screen (compartment=0x%04X, entity=0x%p).",
+        log::Debug(
+            "PhotoModeUi: enabled PhotoModeRootWidget (compartment=0x%04X, entity=0x%p).",
             static_cast<unsigned int>(compId),
             persistentEnt);
     } else {
@@ -2621,7 +2621,7 @@ void InstallPhotoModeUi() {
             "EntityFactory::activeFlag");
     g_entityFactoryFlagVerified.store(factoryFlagVerified, std::memory_order_release);
 
-    log::Info(
+    log::Debug(
         "PhotoModeUi: active (%zu/8 inline Frostbite UI hooks + persistent FadePrefab screen injector, nativeUiAudio=%s, factoryGuard=%s).",
         hooked,
         audioVerified ? "verified" : "unavailable",

@@ -457,8 +457,6 @@ std::atomic<FnVehAudioEntityDtor>          g_origVehAudioEntityDtor{nullptr};
 std::atomic<bool>                 g_audioPatched{false};
 std::atomic<bool>                 g_primeChunkVerified{false};
 std::atomic<bool>                 g_pendingUiWavePrime{false};
-std::atomic<bool>                 g_loggedDeferredPrime{false};
-std::atomic<bool>                 g_loggedPrePrime{false};
 
 // Verified SoundDataManager & SoundWaveAsset ABI for UI_Playback Priority-7 async pre-priming (NFS14.exe v1.4.0.0 x64):
 // - UI waves (audio/ui/fe/ui_wave_*) use SoundDataPolicy '_CompatWave_' (RequestBehavior=Explicit,
@@ -679,7 +677,7 @@ void InstallListenerOffsetPostFrameFix() {
         }
     }
 
-    log::Info("GinsuAudioFix: ClientListenerOffsetEntity moved to UpdatePass_PostFrame (staging=armed).");
+    log::Debug("GinsuAudioFix: ClientListenerOffsetEntity moved to UpdatePass_PostFrame (staging=armed).");
 }
 
 bool TryReadWheelOverrideTransform(const void* entity, size_t off, fb::LinearTransform& outT) noexcept {
@@ -921,7 +919,7 @@ void InstallVehicleAudioLogicWheelInterpFix() {
         }
     }
 
-    log::Info("GinsuAudioFix: ClientVehicleAudioLogicEntity 4-wheel audio transform PostFrame interpolation installed.");
+    log::Debug("GinsuAudioFix: ClientVehicleAudioLogicEntity 4-wheel audio transform PostFrame interpolation installed.");
 }
 
 float ReadAudioGraphContextDt(uintptr_t agCtxPtr) noexcept {
@@ -1249,7 +1247,7 @@ void InstallWallTrackerLerpDtFix() {
     }
     tx.Commit();
 
-    log::Info("GinsuAudioFix: WallTrackerNode per-frame lerps scaled for high-FPS AudioGraph delta time.");
+    log::Debug("GinsuAudioFix: WallTrackerNode per-frame lerps scaled for high-FPS AudioGraph delta time.");
 }
 
 void InstallRaceAudioGraphDtFixes() {
@@ -1419,7 +1417,7 @@ void InstallRaceAudioGraphDtFixes() {
         }
     }
 
-    log::Info("GinsuAudioFix: Race AudioGraph dt scaling (dynamics=%d autoNorm=%d spikeFilter=%d paramLp=%d lfo=%d eventDelay=%d deltaNode=%d doppler=%d).",
+    log::Debug("GinsuAudioFix: Race AudioGraph dt scaling (dynamics=%d autoNorm=%d spikeFilter=%d paramLp=%d lfo=%d eventDelay=%d deltaNode=%d doppler=%d).",
               dynamicsOk ? 1 : 0, autoNormOk ? 1 : 0, spikeFilterOk ? 1 : 0,
               paramFilterLpOk ? 1 : 0, lfoNodeOk ? 1 : 0, eventDelayOk ? 1 : 0,
               deltaNodeOk ? 1 : 0, dopplerOk ? 1 : 0);
@@ -1577,7 +1575,7 @@ void InstallSamplerNodePositionFix() {
         return;
     }
     tx.Commit();
-    log::Info("GinsuAudioFix: SamplerNode Position sub-10ms continuity fix installed for >100 FPS passby stability.");
+    log::Debug("GinsuAudioFix: SamplerNode Position sub-10ms continuity fix installed for >100 FPS passby stability.");
 }
 
 void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
@@ -1714,7 +1712,7 @@ void InstallVehicleEffectDedupFix() {
         return;
     }
     tx.Commit();
-    log::Info("GinsuAudioFix: VehicleEffectEntity PostFrame->PostSim deduplication installed (fixes high-FPS ignition/shift RPM stacking).");
+    log::Debug("GinsuAudioFix: VehicleEffectEntity PostFrame->PostSim deduplication installed (fixes high-FPS ignition/shift RPM stacking).");
 }
 
 void OnGinsuClampSlewRemaining(SafetyHookContext& ctx) {
@@ -1962,16 +1960,15 @@ void OnSoundDataMgrPostUpdate(SafetyHookContext& ctx) {
     }
 
     if (primedChunks > 0u) {
-        auto emitPrime = !g_loggedDeferredPrime.exchange(true, std::memory_order_acq_rel) ? &log::Info : &log::Debug;
         if (skippedChunks > 0u) {
-            emitPrime(
+            log::Debug(
                 "GinsuAudioFix: deferred-primed %u UI SoundWave chunk(s) across %u wave(s) at Priority %u (skipped=%u).",
                 primedChunks,
                 primedWaves,
                 kUiWavePrimePriority,
                 skippedChunks);
         } else {
-            emitPrime(
+            log::Debug(
                 "GinsuAudioFix: deferred-primed %u UI SoundWave chunk(s) across %u wave(s) at Priority %u.",
                 primedChunks,
                 primedWaves,
@@ -2023,9 +2020,8 @@ void OnPreInstantiateUiAudioBlueprint(void* dataBusPtr, const char* rawAssetName
     }
 
     if (primedChunks > 0u) {
-        auto emitPrime = !g_loggedPrePrime.exchange(true, std::memory_order_acq_rel) ? &log::Info : &log::Debug;
         if (skippedChunks > 0u) {
-            emitPrime(
+            log::Debug(
                 "GinsuAudioFix: pre-primed %u UI SoundWave chunk(s) across %u wave(s) from '%s' at Priority %u (skipped=%u).",
                 primedChunks,
                 primedWaves,
@@ -2033,7 +2029,7 @@ void OnPreInstantiateUiAudioBlueprint(void* dataBusPtr, const char* rawAssetName
                 kUiWavePrimePriority,
                 skippedChunks);
         } else {
-            emitPrime(
+            log::Debug(
                 "GinsuAudioFix: pre-primed %u UI SoundWave chunk(s) across %u wave(s) from '%s' at Priority %u.",
                 primedChunks,
                 primedWaves,
@@ -2120,7 +2116,7 @@ void InstallVoiceBudgetCadenceFix() {
             "AudioCoreManager::updateVoiceBudget",
             true)) {
         tx.Commit();
-        log::Info("GinsuAudioFix: AudioCoreManager::updateVoiceBudget 30 Hz median window cadence fix installed.");
+        log::Debug("GinsuAudioFix: AudioCoreManager::updateVoiceBudget 30 Hz median window cadence fix installed.");
     } else {
         tx.Rollback();
         log::Warn("GinsuAudioFix: AudioCoreManager::updateVoiceBudget verification failed; skipping voice-budget cadence fix.");
@@ -2282,7 +2278,7 @@ void InstallAudioShutdownHangFixes() {
         }
     }
 
-    log::Info("GinsuAudioFix: shutdown hang guards installed (MusicManagerDtor=%d, AudioCoreShutdown=%d).",
+    log::Debug("GinsuAudioFix: shutdown hang guards installed (MusicManagerDtor=%d, AudioCoreShutdown=%d).",
               musicOk ? 1 : 0, audioCoreOk ? 1 : 0);
 }
 
@@ -2350,7 +2346,7 @@ void InstallSoundDataWaveCacheLruFixes() {
             &OnWaveCacheBudgetMid,
             "SoundDataManager::waveCacheBudget")) {
         tx.Commit();
-        log::Info("GinsuAudioFix: SoundDataManager WaveCache 8-bit LRU wrap & budget underflow guards installed.");
+        log::Debug("GinsuAudioFix: SoundDataManager WaveCache 8-bit LRU wrap & budget underflow guards installed.");
     } else {
         tx.Rollback();
         log::Warn("GinsuAudioFix: SoundDataManager WaveCache LRU/budget verification failed; rolled back.");
@@ -2439,7 +2435,7 @@ void InstallGinsuAudioFix() {
     }
     tx.Commit();
 
-    log::Info("GinsuAudioFix: standalone GinsuPlayer dynamic slew and sample clamp hooks installed.");
+    log::Debug("GinsuAudioFix: GinsuPlayer dynamic slew and sample clamp hooks installed.");
 
     InstallListenerOffsetPostFrameFix();
     InstallVehicleAudioLogicWheelInterpFix();

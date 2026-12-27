@@ -523,7 +523,7 @@ void OnDrawTiledCsDispatchMid(SafetyHookContext& ctx) noexcept {
     (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(renderCtx + kOffDx11CtxCachedCs, 0ULL);
 
     if (!g_loggedActive.exchange(true, std::memory_order_acq_rel)) {
-        ru::log::Info("TiledLightsFix: optimized DeferredPointLightCS active (6-plane + 2.5D Z-mask, %s).",
+        ru::log::Debug("TiledLightsFix: optimized DeferredPointLightCS active (6-plane + 2.5D Z-mask, %s).",
                       twoUavFlag != 0u ? "2-UAV SSSS" : "1-UAV");
     }
 }
@@ -560,7 +560,7 @@ void InstallTiledLightsFix() noexcept {
                 sizeof(kPatchedIntelJmp),
                 "TiledLightsFix::unblacklistIntel")) {
             anyInstalled = true;
-            ru::log::Info("TiledLightsFix: un-blacklisted Intel GPUs (0x8086) for tiled compute point lights @ 0x%llX.",
+            ru::log::Debug("TiledLightsFix: un-blacklisted Intel GPUs (0x8086) for tiled compute point lights @ 0x%llX.",
                           static_cast<unsigned long long>(kAddrIntelBlacklistJne));
         }
     }
@@ -599,7 +599,7 @@ void InstallTiledLightsFix() noexcept {
                 "CS_DeferredPointLight",
                 "cs_5_0",
                 kMacrosTwoUav);
-            ru::log::Info("TiledLightsFix: armed DeferredPointLightCS replacement @ 0x%llX.",
+            ru::log::Debug("TiledLightsFix: armed DeferredPointLightCS replacement @ 0x%llX.",
                           static_cast<unsigned long long>(kAddrDrawTiledCsDispatchCall));
         } else {
             tx.Rollback();

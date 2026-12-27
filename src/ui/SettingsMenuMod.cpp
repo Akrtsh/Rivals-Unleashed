@@ -1487,7 +1487,7 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         static constexpr const char* kSpeakerLabels[4] = {
             "Stereo", "Headphones", "5.1 Surround", "7.1 Surround",
         };
-        log::Info("SettingsMenuMod: Audio Speakers changed -> %s.", kSpeakerLabels[nextIdx]);
+        log::Info("SettingsMenuMod: speakers changed to %s.", kSpeakerLabels[nextIdx]);
         log::Flush();
         ApplyAudioSpeakersLiveSeh(cfg.speakers);
         return;
@@ -2997,7 +2997,7 @@ void InstallSettingsMenuMod() {
     frostbite::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
     frostbite::InstallBlueprintPatcher();
 
-    log::Info("SettingsMenuMod: active (%zu/26 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
+    log::Debug("SettingsMenuMod: active (%zu/26 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
 }
 
 } // namespace ru::ui

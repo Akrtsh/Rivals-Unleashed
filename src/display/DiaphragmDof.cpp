@@ -1515,7 +1515,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         return failCompile();
     }
 
-    log::Info("DiaphragmDof: compiled 7-blade Cinema Prime Near+Far Mipmapped Bokeh DX11 shaders (vs_5_0 + 13x ps_5_0).");
+    log::Debug("DiaphragmDof: compiled bokeh shaders (vs_5_0 + 13x ps_5_0).");
     return true;
 }
 
@@ -3263,7 +3263,7 @@ bool ExecuteDeferredDofImpl(
     ReleaseSRWLockExclusive(&g_d3dLock);
 
     if (!g_loggedFirstDraw.exchange(true, std::memory_order_acq_rel)) {
-        log::Info("DiaphragmDof: active post-AA on %ux%u (7-blade Cinema Prime Near+Far, %d rings / %d taps).",
+        log::Info("DiaphragmDof: active (%ux%u, %d rings / %d taps).",
                   prep.fullW, prep.fullH, prep.targetRings, logTapCount);
     }
     return true;
@@ -3357,7 +3357,7 @@ void InstallDiaphragmDof() noexcept {
         g_installed.store(false, std::memory_order_release);
         return;
     }
-    log::Info("DiaphragmDof: installed global 7-blade Cinema Prime Near+Far Bokeh hook @ 0x%llX.",
+    log::Debug("DiaphragmDof: hooked SpriteDof @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawSpriteDof));
 
     static constexpr const char* kDofPsEntries[] = {
