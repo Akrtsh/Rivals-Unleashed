@@ -36,6 +36,8 @@ void SetMode0LoadingActive(bool active) noexcept;
 bool IsOpaqueLoadingOverlayActive() noexcept;
 void SetOpaqueLoadingOverlayActive(bool active) noexcept;
 
+bool IsLoadingVisualCapActive() noexcept;
+
 bool IsUiContextStateReady() noexcept;
 void SetUiContextStateReady(bool ready) noexcept;
 

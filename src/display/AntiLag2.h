@@ -32,6 +32,11 @@ unsigned int ResolveDriverTargetFps(const Config& cfg) noexcept;
 // Returns true if Anti-Lag 2 DX11 is available and initialized for the active AMD adapter.
 bool TryInitAntiLag2(IUnknown* pDevice = nullptr) noexcept;
 
+// Queries the active DXGI adapter synchronously and initializes AMD Anti-Lag 2 DX11 on a worker
+// thread so swapchain creation does not block on amdxx64.dll extension setup.
+// Returns true if the active adapter is AMD and async initialization was started (or completed inline).
+bool StartAsyncInitAntiLag2(IUnknown* pDevice) noexcept;
+
 // Returns true once AMD Radeon Anti-Lag 2 DX11 has been detected and initialized.
 bool IsAntiLag2Available() noexcept;
 

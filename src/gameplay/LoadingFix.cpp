@@ -233,8 +233,17 @@ constexpr size_t    kOffCasShard0QueueCount        = 0x1978ULL; // read @ 0x1401
 constexpr size_t    kOffCasShard0State             = 0x1EA0ULL; // read @ 0x1401790D9 (::isIdle, 0 = idle)
 
 constexpr size_t    kOffUiSysLoadingScreen        = 0x6A0ULL; // read @ 0x140927D31
+constexpr size_t    kOffUiSysSubtitlesMgr         = 0x6A8ULL; // read @ 0x1407B19E0 (screen @ +0x08)
+constexpr size_t    kOffUiSysCriticalMsgMgr       = 0x6B0ULL; // read @ 0x1407B19F6 (screen @ +0x78)
+constexpr size_t    kOffUiSysAutosaveMgr          = 0x6B8ULL; // read @ 0x1407B1A0C (screen @ +0x08)
+constexpr size_t    kOffUiSysScreensBegin         = 0x398ULL; // UIScreenRenderEntity* vector begin
+constexpr size_t    kOffUiSysScreensEnd           = 0x3A0ULL; // UIScreenRenderEntity* vector end
+constexpr size_t    kOffScreenRenderScreenPtr     = 0x40ULL;  // UIScreenRenderEntity::m_screen
 constexpr size_t    kOffUiLoadingState            = 0x10ULL;  // read @ 0x1407B2336 (2..5 = active load/show)
 constexpr size_t    kOffUiLoadingWantShown        = 0x14ULL;  // read @ 0x1407AD3B4 / 0x1407B236C
+constexpr size_t    kOffUiLoadingScreenInst       = 0xB8ULL;  // read @ 0x1407B19CE (UICppScreen*)
+constexpr size_t    kOffUiCppScreenDeltaTime      = 0x68ULL;  // written @ 0x14037D169, read @ 0x140929100
+constexpr size_t    kMaxUiScreenRenderEntities    = 64u;
 
 // 2. fb::Thread::sleep (0x1401341F0 -> 0x1401B4060 -> SleepEx(ms, TRUE)) & 11 verified synchronous
 //    bundle-load / compartment-flush / boot-init polling loops that sleep 5-100 ms (~15.6 ms OS timer
@@ -274,36 +283,34 @@ constexpr SyncPollCallSite kSyncPollSites[11] = {
     {0x1403F5AB7ULL, kServerStartSleepRetAddr, {0xB9, 0x64, 0x00, 0x00, 0x00, 0xE8, 0x2F, 0xE7, 0xD3, 0xFF}},
 };
 
-// 2b. Decoupled Mode 0 loading: uncap GameTime::tick Mode 0 while no level is installed,
-//     and cap Dx11RenderDevice::presentScreens to 60 FPS so loading state machines run uncapped.
+// 2b. Decoupled loading: uncap GameTime::tick in Mode 0 (no level installed) and Mode 4 (opaque
+//     loading overlay), and gate GameRenderer::createUpdateJob via its native streaming-only skip
+//     path so visuals/Present stay phase-locked at 30 FPS while loading ticks run unlocked.
 constexpr uintptr_t kGlobalMainPtr            = 0x141A4A868ULL;
 constexpr size_t    kOffMainGameTime          = 0x68ULL;
 constexpr size_t    kOffServerLevel           = 0xD8ULL;
 constexpr size_t    kOffClientLevel           = 0x78ULL;
 constexpr size_t    kOffGameTimeKind          = 0x28ULL;
 
-constexpr uintptr_t kAddrGameTimeTick         = 0x1403B7230ULL;
-constexpr uintptr_t kAddrGameTimeTickEnd      = 0x1403B78B5ULL;
-constexpr uintptr_t kAddrGameTimeMode0Wait    = 0x1403B76E2ULL;
+constexpr uintptr_t kAddrGameTimeTick              = 0x1403B7230ULL;
+constexpr uintptr_t kAddrGameTimeTickEnd           = 0x1403B78B5ULL;
+constexpr uintptr_t kAddrGameTimeMode0Wait         = 0x1403B76E2ULL;
+constexpr uintptr_t kAddrGameTimeMode4LoadingUncap = 0x1403B73A7ULL;
 constexpr uint8_t   kSigGameTimeMode0Wait[14] = {
     0x4C, 0x8B, 0xC6, 0x0F, 0x28, 0xCE, 0x48,
     0x8B, 0xCE, 0xE8, 0x20, 0xE0, 0xFF, 0xFF,
 };
-
-constexpr uintptr_t kAddrDx11PresentScreens    = 0x1405EC9D0ULL;
-constexpr uintptr_t kAddrDx11PresentScreensEnd = 0x1405ECFA2ULL;
-constexpr uintptr_t kAddrPresentScreensCheck   = 0x1405ECE27ULL;
-constexpr uint8_t   kSigPresentScreensCheck[11] = {
-    0x45, 0x84, 0xED, 0x0F, 0x84, 0x8B, 0x00, 0x00, 0x00, 0x8B, 0xF5,
+constexpr uint8_t   kSigGameTimeMode4LoadingUncap[16] = {
+    0xF2, 0x0F, 0x10, 0xBE, 0x98, 0x02, 0x00, 0x00,
+    0x48, 0x8B, 0xCE, 0xE8, 0xE9, 0xF3, 0xFF, 0xFF,
 };
 
-constexpr uintptr_t kAddrGameRendererRender      = 0x1402A6B70ULL;
-constexpr uintptr_t kAddrGameRendererRenderEnd   = 0x1402A72BEULL;
-constexpr uintptr_t kAddrGameRendererDrawGateMid = 0x1402A6D54ULL;
-constexpr uintptr_t kAddrGameRendererPostModules = 0x1402A6E0EULL;
-constexpr uint8_t   kSigGameRendererDrawGate[14] = {
-    0x49, 0x83, 0xBE, 0x00, 0x01, 0x00, 0x00, 0x00,
-    0x74, 0x0D, 0x49, 0x8B, 0x46, 0x50,
+constexpr uintptr_t kAddrGameRendererCreateUpdateJob    = 0x14029CFE0ULL;
+constexpr uintptr_t kAddrGameRendererCreateUpdateJobEnd = 0x14029D699ULL;
+constexpr uintptr_t kAddrGameRendererLoadingGateMid     = 0x14029D17AULL;
+constexpr uint8_t   kSigGameRendererLoadingGate[18] = {
+    0x45, 0x84, 0xE4, 0x0F, 0x85, 0x7B, 0x04, 0x00, 0x00,
+    0x45, 0x84, 0xF6, 0x0F, 0x84, 0x72, 0x04, 0x00, 0x00,
 };
 
 // 2c. FileSuperBundleManager::updateConfig cas.cat SHA-1 index sort replacement.
@@ -615,8 +622,8 @@ ru::NoDestruct<SafetyHookInline> g_serverSubLevelStepHook{};
 ru::NoDestruct<SafetyHookMid>    g_serverSyncDeadlineHook{};
 ru::NoDestruct<SafetyHookInline> g_threadSleepHook{};
 ru::NoDestruct<SafetyHookMid>    g_gameTimeMode0WaitHook{};
-ru::NoDestruct<SafetyHookMid>    g_gameRendererDrawGateHook{};
-ru::NoDestruct<SafetyHookMid>    g_presentScreensCheckHook{};
+ru::NoDestruct<SafetyHookMid>    g_gameTimeMode4LoadingUncapHook{};
+ru::NoDestruct<SafetyHookMid>    g_gameRendererLoadingGateHook{};
 ru::NoDestruct<SafetyHookMid>    g_casCatSortHook{};
 ru::NoDestruct<SafetyHookInline> g_uiLoadingShowHook{};
 ru::NoDestruct<SafetyHookInline> g_uiLoadingHideHook{};
@@ -641,9 +648,11 @@ std::atomic<bool>     g_screenOccludedLoading{true};
 std::atomic<bool>     g_shouldUseTurboSlice{true};
 std::atomic<bool>     g_allowSparePoolFill{false};
 std::atomic<uint16_t> g_verifiedPollSiteMask{0};
-std::atomic<int64_t>  g_lastMode0PresentQpc{0};
-std::atomic<bool>     g_mode0DrawGateInstalled{false};
-std::atomic<bool>     g_mode0SkipPresentThisFrame{false};
+std::atomic<int64_t>  g_nextLoadingVisualQpc{0};
+int64_t               g_lastDrawnLoadingQpc = 0;
+uint32_t              g_skippedLoadingTicks = 0u;
+float                 g_skippedLoadingDeltaSec = 0.0f;
+float                 g_skippedLoadingRealDeltaSec = 0.0f;
 
 std::atomic<uintptr_t> g_casMgrPtr{0};
 std::atomic<bool>      g_casAsyncActivated{false};
@@ -922,7 +931,7 @@ void SyncLoadingSettings(bool burstMode, bool allowSparePoolFill) {
 
     if (ok && burstMode && res.updatedAny && (res.newTexLoad != 0u || res.newMeshLoad != 0u) &&
         !g_loggedSettingsBoost.exchange(true, std::memory_order_relaxed)) {
-        log::Info(
+        log::Debug(
             "LoadingFix: Applied streaming settings "
             "(TexPendingLoad=%u->%u [drive=%u], TexPendingUnload=%u->%u [drive=%u], MeshPendingLoad=%u->%u [drive=%u, cap 16]).",
             res.prevTexLoad,
@@ -936,7 +945,7 @@ void SyncLoadingSettings(bool burstMode, bool allowSparePoolFill) {
             kDrivingMeshPendingLoads);
     }
     if (ok && res.terUpdated && !g_loggedTerrainBoost.exchange(true, std::memory_order_relaxed)) {
-        log::Info(
+        log::Debug(
             "LoadingFix: Applied TerrainStreamingSettings (ActiveFreeStreamingDataLoadJobCount=%u->%u [drive=%u]).",
             res.prevTerJobs,
             res.newTerJobs,
@@ -1529,7 +1538,7 @@ void __fastcall Hooked_CasBundleUpdate(void* self) {
         void* const osHandle = *reinterpret_cast<void* const*>(g_casWorkerThreadStorage + 0x08u);
         if (threadObj != nullptr && osHandle != nullptr) {
             g_casWorkerStarted.store(true, std::memory_order_release);
-            log::Info("LoadingFix: activated dedicated CasBundleReadManager fb::Thread worker (direct shard flush).");
+            log::Debug("LoadingFix: activated dedicated CasBundleReadManager fb::Thread worker (direct shard flush).");
         } else {
             if (threadObj != nullptr && g_fbThreadDtorVerified.load(std::memory_order_acquire)) {
                 reinterpret_cast<FnFbThreadDtor>(kAddrFbThreadDtor)(g_casWorkerThreadStorage);
@@ -2403,17 +2412,10 @@ void __fastcall Hooked_UiLoadingUpdate(void* self, float dt) {
             }
         }
     }
-    uint32_t stateBefore = 0u;
-    (void)ru::seh::SafeReadU32(sAddr + kOffUiLoadingState, stateBefore);
     if (*g_uiLoadingUpdateHook) {
         g_uiLoadingUpdateHook->call<void>(self, dt);
     }
-    uint32_t stateAfter = 0u;
-    if ((stateBefore == 4u || stateBefore == 5u) &&
-        ru::seh::SafeReadU32(sAddr + kOffUiLoadingState, stateAfter) &&
-        (stateAfter != 4u && stateAfter != 5u)) {
-        ru::state::SetOpaqueLoadingOverlayActive(false);
-    }
+    (void)RefreshTurboSliceDecision();
 }
 
 void __fastcall Hooked_UiLoadingFlushUnmount(void* self) {
@@ -2564,10 +2566,91 @@ void __fastcall Hooked_ThreadSleep(uint32_t milliseconds) {
     }
 }
 
+void SyncUiCppScreensDeltaTimeSeh(float dtSeconds) noexcept {
+    if (!std::isfinite(dtSeconds) || dtSeconds <= 0.0f) {
+        return;
+    }
+    __try {
+        const uintptr_t uiSys = *reinterpret_cast<const uintptr_t*>(kGlobalUiSystemPtr);
+        if (!ru::seh::IsPlausibleUserPtr(uiSys)) {
+            return;
+        }
+        const auto writeScreenDt = [dtSeconds](uintptr_t screenAddr) noexcept {
+            if (ru::seh::IsPlausibleUserPtr(screenAddr)) {
+                *reinterpret_cast<float*>(screenAddr + kOffUiCppScreenDeltaTime) = dtSeconds;
+            }
+        };
+
+        const uintptr_t uiLoad = *reinterpret_cast<const uintptr_t*>(uiSys + kOffUiSysLoadingScreen);
+        if (ru::seh::IsPlausibleUserPtr(uiLoad)) {
+            writeScreenDt(*reinterpret_cast<const uintptr_t*>(uiLoad + kOffUiLoadingScreenInst));
+        }
+
+        const uintptr_t subMgr = *reinterpret_cast<const uintptr_t*>(uiSys + kOffUiSysSubtitlesMgr);
+        if (ru::seh::IsPlausibleUserPtr(subMgr)) {
+            writeScreenDt(*reinterpret_cast<const uintptr_t*>(subMgr + 0x08ULL));
+        }
+
+        const uintptr_t critMgr = *reinterpret_cast<const uintptr_t*>(uiSys + kOffUiSysCriticalMsgMgr);
+        if (ru::seh::IsPlausibleUserPtr(critMgr)) {
+            writeScreenDt(*reinterpret_cast<const uintptr_t*>(critMgr + 0x78ULL));
+        }
+
+        const uintptr_t autoMgr = *reinterpret_cast<const uintptr_t*>(uiSys + kOffUiSysAutosaveMgr);
+        if (ru::seh::IsPlausibleUserPtr(autoMgr)) {
+            writeScreenDt(*reinterpret_cast<const uintptr_t*>(autoMgr + 0x08ULL));
+        }
+
+        const uintptr_t beg = *reinterpret_cast<const uintptr_t*>(uiSys + kOffUiSysScreensBegin);
+        const uintptr_t end = *reinterpret_cast<const uintptr_t*>(uiSys + kOffUiSysScreensEnd);
+        if (ru::seh::IsPlausibleUserPtr(beg) && end > beg && ((end - beg) & 7ULL) == 0ULL) {
+            const size_t count = (end - beg) / sizeof(uintptr_t);
+            if (count <= kMaxUiScreenRenderEntities) {
+                const auto* entries = reinterpret_cast<const uintptr_t*>(beg);
+                for (size_t i = 0; i < count; ++i) {
+                    const uintptr_t sre = entries[i];
+                    if (ru::seh::IsPlausibleUserPtr(sre)) {
+                        writeScreenDt(*reinterpret_cast<const uintptr_t*>(sre + kOffScreenRenderScreenPtr));
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void FlushSkippedLoadingDeltas(SafetyHookContext& ctx, int64_t nowQpc, int64_t freq) noexcept {
+    if (g_skippedLoadingTicks == 0u &&
+        g_skippedLoadingDeltaSec <= 0.0f &&
+        g_skippedLoadingRealDeltaSec <= 0.0f) {
+        return;
+    }
+
+    float wallDt = 0.0f;
+    if (g_lastDrawnLoadingQpc > 0 && nowQpc > g_lastDrawnLoadingQpc && freq > 0) {
+        wallDt = static_cast<float>(
+            static_cast<double>(nowQpc - g_lastDrawnLoadingQpc) / static_cast<double>(freq));
+    }
+
+    const float curDt = std::isfinite(ctx.xmm7.f32[0]) ? ctx.xmm7.f32[0] : 0.0f;
+    const float curRealDt = std::isfinite(ctx.xmm6.f32[0]) ? ctx.xmm6.f32[0] : 0.0f;
+    const float flushedDt = std::clamp(std::max(curDt + g_skippedLoadingDeltaSec, wallDt), 0.0f, 0.1f);
+    const float flushedRealDt = std::clamp(std::max(curRealDt + g_skippedLoadingRealDeltaSec, wallDt), 0.0f, 0.1f);
+
+    ctx.xmm7.f32[0] = flushedDt;
+    ctx.xmm6.f32[0] = flushedRealDt;
+    // Sync UICppScreen::m_deltaTime so render-time widgets (e.g. loading spinner) see the
+    // full frame interval instead of the last unlocked tick delta.
+    SyncUiCppScreensDeltaTimeSeh(flushedRealDt);
+
+    g_skippedLoadingDeltaSec = 0.0f;
+    g_skippedLoadingRealDeltaSec = 0.0f;
+    g_skippedLoadingTicks = 0u;
+}
+
 void OnGameTimeMode0WaitMid(SafetyHookContext& ctx) {
     ScopedLoadingHookCall activeGuard;
     if (!g_fastLoadingEnabled.load(std::memory_order_acquire)) {
-        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
         ru::state::SetMode0LoadingActive(false);
         return;
     }
@@ -2580,7 +2663,6 @@ void OnGameTimeMode0WaitMid(SafetyHookContext& ctx) {
         !ru::seh::SafeReadPtr(kGlobalMainPtr, mainPtr) ||
         !ru::seh::IsPlausibleUserPtr(mainPtr) ||
         !ru::seh::SafeReadPtr(mainPtr + kOffMainGameTime, mainGameTime)) {
-        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
         ru::state::SetMode0LoadingActive(false);
         return;
     }
@@ -2603,83 +2685,97 @@ void OnGameTimeMode0WaitMid(SafetyHookContext& ctx) {
         ru::state::SetMode0LoadingActive(true);
         ctx.xmm6.f64[0] = 0.0;
     } else {
-        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
         ru::state::SetMode0LoadingActive(false);
     }
 }
 
-void OnGameRendererDrawGateMid(SafetyHookContext& ctx) {
+void OnGameTimeMode4LoadingUncapMid(SafetyHookContext& ctx) {
     ScopedLoadingHookCall activeGuard;
-    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
-        !ru::state::IsMode0LoadingActive()) {
-        g_lastMode0PresentQpc.store(0, std::memory_order_relaxed);
-        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
+    ru::state::SetMode0LoadingActive(false);
+    if (!g_fastLoadingEnabled.load(std::memory_order_acquire)) {
         return;
     }
 
-    EnsureLoadingSyncInitialized();
-    const int64_t freq = g_qpcFrequency.load(std::memory_order_acquire);
-    if (freq <= 0) {
-        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
+    const auto selfAddr = static_cast<uintptr_t>(ctx.rsi);
+    uintptr_t mainPtr = 0;
+    uintptr_t mainGameTime = 0;
+    if (!ru::seh::SafeReadPtr(kGlobalMainPtr, mainPtr) ||
+        !ru::seh::IsPlausibleUserPtr(mainPtr) ||
+        !ru::seh::SafeReadPtr(mainPtr + kOffMainGameTime, mainGameTime) ||
+        selfAddr != mainGameTime) {
         return;
     }
 
-    LARGE_INTEGER nowLi{};
-    if (!QueryPerformanceCounter(&nowLi)) {
-        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
-        return;
-    }
-
-    const int64_t nowQpc = nowLi.QuadPart;
-    const int64_t minInterval = freq / 60;
-    const int64_t lastQpc = g_lastMode0PresentQpc.load(std::memory_order_relaxed);
-    if (lastQpc != 0 && nowQpc > lastQpc && (nowQpc - lastQpc) < minInterval) {
-        g_mode0SkipPresentThisFrame.store(true, std::memory_order_release);
-        ctx.rip = kAddrGameRendererPostModules;
-    } else {
-        g_lastMode0PresentQpc.store(nowQpc, std::memory_order_relaxed);
-        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
+    (void)RefreshTurboSliceDecision();
+    if (ru::state::IsOpaqueLoadingOverlayActive()) {
+        // Set a very large MaxVariableFps target so waitForTargetFrameTime completes
+        // Timer::update and exits on the first pass while keeping 30 Hz stepAnchor wall-clocked.
+        ctx.xmm6.f32[0] = 100000.0f;
     }
 }
 
-void OnPresentScreensCheckMid(SafetyHookContext& ctx) {
+void OnGameRendererLoadingGateMid(SafetyHookContext& ctx) {
     ScopedLoadingHookCall activeGuard;
-    if (g_mode0DrawGateInstalled.load(std::memory_order_acquire)) {
-        const bool skip = g_mode0SkipPresentThisFrame.exchange(false, std::memory_order_acq_rel);
-        if (skip &&
-            g_fastLoadingEnabled.load(std::memory_order_acquire) &&
-            ru::state::IsMode0LoadingActive() &&
-            (ctx.r13 & 0xFFULL) != 0ULL) {
-            ctx.r13 &= ~0xFFULL;
+    if ((ctx.r12 & 0xFFULL) != 0ULL || (ctx.r14 & 0xFFULL) == 0ULL) {
+        return;
+    }
+
+    const bool loadingCap =
+        g_fastLoadingEnabled.load(std::memory_order_acquire) &&
+        ru::state::IsLoadingVisualCapActive();
+    if (!loadingCap) {
+        g_nextLoadingVisualQpc.store(0, std::memory_order_relaxed);
+        int64_t exitNowQpc = 0;
+        const int64_t exitFreq = g_qpcFrequency.load(std::memory_order_acquire);
+        LARGE_INTEGER exitNowLi{};
+        if (exitFreq > 0 && g_lastDrawnLoadingQpc > 0 && QueryPerformanceCounter(&exitNowLi)) {
+            exitNowQpc = exitNowLi.QuadPart;
         }
-        return;
-    }
-    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) || (ctx.r13 & 0xFFULL) == 0ULL) {
-        return;
-    }
-    if (!ru::state::IsMode0LoadingActive()) {
-        g_lastMode0PresentQpc.store(0, std::memory_order_relaxed);
+        FlushSkippedLoadingDeltas(ctx, exitNowQpc, exitFreq);
+        g_lastDrawnLoadingQpc = 0;
         return;
     }
 
     EnsureLoadingSyncInitialized();
     const int64_t freq = g_qpcFrequency.load(std::memory_order_acquire);
-    if (freq <= 0) {
+    LARGE_INTEGER nowLi{};
+    if (freq <= 0 || !QueryPerformanceCounter(&nowLi)) {
+        FlushSkippedLoadingDeltas(ctx, 0, 0);
         return;
     }
 
-    LARGE_INTEGER nowLi{};
-    if (!QueryPerformanceCounter(&nowLi)) {
+    const int64_t nowQpc = nowLi.QuadPart;
+    const int64_t interval = (freq + 15) / 30;
+    const int64_t nextQpc = g_nextLoadingVisualQpc.load(std::memory_order_relaxed);
+    if (nextQpc == 0) {
+        g_nextLoadingVisualQpc.store(nowQpc + interval, std::memory_order_relaxed);
+        FlushSkippedLoadingDeltas(ctx, nowQpc, freq);
+        g_lastDrawnLoadingQpc = nowQpc;
         return;
     }
-    const int64_t nowQpc = nowLi.QuadPart;
-    const int64_t minInterval = freq / 60;
-    const int64_t lastQpc = g_lastMode0PresentQpc.load(std::memory_order_relaxed);
-    if (lastQpc != 0 && nowQpc > lastQpc && (nowQpc - lastQpc) < minInterval) {
-        ctx.r13 &= ~0xFFULL;
-    } else {
-        g_lastMode0PresentQpc.store(nowQpc, std::memory_order_relaxed);
+
+    if (nowQpc < nextQpc) {
+        const float dt = ctx.xmm7.f32[0];
+        const float realDt = ctx.xmm6.f32[0];
+        if (std::isfinite(dt) && dt > 0.0f) {
+            g_skippedLoadingDeltaSec = std::min(g_skippedLoadingDeltaSec + dt, 0.25f);
+        }
+        if (std::isfinite(realDt) && realDt > 0.0f) {
+            g_skippedLoadingRealDeltaSec = std::min(g_skippedLoadingRealDeltaSec + realDt, 0.25f);
+        }
+        ++g_skippedLoadingTicks;
+        // Take Frostbite's native streaming-only skip-render branch (0x14029D5FE).
+        ctx.r14 &= ~0xFFULL;
+        return;
     }
+
+    int64_t updatedNext = nextQpc + interval;
+    if (nowQpc >= updatedNext) {
+        updatedNext = nowQpc + interval;
+    }
+    g_nextLoadingVisualQpc.store(updatedNext, std::memory_order_relaxed);
+    FlushSkippedLoadingDeltas(ctx, nowQpc, freq);
+    g_lastDrawnLoadingQpc = nowQpc;
 }
 
 struct CasSha1Pair {
@@ -2814,7 +2910,7 @@ void OnCasCatSortMid(SafetyHookContext& ctx) {
 
     ctx.r13 = maxCasId;
     ctx.rip = kAddrCasCatSortResume;
-    log::Info("LoadingFix: sorted cas.cat (%zu entries, %zu unique, maxCas=%u) in %.2f ms.",
+    log::Debug("LoadingFix: sorted cas.cat (%zu entries, %zu unique, maxCas=%u) in %.2f ms.",
               count,
               uniqueCount,
               maxCasId,
@@ -2851,7 +2947,7 @@ void InstallLoadingFix(bool fastLoading) {
 
     if (!fastLoading) {
         ru::state::SetLoadingBurstWindowActive(false);
-        log::Info("LoadingFix: FastLoading is disabled; skipping loading speedups.");
+        log::Debug("LoadingFix: FastLoading is disabled; skipping loading speedups.");
         return;
     }
 
@@ -2999,7 +3095,7 @@ void InstallLoadingFix(bool fastLoading) {
                     &OnCasRetireDirectWatermarkMid,
                     "LoadingFix(ResourceQueueShard::retireMatchedOpDirectWatermark)");
             if (!wakeOk) {
-                log::Warn("LoadingFix: Async CAS wake hooks failed verification; falling back to per-frame turbo.");
+                log::Warn("LoadingFix: Async CAS wake hooks failed verification; falling back to per-frame CAS pump.");
                 txA.Rollback();
                 ru::hooks::HookTransaction txFallback;
                 txFallback.SetDrainCounter(&g_activeHookCalls, 200);
@@ -3035,7 +3131,7 @@ void InstallLoadingFix(bool fastLoading) {
         }
     } else {
         ru::state::SetLoadingBurstWindowActive(false);
-        log::Warn("LoadingFix: CasBundleReadManager .pdata or signature mismatch; skipping turbo worker speedup.");
+        log::Warn("LoadingFix: CasBundleReadManager .pdata or signature mismatch; skipping async CAS worker.");
     }
 
     // ------------------------------------------------------------------------
@@ -3076,7 +3172,7 @@ void InstallLoadingFix(bool fastLoading) {
             txNet.Commit();
             localSyncInstalled = true;
             ++installedGroupCount;
-            log::Info("LoadingFix: LocalSocket-only PacketSocket + TimeSync fast-path armed (AllDrive UDP untouched).");
+            log::Debug("LoadingFix: LocalSocket-only PacketSocket + TimeSync fast-path armed (AllDrive UDP untouched).");
         } else {
             txNet.Rollback();
             log::Warn("LoadingFix: LocalSocket handshake fast-path verification failed; rolled back.");
@@ -3120,7 +3216,7 @@ void InstallLoadingFix(bool fastLoading) {
             txIo.Commit();
             asyncIoInstalled = true;
             ++installedGroupCount;
-            log::Info("LoadingFix: AsyncIoManager lost-wakeup + event-driven CAS wake armed (wakeEvent=%d).",
+            log::Debug("LoadingFix: AsyncIoManager lost-wakeup + event-driven CAS wake armed (wakeEvent=%d).",
                       g_casWakeEvent != nullptr ? 1 : 0);
         } else {
             txIo.Rollback();
@@ -3154,7 +3250,7 @@ void InstallLoadingFix(bool fastLoading) {
             txSl.Commit();
             subLevelPipelineInstalled = true;
             ++installedGroupCount;
-            log::Info("LoadingFix: Pipelined Server SubLevel loading armed (lookahead=%u, maxPop=%u).",
+            log::Debug("LoadingFix: Pipelined Server SubLevel loading armed (lookahead=%u, maxPop=%u).",
                       kSubLevelLookaheadLimit, kSubLevelMaxPopPerTick);
         } else {
             txSl.Rollback();
@@ -3190,7 +3286,7 @@ void InstallLoadingFix(bool fastLoading) {
             txSync.Commit();
             serverSyncFastInstalled = true;
             ++installedGroupCount;
-            log::Info("LoadingFix: Local-only ServerGameplayEntity sync countdown fast-path armed (5.0s -> 0.05s; remote MP untouched).");
+            log::Debug("LoadingFix: Local-only ServerGameplayEntity sync countdown fast-path armed (5.0s -> 0.05s; remote MP untouched).");
         } else {
             txSync.Rollback();
             log::Warn("LoadingFix: ServerGameplayEntity sync countdown hook verification failed; rolled back.");
@@ -3255,7 +3351,7 @@ void InstallLoadingFix(bool fastLoading) {
             txPump.Commit();
             handshakePumpInstalled = true;
             ++installedGroupCount;
-            log::Info("LoadingFix: Local-only handshake pump armed on Main::waitForServerJob (maxRounds=%u).",
+            log::Debug("LoadingFix: Local-only handshake pump armed on Main::waitForServerJob (maxRounds=%u).",
                       kMaxLocalHandshakePumpRounds);
         } else {
             txPump.Rollback();
@@ -3306,12 +3402,11 @@ void InstallLoadingFix(bool fastLoading) {
     }
 
     // ------------------------------------------------------------------------
-    // Group B2: Decoupled Mode 0 loading (uncapped ticks, 60 FPS Present cap)
+    // Group B2: Decoupled loading (uncapped ticks, phase-locked 30 FPS visuals)
     // ------------------------------------------------------------------------
     bool mode0FastInstalled = false;
     if (ru::hooks::VerifyFunctionPdata(kAddrGameTimeTick, kAddrGameTimeTickEnd, "LoadingFix(GameTime::tick)", true) &&
-        ru::hooks::VerifyFunctionPdata(kAddrGameRendererRender, kAddrGameRendererRenderEnd, "LoadingFix(GameRenderer::render)", true) &&
-        ru::hooks::VerifyFunctionPdata(kAddrDx11PresentScreens, kAddrDx11PresentScreensEnd, "LoadingFix(Dx11RenderDevice::presentScreens)", true)) {
+        ru::hooks::VerifyFunctionPdata(kAddrGameRendererCreateUpdateJob, kAddrGameRendererCreateUpdateJobEnd, "LoadingFix(GameRenderer::createUpdateJob)", true)) {
         ru::hooks::HookTransaction txM0;
         txM0.SetDrainCounter(&g_activeHookCalls, 200);
         if (txM0.AddMidVerified(
@@ -3322,30 +3417,29 @@ void InstallLoadingFix(bool fastLoading) {
                 &OnGameTimeMode0WaitMid,
                 "LoadingFix(GameTime::tick Mode 0 uncap)") &&
             txM0.AddMidVerified(
-                g_gameRendererDrawGateHook,
-                kAddrGameRendererDrawGateMid,
-                kSigGameRendererDrawGate,
-                sizeof(kSigGameRendererDrawGate),
-                &OnGameRendererDrawGateMid,
-                "LoadingFix(GameRenderer::render Mode 0 draw gate)") &&
+                g_gameTimeMode4LoadingUncapHook,
+                kAddrGameTimeMode4LoadingUncap,
+                kSigGameTimeMode4LoadingUncap,
+                sizeof(kSigGameTimeMode4LoadingUncap),
+                &OnGameTimeMode4LoadingUncapMid,
+                "LoadingFix(GameTime::tick Mode 4 loading uncap)") &&
             txM0.AddMidVerified(
-                g_presentScreensCheckHook,
-                kAddrPresentScreensCheck,
-                kSigPresentScreensCheck,
-                sizeof(kSigPresentScreensCheck),
-                &OnPresentScreensCheckMid,
-                "LoadingFix(Dx11RenderDevice::presentScreens Mode 0 60 FPS cap)")) {
+                g_gameRendererLoadingGateHook,
+                kAddrGameRendererLoadingGateMid,
+                kSigGameRendererLoadingGate,
+                sizeof(kSigGameRendererLoadingGate),
+                &OnGameRendererLoadingGateMid,
+                "LoadingFix(GameRenderer::createUpdateJob 30 FPS loading gate)")) {
             txM0.Commit();
-            g_mode0DrawGateInstalled.store(true, std::memory_order_release);
             mode0FastInstalled = true;
             ++installedGroupCount;
-            log::Info("LoadingFix: Decoupled Mode 0 loading armed (uncapped ticks, 60 FPS draw+Present cap).");
+            log::Debug("LoadingFix: Decoupled loading armed (uncapped ticks, phase-locked 30 FPS visual draw+Present).");
         } else {
             txM0.Rollback();
-            log::Warn("LoadingFix: Mode 0 decoupled loading hook verification failed; rolled back.");
+            log::Warn("LoadingFix: Decoupled loading hook verification failed; rolled back.");
         }
     } else {
-        log::Warn("LoadingFix: Mode 0 .pdata mismatch; skipping decoupled loading speedup.");
+        log::Warn("LoadingFix: Decoupled loading .pdata mismatch; skipping loading visual lock.");
     }
 
     // ------------------------------------------------------------------------
@@ -3365,7 +3459,7 @@ void InstallLoadingFix(bool fastLoading) {
             txCat.Commit();
             casCatSortInstalled = true;
             ++installedGroupCount;
-            log::Info("LoadingFix: O(N log N) cas.cat SHA-1 index sort armed at 0x%llX.",
+            log::Debug("LoadingFix: O(N log N) cas.cat SHA-1 index sort armed at 0x%llX.",
                       static_cast<unsigned long long>(kAddrCasCatSortMid));
         } else {
             txCat.Rollback();
@@ -3463,7 +3557,7 @@ void InstallLoadingFix(bool fastLoading) {
             txC2.Commit();
             hostCacheInstalled = true;
             ++installedGroupCount;
-            log::Info("LoadingFix: UiLoadingScreen LoadingScreenHost bundle cache armed.");
+            log::Debug("LoadingFix: UiLoadingScreen LoadingScreenHost bundle cache armed.");
         } else {
             txC2.Rollback();
             log::Warn("LoadingFix: UiLoadingScreen host cache hook verification failed; rolled back.");
@@ -3476,7 +3570,7 @@ void InstallLoadingFix(bool fastLoading) {
         g_hooksInstalled.store(false, std::memory_order_release);
     }
 
-    log::Info(
+    log::Debug(
         "LoadingFix: Installed %d/11 fast-loading hook groups (CasAsync=%d, LocalSync=%d, HandshakePump=%d, AsyncIo=%d, SubLevelPipe=%d, ServerSync=%d, Mode0Fast=%d, CasCatSort=%d, SyncSleep=0x%llX [%zu/%zu sites], UiHold=0x%llX/0x%llX, HostCache=%d).",
         installedGroupCount,
         g_casAsyncHelpersVerified.load(std::memory_order_acquire) ? 1 : 0,

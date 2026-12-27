@@ -146,6 +146,10 @@ void SetOpaqueLoadingOverlayActive(bool active) noexcept {
     g_opaqueLoadingOverlayActive.store(active, std::memory_order_release);
 }
 
+bool IsLoadingVisualCapActive() noexcept {
+    return IsMode0LoadingActive() || IsOpaqueLoadingOverlayActive();
+}
+
 bool IsUiContextStateReady() noexcept {
     return g_uiContextStateReady.load(std::memory_order_acquire);
 }

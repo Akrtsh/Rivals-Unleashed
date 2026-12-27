@@ -1784,8 +1784,8 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                     g_probedFsrCapabilities.store(true, std::memory_order_release);
                 }
             }
-            const bool lowLatencyReady = TryInitAntiLag2(pDevice) || TryInitNvidiaReflex(pDevice);
-            if (lowLatencyReady) {
+            const bool amdAsyncStarted = StartAsyncInitAntiLag2(pDevice);
+            if (!amdAsyncStarted && TryInitNvidiaReflex(pDevice)) {
                 ru::frostbite::ForceRefreshEngineSettings(localDesc.OutputWindow);
             }
 

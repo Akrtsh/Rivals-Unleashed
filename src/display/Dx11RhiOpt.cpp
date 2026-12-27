@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/Dx11RhiOpt.h"
 
+#include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -184,6 +185,28 @@ ru::NoDestruct<SafetyHookMid>    g_dxAsyncWaitSpinHook{};
 ru::NoDestruct<SafetyHookMid>    g_dxAsyncDtorDrainHook{};
 ru::NoDestruct<SafetyHookMid>    g_dxAsyncCtorPrioHook{};
 ru::NoDestruct<SafetyHookMid>    g_dxAsyncEnqueueHook{};
+ru::NoDestruct<SafetyHookInline> g_initAmdAdlHook{};
+ru::NoDestruct<SafetyHookInline> g_detectMultiGpuHook{};
+
+// 8. Boot-time legacy GPU driver / Eyefinity / Surround probe skips:
+//   - Dx11RenderDevice::initAmdAdl (0x1405F0430..0x1405F047F) loads ADL solely to warn on
+//     Catalyst < 13.x drivers and query legacy CrossFire GPU count (m_gpuCount defaults to 1).
+//   - Dx11RenderDevice::detectMultiGpuTopology (0x1405EB6F0..0x1405EB736) loads ADL/NvAPI for
+//     spanned Eyefinity/Surround bezel rects; skip on non-SLS or windowed/borderless setups.
+constexpr uintptr_t kAddrInitAmdAdlBegin            = 0x1405F0430ULL;
+constexpr uintptr_t kAddrInitAmdAdlEnd              = 0x1405F047FULL;
+constexpr uint8_t   kSigInitAmdAdl[16]              = {
+    0x48, 0x89, 0x7C, 0x24, 0x18, 0x55, 0x48, 0x8D,
+    0xAC, 0x24, 0xA0, 0xFC, 0xFF, 0xFF, 0x48, 0x81,
+};
+
+constexpr uintptr_t kAddrDetectMultiGpuBegin        = 0x1405EB6F0ULL;
+constexpr uintptr_t kAddrDetectMultiGpuEnd          = 0x1405EB736ULL;
+constexpr uintptr_t kOffDx11DeviceMultiGpuAdapterIdx = 0x320ULL;
+constexpr uint8_t   kSigDetectMultiGpu[16]          = {
+    0x40, 0x55, 0x57, 0x41, 0x56, 0x48, 0x8D, 0xAC,
+    0x24, 0x90, 0xFC, 0xFF, 0xFF, 0x48, 0x81, 0xEC,
+};
 
 SRWLOCK               g_dxAsyncDoneLock = SRWLOCK_INIT;
 CONDITION_VARIABLE    g_dxAsyncDoneCv   = CONDITION_VARIABLE_INIT;
@@ -513,6 +536,27 @@ void OnDxAsyncDtorDrainMid(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void __fastcall Hooked_Dx11InitAmdAdl(void* /*self*/) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+}
+
+void __fastcall Hooked_Dx11DetectMultiGpuTopology(void* self, void* screen) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+    const bool exclusiveFs = (ru::Config::Get().windowMode == WindowMode::Fullscreen);
+    const int cx = GetSystemMetrics(SM_CXSCREEN);
+    const int cy = GetSystemMetrics(SM_CYSCREEN);
+    const bool possibleSls = exclusiveFs && (cy > 0) && (cx >= cy * 3);
+    if (!possibleSls) {
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(
+            reinterpret_cast<uintptr_t>(self) + kOffDx11DeviceMultiGpuAdapterIdx,
+            0xFFFFFFFFu);
+        return;
+    }
+    if (*g_detectMultiGpuHook) {
+        g_detectMultiGpuHook->call<void>(self, screen);
+    }
+}
+
 } // namespace
 
 void InstallDx11RhiOpt() noexcept {
@@ -539,7 +583,7 @@ void InstallDx11RhiOpt() noexcept {
                 "Dx11RhiOpt::beginFrameAndWaitGpuFence")) {
             fenceTx.Commit();
             anyInstalled = true;
-            ru::log::Info("Dx11RhiOpt: beginFrameAndWaitGpuFence DONOTFLUSH armed @ 0x%llX",
+            ru::log::Debug("Dx11RhiOpt: beginFrameAndWaitGpuFence DONOTFLUSH armed @ 0x%llX",
                           static_cast<unsigned long long>(kAddrGpuFenceSpinGetDataCall));
         }
     }
@@ -605,7 +649,7 @@ void InstallDx11RhiOpt() noexcept {
         if (ok) {
             dx111Tx.Commit();
             anyInstalled = true;
-            ru::log::Info("Dx11RhiOpt: restored DX11.1 CB offsetting & WRITE_NO_OVERWRITE instancing (with DxConstantBufferPool & buildDrawPasses ownership fixes).");
+            ru::log::Debug("Dx11RhiOpt: restored DX11.1 CB offsetting & WRITE_NO_OVERWRITE instancing (with DxConstantBufferPool & buildDrawPasses ownership fixes).");
         } else {
             dx111Tx.Rollback();
             ru::log::Warn("Dx11RhiOpt: DX11.1 restoration verification failed; rolled back.");
@@ -636,7 +680,7 @@ void InstallDx11RhiOpt() noexcept {
         if (ok) {
             clearTx.Commit();
             anyInstalled = true;
-            ru::log::Info("Dx11RhiOpt: skipped dead StringBuilder formatting in Dx11RenderContext::clear.");
+            ru::log::Debug("Dx11RhiOpt: skipped dead StringBuilder formatting in Dx11RenderContext::clear.");
         } else {
             clearTx.Rollback();
             ru::log::Warn("Dx11RhiOpt: Dx11RenderContext::clear patch verification failed; rolled back.");
@@ -664,7 +708,7 @@ void InstallDx11RhiOpt() noexcept {
         }
     }
     if (leakPatchedCount != 0u) {
-        ru::log::Info("Dx11RhiOpt: fixed %u/5 DX11 state cache +1 COM refcount leaks.", leakPatchedCount);
+        ru::log::Debug("Dx11RhiOpt: fixed %u/5 DX11 state cache +1 COM refcount leaks.", leakPatchedCount);
     }
 
     // Pass populated D3D11_UNORDERED_ACCESS_VIEW_DESC for texture UAVs instead of NULL.
@@ -720,7 +764,7 @@ void InstallDx11RhiOpt() noexcept {
             anyInstalled = true;
         }
     }
-    ru::log::Info("Dx11RhiOpt: UAV desc and swapchain/window guards installed (uavDesc=%d, swapChainNull=%d, wndMsgNull=%d).",
+    ru::log::Debug("Dx11RhiOpt: UAV desc and swapchain/window guards installed (uavDesc=%d, swapChainNull=%d, wndMsgNull=%d).",
                   uavOk ? 1 : 0, scNullOk ? 1 : 0, wndNullOk ? 1 : 0);
 
     // Replace DxAsyncResourceManager's sleep-spin and ID-order race with per-request m_done
@@ -809,15 +853,69 @@ void InstallDx11RhiOpt() noexcept {
         if (ok) {
             asyncTx.Commit();
             anyInstalled = true;
-            ru::log::Info("Dx11RhiOpt: installed DxAsyncResourceManager priority boost, in-flight tracking, wait, and drain fixes.");
+            ru::log::Debug("Dx11RhiOpt: installed DxAsyncResourceManager priority boost, in-flight tracking, wait, and drain fixes.");
         } else {
             asyncTx.Rollback();
             ru::log::Warn("Dx11RhiOpt: DxAsyncResourceManager verification failed; rolled back.");
         }
     }
 
+    {
+        ru::hooks::HookTransaction gpuProbeTx;
+        gpuProbeTx.SetDrainCounter(&g_activeRhiOptCalls, 200);
+        const bool initAdlOk = gpuProbeTx.AddInlineVerified(
+            g_initAmdAdlHook,
+            kAddrInitAmdAdlBegin,
+            kAddrInitAmdAdlEnd,
+            kSigInitAmdAdl,
+            sizeof(kSigInitAmdAdl),
+            reinterpret_cast<void*>(&Hooked_Dx11InitAmdAdl),
+            "Dx11RhiOpt::initAmdAdl(Skip)",
+            true);
+        const bool multiGpuOk = gpuProbeTx.AddInlineVerified(
+            g_detectMultiGpuHook,
+            kAddrDetectMultiGpuBegin,
+            kAddrDetectMultiGpuEnd,
+            kSigDetectMultiGpu,
+            sizeof(kSigDetectMultiGpu),
+            reinterpret_cast<void*>(&Hooked_Dx11DetectMultiGpuTopology),
+            "Dx11RhiOpt::detectMultiGpuTopology(SkipNonSls)",
+            true);
+        if (initAdlOk || multiGpuOk) {
+            gpuProbeTx.Commit();
+            anyInstalled = true;
+        } else {
+            gpuProbeTx.Rollback();
+        }
+        ru::log::Debug(
+            "Dx11RhiOpt: skipped legacy AMD ADL driver check and non-SLS Eyefinity/Surround topology probe (initAdl=%d, multiGpu=%d).",
+            initAdlOk ? 1 : 0,
+            multiGpuOk ? 1 : 0);
+    }
+
     if (!anyInstalled) {
         g_installed.store(false, std::memory_order_release);
+    }
+}
+
+void __fastcall Hooked_Dx11InitAmdAdl(void* /*self*/) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+}
+
+void __fastcall Hooked_Dx11DetectMultiGpuTopology(void* self, void* screen) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+    const bool exclusiveFs = (ru::Config::Get().windowMode == WindowMode::Fullscreen);
+    const int cx = GetSystemMetrics(SM_CXSCREEN);
+    const int cy = GetSystemMetrics(SM_CYSCREEN);
+    const bool possibleSls = exclusiveFs && (cy > 0) && (cx >= cy * 3);
+    if (!possibleSls) {
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(
+            reinterpret_cast<uintptr_t>(self) + kOffDx11DeviceMultiGpuAdapterIdx,
+            0xFFFFFFFFu);
+        return;
+    }
+    if (*g_detectMultiGpuHook) {
+        g_detectMultiGpuHook->call<void>(self, screen);
     }
 }
 
