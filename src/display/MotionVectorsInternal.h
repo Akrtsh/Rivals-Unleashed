@@ -667,7 +667,7 @@ struct PrimEntityTable {
     static constexpr uint64_t kPtr48Mask  = 0x0000FFFFFFFFFFFFULL;
     static constexpr uint64_t kReserveKey = 1ULL;
 
-    std::atomic<uint16_t> epoch{1u};
+    std::atomic<uint16_t> epoch{0u};
     PrimEntitySlot        slots[kSize]{};
 
     static uint32_t HashKey(uint64_t key) noexcept {
@@ -691,7 +691,16 @@ struct PrimEntityTable {
         if (key <= kReserveKey || entPtr == 0u) {
             return;
         }
-        const uint64_t ep       = static_cast<uint64_t>(epoch.load(std::memory_order_acquire));
+        uint16_t ep16 = epoch.load(std::memory_order_acquire);
+        if (ep16 == 0u) {
+            uint16_t expected = 0u;
+            if (!epoch.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                ep16 = expected;
+            } else {
+                ep16 = 1u;
+            }
+        }
+        const uint64_t ep       = static_cast<uint64_t>(ep16);
         const uint64_t epPrefix = ep << 48u;
         const uint64_t desired  = epPrefix | key;
         const uint64_t reserved = epPrefix | kReserveKey;
@@ -724,7 +733,11 @@ struct PrimEntityTable {
         if (key <= kReserveKey) {
             return 0u;
         }
-        const uint64_t ep      = static_cast<uint64_t>(epoch.load(std::memory_order_acquire));
+        const uint16_t ep16 = epoch.load(std::memory_order_acquire);
+        if (ep16 == 0u) {
+            return 0u;
+        }
+        const uint64_t ep      = static_cast<uint64_t>(ep16);
         const uint64_t desired = (ep << 48u) | key;
         const uint32_t start   = HashKey(key);
 
@@ -766,7 +779,7 @@ struct DynamicPtrTable {
     static constexpr uint32_t kIdxMask  = 0x1FFFFFFFu;
 
     SRWLOCK                           lock = SRWLOCK_INIT;
-    uint32_t                          epoch = 1u;
+    uint32_t                          epoch = 0u;
     DynamicPtrSlot                    slots[kSize]{};
     std::vector<VehicleRenderContext> vehiclePool;
     std::vector<SkinnedPoseContext>   skinnedPool;
@@ -793,6 +806,9 @@ struct DynamicPtrTable {
         if (ptr == 0u || kind == kDynPtrKindNone || payloadIdx > kIdxMask) {
             return;
         }
+        if (epoch == 0u) {
+            epoch = 1u;
+        }
         const uint32_t start   = HashPtr(ptr);
         const uint32_t encoded = (static_cast<uint32_t>(kind) << 29u) | payloadIdx;
         for (uint32_t p = 0u; p < kMaxProbe; ++p) {
@@ -814,7 +830,7 @@ struct DynamicPtrTable {
     }
 
     bool FindLocked(uintptr_t ptr, uint8_t& outKind, uint32_t& outIdx) const noexcept {
-        if (ptr == 0u) {
+        if (ptr == 0u || epoch == 0u) {
             return false;
         }
         const uint32_t start = HashPtr(ptr);
