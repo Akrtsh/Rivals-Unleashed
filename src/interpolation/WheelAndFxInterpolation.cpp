@@ -13,6 +13,7 @@
 
 #include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/EngineAddresses.h"
@@ -21,6 +22,7 @@
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/Types.h"
+#include "interpolation/InterpCommon.h"
 #include "interpolation/VehicleInterpolation.h"
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -120,8 +122,6 @@ ru::NoDestruct<SafetyHookMid> g_ribbonLifetimeMidHook{};
 ru::NoDestruct<SafetyHookMid> g_ribbonSimNormTimeMidHook{};
 ru::NoDestruct<SafetyHookMid> g_ribbonBuild1NormTimeMidHook{};
 ru::NoDestruct<SafetyHookMid> g_ribbonBuild2NormTimeMidHook{};
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::hooks::StripedCallCounter g_activeRibbonCalls{};
 ru::hooks::StripedCallCounter g_activeVehicleFxCalls{};
@@ -162,77 +162,56 @@ void OnWheelSteerSmoothMid(SafetyHookContext& ctx) {
         : 0.65f;
 
     float smoothed = rawSteer;
-    AcquireSRWLockExclusive(&g_wheelSteerLock);
-    if (wheelIdx == 0u) {
-        ++g_wheelSteerEpoch;
-    }
-    const uint32_t epoch = g_wheelSteerEpoch;
-
-    size_t slotIdx = 16u;
-    size_t emptyIdx = 16u;
-    size_t oldestIdx = 0u;
-    uint32_t oldestAge = 0u;
-    for (size_t i = 0u; i < 16u; ++i) {
-        if (g_wheelSteerTable[i].vehicle == ctx.rdi) {
-            slotIdx = i;
-            break;
+    {
+        ru::SrwExclusiveLock lock(g_wheelSteerLock);
+        if (wheelIdx == 0u) {
+            ++g_wheelSteerEpoch;
         }
-        if (g_wheelSteerTable[i].vehicle == 0ULL) {
-            if (emptyIdx >= 16u) {
-                emptyIdx = i;
+        const uint32_t epoch = g_wheelSteerEpoch;
+
+        size_t slotIdx = 16u;
+        size_t emptyIdx = 16u;
+        size_t oldestIdx = 0u;
+        uint32_t oldestAge = 0u;
+        for (size_t i = 0u; i < 16u; ++i) {
+            if (g_wheelSteerTable[i].vehicle == ctx.rdi) {
+                slotIdx = i;
+                break;
             }
-        } else {
-            const uint32_t newest = (std::max)(g_wheelSteerTable[i].lastEpoch[0], g_wheelSteerTable[i].lastEpoch[1]);
-            const uint32_t age = epoch - newest;
-            if (age >= oldestAge) {
-                oldestAge = age;
-                oldestIdx = i;
+            if (g_wheelSteerTable[i].vehicle == 0ULL) {
+                if (emptyIdx >= 16u) {
+                    emptyIdx = i;
+                }
+            } else {
+                const uint32_t newest = (std::max)(g_wheelSteerTable[i].lastEpoch[0], g_wheelSteerTable[i].lastEpoch[1]);
+                const uint32_t age = epoch - newest;
+                if (age >= oldestAge) {
+                    oldestAge = age;
+                    oldestIdx = i;
+                }
             }
         }
-    }
-    if (slotIdx >= 16u) {
-        slotIdx = (emptyIdx < 16u) ? emptyIdx : oldestIdx;
-        g_wheelSteerTable[slotIdx] = WheelSteerState{};
-        g_wheelSteerTable[slotIdx].vehicle = ctx.rdi;
-    }
+        if (slotIdx >= 16u) {
+            slotIdx = (emptyIdx < 16u) ? emptyIdx : oldestIdx;
+            g_wheelSteerTable[slotIdx] = WheelSteerState{};
+            g_wheelSteerTable[slotIdx].vehicle = ctx.rdi;
+        }
 
-    auto& entry = g_wheelSteerTable[slotIdx];
-    const uint32_t age = epoch - entry.lastEpoch[wheelIdx];
-    const bool hasValidPrev =
-        (entry.wheel[wheelIdx] == ctx.rbx) &&
-        (age <= 64u) &&
-        std::isfinite(entry.prevSteer[wheelIdx]);
-    const float prev = hasValidPrev ? entry.prevSteer[wheelIdx] : rawSteer;
-    smoothed = prev * decay + rawSteer * (1.0f - decay);
-    entry.wheel[wheelIdx]     = ctx.rbx;
-    entry.prevSteer[wheelIdx] = smoothed;
-    entry.lastEpoch[wheelIdx] = epoch;
-    ReleaseSRWLockExclusive(&g_wheelSteerLock);
+        auto& entry = g_wheelSteerTable[slotIdx];
+        const uint32_t age = epoch - entry.lastEpoch[wheelIdx];
+        const bool hasValidPrev =
+            (entry.wheel[wheelIdx] == ctx.rbx) &&
+            (age <= 64u) &&
+            std::isfinite(entry.prevSteer[wheelIdx]);
+        const float prev = hasValidPrev ? entry.prevSteer[wheelIdx] : rawSteer;
+        smoothed = prev * decay + rawSteer * (1.0f - decay);
+        entry.wheel[wheelIdx]     = ctx.rbx;
+        entry.prevSteer[wheelIdx] = smoothed;
+        entry.lastEpoch[wheelIdx] = epoch;
+    }
 
     ctx.xmm6.f32[0] = smoothed;
     ctx.rip = kAddrWheelSteerSmoothResume;
-}
-
-bool TryInstallVerifiedMidHook(
-    uintptr_t targetAddr,
-    uintptr_t expectedBegin,
-    uintptr_t expectedEnd,
-    safetyhook::MidHookFn callback,
-    ru::NoDestruct<SafetyHookMid>& outHook,
-    const char* label) {
-    if (!ru::mem::IsMemoryReadable(targetAddr, 16) ||
-        !ru::hooks::VerifyFunctionPdataContaining(targetAddr, expectedBegin, expectedEnd, label, true)) {
-        ru::log::Warn("WheelAndFxInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
-                      label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activeVehicleFxCalls, 200);
-    if (!tx.AddMid(outHook, targetAddr, callback, label)) {
-        return false;
-    }
-    tx.Commit();
-    return true;
 }
 
 void __fastcall hkRaceLightOnFrameInterpolationUpdate(
@@ -253,41 +232,38 @@ void __fastcall hkRaceLightOnFrameInterpolationUpdate(
 }
 
 void ApplyWheelNfsPatches() {
-    // 1. Replace tire patch local position with computed contact position in fb::WheelNFS::getState.
-    TryInstallVerifiedMidHook(
-        0x14057A4B9ULL,
-        0x14057A430ULL,
-        0x14057A4D5ULL,
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
-            if (ctx.rbx == 0) {
-                return;
-            }
-            using ComputeContactPosFn = fb::Vec3&(__fastcall*)(void* wheel, fb::Vec3& retstr, float yPos);
-            auto computeContactPos = reinterpret_cast<ComputeContactPosFn>(kFnWheelComputeContactPosition);
-
-            const fb::Vec3 tirePatchLocalPos(_mm_loadu_ps(ctx.xmm1.f32));
-            fb::Vec3 contactPos;
-            computeContactPos(reinterpret_cast<void*>(ctx.rbx), contactPos, tirePatchLocalPos.y);
-            _mm_storeu_ps(ctx.xmm1.f32, contactPos.simdValue);
-        },
-        g_wheelGetStateMidHook,
-        "WheelNFS::getState");
-
-    // 2. Interpolate wheel spin rotation using unwrapped scalar spin angle (WheelState +0x28 / WheelNFS +0xC4)
-    //    around the WheelNFS spin axis (+0x228; note +0x22C is steering axis). Avoids shortest-arc fb::slerp
-    //    reversal above ~115 km/h (DeltaTheta > pi rad per 30 Hz tick) and guards against WheelNFS::reset
-    //    (0x140580FF0) / Havok idle-wake stale prevState mismatches.
     constexpr uint8_t kExpectedWheelRotationBytes[7] = {0x48, 0x63, 0x81, 0x2C, 0x02, 0x00, 0x00};
-    if (ru::hooks::VerifyPrologueBytes(
-            0x140579150ULL,
-            kExpectedWheelRotationBytes,
-            sizeof(kExpectedWheelRotationBytes),
-            "WheelNFS::getFrameInterpolationState(rot)")) {
-        TryInstallVerifiedMidHook(
+    const ru::hooks::MidHookSpec kWheelMidSpecs[] = {
+        {
+            &g_wheelGetStateMidHook,
+            0x14057A4B9ULL,
+            0x14057A430ULL,
+            0x14057A4D5ULL,
+            nullptr,
+            0u,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
+                if (ctx.rbx == 0) {
+                    return;
+                }
+                using ComputeContactPosFn = fb::Vec3&(__fastcall*)(void* wheel, fb::Vec3& retstr, float yPos);
+                auto computeContactPos = reinterpret_cast<ComputeContactPosFn>(kFnWheelComputeContactPosition);
+
+                const fb::Vec3 tirePatchLocalPos(_mm_loadu_ps(ctx.xmm1.f32));
+                fb::Vec3 contactPos;
+                computeContactPos(reinterpret_cast<void*>(ctx.rbx), contactPos, tirePatchLocalPos.y);
+                _mm_storeu_ps(ctx.xmm1.f32, contactPos.simdValue);
+            },
+            "WheelNFS::getState",
+            true,
+        },
+        {
+            &g_wheelRotationMidHook,
             0x140579150ULL,
             0x1405790F0ULL,
             0x140579562ULL,
+            kExpectedWheelRotationBytes,
+            sizeof(kExpectedWheelRotationBytes),
             [](SafetyHookContext& ctx) {
                 ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
                 if (ctx.rcx == 0 || ctx.r8 == 0 || ctx.r9 == 0) {
@@ -321,9 +297,11 @@ void ApplyWheelNfsPatches() {
                 const fb::Quat currRotation(_mm_loadu_ps(reinterpret_cast<const float*>(ctx.r9 + 0x30)));
                 _mm_storeu_ps(ctx.xmm9.f32, fb::slerp(prevRotation, currRotation, factor).vec.simdValue);
             },
-            g_wheelRotationMidHook,
-            "WheelNFS::getFrameInterpolationState(rot)");
-    }
+            "WheelNFS::getFrameInterpolationState(rot)",
+            true,
+        },
+    };
+    (void)ru::hooks::InstallMidHookTable(kWheelMidSpecs, sizeof(kWheelMidSpecs) / sizeof(kWheelMidSpecs[0]));
 
     // 3. NOP redundant uninterpolated contact call at 0x1405794EC (8 bytes) and lerp contact position at 0x1405794F8.
     if (ru::mem::IsMemoryReadable(0x1405794F8ULL, 16) &&
@@ -412,10 +390,13 @@ void ApplyWheelNfsPatches() {
 }
 
 void ApplyRaceLightPatches() {
-    TryInstallVerifiedMidHook(
+    const ru::hooks::MidHookSpec lightSpec{
+        &g_lightBodyTransformMidHook,
         0x140821686ULL,
         0x14082160DULL,
         0x140821DF7ULL,
+        nullptr,
+        0u,
         [](SafetyHookContext& ctx) {
             if (ctx.rbx == 0 || ctx.rbp == 0) {
                 return;
@@ -429,23 +410,18 @@ void ApplyRaceLightPatches() {
                 *reinterpret_cast<fb::LinearTransform*>(ctx.rbp - 0x70) = interpBody;
             }
         },
-        g_lightBodyTransformMidHook,
-        "ClientRaceLightComponent::bodyTransform");
+        "ClientRaceLightComponent::bodyTransform",
+        true,
+    };
+    (void)ru::hooks::InstallMidHookTable(&lightSpec, 1u);
 
+    const ru::hooks::VtablePatchSpec lightVtSpecs[] = {
+        {0x141541268ULL, kFnReturnFalse, reinterpret_cast<void*>(kFnReturnTrue), nullptr, "ClientRaceLightComponent::componentFrameInterpolationUpdateRequired"},
+        {0x1415412F0ULL, kFnNoopStub, reinterpret_cast<void*>(&hkRaceLightOnFrameInterpolationUpdate), nullptr, "ClientRaceLightComponent::onFrameInterpolationUpdate"},
+    };
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeVehicleFxCalls, 200);
-    if (!tx.AddVtablePatchVerified(
-            0x141541268ULL,
-            kFnReturnFalse,
-            reinterpret_cast<void*>(kFnReturnTrue),
-            nullptr,
-            "ClientRaceLightComponent::componentFrameInterpolationUpdateRequired") ||
-        !tx.AddVtablePatchVerified(
-            0x1415412F0ULL,
-            kFnNoopStub,
-            reinterpret_cast<void*>(&hkRaceLightOnFrameInterpolationUpdate),
-            nullptr,
-            "ClientRaceLightComponent::onFrameInterpolationUpdate")) {
+    if (!tx.AddVtablePatchTable(lightVtSpecs, sizeof(lightVtSpecs) / sizeof(lightVtSpecs[0]))) {
         return;
     }
     tx.Commit();
@@ -828,25 +804,6 @@ void ClampBuilderRibbonNormTime(SafetyHookContext& ctx) {
     }
 }
 
-bool TryAddPdataVerifiedRibbonMidHook(
-    ru::hooks::HookTransaction& tx,
-    ru::NoDestruct<SafetyHookMid>& slot,
-    uintptr_t targetAddr,
-    uintptr_t expectedBegin,
-    uintptr_t expectedEnd,
-    const uint8_t* expectedBytes,
-    size_t expectedLen,
-    safetyhook::MidHookFn detour,
-    const char* label) {
-    if (!ru::mem::IsMemoryReadable(targetAddr, expectedLen) ||
-        !ru::hooks::VerifyFunctionPdataContaining(targetAddr, expectedBegin, expectedEnd, label, true)) {
-        ru::log::Warn("WheelAndFxInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
-                      label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    return tx.AddMidVerified(slot, targetAddr, expectedBytes, expectedLen, detour, label);
-}
-
 void ApplyEmitterRibbonPatches() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeRibbonCalls, 200);
@@ -862,8 +819,7 @@ void ApplyEmitterRibbonPatches() {
         true);
 
     // Clamp EfNormTime ([rbp+0x140] -> [rbp+0x1050]) without touching raw culling age in [rbp+0x800]/[r14+0x70].
-    const bool simNormOk = TryAddPdataVerifiedRibbonMidHook(
-        tx,
+    const bool simNormOk = tx.AddMidInFunctionVerified(
         g_ribbonSimNormTimeMidHook,
         kAddrRibbonSimulateNormTime,
         kAddrRibbonSimulateFnBegin,
@@ -877,10 +833,10 @@ void ApplyEmitterRibbonPatches() {
                 ctx.xmm0.f32[i] = std::isfinite(v) ? fb::clamp(v, 0.0f, 1.0f) : 1.0f;
             }
         },
-        "EmitterInstance::simulate(ribbonEfNormTimeClamp)");
+        "EmitterInstance::simulate(ribbonEfNormTimeClamp)",
+        true);
 
-    const bool build1NormOk = TryAddPdataVerifiedRibbonMidHook(
-        tx,
+    const bool build1NormOk = tx.AddMidInFunctionVerified(
         g_ribbonBuild1NormTimeMidHook,
         kAddrRibbonBuilder1NormTime,
         kAddrRibbonBuilder1FnBegin,
@@ -888,10 +844,10 @@ void ApplyEmitterRibbonPatches() {
         kSigRibbonBuilder1NormTime,
         sizeof(kSigRibbonBuilder1NormTime),
         &ClampBuilderRibbonNormTime,
-        "RibbonBuilder::variant1(EfNormTimeClamp)");
+        "RibbonBuilder::variant1(EfNormTimeClamp)",
+        true);
 
-    const bool build2NormOk = TryAddPdataVerifiedRibbonMidHook(
-        tx,
+    const bool build2NormOk = tx.AddMidInFunctionVerified(
         g_ribbonBuild2NormTimeMidHook,
         kAddrRibbonBuilder2NormTime,
         kAddrRibbonBuilder2FnBegin,
@@ -899,13 +855,13 @@ void ApplyEmitterRibbonPatches() {
         kSigRibbonBuilder2NormTime,
         sizeof(kSigRibbonBuilder2NormTime),
         &ClampBuilderRibbonNormTime,
-        "RibbonBuilder::variant2(EfNormTimeClamp)");
+        "RibbonBuilder::variant2(EfNormTimeClamp)",
+        true);
 
     // Only extend ribbon UpdateAgeData lifetime when ALL THREE EfNormTime clamp hooks succeeded
     // so normalized alpha never exceeds 1.0 during shader/ribbon builds.
     const bool allNormOk = simNormOk && build1NormOk && build2NormOk;
-    const bool lifetimeOk = allNormOk && TryAddPdataVerifiedRibbonMidHook(
-        tx,
+    const bool lifetimeOk = allNormOk && tx.AddMidInFunctionVerified(
         g_ribbonLifetimeMidHook,
         kAddrRibbonSimulateUpdateAge,
         kAddrRibbonSimulateFnBegin,
@@ -926,7 +882,8 @@ void ApplyEmitterRibbonPatches() {
                 }
             }
         },
-        "EmitterInstance::simulate(ribbonLifetime30Hz)");
+        "EmitterInstance::simulate(ribbonLifetime30Hz)",
+        true);
 
     bool turboFlagOk = false;
     if (ru::mem::IsMemoryReadable(kAddrTurboAccessoryFlagCheck, sizeof(kExpectedTurboAccessoryFlagBytes)) &&
@@ -1014,45 +971,9 @@ ru::NoDestruct<SafetyHookMid> g_quadTurbWhiteNoiseHook{};
 ru::NoDestruct<SafetyHookMid> g_meshTurbWhiteNoiseHook{};
 ru::NoDestruct<SafetyHookMid> g_motionStretchDispatchHook{};
 
-bool SafeReadVec4F32(uintptr_t addr, float out[4]) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr)) {
-        return false;
-    }
-    __try {
-        std::memcpy(out, reinterpret_cast<const void*>(addr), 16u);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SafeReadMat4x4F32(uintptr_t addr, float out[16]) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr)) {
-        return false;
-    }
-    __try {
-        std::memcpy(out, reinterpret_cast<const void*>(addr), 64u);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SafeWriteMat4x4F32(uintptr_t addr, const float in[16]) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr)) {
-        return false;
-    }
-    __try {
-        std::memcpy(reinterpret_cast<void*>(addr), in, 64u);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 void ExtrapolateRigidCamMatrix(uintptr_t matAddr, float factor) noexcept {
     float m[16]{};
-    if (!SafeReadMat4x4F32(matAddr, m)) {
+    if (!ru::seh::SafeReadBytes(matAddr, m, sizeof(m))) {
         return;
     }
     for (int i = 0; i < 16; ++i) {
@@ -1150,7 +1071,7 @@ void ExtrapolateRigidCamMatrix(uintptr_t matAddr, float factor) noexcept {
     m[13] *= factor;
     m[14] *= factor;
 
-    (void)SafeWriteMat4x4F32(matAddr, m);
+    (void)SafeWriteBytesNoProtect(matAddr, m, sizeof(m));
 }
 
 void OnMotionStretchDispatchMid(SafetyHookContext& ctx) {
@@ -1248,13 +1169,13 @@ void OnTurbulanceWhiteNoiseMid(SafetyHookContext& ctx) {
             evalV[i] = ctx.xmm9.f32[i];
         }
     } else {
-        if (!SafeReadVec4F32(ctx.rbp + EvalRbpOff, evalV)) {
+        if (!ru::seh::SafeReadBytes(ctx.rbp + EvalRbpOff, evalV, sizeof(evalV))) {
             return;
         }
     }
-    if (!SafeReadVec4F32(ctx.rbp + IntRbpOff, intV) ||
-        !SafeReadVec4F32(ctx.rbp + QDtRbpOff, qDtV) ||
-        !SafeReadVec4F32(ctx.rbp + InstVelRbpOff, instV)) {
+    if (!ru::seh::SafeReadBytes(ctx.rbp + IntRbpOff, intV, sizeof(intV)) ||
+        !ru::seh::SafeReadBytes(ctx.rbp + QDtRbpOff, qDtV, sizeof(qDtV)) ||
+        !ru::seh::SafeReadBytes(ctx.rbp + InstVelRbpOff, instV, sizeof(instV))) {
         return;
     }
 
@@ -1308,68 +1229,21 @@ void ApplyHighFpsParticleFixes() {
         0x44, 0x39, 0xA7, 0xB8, 0x0B, 0x00, 0x00, // cmp dword ptr [rdi + 0xbb8], r12d
     };
 
-    ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activeRibbonCalls, 200);
-
-    const bool lifetimeOk = TryAddPdataVerifiedRibbonMidHook(
-        tx, g_emitterLifetimeFramesHook, kAddrEmitterLifetimeFrameSite,
-        kAddrEmitterPostStepBegin, kAddrEmitterPostStepEnd,
-        kSigLifetimeFrame, sizeof(kSigLifetimeFrame),
-        &OnEmitterLifetimeFrameCountMid, "EmitterInstance::postStep(LifetimeFrameCount)");
-
-    const bool ribbonEmaOk = TryAddPdataVerifiedRibbonMidHook(
-        tx, g_ribbonBboxEmaHook, kAddrRibbonBboxEmaSite,
-        kAddrRibbonSimulateFnBegin, kAddrRibbonSimEnd,
-        kSigRibbonBboxEma, sizeof(kSigRibbonBboxEma),
-        &OnEmitterBboxEmaMid<0x280>, "EmitterInstance::simulateRibbon(bboxEma)");
-
-    const bool quadEmaOk = TryAddPdataVerifiedRibbonMidHook(
-        tx, g_quadBboxEmaHook, kAddrQuadBboxEmaSite,
-        kAddrQuadSimBegin, kAddrQuadSimEnd,
-        kSigQuadMeshBboxEma, sizeof(kSigQuadMeshBboxEma),
-        &OnEmitterBboxEmaMid<0x1E0>, "EmitterInstance::simulateQuad(bboxEma)");
-
-    const bool meshEmaOk = TryAddPdataVerifiedRibbonMidHook(
-        tx, g_meshBboxEmaHook, kAddrMeshBboxEmaSite,
-        kAddrMeshSimBegin, kAddrMeshSimEnd,
-        kSigQuadMeshBboxEma, sizeof(kSigQuadMeshBboxEma),
-        &OnEmitterBboxEmaMid<0x2A0>, "EmitterInstance::simulateMesh(bboxEma)");
-
-    const bool ribbonTurbOk = TryAddPdataVerifiedRibbonMidHook(
-        tx, g_ribbonTurbWhiteNoiseHook, kAddrRibbonTurbWhiteSite,
-        kAddrRibbonSimulateFnBegin, kAddrRibbonSimEnd,
-        kSigRibbonTurbWhite, sizeof(kSigRibbonTurbWhite),
-        &OnTurbulanceWhiteNoiseMid<0x280, 0xD0, false, 0xB90, 0x40, 0xBB0, kAddrRibbonTurbWhiteResume>,
-        "EmitterInstance::simulateRibbon(PtTurbulanceNoise0)");
-
-    const bool quadTurbOk = TryAddPdataVerifiedRibbonMidHook(
-        tx, g_quadTurbWhiteNoiseHook, kAddrQuadTurbWhiteSite,
-        kAddrQuadSimBegin, kAddrQuadSimEnd,
-        kSigQuadTurbWhite, sizeof(kSigQuadTurbWhite),
-        &OnTurbulanceWhiteNoiseMid<0x1E0, 0x0, true, 0xAE0, 0x0, 0xB10, kAddrQuadTurbWhiteResume>,
-        "EmitterInstance::simulateQuad(PtTurbulanceNoise0)");
-
-    const bool meshTurbOk = TryAddPdataVerifiedRibbonMidHook(
-        tx, g_meshTurbWhiteNoiseHook, kAddrMeshTurbWhiteSite,
-        kAddrMeshSimBegin, kAddrMeshSimEnd,
-        kSigMeshTurbWhite, sizeof(kSigMeshTurbWhite),
-        &OnTurbulanceWhiteNoiseMid<0x2A0, 0x20, false, 0xB10, 0x40, 0xB30, kAddrMeshTurbWhiteResume>,
-        "EmitterInstance::simulateMesh(PtTurbulanceNoise0)");
-
-    const bool motionStretchOk = TryAddPdataVerifiedRibbonMidHook(
-        tx, g_motionStretchDispatchHook, kAddrMotionStretchSite,
-        kAddrMotionStretchFnBegin, kAddrMotionStretchFnEnd,
-        kSigMotionStretchDispatch, sizeof(kSigMotionStretchDispatch),
-        &OnMotionStretchDispatchMid,
-        "EmitterQuadRenderer::dispatchVisibleWorkers(MotionStretch)");
-
-    tx.Commit();
+    const ru::hooks::MidHookSpec kParticleSpecs[] = {
+        {&g_emitterLifetimeFramesHook, kAddrEmitterLifetimeFrameSite, kAddrEmitterPostStepBegin, kAddrEmitterPostStepEnd, kSigLifetimeFrame, sizeof(kSigLifetimeFrame), &OnEmitterLifetimeFrameCountMid, "EmitterInstance::postStep(LifetimeFrameCount)", true},
+        {&g_ribbonBboxEmaHook, kAddrRibbonBboxEmaSite, kAddrRibbonSimulateFnBegin, kAddrRibbonSimEnd, kSigRibbonBboxEma, sizeof(kSigRibbonBboxEma), &OnEmitterBboxEmaMid<0x280>, "EmitterInstance::simulateRibbon(bboxEma)", true},
+        {&g_quadBboxEmaHook, kAddrQuadBboxEmaSite, kAddrQuadSimBegin, kAddrQuadSimEnd, kSigQuadMeshBboxEma, sizeof(kSigQuadMeshBboxEma), &OnEmitterBboxEmaMid<0x1E0>, "EmitterInstance::simulateQuad(bboxEma)", true},
+        {&g_meshBboxEmaHook, kAddrMeshBboxEmaSite, kAddrMeshSimBegin, kAddrMeshSimEnd, kSigQuadMeshBboxEma, sizeof(kSigQuadMeshBboxEma), &OnEmitterBboxEmaMid<0x2A0>, "EmitterInstance::simulateMesh(bboxEma)", true},
+        {&g_ribbonTurbWhiteNoiseHook, kAddrRibbonTurbWhiteSite, kAddrRibbonSimulateFnBegin, kAddrRibbonSimEnd, kSigRibbonTurbWhite, sizeof(kSigRibbonTurbWhite), &OnTurbulanceWhiteNoiseMid<0x280, 0xD0, false, 0xB90, 0x40, 0xBB0, kAddrRibbonTurbWhiteResume>, "EmitterInstance::simulateRibbon(PtTurbulanceNoise0)", true},
+        {&g_quadTurbWhiteNoiseHook, kAddrQuadTurbWhiteSite, kAddrQuadSimBegin, kAddrQuadSimEnd, kSigQuadTurbWhite, sizeof(kSigQuadTurbWhite), &OnTurbulanceWhiteNoiseMid<0x1E0, 0x0, true, 0xAE0, 0x0, 0xB10, kAddrQuadTurbWhiteResume>, "EmitterInstance::simulateQuad(PtTurbulanceNoise0)", true},
+        {&g_meshTurbWhiteNoiseHook, kAddrMeshTurbWhiteSite, kAddrMeshSimBegin, kAddrMeshSimEnd, kSigMeshTurbWhite, sizeof(kSigMeshTurbWhite), &OnTurbulanceWhiteNoiseMid<0x2A0, 0x20, false, 0xB10, 0x40, 0xB30, kAddrMeshTurbWhiteResume>, "EmitterInstance::simulateMesh(PtTurbulanceNoise0)", true},
+        {&g_motionStretchDispatchHook, kAddrMotionStretchSite, kAddrMotionStretchFnBegin, kAddrMotionStretchFnEnd, kSigMotionStretchDispatch, sizeof(kSigMotionStretchDispatch), &OnMotionStretchDispatchMid, "EmitterQuadRenderer::dispatchVisibleWorkers(MotionStretch)", true},
+    };
+    const size_t installedParticles = ru::hooks::InstallMidHookTable(kParticleSpecs, sizeof(kParticleSpecs) / sizeof(kParticleSpecs[0]));
     ru::log::Debug(
-        "WheelAndFxInterpolation: high-FPS particle fixes installed (lifetimeFrames=%d, bboxEma=%d/%d/%d, turbNoise0=%d/%d/%d, motionStretch=%d).",
-        lifetimeOk ? 1 : 0,
-        ribbonEmaOk ? 1 : 0, quadEmaOk ? 1 : 0, meshEmaOk ? 1 : 0,
-        ribbonTurbOk ? 1 : 0, quadTurbOk ? 1 : 0, meshTurbOk ? 1 : 0,
-        motionStretchOk ? 1 : 0);
+        "WheelAndFxInterpolation: high-FPS particle fixes installed (%zu/%zu).",
+        installedParticles,
+        sizeof(kParticleSpecs) / sizeof(kParticleSpecs[0]));
 }
 
 // ============================================================================
@@ -1474,7 +1348,6 @@ using FnContactTrailUpdaterUpdate = void(__fastcall*)(void* self, const fb::Upda
 
 ru::NoDestruct<SafetyHookInline> g_contactTrailAddPointHook{};
 ru::NoDestruct<ru::SideTable<void, ContactTrailManagerState>> g_contactTrailMgrStates{};
-static_assert(std::is_trivially_destructible_v<decltype(g_contactTrailMgrStates)>);
 
 std::atomic<FnContactTrailDtor>          g_origContactTrailDtor{nullptr};
 std::atomic<FnContactTrailOnDeinit>      g_origContactTrailOnDeinit{nullptr};
@@ -1869,12 +1742,15 @@ void __fastcall Hooked_ContactTrailManager_OnDeinit(void* self, const void* info
     }
 }
 
-void* __fastcall Hooked_ContactTrailManager_Dtor(void* self, uintptr_t flags) {
-    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactTrailCalls);
+void CleanupContactTrailManager(void* self) {
     g_contactTrailMgrStates->Erase(self);
-    const auto orig = g_origContactTrailDtor.load(std::memory_order_acquire);
-    return orig ? orig(self, flags) : nullptr;
 }
+
+using ContactTrailDtorBridge = MiDtorBridge<
+    void,
+    g_origContactTrailDtor,
+    g_activeContactTrailCalls,
+    &CleanupContactTrailManager>;
 
 void ApplyContactTrailSkidMarkInterpolation() {
     if (!ru::mem::IsMemoryReadable(kSlotContactTrailDtor, sizeof(uintptr_t)) ||
@@ -1891,9 +1767,15 @@ void ApplyContactTrailSkidMarkInterpolation() {
     void* origDtor   = reinterpret_cast<void*>(kExpectedContactTrailDtor);
     void* origDeinit = reinterpret_cast<void*>(kExpectedContactTrailOnDeinit);
     void* origUpdate = reinterpret_cast<void*>(kExpectedContactTrailUpdaterUpd);
-    g_origContactTrailDtor.store(reinterpret_cast<FnContactTrailDtor>(origDtor), std::memory_order_release);
+    ContactTrailDtorBridge::StoreOrig(origDtor);
     g_origContactTrailOnDeinit.store(reinterpret_cast<FnContactTrailOnDeinit>(origDeinit), std::memory_order_release);
     g_origContactTrailUpdaterUpdate.store(reinterpret_cast<FnContactTrailUpdaterUpdate>(origUpdate), std::memory_order_release);
+
+    const ru::hooks::VtablePatchSpec kCtVtSpecs[] = {
+        {kSlotContactTrailUpdaterUpdate, kExpectedContactTrailUpdaterUpd, reinterpret_cast<void*>(&Hooked_ContactTrailUpdater_Update), &origUpdate, "ContactTrailManagerEntityUpdater::update"},
+        {kSlotContactTrailOnDeinit, kExpectedContactTrailOnDeinit, reinterpret_cast<void*>(&Hooked_ContactTrailManager_OnDeinit), &origDeinit, "ContactTrailManagerEntity::onDeinit"},
+        {kSlotContactTrailDtor, kExpectedContactTrailDtor, reinterpret_cast<void*>(&ContactTrailDtorBridge::Primary), &origDtor, "ContactTrailManagerEntity::dtor"},
+    };
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeContactTrailCalls, 200);
@@ -1907,25 +1789,11 @@ void ApplyContactTrailSkidMarkInterpolation() {
             reinterpret_cast<void*>(&Hooked_ContactTrailManager_AddTrailPoint),
             "ContactTrailManagerEntity::addTrailPoint",
             true) &&
-        tx.AddVtablePatch(
-            kSlotContactTrailUpdaterUpdate,
-            reinterpret_cast<void*>(&Hooked_ContactTrailUpdater_Update),
-            &origUpdate,
-            "ContactTrailManagerEntityUpdater::update") &&
-        tx.AddVtablePatch(
-            kSlotContactTrailOnDeinit,
-            reinterpret_cast<void*>(&Hooked_ContactTrailManager_OnDeinit),
-            &origDeinit,
-            "ContactTrailManagerEntity::onDeinit") &&
-        tx.AddVtablePatch(
-            kSlotContactTrailDtor,
-            reinterpret_cast<void*>(&Hooked_ContactTrailManager_Dtor),
-            &origDtor,
-            "ContactTrailManagerEntity::dtor");
+        tx.AddVtablePatchTable(kCtVtSpecs, sizeof(kCtVtSpecs) / sizeof(kCtVtSpecs[0]));
 
     if (!ok) {
         tx.Rollback();
-        g_origContactTrailDtor.store(nullptr, std::memory_order_release);
+        ContactTrailDtorBridge::ClearOrig();
         g_origContactTrailOnDeinit.store(nullptr, std::memory_order_release);
         g_origContactTrailUpdaterUpdate.store(nullptr, std::memory_order_release);
         ru::log::Warn("WheelAndFxInterpolation: ContactTrailManagerEntity hook installation failed; rolled back.");
@@ -1933,7 +1801,7 @@ void ApplyContactTrailSkidMarkInterpolation() {
     }
 
     tx.Commit();
-    g_origContactTrailDtor.store(reinterpret_cast<FnContactTrailDtor>(origDtor), std::memory_order_release);
+    ContactTrailDtorBridge::StoreOrig(origDtor);
     g_origContactTrailOnDeinit.store(reinterpret_cast<FnContactTrailOnDeinit>(origDeinit), std::memory_order_release);
     g_origContactTrailUpdaterUpdate.store(reinterpret_cast<FnContactTrailUpdaterUpdate>(origUpdate), std::memory_order_release);
     ru::log::Debug("WheelAndFxInterpolation: ContactTrailManagerEntity tire skidmark head interpolation installed.");

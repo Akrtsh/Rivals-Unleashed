@@ -3,14 +3,17 @@
 
 #include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
+#include "core/Time.h"
 #include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
+#include "interpolation/InterpCommon.h"
 
 #include <windows.h>
 #pragma warning(push, 0)
@@ -83,7 +86,6 @@ static_assert(offsetof(fb::CinebotCameraShot, safeTarget) == 0x90, "Unexpected C
 static_assert(offsetof(fb::CinebotCameraShot, safeTargetValid) == 0xA0, "Unexpected CinebotCameraShot::safeTargetValid offset");
 
 ru::NoDestruct<ru::SideTable<CinebotCameraNative, CinebotInterpState>> g_cameraStates{};
-static_assert(std::is_trivially_destructible_v<decltype(g_cameraStates)>);
 
 using DtorFn = void*(__fastcall*)(CinebotCameraNative*, uintptr_t);
 using CameraActivateFn = void(__fastcall*)(CinebotCameraNative*);
@@ -91,7 +93,6 @@ using CameraDeactivateFn = void(__fastcall*)(CinebotCameraNative*);
 using StateLogicOnEventFn = void(__fastcall*)(void*, const void*);
 using RenderViewSetNearPlaneFn = void(__fastcall*)(void* renderView, float nearPlane);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_ctorHook{};
 std::atomic<DtorFn>             o_dtor{nullptr};
 ru::NoDestruct<SafetyHookInline> g_resetStateHook{};
@@ -116,7 +117,6 @@ std::atomic<float>                   g_liveViewportAspect{0.0f};
 std::atomic<uintptr_t>               g_lastPrimaryActiveCamera{0};
 std::atomic<bool>                    g_cameraCutPending{false};
 std::atomic<int64_t>                 g_pmLastFrameQpc{0};
-std::atomic<int64_t>                 g_qpcFreq{0};
 std::atomic<float>                   g_lastCinebotTargetDist{-1.0f};
 
 ru::seh::FaultSite                   g_memFault{"CameraInterpolation::MemoryAccess"};
@@ -281,7 +281,6 @@ constexpr uintptr_t kAddrTorusSpringResume1            = 0x1400EABF4ULL;
 constexpr uintptr_t kAddrTorusSpringSite2              = 0x1400EAC41ULL;
 constexpr uintptr_t kAddrTorusSpringResume2            = 0x1400EAC4FULL;
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_bouncePitchClampHook{};
 ru::NoDestruct<SafetyHookMid> g_impactShakeClampHook{};
 ru::NoDestruct<SafetyHookMid> g_highSpeedShakeClampHook{};
@@ -589,14 +588,17 @@ CinebotCameraNative* __fastcall Hooked_CinebotCamera_Ctor(
     return result;
 }
 
-void* __fastcall Hooked_CinebotCamera_Dtor(CinebotCameraNative* self, uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+void CleanupCinebotCamera(CinebotCameraNative* self) {
     if (self) {
         g_cameraStates->Erase(self);
     }
-    const DtorFn orig = o_dtor.load(std::memory_order_acquire);
-    return orig ? orig(self, flags) : nullptr;
 }
+
+using CinebotDtorBridge = MiDtorBridge<
+    CinebotCameraNative,
+    o_dtor,
+    g_activeCameraHookCalls,
+    &CleanupCinebotCamera>;
 
 void __fastcall Hooked_CinebotCamera_OnActivate(CinebotCameraNative* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
@@ -649,19 +651,12 @@ void __fastcall Hooked_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, co
 }
 
 float ComputePhotoModeRenderDeltaSec() noexcept {
-    int64_t freq = g_qpcFreq.load(std::memory_order_relaxed);
-    if (freq <= 0) {
-        LARGE_INTEGER f{};
-        if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
-            freq = f.QuadPart;
-            g_qpcFreq.store(freq, std::memory_order_relaxed);
-        }
-    }
-    LARGE_INTEGER now{};
-    if (freq > 0 && QueryPerformanceCounter(&now)) {
-        const int64_t prev = g_pmLastFrameQpc.exchange(now.QuadPart, std::memory_order_relaxed);
-        if (prev > 0 && now.QuadPart > prev) {
-            const float dt = static_cast<float>(static_cast<double>(now.QuadPart - prev) / static_cast<double>(freq));
+    const int64_t freq = ru::time::QpcFreq();
+    const int64_t now  = ru::time::NowQpc();
+    if (freq > 0) {
+        const int64_t prev = g_pmLastFrameQpc.exchange(now, std::memory_order_relaxed);
+        if (prev > 0 && now > prev) {
+            const float dt = static_cast<float>(static_cast<double>(now - prev) / static_cast<double>(freq));
             if (std::isfinite(dt) && dt > 0.0f) {
                 return fb::clamp(dt, 0.0001f, 0.1f);
             }
@@ -952,13 +947,14 @@ void ApplyPhotoModeExitRestore(CinebotCameraNative* self, const PhotoModeExitRes
     fb::LinearTransform restoreT(fb::LinearTransform::Identity);
     float restoreFov = 0.0f;
     bool hasRestore  = false;
-    AcquireSRWLockShared(&g_gameplayPoseLock);
-    if (g_hasGameplayPose) {
-        restoreT   = g_lastGameplayTransform;
-        restoreFov = g_lastGameplayFovDeg;
-        hasRestore = true;
+    {
+        ru::SrwSharedLock lock(g_gameplayPoseLock);
+        if (g_hasGameplayPose) {
+            restoreT   = g_lastGameplayTransform;
+            restoreFov = g_lastGameplayFovDeg;
+            hasRestore = true;
+        }
     }
-    ReleaseSRWLockShared(&g_gameplayPoseLock);
     if (hasRestore && fb::IsFiniteLinearTransform(restoreT) && restoreT.trans.lengthSq() > 1e-6f &&
         std::isfinite(restoreFov) && restoreFov > 0.1f && restoreFov < 179.0f) {
         self->setTransform(restoreT);
@@ -998,12 +994,13 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
     if (pmCb != nullptr) {
         fb::LinearTransform lastT = self->getTransform();
         float lastFov             = self->getFov();
-        AcquireSRWLockShared(&g_gameplayPoseLock);
-        if (g_hasGameplayPose) {
-            lastT   = g_lastGameplayTransform;
-            lastFov = g_lastGameplayFovDeg;
+        {
+            ru::SrwSharedLock lock(g_gameplayPoseLock);
+            if (g_hasGameplayPose) {
+                lastT   = g_lastGameplayTransform;
+                lastFov = g_lastGameplayFovDeg;
+            }
         }
-        ReleaseSRWLockShared(&g_gameplayPoseLock);
 
         const float renderDt = ComputePhotoModeRenderDeltaSec();
         PhotoModeCameraOverride overridePose{};
@@ -1169,7 +1166,7 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
         liveT.trans.lengthSq() > 1e-6f && fb::IsFiniteLinearTransform(liveT) &&
         std::isfinite(liveFov) && liveFov > 1.0f && liveFov < 179.0f;
     if (validLivePose || hasPubFocus || hasPubShotState) {
-        AcquireSRWLockExclusive(&g_gameplayPoseLock);
+        ru::SrwExclusiveLock lock(g_gameplayPoseLock);
         if (validLivePose) {
             g_lastGameplayTransform = liveT;
             g_lastGameplayFovDeg    = liveFov;
@@ -1185,7 +1182,6 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
             g_lastCinebotFocusDist         = -1.0f;
             g_lastCinebotIsExternalDriving = pubIsExternalDriving;
         }
-        ReleaseSRWLockExclusive(&g_gameplayPoseLock);
     }
 }
 
@@ -1382,25 +1378,6 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
     if (fb::ICinebotDirector* director = self->getDirector()) {
         director->setTimeScale(shot.timeScale);
     }
-}
-
-bool InstallVerifiedSafetyHook(
-    uintptr_t targetAddr,
-    void* detour,
-    ru::NoDestruct<SafetyHookInline>& outHook,
-    const char* label,
-    const uint8_t* expectedProlog16 = nullptr,
-    uintptr_t expectedEnd = 0) {
-    const uintptr_t expectedMinEnd = (expectedEnd != 0) ? expectedEnd : targetAddr;
-    return ru::hooks::InstallInlineHookVerified(
-        outHook,
-        targetAddr,
-        expectedMinEnd,
-        expectedProlog16,
-        expectedProlog16 ? 16 : 0,
-        detour,
-        label,
-        expectedEnd != 0);
 }
 
 void OnBouncePitchAlphaMid(SafetyHookContext& ctx) {
@@ -1686,113 +1663,52 @@ void InstallCameraShakeFixes() {
         0xF3, 0x44, 0x0F, 0x59, 0x0D, 0x79, 0x30, 0x2E, 0x01, // mulss xmm9, [0x1413CDCC8]
     };
 
-    auto installOne = [](
-        ru::NoDestruct<SafetyHookMid>& slot,
-        uintptr_t site,
-        uintptr_t pdataStart,
-        uintptr_t pdataEnd,
-        const uint8_t* sig,
-        size_t sigLen,
-        safetyhook::MidHookFn fn,
-        const char* label) -> bool {
-        if (!ru::hooks::VerifyFunctionPdataContaining(site, pdataStart, pdataEnd, label, true)) {
-            return false;
-        }
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeCameraHookCalls, 200);
-        if (!tx.AddMidVerified(slot, site, sig, sigLen, fn, label)) {
-            return false;
-        }
-        tx.Commit();
-        return true;
+    const ru::hooks::MidHookSpec kSingleSpecs[] = {
+        {&g_bouncePitchClampHook, kAddrBouncePitchAlphaSite, kAddrBouncePitchChunkStart, kAddrBouncePitchChunkEnd, kSigBouncePitchAlpha, sizeof(kSigBouncePitchAlpha), &OnBouncePitchAlphaMid, "updatePitchAndGradient bounce clamp", true},
+        {&g_impactShakeClampHook, kAddrImpactShakeDecaySite, kAddrImpactShakeStart, kAddrImpactShakeEnd, kSigImpactShakeDecay, sizeof(kSigImpactShakeDecay), &OnImpactShakeDecayMid, "applyImpactShake decay clamp", true},
+        {&g_highSpeedShakeClampHook, kAddrHighSpeedShakeClampSite, kAddrHighSpeedShakeChunkStart, kAddrHighSpeedShakeChunkEnd, kSigHighSpeedShakeClamp, sizeof(kSigHighSpeedShakeClamp), &OnHighSpeedShakeClampMid, "HighSpeedCameraShake clamp", true},
+        {&g_gameplayShakeSignVelHook, kAddrGameplayShakeSignVelSite, kAddrGameplayShakeStepStart, kAddrGameplayShakeStepEnd, kSigGameplayShakeSignVel, sizeof(kSigGameplayShakeSignVel), &OnGameplayShakeSignVelMid, "CameraGameplayShake sign_vel", true},
+        {&g_torusTransposerDtHook, kAddrTorusTransposerDtSite, kAddrTorusTransposerStart, kAddrTorusTransposerEnd, kSigTorusTransposerDt, sizeof(kSigTorusTransposerDt), &OnTorusTransposerDtMid, "TorusTransposerEntity dt", true},
+        {&g_extDriveLerpClampHook, kAddrExtDriveLerpSite, kAddrExtDriveSpringChunkStart, kAddrExtDriveSpringChunkEnd, kSigExtDriveLerp, sizeof(kSigExtDriveLerp), &OnExtDriveAlphaClampMid, "ExternalDriving spring lerp clamp", true},
+        {&g_extDriveSpringClampHook, kAddrExtDriveSpringClampSite, kAddrExtDriveSpringChunkStart, kAddrExtDriveSpringChunkEnd, kSigExtDriveSpringClamp, sizeof(kSigExtDriveSpringClamp), &OnExtDriveSpringClampMid, "ExternalDriving spring +/-8m clamp", true},
+        {&g_extDriveFovLerpClampHook, kAddrExtDriveFovLerpSite, kAddrExtDriveFovStart, kAddrExtDriveFovEnd, kSigExtDriveFovLerp, sizeof(kSigExtDriveFovLerp), &OnExtDriveAlphaClampMid, "ExternalDriving FOV lerp clamp", true},
+        {&g_extDriveCollDtHook, kAddrExtDriveCollDtSite, kAddrExtDriveCollChunkStart, kAddrExtDriveCollChunkEnd, kSigExtDriveCollDt, sizeof(kSigExtDriveCollDt), &OnExtDriveCollDtMid, "ExternalDriving onCollisionImpulse dt", true},
+        {&g_extDriveBrakeDiveHook, kAddrExtDriveBrakeSite, kAddrExtDriveBrakeChunkStart, kAddrExtDriveBrakeChunkEnd, kSigExtDriveBrakeDive, sizeof(kSigExtDriveBrakeDive), &OnExtDriveBrakeDiveMid, "ExternalDriving brake dive", true},
+        {&g_extDriveGradSmoothHook, kAddrExtDriveGradSite, kAddrExtDriveGradChunkStart, kAddrExtDriveGradChunkEnd, kSigExtDriveGradSmooth, sizeof(kSigExtDriveGradSmooth), &OnExtDriveGradSmoothMid, "ExternalDriving gradient smoother", true},
+        {&g_extDriveBounceTargetHook, kAddrExtDriveBounceTargetSite, kAddrBouncePitchChunkStart, kAddrBouncePitchChunkEnd, kSigExtDriveBounceTarget, sizeof(kSigExtDriveBounceTarget), &OnExtDriveBounceTargetMid, "ExternalDriving bounce target", true},
+        {&g_gameplayShakeEpsHook, kAddrGameplayShakeEpsSite, kAddrGameplayShakeEpsStart, kAddrGameplayShakeEpsEnd, kSigGameplayShakeEps, sizeof(kSigGameplayShakeEps), &OnGameplayShakeEpsMid, "CameraGameplayShake eps", true},
+        {&g_gameplayShakeLoopHook, kAddrGameplayShakeLoopSite, kAddrGameplayShakeLoopStart, kAddrGameplayShakeLoopEnd, kSigGameplayShakeLoop, sizeof(kSigGameplayShakeLoop), &OnGameplayShakeLoopSubDtMid, "CameraGameplayShake subDt", true},
+        {&g_extDriveLerp72Hook, kAddrExtDriveLerp72Site, kAddrExtDriveCamUpdStart, kAddrExtDriveCamUpdEnd, kSigExtDriveLerp72, sizeof(kSigExtDriveLerp72), &OnExtDriveLerp72Mid, "ExternalDriving lerp7.2 clamp", true},
+        {&g_extDriveLerp60Hook, kAddrExtDriveLerp60Site, kAddrExtDriveSubStart, kAddrExtDriveSubEnd, kSigExtDriveLerp60, sizeof(kSigExtDriveLerp60), &OnExtDriveLerp60Mid, "ExternalDriving lerp6.0 clamp", true},
+        {&g_cinebotDamperDivGuardHook, kAddrCinebotDamperDivSite, kAddrCinebotDamperStart, kAddrCinebotDamperEnd, kSigCinebotDamperDiv, sizeof(kSigCinebotDamperDiv), &OnCinebotDamperDivGuardMid, "CinebotDamper zero-dt guard", true},
+        {&g_camFovDivGuardHook, kAddrCamFovDivSite, kAddrCamFovDivStart, kAddrCamFovDivEnd, kSigCamFovDiv, sizeof(kSigCamFovDiv), &OnCamFovDivGuardMid, "CameraFovController zero-duration guard", true},
+        {&g_camCloudClampHook, kAddrCamCloudClampSite, kAddrCamCloudChunkStart, kAddrCamCloudChunkEnd, kSigCamCloudClamp, sizeof(kSigCamCloudClamp), &OnCamCloudClampMid, "CameraCloudController 0.033f clamp", true},
+        {&g_torusSpring1Hook, kAddrTorusSpringSite1, kAddrTorusSpringStart, kAddrTorusSpringEnd, kSigTorusSpring1, sizeof(kSigTorusSpring1), &OnTorusSpringAlphaMid<kAddrTorusSpringResume1>, "TorusTransposer spring 1", true},
+        {&g_torusSpring2Hook, kAddrTorusSpringSite2, kAddrTorusSpringStart, kAddrTorusSpringEnd, kSigTorusSpring2, sizeof(kSigTorusSpring2), &OnTorusSpringAlphaMid<kAddrTorusSpringResume2>, "TorusTransposer spring 2", true},
     };
+    const size_t installedSingles = ru::hooks::InstallMidHookTable(kSingleSpecs, sizeof(kSingleSpecs) / sizeof(kSingleSpecs[0]));
 
-    const bool bounceOk = installOne(
-        g_bouncePitchClampHook, kAddrBouncePitchAlphaSite, kAddrBouncePitchChunkStart, kAddrBouncePitchChunkEnd,
-        kSigBouncePitchAlpha, sizeof(kSigBouncePitchAlpha), &OnBouncePitchAlphaMid, "updatePitchAndGradient bounce clamp");
-    const bool impactOk = installOne(
-        g_impactShakeClampHook, kAddrImpactShakeDecaySite, kAddrImpactShakeStart, kAddrImpactShakeEnd,
-        kSigImpactShakeDecay, sizeof(kSigImpactShakeDecay), &OnImpactShakeDecayMid, "applyImpactShake decay clamp");
-    const bool hsOk = installOne(
-        g_highSpeedShakeClampHook, kAddrHighSpeedShakeClampSite, kAddrHighSpeedShakeChunkStart, kAddrHighSpeedShakeChunkEnd,
-        kSigHighSpeedShakeClamp, sizeof(kSigHighSpeedShakeClamp), &OnHighSpeedShakeClampMid, "HighSpeedCameraShake clamp");
+    const ru::hooks::MidHookSpec kWobblePairSpecs[] = {
+        {&g_wobbleShakeVelZHook, kAddrWobbleShakeVelZSite, kAddrWobbleShakeStart, kAddrWobbleShakeEnd, kSigWobbleVelZ, sizeof(kSigWobbleVelZ), &OnWobbleShakeVelZMid, "CameraWobbleShake velZ", true},
+        {&g_wobbleShakePosZHook, kAddrWobbleShakePosZSite, kAddrWobbleShakeStart, kAddrWobbleShakeEnd, kSigWobblePosZ, sizeof(kSigWobblePosZ), &OnWobbleShakePosZMid, "CameraWobbleShake posZ", true},
+    };
     bool wobbleOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrWobbleShakeVelZSite, kAddrWobbleShakeStart, kAddrWobbleShakeEnd, "CameraWobbleShake::update", true)) {
+    {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeCameraHookCalls, 200);
-        if (tx.AddMidVerified(g_wobbleShakeVelZHook, kAddrWobbleShakeVelZSite, kSigWobbleVelZ, sizeof(kSigWobbleVelZ), &OnWobbleShakeVelZMid, "CameraWobbleShake velZ") &&
-            tx.AddMidVerified(g_wobbleShakePosZHook, kAddrWobbleShakePosZSite, kSigWobblePosZ, sizeof(kSigWobblePosZ), &OnWobbleShakePosZMid, "CameraWobbleShake posZ")) {
+        if (tx.AddMidTable(kWobblePairSpecs, sizeof(kWobblePairSpecs) / sizeof(kWobblePairSpecs[0]))) {
             tx.Commit();
             wobbleOk = true;
         } else {
             tx.Rollback();
         }
     }
-    const bool gameplayOk = installOne(
-        g_gameplayShakeSignVelHook, kAddrGameplayShakeSignVelSite, kAddrGameplayShakeStepStart, kAddrGameplayShakeStepEnd,
-        kSigGameplayShakeSignVel, sizeof(kSigGameplayShakeSignVel), &OnGameplayShakeSignVelMid, "CameraGameplayShake sign_vel");
-    const bool torusOk = installOne(
-        g_torusTransposerDtHook, kAddrTorusTransposerDtSite, kAddrTorusTransposerStart, kAddrTorusTransposerEnd,
-        kSigTorusTransposerDt, sizeof(kSigTorusTransposerDt), &OnTorusTransposerDtMid, "TorusTransposerEntity dt");
-    const bool extLerpOk = installOne(
-        g_extDriveLerpClampHook, kAddrExtDriveLerpSite, kAddrExtDriveSpringChunkStart, kAddrExtDriveSpringChunkEnd,
-        kSigExtDriveLerp, sizeof(kSigExtDriveLerp), &OnExtDriveAlphaClampMid, "ExternalDriving spring lerp clamp");
-    const bool extSpringOk = installOne(
-        g_extDriveSpringClampHook, kAddrExtDriveSpringClampSite, kAddrExtDriveSpringChunkStart, kAddrExtDriveSpringChunkEnd,
-        kSigExtDriveSpringClamp, sizeof(kSigExtDriveSpringClamp), &OnExtDriveSpringClampMid, "ExternalDriving spring +/-8m clamp");
-    const bool extFovOk = installOne(
-        g_extDriveFovLerpClampHook, kAddrExtDriveFovLerpSite, kAddrExtDriveFovStart, kAddrExtDriveFovEnd,
-        kSigExtDriveFovLerp, sizeof(kSigExtDriveFovLerp), &OnExtDriveAlphaClampMid, "ExternalDriving FOV lerp clamp");
-    const bool collDtOk = installOne(
-        g_extDriveCollDtHook, kAddrExtDriveCollDtSite, kAddrExtDriveCollChunkStart, kAddrExtDriveCollChunkEnd,
-        kSigExtDriveCollDt, sizeof(kSigExtDriveCollDt), &OnExtDriveCollDtMid, "ExternalDriving onCollisionImpulse dt");
-    const bool brakeOk = installOne(
-        g_extDriveBrakeDiveHook, kAddrExtDriveBrakeSite, kAddrExtDriveBrakeChunkStart, kAddrExtDriveBrakeChunkEnd,
-        kSigExtDriveBrakeDive, sizeof(kSigExtDriveBrakeDive), &OnExtDriveBrakeDiveMid, "ExternalDriving brake dive");
-    const bool gradOk = installOne(
-        g_extDriveGradSmoothHook, kAddrExtDriveGradSite, kAddrExtDriveGradChunkStart, kAddrExtDriveGradChunkEnd,
-        kSigExtDriveGradSmooth, sizeof(kSigExtDriveGradSmooth), &OnExtDriveGradSmoothMid, "ExternalDriving gradient smoother");
-    const bool bounceTgtOk = installOne(
-        g_extDriveBounceTargetHook, kAddrExtDriveBounceTargetSite, kAddrBouncePitchChunkStart, kAddrBouncePitchChunkEnd,
-        kSigExtDriveBounceTarget, sizeof(kSigExtDriveBounceTarget), &OnExtDriveBounceTargetMid, "ExternalDriving bounce target");
-    const bool gsEpsOk = installOne(
-        g_gameplayShakeEpsHook, kAddrGameplayShakeEpsSite, kAddrGameplayShakeEpsStart, kAddrGameplayShakeEpsEnd,
-        kSigGameplayShakeEps, sizeof(kSigGameplayShakeEps), &OnGameplayShakeEpsMid, "CameraGameplayShake eps");
-    const bool gsLoopOk = installOne(
-        g_gameplayShakeLoopHook, kAddrGameplayShakeLoopSite, kAddrGameplayShakeLoopStart, kAddrGameplayShakeLoopEnd,
-        kSigGameplayShakeLoop, sizeof(kSigGameplayShakeLoop), &OnGameplayShakeLoopSubDtMid, "CameraGameplayShake subDt");
-    const bool lerp72Ok = installOne(
-        g_extDriveLerp72Hook, kAddrExtDriveLerp72Site, kAddrExtDriveCamUpdStart, kAddrExtDriveCamUpdEnd,
-        kSigExtDriveLerp72, sizeof(kSigExtDriveLerp72), &OnExtDriveLerp72Mid, "ExternalDriving lerp7.2 clamp");
-    const bool lerp60Ok = installOne(
-        g_extDriveLerp60Hook, kAddrExtDriveLerp60Site, kAddrExtDriveSubStart, kAddrExtDriveSubEnd,
-        kSigExtDriveLerp60, sizeof(kSigExtDriveLerp60), &OnExtDriveLerp60Mid, "ExternalDriving lerp6.0 clamp");
-    const bool damperDivOk = installOne(
-        g_cinebotDamperDivGuardHook, kAddrCinebotDamperDivSite, kAddrCinebotDamperStart, kAddrCinebotDamperEnd,
-        kSigCinebotDamperDiv, sizeof(kSigCinebotDamperDiv), &OnCinebotDamperDivGuardMid, "CinebotDamper zero-dt guard");
-    const bool fovDivOk = installOne(
-        g_camFovDivGuardHook, kAddrCamFovDivSite, kAddrCamFovDivStart, kAddrCamFovDivEnd,
-        kSigCamFovDiv, sizeof(kSigCamFovDiv), &OnCamFovDivGuardMid, "CameraFovController zero-duration guard");
-    const bool camCloudOk = installOne(
-        g_camCloudClampHook, kAddrCamCloudClampSite, kAddrCamCloudChunkStart, kAddrCamCloudChunkEnd,
-        kSigCamCloudClamp, sizeof(kSigCamCloudClamp), &OnCamCloudClampMid, "CameraCloudController 0.033f clamp");
-    const bool torusSp1Ok = installOne(
-        g_torusSpring1Hook, kAddrTorusSpringSite1, kAddrTorusSpringStart, kAddrTorusSpringEnd,
-        kSigTorusSpring1, sizeof(kSigTorusSpring1), &OnTorusSpringAlphaMid<kAddrTorusSpringResume1>, "TorusTransposer spring 1");
-    const bool torusSp2Ok = installOne(
-        g_torusSpring2Hook, kAddrTorusSpringSite2, kAddrTorusSpringStart, kAddrTorusSpringEnd,
-        kSigTorusSpring2, sizeof(kSigTorusSpring2), &OnTorusSpringAlphaMid<kAddrTorusSpringResume2>, "TorusTransposer spring 2");
 
     ru::log::Debug(
-        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d, torusDt=%d, extSpring=%d, extLerp=%d, extFov=%d, collDt=%d, pitchGrad=%d/%d/%d, shake=%d/%d, fovDiv=%d, hitchLerp=%d/%d, damperDiv=%d, camCloud=%d, torusSpring=%d/%d).",
-        bounceOk ? 1 : 0, impactOk ? 1 : 0, hsOk ? 1 : 0, wobbleOk ? 1 : 0, gameplayOk ? 1 : 0, torusOk ? 1 : 0,
-        extSpringOk ? 1 : 0, extLerpOk ? 1 : 0, extFovOk ? 1 : 0,
-        collDtOk ? 1 : 0, brakeOk ? 1 : 0, gradOk ? 1 : 0, bounceTgtOk ? 1 : 0,
-        gsEpsOk ? 1 : 0, gsLoopOk ? 1 : 0, fovDivOk ? 1 : 0,
-        lerp72Ok ? 1 : 0, lerp60Ok ? 1 : 0,
-        damperDivOk ? 1 : 0, camCloudOk ? 1 : 0,
-        torusSp1Ok ? 1 : 0, torusSp2Ok ? 1 : 0);
+        "CameraInterpolation: shipped Cinebot/shake fixes installed (%zu/%zu single sites, wobbleZ=%d).",
+        installedSingles,
+        sizeof(kSingleSpecs) / sizeof(kSingleSpecs[0]),
+        wobbleOk ? 1 : 0);
 }
 
 } // namespace
@@ -1804,12 +1720,10 @@ void InstallCameraInterpolation() {
 
     // Always install the Hideout CinebotStateLogicEntity re-entry fix even if frame interpolation is toggled off,
     // as re-firing Start (0x0C9380A2) on an already-top-active mode is a vanilla Hideout camera bug.
-    InstallVerifiedSafetyHook(
-        kAddrCinebotStateLogicOnEvent,
-        reinterpret_cast<void*>(&Hooked_CinebotStateLogicEntity_OnEvent),
-        g_stateLogicOnEventHook,
-        "CinebotStateLogicEntity::onEvent",
-        kPrologStateLogicOnEvent);
+    const ru::hooks::InlineHookSpec kEarlyInlineSpecs[] = {
+        {&g_stateLogicOnEventHook, kAddrCinebotStateLogicOnEvent, kAddrCinebotStateLogicOnEvent, kPrologStateLogicOnEvent, 16u, reinterpret_cast<void*>(&Hooked_CinebotStateLogicEntity_OnEvent), "CinebotStateLogicEntity::onEvent", false},
+    };
+    (void)ru::hooks::InstallInlineHookTable(kEarlyInlineSpecs, sizeof(kEarlyInlineSpecs) / sizeof(kEarlyInlineSpecs[0]));
 
     // Always arm RenderView::setNearPlane (0x1405AF460) verification and ClientCameraView::postFrameUpdate
     // (0x1402C8710) in standby (zero-cost pass-through when inactive) so live GAME Settings Photo Mode
@@ -1844,42 +1758,24 @@ void InstallCameraInterpolation() {
         ru::log::Warn("CameraInterpolation: RenderView::operator= (0x140296420) prologue mismatch; camera-cut prevView reset disabled.");
     }
 
-    InstallVerifiedSafetyHook(
-        kAddrClientCameraViewPostFrame,
-        reinterpret_cast<void*>(&Hooked_ClientCameraView_PostFrameUpdate),
-        g_clientCameraViewPostFrameHook,
-        "ClientCameraView::postFrameUpdate",
-        kPrologClientCameraViewPostFrame,
-        kAddrClientCameraViewPostFrameEnd);
+    const ru::hooks::InlineHookSpec kStandbyInlineSpecs[] = {
+        {&g_clientCameraViewPostFrameHook, kAddrClientCameraViewPostFrame, kAddrClientCameraViewPostFrameEnd, kPrologClientCameraViewPostFrame, 16u, reinterpret_cast<void*>(&Hooked_ClientCameraView_PostFrameUpdate), "ClientCameraView::postFrameUpdate", true},
+        {&g_updateRenderViewsHook, kAddrGameRendererUpdateRenderViews, kAddrGameRendererUpdateRenderViewsEnd, kPrologGameRendererUpdateRenderViews, 16u, reinterpret_cast<void*>(&Hooked_GameRenderer_UpdateRenderViews), "GameRenderer::updateRenderViews", true},
+    };
+    (void)ru::hooks::InstallInlineHookTable(kStandbyInlineSpecs, sizeof(kStandbyInlineSpecs) / sizeof(kStandbyInlineSpecs[0]));
 
-    InstallVerifiedSafetyHook(
-        kAddrGameRendererUpdateRenderViews,
-        reinterpret_cast<void*>(&Hooked_GameRenderer_UpdateRenderViews),
-        g_updateRenderViewsHook,
-        "GameRenderer::updateRenderViews",
-        kPrologGameRendererUpdateRenderViews,
-        kAddrGameRendererUpdateRenderViewsEnd);
-
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrClientCameraViewBuildFrustumAspectSite,
-            kAddrClientCameraViewBuildFrustumStart,
-            kAddrClientCameraViewBuildFrustumEnd,
-            "ClientCameraView::buildFrustum",
-            true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeCameraHookCalls, 200);
-        if (tx.AddMidVerified(
-                g_buildFrustumAspectHook,
-                kAddrClientCameraViewBuildFrustumAspectSite,
-                kSigBuildFrustumAspect,
-                sizeof(kSigBuildFrustumAspect),
-                &OnBuildFrustumAspectMid,
-                "ClientCameraView::buildFrustum aspect")) {
-            tx.Commit();
-        } else {
-            tx.Rollback();
-        }
-    }
+    const ru::hooks::MidHookSpec kBuildFrustumSpec{
+        &g_buildFrustumAspectHook,
+        kAddrClientCameraViewBuildFrustumAspectSite,
+        kAddrClientCameraViewBuildFrustumStart,
+        kAddrClientCameraViewBuildFrustumEnd,
+        kSigBuildFrustumAspect,
+        sizeof(kSigBuildFrustumAspect),
+        &OnBuildFrustumAspectMid,
+        "ClientCameraView::buildFrustum aspect",
+        true,
+    };
+    (void)ru::hooks::InstallMidHookTable(&kBuildFrustumSpec, 1u);
 
     constexpr uintptr_t kExpectedVtDtor          = 0x1400F0790ULL; // CinebotCamera::scalarDeletingDtor
     constexpr uintptr_t kExpectedVtPostSimUpdate = ru::frostbite::kAddrStubNoop;
@@ -1901,61 +1797,36 @@ void InstallCameraInterpolation() {
     void* origDtor       = reinterpret_cast<void*>(kExpectedVtDtor);
     void* origOnActivate = reinterpret_cast<void*>(kExpectedVtOnActivate);
     void* origOnDeact    = reinterpret_cast<void*>(kExpectedVtOnDeactivate);
-    o_dtor.store(reinterpret_cast<DtorFn>(origDtor), std::memory_order_release);
+    CinebotDtorBridge::StoreOrig(origDtor);
     o_onActivate.store(reinterpret_cast<CameraActivateFn>(origOnActivate), std::memory_order_release);
     o_onDeactivate.store(reinterpret_cast<CameraDeactivateFn>(origOnDeact), std::memory_order_release);
 
+    const ru::hooks::InlineHookSpec kCinebotInlineSpecs[] = {
+        {&g_ctorHook, kAddrCinebotCameraCtor, 0x1400EFAEDULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_CinebotCamera_Ctor), "CinebotCamera::ctor", true},
+        {&g_resetStateHook, kAddrCinebotCameraResetState, kAddrCinebotCameraResetStateEnd, kPrologCinebotResetState, sizeof(kPrologCinebotResetState), reinterpret_cast<void*>(&Hooked_CinebotCamera_ResetState), "CinebotCamera::resetState", true},
+        {&g_postFrameUpdateHook, kAddrCinebotCameraPostFrameUpdate, 0x1400F7DFCULL, kPrologCinebotPostFrameUpdate, sizeof(kPrologCinebotPostFrameUpdate), reinterpret_cast<void*>(&Hooked_CinebotCamera_PostFrameUpdate), "CinebotCamera::postFrameUpdate", true},
+        {&g_commitShotHook, kAddrCinebotCameraCommitShot, 0x1400F481CULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_CinebotCamera_CommitShot), "CinebotCamera::commitShot", true},
+    };
+    const ru::hooks::VtablePatchSpec kCinebotVtSpecs[] = {
+        {kCinebotCameraVtDtor, kExpectedVtDtor, reinterpret_cast<void*>(&CinebotDtorBridge::Primary), &origDtor, "CinebotCamera::vt[3]_dtor"},
+        {kCinebotCameraVtPostSimUpdate, kExpectedVtPostSimUpdate, reinterpret_cast<void*>(&Hooked_CinebotCamera_PostSimUpdate), nullptr, "CinebotCamera::vt[15]_postSim"},
+        {kCinebotCameraVtOnActivate, kExpectedVtOnActivate, reinterpret_cast<void*>(&Hooked_CinebotCamera_OnActivate), &origOnActivate, "CinebotCamera::vt[21]_onActivate"},
+        {kCinebotCameraVtOnDeactivate, kExpectedVtOnDeactivate, reinterpret_cast<void*>(&Hooked_CinebotCamera_OnDeactivate), &origOnDeact, "CinebotCamera::vt[22]_onDeactivate"},
+    };
+
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeCameraHookCalls, 200);
-    if (!tx.AddInlineVerified(
-            g_ctorHook,
-            kAddrCinebotCameraCtor,
-            0x1400EFAEDULL,
-            nullptr,
-            0,
-            reinterpret_cast<void*>(&Hooked_CinebotCamera_Ctor),
-            "CinebotCamera::ctor",
-            true) ||
-        !tx.AddInlineVerified(
-            g_resetStateHook,
-            kAddrCinebotCameraResetState,
-            kAddrCinebotCameraResetStateEnd,
-            kPrologCinebotResetState,
-            sizeof(kPrologCinebotResetState),
-            reinterpret_cast<void*>(&Hooked_CinebotCamera_ResetState),
-            "CinebotCamera::resetState",
-            true) ||
-        !tx.AddInlineVerified(
-            g_postFrameUpdateHook,
-            kAddrCinebotCameraPostFrameUpdate,
-            0x1400F7DFCULL,
-            kPrologCinebotPostFrameUpdate,
-            sizeof(kPrologCinebotPostFrameUpdate),
-            reinterpret_cast<void*>(&Hooked_CinebotCamera_PostFrameUpdate),
-            "CinebotCamera::postFrameUpdate",
-            true) ||
-        !tx.AddInlineVerified(
-            g_commitShotHook,
-            kAddrCinebotCameraCommitShot,
-            0x1400F481CULL,
-            nullptr,
-            0,
-            reinterpret_cast<void*>(&Hooked_CinebotCamera_CommitShot),
-            "CinebotCamera::commitShot",
-            true) ||
-        !tx.AddVtablePatch(kCinebotCameraVtDtor, reinterpret_cast<void*>(&Hooked_CinebotCamera_Dtor), &origDtor, "CinebotCamera::vt[3]_dtor") ||
-        !tx.AddVtablePatch(kCinebotCameraVtPostSimUpdate, reinterpret_cast<void*>(&Hooked_CinebotCamera_PostSimUpdate), nullptr, "CinebotCamera::vt[15]_postSim") ||
-        !tx.AddVtablePatch(kCinebotCameraVtOnActivate, reinterpret_cast<void*>(&Hooked_CinebotCamera_OnActivate), &origOnActivate, "CinebotCamera::vt[21]_onActivate") ||
-        !tx.AddVtablePatch(kCinebotCameraVtOnDeactivate, reinterpret_cast<void*>(&Hooked_CinebotCamera_OnDeactivate), &origOnDeact, "CinebotCamera::vt[22]_onDeactivate")) {
+    if (!tx.AddInlineTable(kCinebotInlineSpecs, sizeof(kCinebotInlineSpecs) / sizeof(kCinebotInlineSpecs[0])) ||
+        !tx.AddVtablePatchTable(kCinebotVtSpecs, sizeof(kCinebotVtSpecs) / sizeof(kCinebotVtSpecs[0]))) {
         tx.Rollback();
-        o_dtor.store(nullptr, std::memory_order_release);
+        CinebotDtorBridge::ClearOrig();
         o_onActivate.store(nullptr, std::memory_order_release);
         o_onDeactivate.store(nullptr, std::memory_order_release);
         return;
     }
     tx.Commit();
 
-    o_dtor.store(reinterpret_cast<DtorFn>(origDtor), std::memory_order_release);
+    CinebotDtorBridge::StoreOrig(origDtor);
     o_onActivate.store(reinterpret_cast<CameraActivateFn>(origOnActivate), std::memory_order_release);
     o_onDeactivate.store(reinterpret_cast<CameraDeactivateFn>(origOnDeact), std::memory_order_release);
 
@@ -1983,13 +1854,12 @@ void NotifyPhotoModeCameraExit() noexcept {
 }
 
 bool GetLastGameplayCameraPose(fb::LinearTransform& outTransform, float& outFovDegrees) noexcept {
-    AcquireSRWLockShared(&g_gameplayPoseLock);
+    ru::SrwSharedLock lock(g_gameplayPoseLock);
     const bool valid = g_hasGameplayPose;
     if (valid) {
         outTransform  = g_lastGameplayTransform;
         outFovDegrees = g_lastGameplayFovDeg;
     }
-    ReleaseSRWLockShared(&g_gameplayPoseLock);
     return valid;
 }
 
@@ -1997,7 +1867,7 @@ bool GetLastCinebotFocus(
     fb::Vec3& outFocusWorld,
     float& outFocusDist,
     bool* outIsExternalDriving) noexcept {
-    AcquireSRWLockShared(&g_gameplayPoseLock);
+    ru::SrwSharedLock lock(g_gameplayPoseLock);
     const bool valid = g_hasCinebotFocus;
     if (valid) {
         outFocusWorld = g_lastCinebotFocusWorld;
@@ -2006,7 +1876,6 @@ bool GetLastCinebotFocus(
     if (outIsExternalDriving) {
         *outIsExternalDriving = g_lastCinebotIsExternalDriving;
     }
-    ReleaseSRWLockShared(&g_gameplayPoseLock);
     return valid;
 }
 

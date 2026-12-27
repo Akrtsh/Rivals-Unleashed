@@ -3,16 +3,19 @@
 
 #include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
+#include "core/Time.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/EngineAddresses.h"
 #include "frostbite/HavokPhysicsFix.h"
 #include "frostbite/Types.h"
 #include "interpolation/CameraInterpolation.h"
+#include "interpolation/InterpCommon.h"
 #include "interpolation/VehicleInterpolation.h"
 
 #include <windows.h>
@@ -132,7 +135,6 @@ struct alignas(16) ScreenEffectInterpState {
 };
 
 ru::NoDestruct<ru::SideTable<ScreenEffectEntityNative, ScreenEffectInterpState>> g_screenEffectStates{};
-static_assert(std::is_trivially_destructible_v<decltype(g_screenEffectStates)>);
 
 ru::hooks::StripedCallCounter    g_activeUiWorldCalls{};
 
@@ -171,7 +173,6 @@ constexpr uintptr_t kExpectedScreenEffectUpdaterPostQ   = 0x14098D780ULL;
 using ScreenEffectOnDeinitFn = void(__fastcall*)(ScreenEffectEntityNative*, const EntityDeinitInfo&);
 using ScreenEffectDtorFn = void*(__fastcall*)(ScreenEffectEntityNative*, uintptr_t);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_screenEffectCtorHook{};
 ru::NoDestruct<SafetyHookInline> g_screenEffectOnInitHook{};
 std::atomic<ScreenEffectOnDeinitFn> o_screenEffectOnDeinit{nullptr};
@@ -223,12 +224,15 @@ void __fastcall Hooked_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, con
     }
 }
 
-void* __fastcall Hooked_ScreenEffect_Dtor(ScreenEffectEntityNative* self, uintptr_t flags) {
-    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+void CleanupScreenEffect(ScreenEffectEntityNative* self) {
     g_screenEffectStates->Erase(self);
-    const ScreenEffectDtorFn orig = o_screenEffectDtor.load(std::memory_order_acquire);
-    return orig ? orig(self, flags) : nullptr;
 }
+
+using ScreenEffectDtorBridge = MiDtorBridge<
+    ScreenEffectEntityNative,
+    o_screenEffectDtor,
+    g_activeUiWorldCalls,
+    &CleanupScreenEffect>;
 
 void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
     if (!m_vehicleProxy) {
@@ -428,7 +432,6 @@ struct alignas(16) TransformMulInterpState {
 using TransformMulDualUpdater = fb::DualPassUpdater<TransformMultiplierNative>;
 
 ru::NoDestruct<ru::SideTable<TransformMultiplierNative, TransformMulInterpState>> g_transformMulStates{};
-static_assert(std::is_trivially_destructible_v<decltype(g_transformMulStates)>);
 TransformMulDualUpdater* g_transformMulUpdater = nullptr;
 
 constexpr uintptr_t kSlotTransformMulOnDeinit     = 0x141412D60ULL;
@@ -446,36 +449,17 @@ std::atomic<TransformMulDtorFn>     o_transformMulDtor{nullptr};
 ru::NoDestruct<SafetyHookInline> g_transformMulWriteOutHook{};
 
 bool __fastcall IsTransformMulInstanceActive(const TransformMultiplierNative* self) {
-    bool active = false;
-    (void)g_transformMulStates->WithFoundConst(self, [&active](const TransformMulInterpState& st) {
-        active = st.optedIn && st.registeredInUpdater.load(std::memory_order_acquire);
-    });
-    return active;
+    return DualPassSideTableReg::IsInstanceActive(
+        *g_transformMulStates, self, [](const TransformMulInterpState& st) {
+            return st.optedIn && st.registeredInUpdater.load(std::memory_order_acquire);
+        });
 }
 
 void UnregisterTransformMulFromUpdater(TransformMultiplierNative* self) {
-    bool exists = false;
-    (void)g_transformMulStates->WithFoundConst(self, [&exists](const TransformMulInterpState&) {
-        exists = true;
-    });
-    if (!exists) {
-        return;
-    }
-    fb::UpdaterSrwLockGuard guard(TransformMulDualUpdater::lock());
-    fb::Updater* registeredUpdater = nullptr;
-    bool wasRegistered = false;
-    const bool found = g_transformMulStates->WithFoundMut(self, [&](TransformMulInterpState& st) {
-        wasRegistered = st.registeredInUpdater.load(std::memory_order_relaxed);
-        registeredUpdater = st.registeredUpdater;
-        st.registeredUpdater = nullptr;
-        st.registeredInUpdater.store(false, std::memory_order_release);
-        st.hasValidHistory = false;
-    });
-    if (found && wasRegistered &&
-        g_transformMulUpdater != nullptr &&
-        registeredUpdater == static_cast<fb::Updater*>(g_transformMulUpdater)) {
-        g_transformMulUpdater->removeInstance(self);
-    }
+    DualPassSideTableReg::Unregister(
+        *g_transformMulStates, g_transformMulUpdater, self, [](TransformMulInterpState& st) {
+            st.hasValidHistory = false;
+        });
 }
 
 void __fastcall Hooked_TransformMul_OnCreate(TransformMultiplierNative* self, const EntityCreationInfoStub& info) {
@@ -578,13 +562,16 @@ void __fastcall Hooked_TransformMul_OnDeinit(TransformMultiplierNative* self, co
     }
 }
 
-void* __fastcall Hooked_TransformMul_Dtor(TransformMultiplierNative* self, uintptr_t flags) {
-    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+void CleanupTransformMul(TransformMultiplierNative* self) {
     UnregisterTransformMulFromUpdater(self);
     g_transformMulStates->Erase(self);
-    const TransformMulDtorFn orig = o_transformMulDtor.load(std::memory_order_acquire);
-    return orig ? orig(self, flags) : nullptr;
 }
+
+using TransformMulDtorBridge = MiDtorBridge<
+    TransformMultiplierNative,
+    o_transformMulDtor,
+    g_activeUiWorldCalls,
+    &CleanupTransformMul>;
 
 void __fastcall Hooked_TransformMul_WriteOut(TransformMultiplierNative* self) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
@@ -760,7 +747,6 @@ using TargetSetTransformFn      = void(__fastcall*)(void* targetEntity, const fb
 using TargetSetTimersFn         = void(__fastcall*)(void* targetEntity, float lockTime, float lockElapsed, float loseTime, float loseElapsed);
 
 ru::NoDestruct<ru::SideTable<EmpTargetEntityNative, EmpTargetInterpState>> g_empTargetStates{};
-static_assert(std::is_trivially_destructible_v<decltype(g_empTargetStates)>);
 EmpTargetPostFrameUpdater* g_empTargetUpdater = nullptr;
 
 ru::NoDestruct<SafetyHookInline> g_targetSlotUpdateHook{};
@@ -781,38 +767,19 @@ uintptr_t ResolveWeakEntityPtrSeh(uintptr_t weakTokSlotAddr) noexcept {
 }
 
 bool __fastcall IsEmpTargetInstanceActive(const EmpTargetEntityNative* self) {
-    bool active = false;
-    (void)g_empTargetStates->WithFoundConst(self, [&active](const EmpTargetInterpState& st) {
-        active = st.registeredInUpdater.load(std::memory_order_acquire);
-    });
-    return active;
+    return DualPassSideTableReg::IsInstanceActive(
+        *g_empTargetStates, self, [](const EmpTargetInterpState& st) {
+            return st.registeredInUpdater.load(std::memory_order_acquire);
+        });
 }
 
 void UnregisterEmpTargetFromUpdater(EmpTargetEntityNative* self) {
-    bool exists = false;
-    (void)g_empTargetStates->WithFoundConst(self, [&exists](const EmpTargetInterpState&) {
-        exists = true;
-    });
-    if (!exists) {
-        return;
-    }
-    fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
-    fb::Updater* registeredUpdater = nullptr;
-    bool wasRegistered = false;
-    const bool found = g_empTargetStates->WithFoundMut(self, [&](EmpTargetInterpState& st) {
-        wasRegistered = st.registeredInUpdater.load(std::memory_order_relaxed);
-        registeredUpdater = st.registeredUpdater;
-        st.registeredUpdater = nullptr;
-        st.registeredInUpdater.store(false, std::memory_order_release);
-        st.hasTarget = false;
-        st.targetVehComp = nullptr;
-        st.postSimSeenThisTick = false;
-    });
-    if (found && wasRegistered &&
-        g_empTargetUpdater != nullptr &&
-        registeredUpdater == static_cast<fb::Updater*>(g_empTargetUpdater)) {
-        g_empTargetUpdater->removeInstance(self);
-    }
+    DualPassSideTableReg::Unregister(
+        *g_empTargetStates, g_empTargetUpdater, self, [](EmpTargetInterpState& st) {
+            st.hasTarget = false;
+            st.targetVehComp = nullptr;
+            st.postSimSeenThisTick = false;
+        });
 }
 
 void __fastcall Hooked_EmpTarget_OnDeinit(EmpTargetEntityNative* self, const EntityDeinitInfo& info) {
@@ -823,13 +790,16 @@ void __fastcall Hooked_EmpTarget_OnDeinit(EmpTargetEntityNative* self, const Ent
     }
 }
 
-void* __fastcall Hooked_EmpTarget_Dtor(EmpTargetEntityNative* self, uintptr_t flags) {
-    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+void CleanupEmpTarget(EmpTargetEntityNative* self) {
     UnregisterEmpTargetFromUpdater(self);
     g_empTargetStates->Erase(self);
-    const EmpTargetDtorFn orig = o_empTargetDtor.load(std::memory_order_acquire);
-    return orig ? orig(self, flags) : nullptr;
 }
+
+using EmpTargetDtorBridge = MiDtorBridge<
+    EmpTargetEntityNative,
+    o_empTargetDtor,
+    g_activeUiWorldCalls,
+    &CleanupEmpTarget>;
 
 void __fastcall Hooked_TargetSlot_Update(void* slot, const fb::UpdateInfo& info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
@@ -1121,36 +1091,36 @@ struct MapRingTimestampSlot {
 SRWLOCK g_mapRingLock = SRWLOCK_INIT;
 MapRingTimestampSlot g_mapRingSlots[8]{};
 size_t g_mapRingNextEvict = 0;
-int64_t g_mapRingQpcFreq = 0;
 
 float ComputeMapRingDeltaSec(uintptr_t entityAddr) noexcept {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
+    const int64_t now = ru::time::NowQpc();
+    const int64_t qpcFreq = ru::time::QpcFreq();
 
     int64_t prevQpc = 0;
-    AcquireSRWLockExclusive(&g_mapRingLock);
-    int emptyIdx = -1;
     bool found = false;
-    for (int i = 0; i < 8; ++i) {
-        if (g_mapRingSlots[i].entity == entityAddr) {
-            prevQpc = g_mapRingSlots[i].lastQpc;
-            g_mapRingSlots[i].lastQpc = now.QuadPart;
-            found = true;
-            break;
+    {
+        ru::SrwExclusiveLock lock(g_mapRingLock);
+        int emptyIdx = -1;
+        for (int i = 0; i < 8; ++i) {
+            if (g_mapRingSlots[i].entity == entityAddr) {
+                prevQpc = g_mapRingSlots[i].lastQpc;
+                g_mapRingSlots[i].lastQpc = now;
+                found = true;
+                break;
+            }
+            if (g_mapRingSlots[i].entity == 0 && emptyIdx < 0) {
+                emptyIdx = i;
+            }
         }
-        if (g_mapRingSlots[i].entity == 0 && emptyIdx < 0) {
-            emptyIdx = i;
+        if (!found) {
+            const size_t slotIdx = (emptyIdx >= 0) ? static_cast<size_t>(emptyIdx) : (g_mapRingNextEvict++ & 7u);
+            g_mapRingSlots[slotIdx] = MapRingTimestampSlot{entityAddr, now};
         }
     }
-    if (!found) {
-        const size_t slotIdx = (emptyIdx >= 0) ? static_cast<size_t>(emptyIdx) : (g_mapRingNextEvict++ & 7u);
-        g_mapRingSlots[slotIdx] = MapRingTimestampSlot{entityAddr, now.QuadPart};
-    }
-    ReleaseSRWLockExclusive(&g_mapRingLock);
 
-    if (found && g_mapRingQpcFreq > 0 && now.QuadPart > prevQpc) {
+    if (found && qpcFreq > 0 && now > prevQpc) {
         const double elapsed =
-            static_cast<double>(now.QuadPart - prevQpc) / static_cast<double>(g_mapRingQpcFreq);
+            static_cast<double>(now - prevQpc) / static_cast<double>(qpcFreq);
         if (elapsed > 0.0001 && elapsed < 0.25) {
             return static_cast<float>(elapsed);
         }
@@ -1189,19 +1159,19 @@ SRWLOCK g_hudGaugeLock = SRWLOCK_INIT;
 HudGaugeSlot g_hudGaugeCache[kHudGaugeSets][kHudGaugeWays]{};
 
 float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
-    if (!key || !std::isfinite(rawVal) || g_mapRingQpcFreq <= 0) {
+    const int64_t qpcFreq = ru::time::QpcFreq();
+    if (!key || !std::isfinite(rawVal) || qpcFreq <= 0) {
         return rawVal;
     }
 
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    const double freq = static_cast<double>(g_mapRingQpcFreq);
+    const int64_t now = ru::time::NowQpc();
+    const double freq = static_cast<double>(qpcFreq);
     const bool paused = ru::state::IsSimulationPaused();
 
     const size_t setIdx = ((key >> 4) ^ (key >> 11) ^ (key >> 18)) & (kHudGaugeSets - 1u);
     float outVal = rawVal;
 
-    AcquireSRWLockExclusive(&g_hudGaugeLock);
+    ru::SrwExclusiveLock lock(g_hudGaugeLock);
     HudGaugeSlot* ways = g_hudGaugeCache[setIdx];
     HudGaugeSlot* slot = nullptr;
     HudGaugeSlot* emptyWay = nullptr;
@@ -1228,27 +1198,24 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
             rawVal,
             rawVal,
             1.0f / 30.0f,
-            now.QuadPart,
-            now.QuadPart,
-            now.QuadPart,
+            now,
+            now,
+            now,
             0u,
             0u,
             0u,
         };
-        ReleaseSRWLockExclusive(&g_hudGaugeLock);
         return rawVal;
     }
 
-    const double dtCall = (now.QuadPart > slot->lastCallQpc)
-        ? (static_cast<double>(now.QuadPart - slot->lastCallQpc) / freq)
+    const double dtCall = (now > slot->lastCallQpc)
+        ? (static_cast<double>(now - slot->lastCallQpc) / freq)
         : 0.0;
     const float delta = std::fabs(rawVal - slot->currVal);
 
     // Same-frame secondary render pass (e.g. glow/layer sharing a property slot).
     if (dtCall < 0.0005 && delta <= 1e-6f) {
-        outVal = slot->lastOut;
-        ReleaseSRWLockExclusive(&g_hudGaugeLock);
-        return outVal;
+        return slot->lastOut;
     }
 
     constexpr double kIdleSnapSec = 0.15;
@@ -1259,19 +1226,18 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
         slot->prevVal = rawVal;
         slot->currVal = rawVal;
         slot->lastOut = rawVal;
-        slot->lastChangeQpc = now.QuadPart;
-        slot->interpStartQpc = now.QuadPart;
-        slot->lastCallQpc = now.QuadPart;
+        slot->lastChangeQpc = now;
+        slot->interpStartQpc = now;
+        slot->lastCallQpc = now;
         slot->holdFrames = 0u;
         slot->consecImmediateChanges = 0u;
         slot->isStepped30Hz = 0u;
-        ReleaseSRWLockExclusive(&g_hudGaugeLock);
         return rawVal;
     }
 
     if (delta > 1e-6f) {
-        const double dtChange = (now.QuadPart > slot->lastChangeQpc)
-            ? (static_cast<double>(now.QuadPart - slot->lastChangeQpc) / freq)
+        const double dtChange = (now > slot->lastChangeQpc)
+            ? (static_cast<double>(now - slot->lastChangeQpc) / freq)
             : 0.0;
 
         if (dtChange > kSlowChangeSnapSec) {
@@ -1279,13 +1245,12 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
             slot->prevVal = rawVal;
             slot->currVal = rawVal;
             slot->lastOut = rawVal;
-            slot->lastChangeQpc = now.QuadPart;
-            slot->interpStartQpc = now.QuadPart;
-            slot->lastCallQpc = now.QuadPart;
+            slot->lastChangeQpc = now;
+            slot->interpStartQpc = now;
+            slot->lastCallQpc = now;
             slot->holdFrames = 0u;
             slot->consecImmediateChanges = 0u;
             slot->isStepped30Hz = 0u;
-            ReleaseSRWLockExclusive(&g_hudGaugeLock);
             return rawVal;
         }
 
@@ -1295,8 +1260,8 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
             slot->periodSec = fb::clamp(updatedPeriod, 0.016f, 0.055f);
             slot->prevVal = slot->lastOut;
             slot->currVal = rawVal;
-            slot->interpStartQpc = (dtCall >= 0.0005 && dtCall <= 0.05) ? slot->lastCallQpc : now.QuadPart;
-            slot->lastChangeQpc = now.QuadPart;
+            slot->interpStartQpc = (dtCall >= 0.0005 && dtCall <= 0.05) ? slot->lastCallQpc : now;
+            slot->lastChangeQpc = now;
             slot->holdFrames = 0u;
             slot->consecImmediateChanges = 0u;
             slot->isStepped30Hz = 1u;
@@ -1311,10 +1276,9 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
             slot->prevVal = rawVal;
             slot->currVal = rawVal;
             slot->lastOut = rawVal;
-            slot->lastChangeQpc = now.QuadPart;
-            slot->interpStartQpc = now.QuadPart;
-            slot->lastCallQpc = now.QuadPart;
-            ReleaseSRWLockExclusive(&g_hudGaugeLock);
+            slot->lastChangeQpc = now;
+            slot->interpStartQpc = now;
+            slot->lastCallQpc = now;
             return rawVal;
         } else {
             // Unusual step cadence outside [14 ms, 80 ms]: update target without re-classifying.
@@ -1322,19 +1286,19 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
             slot->currVal = rawVal;
             slot->interpStartQpc = (slot->isStepped30Hz && dtCall >= 0.0005 && dtCall <= 0.05)
                 ? slot->lastCallQpc
-                : now.QuadPart;
-            slot->lastChangeQpc = now.QuadPart;
+                : now;
+            slot->lastChangeQpc = now;
             slot->holdFrames = 0u;
         }
     } else if (slot->holdFrames < 65535u) {
         ++slot->holdFrames;
     }
 
-    slot->lastCallQpc = now.QuadPart;
+    slot->lastCallQpc = now;
 
     if (slot->isStepped30Hz) {
-        const double elapsed = (now.QuadPart > slot->interpStartQpc)
-            ? (static_cast<double>(now.QuadPart - slot->interpStartQpc) / freq)
+        const double elapsed = (now > slot->interpStartQpc)
+            ? (static_cast<double>(now - slot->interpStartQpc) / freq)
             : 0.0;
         const float alpha = fb::clamp(static_cast<float>(elapsed) / slot->periodSec, 0.0f, 1.0f);
         outVal = slot->prevVal + (slot->currVal - slot->prevVal) * alpha;
@@ -1349,35 +1313,7 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
         outVal = rawVal;
     }
     slot->lastOut = outVal;
-    ReleaseSRWLockExclusive(&g_hudGaugeLock);
     return outVal;
-}
-
-bool TryInstallVerifiedMidHook(
-    uintptr_t targetAddr,
-    uintptr_t expectedBegin,
-    uintptr_t expectedEnd,
-    safetyhook::MidHookFn callback,
-    ru::NoDestruct<SafetyHookMid>& outHook,
-    const char* label,
-    const uint8_t* expectedBytes = nullptr,
-    size_t expectedLen = 0) {
-    if (!ru::mem::IsMemoryReadable(targetAddr, 16) ||
-        !ru::hooks::VerifyFunctionPdataContaining(targetAddr, expectedBegin, expectedEnd, label, true)) {
-        ru::log::Warn("UiAndWorldInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
-                      label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activeUiWorldCalls, 200);
-    const bool added = (expectedBytes != nullptr && expectedLen > 0)
-        ? tx.AddMidVerified(outHook, targetAddr, expectedBytes, expectedLen, callback, label)
-        : tx.AddMid(outHook, targetAddr, callback, label);
-    if (!added) {
-        return false;
-    }
-    tx.Commit();
-    return true;
 }
 
 bool ReadViewInfoSimDeltaTime(uintptr_t viewInfoAddr, float& outSimDt) noexcept {
@@ -1410,18 +1346,6 @@ bool ReadStaticProxySimDeltaTime(const SafetyHookContext& ctx, float& outSimDt) 
         return false;
     }
     return ReadBuilderSimDeltaTime(builderAddr, outSimDt);
-}
-
-bool SafeWriteF32(uintptr_t addr, float val) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr)) {
-        return false;
-    }
-    __try {
-        *reinterpret_cast<float*>(addr) = val;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
 }
 
 void OnRigidMeshProcAnimPhaseScale(SafetyHookContext& ctx) {
@@ -1473,7 +1397,7 @@ void __fastcall Hooked_ProcAnimWindHelper(
         return;
     }
 
-    (void)SafeWriteF32(phaseAddr, scaledPhase);
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(phaseAddr, scaledPhase);
 
     const uintptr_t outPhaseAddr = reinterpret_cast<uintptr_t>(outParams) + 4ULL;
     float outPhase = 0.0f;
@@ -1481,32 +1405,8 @@ void __fastcall Hooked_ProcAnimWindHelper(
         ru::seh::IsPlausibleUserPtr(outPhaseAddr) &&
         ru::seh::SafeReadF32(outPhaseAddr, outPhase) &&
         outPhase == newPhase) {
-        (void)SafeWriteF32(outPhaseAddr, scaledPhase);
+        (void)ru::seh::WriteFieldSafeNoProtect<float>(outPhaseAddr, scaledPhase);
     }
-}
-
-bool AddVerifiedVtablePatch(
-    ru::hooks::HookTransaction& tx,
-    uintptr_t slotAddr,
-    uintptr_t expectedFunc,
-    void* detour,
-    void** outOrig,
-    const char* label) {
-    if (!ru::mem::IsMemoryReadable(slotAddr, sizeof(uintptr_t))) {
-        ru::log::Warn("UiAndWorldInterpolation: vtable slot %s (0x%llX) not readable.",
-                      label, static_cast<unsigned long long>(slotAddr));
-        return false;
-    }
-    const uintptr_t cur = *reinterpret_cast<const uintptr_t*>(slotAddr);
-    if (cur != expectedFunc) {
-        ru::log::Warn("UiAndWorldInterpolation: vtable slot %s (0x%llX) mismatch (found 0x%llX, expected 0x%llX).",
-                      label,
-                      static_cast<unsigned long long>(slotAddr),
-                      static_cast<unsigned long long>(cur),
-                      static_cast<unsigned long long>(expectedFunc));
-        return false;
-    }
-    return tx.AddVtablePatch(slotAddr, detour, outOrig, label);
 }
 
 } // namespace
@@ -1544,97 +1444,87 @@ void InstallUiAndWorldInterpolation() {
         0x48, 0x83, 0xEC, 0x70, 0x48, 0x8B, 0x3D, 0x7D,
     };
 
-    TryInstallVerifiedMidHook(
-        0x1406AF293ULL,
-        0x1406AEC38ULL,
-        0x1406AFF07ULL,
-        &OnRigidMeshProcAnimPhaseScale,
-        g_rigidMeshProcAnimMidHook,
-        "RigidMeshProcAnim",
-        kSigRigidMeshPhaseAccum,
-        sizeof(kSigRigidMeshPhaseAccum));
-
-    TryInstallVerifiedMidHook(
-        0x1406AFD67ULL,
-        0x1406AEC38ULL,
-        0x1406AFF07ULL,
-        &OnRigidMeshProcAnimPhaseScale,
-        g_rigidMeshProcAnimSimpleMidHook,
-        "RigidMeshProcAnimSimple",
-        kSigRigidMeshPhaseAccum,
-        sizeof(kSigRigidMeshPhaseAccum));
-
-    TryInstallVerifiedMidHook(
-        0x14068B1A2ULL,
-        0x14068AACAULL,
-        0x14068BDD9ULL,
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-            float simDeltaTime = 0.0f;
-            if (!ReadBuilderSimDeltaTime(ctx.r13, simDeltaTime)) {
-                return;
-            }
-            constexpr float kDt30 = 1.0f / 30.0f;
-            ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
+    const ru::hooks::MidHookSpec kProcAnimSpecs[] = {
+        {&g_rigidMeshProcAnimMidHook, 0x1406AF293ULL, 0x1406AEC38ULL, 0x1406AFF07ULL, kSigRigidMeshPhaseAccum, sizeof(kSigRigidMeshPhaseAccum), &OnRigidMeshProcAnimPhaseScale, "RigidMeshProcAnim", true},
+        {&g_rigidMeshProcAnimSimpleMidHook, 0x1406AFD67ULL, 0x1406AEC38ULL, 0x1406AFF07ULL, kSigRigidMeshPhaseAccum, sizeof(kSigRigidMeshPhaseAccum), &OnRigidMeshProcAnimPhaseScale, "RigidMeshProcAnimSimple", true},
+        {
+            &g_compositeMeshProcAnimMidHook,
+            0x14068B1A2ULL,
+            0x14068AACAULL,
+            0x14068BDD9ULL,
+            kSigCompositeMeshPhaseAccum1,
+            sizeof(kSigCompositeMeshPhaseAccum1),
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                float simDeltaTime = 0.0f;
+                if (!ReadBuilderSimDeltaTime(ctx.r13, simDeltaTime)) {
+                    return;
+                }
+                constexpr float kDt30 = 1.0f / 30.0f;
+                ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
+            },
+            "CompositeMeshProcAnim",
+            true,
         },
-        g_compositeMeshProcAnimMidHook,
-        "CompositeMeshProcAnim",
-        kSigCompositeMeshPhaseAccum1,
-        sizeof(kSigCompositeMeshPhaseAccum1));
-
-    TryInstallVerifiedMidHook(
-        0x14068BC38ULL,
-        0x14068AACAULL,
-        0x14068BDD9ULL,
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-            float simDeltaTime = 0.0f;
-            if (!ReadBuilderSimDeltaTime(ctx.r13, simDeltaTime)) {
-                return;
-            }
-            constexpr float kDt30 = 1.0f / 30.0f;
-            ctx.xmm5.f32[0] *= (simDeltaTime / kDt30);
+        {
+            &g_compositeMeshProcAnimSimpleMidHook,
+            0x14068BC38ULL,
+            0x14068AACAULL,
+            0x14068BDD9ULL,
+            kSigCompositeMeshPhaseAccum2,
+            sizeof(kSigCompositeMeshPhaseAccum2),
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                float simDeltaTime = 0.0f;
+                if (!ReadBuilderSimDeltaTime(ctx.r13, simDeltaTime)) {
+                    return;
+                }
+                constexpr float kDt30 = 1.0f / 30.0f;
+                ctx.xmm5.f32[0] *= (simDeltaTime / kDt30);
+            },
+            "CompositeMeshProcAnimSimple",
+            true,
         },
-        g_compositeMeshProcAnimSimpleMidHook,
-        "CompositeMeshProcAnimSimple",
-        kSigCompositeMeshPhaseAccum2,
-        sizeof(kSigCompositeMeshPhaseAccum2));
-
-    TryInstallVerifiedMidHook(
-        0x14029AD4AULL,
-        0x140299BA0ULL,
-        0x14029BA11ULL,
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-            float simDeltaTime = 0.0f;
-            if (!ReadStaticProxySimDeltaTime(ctx, simDeltaTime)) {
-                return;
-            }
-            constexpr float kDt30 = 1.0f / 30.0f;
-            ctx.xmm5.f32[0] *= (simDeltaTime / kDt30);
+        {
+            &g_staticMeshProcAnimMidHook,
+            0x14029AD4AULL,
+            0x140299BA0ULL,
+            0x14029BA11ULL,
+            kSigStaticProxyPhaseAccum1,
+            sizeof(kSigStaticProxyPhaseAccum1),
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                float simDeltaTime = 0.0f;
+                if (!ReadStaticProxySimDeltaTime(ctx, simDeltaTime)) {
+                    return;
+                }
+                constexpr float kDt30 = 1.0f / 30.0f;
+                ctx.xmm5.f32[0] *= (simDeltaTime / kDt30);
+            },
+            "StaticMeshProcAnim",
+            true,
         },
-        g_staticMeshProcAnimMidHook,
-        "StaticMeshProcAnim",
-        kSigStaticProxyPhaseAccum1,
-        sizeof(kSigStaticProxyPhaseAccum1));
-
-    TryInstallVerifiedMidHook(
-        0x14029B815ULL,
-        0x140299BA0ULL,
-        0x14029BA11ULL,
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-            float simDeltaTime = 0.0f;
-            if (!ReadStaticProxySimDeltaTime(ctx, simDeltaTime)) {
-                return;
-            }
-            constexpr float kDt30 = 1.0f / 30.0f;
-            ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
+        {
+            &g_staticMeshProcAnimSimpleMidHook,
+            0x14029B815ULL,
+            0x140299BA0ULL,
+            0x14029BA11ULL,
+            kSigStaticProxyPhaseAccum2,
+            sizeof(kSigStaticProxyPhaseAccum2),
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                float simDeltaTime = 0.0f;
+                if (!ReadStaticProxySimDeltaTime(ctx, simDeltaTime)) {
+                    return;
+                }
+                constexpr float kDt30 = 1.0f / 30.0f;
+                ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
+            },
+            "StaticMeshProcAnimSimple",
+            true,
         },
-        g_staticMeshProcAnimSimpleMidHook,
-        "StaticMeshProcAnimSimple",
-        kSigStaticProxyPhaseAccum2,
-        sizeof(kSigStaticProxyPhaseAccum2));
+    };
+    (void)ru::hooks::InstallMidHookTable(kProcAnimSpecs, sizeof(kProcAnimSpecs) / sizeof(kProcAnimSpecs[0]));
 
     {
         ru::hooks::HookTransaction windTx;
@@ -1691,190 +1581,194 @@ void InstallUiAndWorldInterpolation() {
         constexpr uint8_t kSigMapZoomIntegrate[8]   = {0xF3, 0x0F, 0x58, 0x91, 0xE8, 0x04, 0x00, 0x00};
         constexpr uint8_t kSigMapPanFollow[8]       = {0x0F, 0x5C, 0x4C, 0x24, 0x30, 0x0F, 0x59, 0xC8};
 
-        // 2a. Exponential cursor friction: vel *= (1 - f)^(dT / dt30).
-        TryInstallVerifiedMidHook(
-            0x1409AAAD5ULL,
-            0x1409AA8E0ULL,
-            0x1409AAC9EULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                if (!ctx.rsi || !ctx.rbx) {
-                    return;
-                }
-                const float rawDt = ctx.xmm10.f32[0];
-                const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? rawDt : 0.0f;
-                const float frictionalForce = *reinterpret_cast<const float*>(ctx.rsi + 0x108);
-                const __m128 currentForce = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rbx + 0x200));
-                constexpr float kDt30 = 1.0f / 30.0f;
-                const float base = fb::clamp(1.0f - frictionalForce, 0.0001f, 1.0f);
-                const float stepRatio = fb::clamp(dT / kDt30, 0.0f, 10.0f);
-                const float speedMul = std::pow(base, stepRatio);
-                const __m128 scaled = _mm_mul_ps(currentForce, _mm_set1_ps(speedMul));
-                _mm_storeu_ps(ctx.xmm0.f32, scaled);
-            },
-            g_uiCursorMidHook,
-            "MapUiCursorFriction",
-            kSigMapCursorFriction,
-            sizeof(kSigMapCursorFriction));
-
-        // 2b. Exact continuous-time impulse scaling so steady-state velocity a/f and ramp match 30 FPS:
-        //     vel_next = r * vel + a * (1 - r) / f, where r = (1 - f)^(dT / dt30).
-        TryInstallVerifiedMidHook(
-            0x1409AAB6EULL,
-            0x1409AA8E0ULL,
-            0x1409AAC9EULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                if (!ctx.rsi) {
-                    return;
-                }
-                const float rawDt = ctx.xmm10.f32[0];
-                const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? rawDt : 0.0f;
-                const float frictionalForce = *reinterpret_cast<const float*>(ctx.rsi + 0x108);
-                constexpr float kDt30 = 1.0f / 30.0f;
-                const float stepRatio = fb::clamp(dT / kDt30, 0.0f, 10.0f);
-                float impulseScale = stepRatio;
-                if (std::isfinite(frictionalForce) && frictionalForce > 1e-5f) {
+        const ru::hooks::MidHookSpec kMapUiSpecs[] = {
+            // 2a. Exponential cursor friction: vel *= (1 - f)^(dT / dt30).
+            {
+                &g_uiCursorMidHook,
+                0x1409AAAD5ULL,
+                0x1409AA8E0ULL,
+                0x1409AAC9EULL,
+                kSigMapCursorFriction,
+                sizeof(kSigMapCursorFriction),
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    if (!ctx.rsi || !ctx.rbx) {
+                        return;
+                    }
+                    const float rawDt = ctx.xmm10.f32[0];
+                    const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? rawDt : 0.0f;
+                    const float frictionalForce = *reinterpret_cast<const float*>(ctx.rsi + 0x108);
+                    const __m128 currentForce = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rbx + 0x200));
+                    constexpr float kDt30 = 1.0f / 30.0f;
                     const float base = fb::clamp(1.0f - frictionalForce, 0.0001f, 1.0f);
-                    impulseScale = (1.0f - std::pow(base, stepRatio)) / frictionalForce;
-                }
-                if (std::isfinite(impulseScale)) {
-                    const __m128 accel = _mm_loadu_ps(ctx.xmm2.f32);
-                    _mm_storeu_ps(ctx.xmm2.f32, _mm_mul_ps(accel, _mm_set1_ps(impulseScale)));
-                }
+                    const float stepRatio = fb::clamp(dT / kDt30, 0.0f, 10.0f);
+                    const float speedMul = std::pow(base, stepRatio);
+                    const __m128 scaled = _mm_mul_ps(currentForce, _mm_set1_ps(speedMul));
+                    _mm_storeu_ps(ctx.xmm0.f32, scaled);
+                },
+                "MapUiCursorFriction",
+                true,
             },
-            g_uiCursorAccelMidHook,
-            "MapUiCursorAccel",
-            kSigMapCursorAccel,
-            sizeof(kSigMapCursorAccel));
-
-        // 2c. Linearize cursor position integration: pos += (dT * vel) * kDt30 instead of dT * vel * dT.
-        TryInstallVerifiedMidHook(
-            0x1409AAB8EULL,
-            0x1409AA8E0ULL,
-            0x1409AAC9EULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                constexpr float kDt30 = 1.0f / 30.0f;
-                const float rawDt = ctx.xmm10.f32[0];
-                const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? fb::clamp(rawDt, 0.0f, 0.333f) : 0.0f;
-                _mm_storeu_ps(ctx.xmm1.f32, _mm_set1_ps(dT));
-                _mm_storeu_ps(ctx.xmm0.f32, _mm_set1_ps(kDt30));
+            // 2b. Exact continuous-time impulse scaling so steady-state velocity a/f and ramp match 30 FPS:
+            //     vel_next = r * vel + a * (1 - r) / f, where r = (1 - f)^(dT / dt30).
+            {
+                &g_uiCursorAccelMidHook,
+                0x1409AAB6EULL,
+                0x1409AA8E0ULL,
+                0x1409AAC9EULL,
+                kSigMapCursorAccel,
+                sizeof(kSigMapCursorAccel),
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    if (!ctx.rsi) {
+                        return;
+                    }
+                    const float rawDt = ctx.xmm10.f32[0];
+                    const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? rawDt : 0.0f;
+                    const float frictionalForce = *reinterpret_cast<const float*>(ctx.rsi + 0x108);
+                    constexpr float kDt30 = 1.0f / 30.0f;
+                    const float stepRatio = fb::clamp(dT / kDt30, 0.0f, 10.0f);
+                    float impulseScale = stepRatio;
+                    if (std::isfinite(frictionalForce) && frictionalForce > 1e-5f) {
+                        const float base = fb::clamp(1.0f - frictionalForce, 0.0001f, 1.0f);
+                        impulseScale = (1.0f - std::pow(base, stepRatio)) / frictionalForce;
+                    }
+                    if (std::isfinite(impulseScale)) {
+                        const __m128 accel = _mm_loadu_ps(ctx.xmm2.f32);
+                        _mm_storeu_ps(ctx.xmm2.f32, _mm_mul_ps(accel, _mm_set1_ps(impulseScale)));
+                    }
+                },
+                "MapUiCursorAccel",
+                true,
             },
-            g_uiCursorIntegrateMidHook,
-            "MapUiCursorIntegrate",
-            kSigMapCursorIntegrate,
-            sizeof(kSigMapCursorIntegrate));
-
-        // 2d. Linearize map zoom integration: zoom += dT * zoomVel * kDt30 instead of dT * zoomVel * dT.
-        TryInstallVerifiedMidHook(
-            0x1409B4B4AULL,
-            0x1409B4AF0ULL,
-            0x1409B4EEEULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                float zoomVel = 0.0f;
-                if (!ru::seh::IsPlausibleUserPtr(ctx.rcx) ||
-                    !ru::seh::SafeReadF32(ctx.rcx + 0x4F4ULL, zoomVel) ||
-                    !std::isfinite(zoomVel)) {
-                    return;
-                }
-                constexpr float kDt30 = 1.0f / 30.0f;
-                const float rawDt = ctx.xmm1.f32[0];
-                const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? fb::clamp(rawDt, 0.0f, 0.333f) : 0.0f;
-                const float deltaZoom = dT * zoomVel * kDt30;
-                if (std::isfinite(deltaZoom)) {
-                    ctx.xmm2.f32[0] = deltaZoom;
-                }
+            // 2c. Linearize cursor position integration: pos += (dT * vel) * kDt30 instead of dT * vel * dT.
+            {
+                &g_uiCursorIntegrateMidHook,
+                0x1409AAB8EULL,
+                0x1409AA8E0ULL,
+                0x1409AAC9EULL,
+                kSigMapCursorIntegrate,
+                sizeof(kSigMapCursorIntegrate),
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    constexpr float kDt30 = 1.0f / 30.0f;
+                    const float rawDt = ctx.xmm10.f32[0];
+                    const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? fb::clamp(rawDt, 0.0f, 0.333f) : 0.0f;
+                    _mm_storeu_ps(ctx.xmm1.f32, _mm_set1_ps(dT));
+                    _mm_storeu_ps(ctx.xmm0.f32, _mm_set1_ps(kDt30));
+                },
+                "MapUiCursorIntegrate",
+                true,
             },
-            g_uiMapZoomMidHook,
-            "MapUiZoomIntegrate",
-            kSigMapZoomIntegrate,
-            sizeof(kSigMapZoomIntegrate));
-
-        // 2e. Scale AlignPanSpeed exponential map pan-follow to match vanilla 30 FPS convergence rate.
-        TryInstallVerifiedMidHook(
-            0x1409B4CBDULL,
-            0x1409B4AF0ULL,
-            0x1409B4EEEULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                uintptr_t screenPtr = 0;
-                float rawDt = 0.0f;
-                if (!ru::seh::IsPlausibleUserPtr(ctx.rcx) ||
-                    !ru::seh::SafeReadPtr(ctx.rcx + 0xA0ULL, screenPtr) ||
-                    !ru::seh::IsPlausibleUserPtr(screenPtr) ||
-                    !ru::seh::SafeReadF32(screenPtr + 0x68ULL, rawDt) ||
-                    !std::isfinite(rawDt)) {
-                    return;
-                }
-                constexpr float kDt30 = 1.0f / 30.0f;
-                const float dT = (rawDt > 0.0f) ? rawDt : 0.0f;
-                const float stepRatio = fb::clamp(dT / kDt30, 0.0f, 10.0f);
-                const float alignPanSpeed = ctx.xmm0.f32[0];
-                const float mapWidth = ctx.xmm9.f32[0];
-                const float zoom = ctx.xmm6.f32[0];
-                const float denom = mapWidth * zoom;
-                const float k30 = alignPanSpeed * denom;
-                float scaledAlignPan = alignPanSpeed * stepRatio;
-                if (std::isfinite(k30) && std::isfinite(denom) && denom > 1e-6f && k30 > 1e-6f) {
-                    const float base = fb::clamp(1.0f - k30, 0.0001f, 1.0f);
-                    scaledAlignPan = (1.0f - std::pow(base, stepRatio)) / denom;
-                }
-                if (std::isfinite(scaledAlignPan)) {
-                    _mm_storeu_ps(ctx.xmm0.f32, _mm_set1_ps(scaledAlignPan));
-                }
+            // 2d. Linearize map zoom integration: zoom += dT * zoomVel * kDt30 instead of dT * zoomVel * dT.
+            {
+                &g_uiMapZoomMidHook,
+                0x1409B4B4AULL,
+                0x1409B4AF0ULL,
+                0x1409B4EEEULL,
+                kSigMapZoomIntegrate,
+                sizeof(kSigMapZoomIntegrate),
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    float zoomVel = 0.0f;
+                    if (!ru::seh::IsPlausibleUserPtr(ctx.rcx) ||
+                        !ru::seh::SafeReadF32(ctx.rcx + 0x4F4ULL, zoomVel) ||
+                        !std::isfinite(zoomVel)) {
+                        return;
+                    }
+                    constexpr float kDt30 = 1.0f / 30.0f;
+                    const float rawDt = ctx.xmm1.f32[0];
+                    const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? fb::clamp(rawDt, 0.0f, 0.333f) : 0.0f;
+                    const float deltaZoom = dT * zoomVel * kDt30;
+                    if (std::isfinite(deltaZoom)) {
+                        ctx.xmm2.f32[0] = deltaZoom;
+                    }
+                },
+                "MapUiZoomIntegrate",
+                true,
             },
-            g_uiMapPanMidHook,
-            "MapUiPanFollow",
-            kSigMapPanFollow,
-            sizeof(kSigMapPanFollow));
+            // 2e. Scale AlignPanSpeed exponential map pan-follow to match vanilla 30 FPS convergence rate.
+            {
+                &g_uiMapPanMidHook,
+                0x1409B4CBDULL,
+                0x1409B4AF0ULL,
+                0x1409B4EEEULL,
+                kSigMapPanFollow,
+                sizeof(kSigMapPanFollow),
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    uintptr_t screenPtr = 0;
+                    float rawDt = 0.0f;
+                    if (!ru::seh::IsPlausibleUserPtr(ctx.rcx) ||
+                        !ru::seh::SafeReadPtr(ctx.rcx + 0xA0ULL, screenPtr) ||
+                        !ru::seh::IsPlausibleUserPtr(screenPtr) ||
+                        !ru::seh::SafeReadF32(screenPtr + 0x68ULL, rawDt) ||
+                        !std::isfinite(rawDt)) {
+                        return;
+                    }
+                    constexpr float kDt30 = 1.0f / 30.0f;
+                    const float dT = (rawDt > 0.0f) ? rawDt : 0.0f;
+                    const float stepRatio = fb::clamp(dT / kDt30, 0.0f, 10.0f);
+                    const float alignPanSpeed = ctx.xmm0.f32[0];
+                    const float mapWidth = ctx.xmm9.f32[0];
+                    const float zoom = ctx.xmm6.f32[0];
+                    const float denom = mapWidth * zoom;
+                    const float k30 = alignPanSpeed * denom;
+                    float scaledAlignPan = alignPanSpeed * stepRatio;
+                    if (std::isfinite(k30) && std::isfinite(denom) && denom > 1e-6f && k30 > 1e-6f) {
+                        const float base = fb::clamp(1.0f - k30, 0.0001f, 1.0f);
+                        scaledAlignPan = (1.0f - std::pow(base, stepRatio)) / denom;
+                    }
+                    if (std::isfinite(scaledAlignPan)) {
+                        _mm_storeu_ps(ctx.xmm0.f32, _mm_set1_ps(scaledAlignPan));
+                    }
+                },
+                "MapUiPanFollow",
+                true,
+            },
+        };
+        (void)ru::hooks::InstallMidHookTable(kMapUiSpecs, sizeof(kMapUiSpecs) / sizeof(kMapUiSpecs[0]));
     }
 
     // 2b. AllDrive player rotating map ring: scale per-PostFrame step by actual render delta time (vs 30 Hz ref).
     {
-        LARGE_INTEGER freq{};
-        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-            g_mapRingQpcFreq = freq.QuadPart;
-        }
         constexpr uintptr_t kAddrAllDriveMapRingStore = 0x140990072ULL;
         constexpr uint8_t kSigAllDriveMapRingStore[9] = {
             0xF3, 0x41, 0x0F, 0x11, 0x97, 0x80, 0x00, 0x00, 0x00,
         };
-        if (ru::hooks::VerifyPrologueBytes(
-                kAddrAllDriveMapRingStore,
-                kSigAllDriveMapRingStore,
-                sizeof(kSigAllDriveMapRingStore),
-                "AllDriveMapRingRotation")) {
-            TryInstallVerifiedMidHook(
-                kAddrAllDriveMapRingStore,
-                0x14098FFF0ULL,
-                0x14099033DULL,
-                [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                    if (!ru::seh::IsPlausibleUserPtr(ctx.r15) || !ru::seh::IsPlausibleUserPtr(ctx.rdx)) {
-                        return;
-                    }
-                    float prevAngle = 0.0f;
-                    float rotSpeed  = 0.0f;
-                    if (!ru::seh::SafeReadF32(ctx.r15 + 0x80ULL, prevAngle) ||
-                        !ru::seh::SafeReadF32(ctx.rdx + 0x50ULL, rotSpeed) ||
-                        !std::isfinite(prevAngle) || !std::isfinite(rotSpeed)) {
-                        return;
-                    }
-                    const float dtSec = ComputeMapRingDeltaSec(ctx.r15);
-                    const float scale = fb::clamp(dtSec * 30.0f, 0.0f, 4.0f);
-                    float newAngle = prevAngle - rotSpeed * scale;
-                    if (std::fabs(newAngle) > 36000.0f) {
-                        newAngle = std::fmod(newAngle, 360.0f);
-                    }
-                    if (std::isfinite(newAngle)) {
-                        ctx.xmm2.f32[0] = newAngle;
-                    }
-                },
-                g_allDriveMapRingMidHook,
-                "AllDriveMapRingRotation");
-        }
+        const ru::hooks::MidHookSpec kMapRingSpec{
+            &g_allDriveMapRingMidHook,
+            kAddrAllDriveMapRingStore,
+            0x14098FFF0ULL,
+            0x14099033DULL,
+            kSigAllDriveMapRingStore,
+            sizeof(kSigAllDriveMapRingStore),
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                if (!ru::seh::IsPlausibleUserPtr(ctx.r15) || !ru::seh::IsPlausibleUserPtr(ctx.rdx)) {
+                    return;
+                }
+                float prevAngle = 0.0f;
+                float rotSpeed  = 0.0f;
+                if (!ru::seh::SafeReadF32(ctx.r15 + 0x80ULL, prevAngle) ||
+                    !ru::seh::SafeReadF32(ctx.rdx + 0x50ULL, rotSpeed) ||
+                    !std::isfinite(prevAngle) || !std::isfinite(rotSpeed)) {
+                    return;
+                }
+                const float dtSec = ComputeMapRingDeltaSec(ctx.r15);
+                const float scale = fb::clamp(dtSec * 30.0f, 0.0f, 4.0f);
+                float newAngle = prevAngle - rotSpeed * scale;
+                if (std::fabs(newAngle) > 36000.0f) {
+                    newAngle = std::fmod(newAngle, 360.0f);
+                }
+                if (std::isfinite(newAngle)) {
+                    ctx.xmm2.f32[0] = newAngle;
+                }
+            },
+            "AllDriveMapRingRotation",
+            true,
+        };
+        (void)ru::hooks::InstallMidHookTable(&kMapRingSpec, 1u);
     }
 
     // 2c. 30 Hz HUD bar/meter sub-tick smoothing (Bar, Meter, RotatableBar, TexturedBar).
@@ -1892,61 +1786,68 @@ void InstallUiAndWorldInterpolation() {
             0xF3, 0x0F, 0x5C, 0xF0,                   // subss xmm6, xmm0
         };
 
-        TryInstallVerifiedMidHook(
-            0x14091185DULL,
-            0x140911810ULL,
-            0x1409118FBULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
-                    return;
-                }
-                ctx.xmm3.f32[0] = SmoothHudGaugeValue(ctx.rax, ctx.xmm3.f32[0]);
-            },
-            g_hudBarRenderMidHook,
-            "HudBarRenderSmooth",
-            kSigHudBarRender,
-            sizeof(kSigHudBarRender));
-
-        TryInstallVerifiedMidHook(
-            0x140912BA6ULL,
-            0x140912AF0ULL,
-            0x140912BF3ULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
-                    return;
-                }
-                ctx.xmm0.f32[0] = SmoothHudGaugeValue(ctx.rax, ctx.xmm0.f32[0]);
-            },
-            g_hudMeterRenderMidHook,
-            "HudMeterRenderSmooth",
-            kSigHudMeterRender,
-            sizeof(kSigHudMeterRender));
-
-        TryInstallVerifiedMidHook(
-            0x140909E95ULL,
-            0x140909E30ULL,
-            0x14090A0A0ULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                float rawVal = 0.0f;
-                if (!ru::seh::IsPlausibleUserPtr(ctx.rax) || !ru::seh::SafeReadF32(ctx.rax, rawVal)) {
-                    return;
-                }
-                const float smoothed = SmoothHudGaugeValue(ctx.rax, rawVal);
-                if (smoothed != rawVal) {
-                    const float span = ctx.xmm6.f32[0] - ctx.xmm3.f32[0] - ctx.xmm7.f32[0];
-                    const float scaled = span * smoothed;
-                    if (std::isfinite(scaled)) {
-                        ctx.xmm0.f32[0] = scaled;
+        const ru::hooks::MidHookSpec kHudSpecs[] = {
+            {
+                &g_hudBarRenderMidHook,
+                0x14091185DULL,
+                0x140911810ULL,
+                0x1409118FBULL,
+                kSigHudBarRender,
+                sizeof(kSigHudBarRender),
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
+                        return;
                     }
-                }
+                    ctx.xmm3.f32[0] = SmoothHudGaugeValue(ctx.rax, ctx.xmm3.f32[0]);
+                },
+                "HudBarRenderSmooth",
+                true,
             },
-            g_hudTexBarClipMidHook,
-            "HudTexBarClipSmooth",
-            kSigHudTexBarClip,
-            sizeof(kSigHudTexBarClip));
+            {
+                &g_hudMeterRenderMidHook,
+                0x140912BA6ULL,
+                0x140912AF0ULL,
+                0x140912BF3ULL,
+                kSigHudMeterRender,
+                sizeof(kSigHudMeterRender),
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
+                        return;
+                    }
+                    ctx.xmm0.f32[0] = SmoothHudGaugeValue(ctx.rax, ctx.xmm0.f32[0]);
+                },
+                "HudMeterRenderSmooth",
+                true,
+            },
+            {
+                &g_hudTexBarClipMidHook,
+                0x140909E95ULL,
+                0x140909E30ULL,
+                0x14090A0A0ULL,
+                kSigHudTexBarClip,
+                sizeof(kSigHudTexBarClip),
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    float rawVal = 0.0f;
+                    if (!ru::seh::IsPlausibleUserPtr(ctx.rax) || !ru::seh::SafeReadF32(ctx.rax, rawVal)) {
+                        return;
+                    }
+                    const float smoothed = SmoothHudGaugeValue(ctx.rax, rawVal);
+                    if (smoothed != rawVal) {
+                        const float span = ctx.xmm6.f32[0] - ctx.xmm3.f32[0] - ctx.xmm7.f32[0];
+                        const float scaled = span * smoothed;
+                        if (std::isfinite(scaled)) {
+                            ctx.xmm0.f32[0] = scaled;
+                        }
+                    }
+                },
+                "HudTexBarClipSmooth",
+                true,
+            },
+        };
+        (void)ru::hooks::InstallMidHookTable(kHudSpecs, sizeof(kHudSpecs) / sizeof(kHudSpecs[0]));
     }
 
     // 3. ClientUIScreenEffectEntity (native 0x78 allocation preserved; SideTable prevents 16B arena overflow)
@@ -1956,61 +1857,27 @@ void InstallUiAndWorldInterpolation() {
         void* origSeDeinit = reinterpret_cast<void*>(kExpectedScreenEffectOnDeinit);
         void* origSeDtor   = reinterpret_cast<void*>(kExpectedScreenEffectDtor);
         o_screenEffectOnDeinit.store(reinterpret_cast<ScreenEffectOnDeinitFn>(origSeDeinit), std::memory_order_release);
-        o_screenEffectDtor.store(reinterpret_cast<ScreenEffectDtorFn>(origSeDtor), std::memory_order_release);
-        if (seTx.AddInlineVerified(
-                g_screenEffectCtorHook,
-                0x1409847F0ULL,
-                0x14098495EULL,
-                nullptr,
-                0,
-                reinterpret_cast<void*>(&Hooked_ScreenEffect_Ctor),
-                "ClientUIScreenEffectEntity::ctor",
-                true) &&
-            seTx.AddInlineVerified(
-                g_screenEffectOnInitHook,
-                0x14098C150ULL,
-                0x14098C24EULL,
-                nullptr,
-                0,
-                reinterpret_cast<void*>(&Hooked_ScreenEffect_OnInit),
-                "ClientUIScreenEffectEntity::onInit",
-                true) &&
-            AddVerifiedVtablePatch(
-                seTx,
-                kSlotScreenEffectOnDeinit,
-                kExpectedScreenEffectOnDeinit,
-                reinterpret_cast<void*>(&Hooked_ScreenEffect_OnDeinit),
-                &origSeDeinit,
-                "ClientUIScreenEffectEntity::onDeinit") &&
-            AddVerifiedVtablePatch(
-                seTx,
-                kSlotScreenEffectDtor,
-                kExpectedScreenEffectDtor,
-                reinterpret_cast<void*>(&Hooked_ScreenEffect_Dtor),
-                &origSeDtor,
-                "ClientUIScreenEffectEntity::dtor") &&
-            AddVerifiedVtablePatch(
-                seTx,
-                kSlotScreenEffectUpdaterDtor,
-                kExpectedScreenEffectUpdaterDtor,
-                ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::dtorHook),
-                nullptr,
-                "ClientUIScreenEffectEntityUpdater::dtor") &&
-            AddVerifiedVtablePatch(
-                seTx,
-                kSlotScreenEffectUpdaterPostQuery,
-                kExpectedScreenEffectUpdaterPostQ,
-                ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::postQueryUpdateHook),
-                nullptr,
-                "ClientUIScreenEffectEntityUpdater::postQueryUpdate")) {
+        ScreenEffectDtorBridge::StoreOrig(origSeDtor);
+        const ru::hooks::InlineHookSpec kSeInlineSpecs[] = {
+            {&g_screenEffectCtorHook, 0x1409847F0ULL, 0x14098495EULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_ScreenEffect_Ctor), "ClientUIScreenEffectEntity::ctor", true},
+            {&g_screenEffectOnInitHook, 0x14098C150ULL, 0x14098C24EULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_ScreenEffect_OnInit), "ClientUIScreenEffectEntity::onInit", true},
+        };
+        const ru::hooks::VtablePatchSpec kSeVtSpecs[] = {
+            {kSlotScreenEffectOnDeinit, kExpectedScreenEffectOnDeinit, reinterpret_cast<void*>(&Hooked_ScreenEffect_OnDeinit), &origSeDeinit, "ClientUIScreenEffectEntity::onDeinit"},
+            {kSlotScreenEffectDtor, kExpectedScreenEffectDtor, reinterpret_cast<void*>(&ScreenEffectDtorBridge::Primary), &origSeDtor, "ClientUIScreenEffectEntity::dtor"},
+            {kSlotScreenEffectUpdaterDtor, kExpectedScreenEffectUpdaterDtor, ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::dtorHook), nullptr, "ClientUIScreenEffectEntityUpdater::dtor"},
+            {kSlotScreenEffectUpdaterPostQuery, kExpectedScreenEffectUpdaterPostQ, ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::postQueryUpdateHook), nullptr, "ClientUIScreenEffectEntityUpdater::postQueryUpdate"},
+        };
+        if (seTx.AddInlineTable(kSeInlineSpecs, sizeof(kSeInlineSpecs) / sizeof(kSeInlineSpecs[0])) &&
+            seTx.AddVtablePatchTable(kSeVtSpecs, sizeof(kSeVtSpecs) / sizeof(kSeVtSpecs[0]))) {
             seTx.Commit();
             o_screenEffectOnDeinit.store(reinterpret_cast<ScreenEffectOnDeinitFn>(origSeDeinit), std::memory_order_release);
-            o_screenEffectDtor.store(reinterpret_cast<ScreenEffectDtorFn>(origSeDtor), std::memory_order_release);
+            ScreenEffectDtorBridge::StoreOrig(origSeDtor);
         } else {
             seTx.Rollback();
             if (g_activeUiWorldCalls.IsZero()) {
                 o_screenEffectOnDeinit.store(nullptr, std::memory_order_release);
-                o_screenEffectDtor.store(nullptr, std::memory_order_release);
+                ScreenEffectDtorBridge::ClearOrig();
             }
         }
     }
@@ -2022,56 +1889,26 @@ void InstallUiAndWorldInterpolation() {
         void* origTmDeinit = reinterpret_cast<void*>(kExpectedTransformMulOnDeinit);
         void* origTmDtor   = reinterpret_cast<void*>(kExpectedTransformMulDtor);
         o_transformMulOnDeinit.store(reinterpret_cast<TransformMulOnDeinitFn>(origTmDeinit), std::memory_order_release);
-        o_transformMulDtor.store(reinterpret_cast<TransformMulDtorFn>(origTmDtor), std::memory_order_release);
-        if (tmTx.AddInlineVerified(
-                g_transformMulOnCreateHook,
-                0x140221200ULL,
-                0x140221295ULL,
-                nullptr,
-                0,
-                reinterpret_cast<void*>(&Hooked_TransformMul_OnCreate),
-                "TransformMultiplierEntity::onCreate",
-                true) &&
-            tmTx.AddInlineVerified(
-                g_transformMulOnInitHook,
-                0x1402233F0ULL,
-                0x140223489ULL,
-                nullptr,
-                0,
-                reinterpret_cast<void*>(&Hooked_TransformMul_OnInit),
-                "TransformMultiplierEntity::onInit",
-                true) &&
-            tmTx.AddInlineVerified(
-                g_transformMulWriteOutHook,
-                0x140229F90ULL,
-                0x140229FB4ULL,
-                nullptr,
-                0,
-                reinterpret_cast<void*>(&Hooked_TransformMul_WriteOut),
-                "TransformMultiplierEntity::writeOut",
-                true) &&
-            AddVerifiedVtablePatch(
-                tmTx,
-                kSlotTransformMulOnDeinit,
-                kExpectedTransformMulOnDeinit,
-                reinterpret_cast<void*>(&Hooked_TransformMul_OnDeinit),
-                &origTmDeinit,
-                "TransformMultiplierEntity::onDeinit") &&
-            AddVerifiedVtablePatch(
-                tmTx,
-                kSlotTransformMulDtor,
-                kExpectedTransformMulDtor,
-                reinterpret_cast<void*>(&Hooked_TransformMul_Dtor),
-                &origTmDtor,
-                "TransformMultiplierEntity::dtor")) {
+        TransformMulDtorBridge::StoreOrig(origTmDtor);
+        const ru::hooks::InlineHookSpec kTmInlineSpecs[] = {
+            {&g_transformMulOnCreateHook, 0x140221200ULL, 0x140221295ULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_TransformMul_OnCreate), "TransformMultiplierEntity::onCreate", true},
+            {&g_transformMulOnInitHook, 0x1402233F0ULL, 0x140223489ULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_TransformMul_OnInit), "TransformMultiplierEntity::onInit", true},
+            {&g_transformMulWriteOutHook, 0x140229F90ULL, 0x140229FB4ULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_TransformMul_WriteOut), "TransformMultiplierEntity::writeOut", true},
+        };
+        const ru::hooks::VtablePatchSpec kTmVtSpecs[] = {
+            {kSlotTransformMulOnDeinit, kExpectedTransformMulOnDeinit, reinterpret_cast<void*>(&Hooked_TransformMul_OnDeinit), &origTmDeinit, "TransformMultiplierEntity::onDeinit"},
+            {kSlotTransformMulDtor, kExpectedTransformMulDtor, reinterpret_cast<void*>(&TransformMulDtorBridge::Primary), &origTmDtor, "TransformMultiplierEntity::dtor"},
+        };
+        if (tmTx.AddInlineTable(kTmInlineSpecs, sizeof(kTmInlineSpecs) / sizeof(kTmInlineSpecs[0])) &&
+            tmTx.AddVtablePatchTable(kTmVtSpecs, sizeof(kTmVtSpecs) / sizeof(kTmVtSpecs[0]))) {
             tmTx.Commit();
             o_transformMulOnDeinit.store(reinterpret_cast<TransformMulOnDeinitFn>(origTmDeinit), std::memory_order_release);
-            o_transformMulDtor.store(reinterpret_cast<TransformMulDtorFn>(origTmDtor), std::memory_order_release);
+            TransformMulDtorBridge::StoreOrig(origTmDtor);
         } else {
             tmTx.Rollback();
             if (g_activeUiWorldCalls.IsZero()) {
                 o_transformMulOnDeinit.store(nullptr, std::memory_order_release);
-                o_transformMulDtor.store(nullptr, std::memory_order_release);
+                TransformMulDtorBridge::ClearOrig();
             }
         }
     }
@@ -2092,16 +1929,14 @@ void InstallUiAndWorldInterpolation() {
         };
 
         const bool helpersVerified =
-            ru::hooks::VerifyFunctionPdata(
-                kAddrTargetSetTransform, kAddrTargetSetTransformEnd, "ClientTargetEntity::setTransform", true) &&
-            ru::hooks::VerifyPrologueBytes(
-                kAddrTargetSetTransform, kPrologueTargetSetTransform, sizeof(kPrologueTargetSetTransform),
-                "ClientTargetEntity::setTransform") &&
-            ru::hooks::VerifyFunctionPdata(
-                kAddrTargetSetTimers, kAddrTargetSetTimersEnd, "ClientTargetEntity::setTimers", true) &&
-            ru::hooks::VerifyPrologueBytes(
-                kAddrTargetSetTimers, kPrologueTargetSetTimers, sizeof(kPrologueTargetSetTimers),
-                "ClientTargetEntity::setTimers");
+            ru::hooks::VerifyFunctionPdataAndPrologue(
+                kAddrTargetSetTransform, kAddrTargetSetTransformEnd,
+                kPrologueTargetSetTransform, sizeof(kPrologueTargetSetTransform),
+                "ClientTargetEntity::setTransform", true) &&
+            ru::hooks::VerifyFunctionPdataAndPrologue(
+                kAddrTargetSetTimers, kAddrTargetSetTimersEnd,
+                kPrologueTargetSetTimers, sizeof(kPrologueTargetSetTimers),
+                "ClientTargetEntity::setTimers", true);
 
         if (helpersVerified) {
             ru::hooks::HookTransaction empTx;
@@ -2109,7 +1944,11 @@ void InstallUiAndWorldInterpolation() {
             void* origEmpDeinit = reinterpret_cast<void*>(kExpectedClientTargetDeinit);
             void* origEmpDtor   = reinterpret_cast<void*>(kExpectedClientTargetDtor);
             o_empTargetOnDeinit.store(reinterpret_cast<EmpTargetOnDeinitFn>(origEmpDeinit), std::memory_order_release);
-            o_empTargetDtor.store(reinterpret_cast<EmpTargetDtorFn>(origEmpDtor), std::memory_order_release);
+            EmpTargetDtorBridge::StoreOrig(origEmpDtor);
+            const ru::hooks::VtablePatchSpec kEmpVtSpecs[] = {
+                {kSlotClientTargetOnDeinit, kExpectedClientTargetDeinit, reinterpret_cast<void*>(&Hooked_EmpTarget_OnDeinit), &origEmpDeinit, "ClientTargetEntity::onDeinit"},
+                {kSlotClientTargetDtor, kExpectedClientTargetDtor, reinterpret_cast<void*>(&EmpTargetDtorBridge::Primary), &origEmpDtor, "ClientTargetEntity::dtor"},
+            };
             if (empTx.AddInlineVerified(
                     g_targetSlotUpdateHook,
                     kAddrTargetSlotUpdate,
@@ -2119,28 +1958,15 @@ void InstallUiAndWorldInterpolation() {
                     reinterpret_cast<void*>(&Hooked_TargetSlot_Update),
                     "ClientTargetingEntity::updateTargetSlot",
                     true) &&
-                AddVerifiedVtablePatch(
-                    empTx,
-                    kSlotClientTargetOnDeinit,
-                    kExpectedClientTargetDeinit,
-                    reinterpret_cast<void*>(&Hooked_EmpTarget_OnDeinit),
-                    &origEmpDeinit,
-                    "ClientTargetEntity::onDeinit") &&
-                AddVerifiedVtablePatch(
-                    empTx,
-                    kSlotClientTargetDtor,
-                    kExpectedClientTargetDtor,
-                    reinterpret_cast<void*>(&Hooked_EmpTarget_Dtor),
-                    &origEmpDtor,
-                    "ClientTargetEntity::dtor")) {
+                empTx.AddVtablePatchTable(kEmpVtSpecs, sizeof(kEmpVtSpecs) / sizeof(kEmpVtSpecs[0]))) {
                 empTx.Commit();
                 o_empTargetOnDeinit.store(reinterpret_cast<EmpTargetOnDeinitFn>(origEmpDeinit), std::memory_order_release);
-                o_empTargetDtor.store(reinterpret_cast<EmpTargetDtorFn>(origEmpDtor), std::memory_order_release);
+                EmpTargetDtorBridge::StoreOrig(origEmpDtor);
             } else {
                 empTx.Rollback();
                 if (g_activeUiWorldCalls.IsZero()) {
                     o_empTargetOnDeinit.store(nullptr, std::memory_order_release);
-                    o_empTargetDtor.store(nullptr, std::memory_order_release);
+                    EmpTargetDtorBridge::ClearOrig();
                 }
             }
         }
@@ -2178,17 +2004,32 @@ void InstallUiAndWorldInterpolation() {
         constexpr uintptr_t kRetAddrStaticModelGroupVel    = 0x14026B545ULL;
         // orig_rsp + 0x78 (push r14 + sub rsp, 0x70), shifted +8 by SafetyHookMid trampoline push.
         constexpr uintptr_t kApplyDetachedVelRetAddrOffset = 0x78ULL + ru::hooks::kSafetyHookMidRspShift;
-        if (okClampConst &&
-            ru::hooks::VerifyPrologueBytes(
-                kAddrBreakableLoadClamp, kSigBreakableLoadClamp, sizeof(kSigBreakableLoadClamp),
-                "BreakableLaunchClampLoad") &&
-            ru::hooks::VerifyPrologueBytes(
-                kAddrBreakableLaunchHook, kSigBreakableLaunchHook, sizeof(kSigBreakableLaunchHook),
-                "BreakableLaunchClamp")) {
-            TryInstallVerifiedMidHook(
+        constexpr uintptr_t kAddrBreakableSetVelSite   = 0x14026B7E0ULL;
+        constexpr uintptr_t kAddrBreakableSetVelResume = 0x14026B7EEULL;
+        constexpr uint8_t   kSigBreakableSetVel[14]    = {
+            0x0F, 0x29, 0x4C, 0x24, 0x30,             // movaps xmmword ptr [rsp + 0x30], xmm1
+            0x48, 0x8B, 0x00,                         // mov rax, qword ptr [rax]
+            0xFF, 0x90, 0x70, 0x01, 0x00, 0x00,       // call qword ptr [rax + 0x170]
+        };
+        constexpr uintptr_t kAddrBreakableScatterSite   = 0x14026B766ULL;
+        constexpr uintptr_t kAddrBreakableScatterResume = 0x14026B770ULL;
+        constexpr uint8_t   kSigBreakableScatter[10]    = {
+            0x0F, 0x29, 0x4C, 0x24, 0x20,             // movaps xmmword ptr [rsp + 0x20], xmm1
+            0xE8, 0x20, 0x09, 0xF6, 0xFF,             // call 0x1401CC090 (scatterDetachedShards)
+        };
+        constexpr uintptr_t kAddrDebrisBudgetHook    = 0x1401D02E2ULL;
+        constexpr uint8_t   kSigDebrisBudgetHook[16] = {
+            0x4D, 0x8D, 0xB5, 0x10, 0x02, 0x00, 0x00, 0x49,
+            0x8B, 0x56, 0x08, 0x49, 0x2B, 0x16, 0x48, 0xC1,
+        };
+        const ru::hooks::MidHookSpec kBreakableSpecs[] = {
+            {
+                &g_breakableLaunchClampMidHook,
                 kAddrBreakableLaunchHook,
                 0x14026B6E3ULL,
                 0x14026B814ULL,
+                kSigBreakableLaunchHook,
+                sizeof(kSigBreakableLaunchHook),
                 [](SafetyHookContext& ctx) {
                     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                     uintptr_t retAddr = 0ULL;
@@ -2201,28 +2042,16 @@ void InstallUiAndWorldInterpolation() {
                         ctx.xmm8.f32[0] = kRaisedBreakableLaunchSpeedMps;
                     }
                 },
-                g_breakableLaunchClampMidHook,
-                "BreakableLaunchClamp");
-        } else {
-            ru::log::Warn(
-                "UiAndWorldInterpolation: BreakableLaunchClamp signature/const mismatch (const=%.4f); skipping.",
-                vanillaClampMps);
-        }
-
-        constexpr uintptr_t kAddrBreakableSetVelSite   = 0x14026B7E0ULL;
-        constexpr uintptr_t kAddrBreakableSetVelResume = 0x14026B7EEULL;
-        constexpr uint8_t   kSigBreakableSetVel[14]    = {
-            0x0F, 0x29, 0x4C, 0x24, 0x30,             // movaps xmmword ptr [rsp + 0x30], xmm1
-            0x48, 0x8B, 0x00,                         // mov rax, qword ptr [rax]
-            0xFF, 0x90, 0x70, 0x01, 0x00, 0x00,       // call qword ptr [rax + 0x170]
-        };
-        if (ru::hooks::VerifyPrologueBytes(
-                kAddrBreakableSetVelSite, kSigBreakableSetVel, sizeof(kSigBreakableSetVel),
-                "BreakableSkipVelOverwrite")) {
-            TryInstallVerifiedMidHook(
+                "BreakableLaunchClamp",
+                true,
+            },
+            {
+                &g_breakableSkipVelMidHook,
                 kAddrBreakableSetVelSite,
                 0x14026B6E3ULL,
                 0x14026B814ULL,
+                kSigBreakableSetVel,
+                sizeof(kSigBreakableSetVel),
                 [](SafetyHookContext& ctx) {
                     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                     if (!ru::frostbite::IsDynamicModelSweptCollisionEnabled()) {
@@ -2244,23 +2073,16 @@ void InstallUiAndWorldInterpolation() {
                         ctx.rip = kAddrBreakableSetVelResume;
                     }
                 },
-                g_breakableSkipVelMidHook,
-                "BreakableSkipVelOverwrite");
-        }
-
-        constexpr uintptr_t kAddrBreakableScatterSite   = 0x14026B766ULL;
-        constexpr uintptr_t kAddrBreakableScatterResume = 0x14026B770ULL;
-        constexpr uint8_t   kSigBreakableScatter[10]    = {
-            0x0F, 0x29, 0x4C, 0x24, 0x20,             // movaps xmmword ptr [rsp + 0x20], xmm1
-            0xE8, 0x20, 0x09, 0xF6, 0xFF,             // call 0x1401CC090 (scatterDetachedShards)
-        };
-        if (ru::hooks::VerifyPrologueBytes(
-                kAddrBreakableScatterSite, kSigBreakableScatter, sizeof(kSigBreakableScatter),
-                "BreakableSkipShardScatter")) {
-            TryInstallVerifiedMidHook(
+                "BreakableSkipVelOverwrite",
+                true,
+            },
+            {
+                &g_breakableSkipShardMidHook,
                 kAddrBreakableScatterSite,
                 0x14026B6E3ULL,
                 0x14026B814ULL,
+                kSigBreakableScatter,
+                sizeof(kSigBreakableScatter),
                 [](SafetyHookContext& ctx) {
                     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                     if (!ru::frostbite::IsDynamicModelSweptCollisionEnabled()) {
@@ -2283,22 +2105,16 @@ void InstallUiAndWorldInterpolation() {
                         ctx.rip = kAddrBreakableScatterResume;
                     }
                 },
-                g_breakableSkipShardMidHook,
-                "BreakableSkipShardScatter");
-        }
-
-        constexpr uintptr_t kAddrDebrisBudgetHook   = 0x1401D02E2ULL;
-        constexpr uint8_t   kSigDebrisBudgetHook[16] = {
-            0x4D, 0x8D, 0xB5, 0x10, 0x02, 0x00, 0x00, 0x49,
-            0x8B, 0x56, 0x08, 0x49, 0x2B, 0x16, 0x48, 0xC1,
-        };
-        if (ru::hooks::VerifyPrologueBytes(
-                kAddrDebrisBudgetHook, kSigDebrisBudgetHook, sizeof(kSigDebrisBudgetHook),
-                "DebrisActivationBudget")) {
-            TryInstallVerifiedMidHook(
+                "BreakableSkipShardScatter",
+                true,
+            },
+            {
+                &g_debrisActivateBudgetMidHook,
                 kAddrDebrisBudgetHook,
                 0x1401D0240ULL,
                 0x1401D07EFULL,
+                kSigDebrisBudgetHook,
+                sizeof(kSigDebrisBudgetHook),
                 [](SafetyHookContext& ctx) {
                     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
 
@@ -2403,9 +2219,22 @@ void InstallUiAndWorldInterpolation() {
 
                     ctx.rax = static_cast<uintptr_t>(granted);
                 },
-                g_debrisActivateBudgetMidHook,
-                "DebrisActivationBudget");
+                "DebrisActivationBudget",
+                true,
+            },
+        };
+
+        if (okClampConst &&
+            ru::hooks::VerifyPrologueBytes(
+                kAddrBreakableLoadClamp, kSigBreakableLoadClamp, sizeof(kSigBreakableLoadClamp),
+                "BreakableLaunchClampLoad")) {
+            (void)ru::hooks::InstallMidHookTable(&kBreakableSpecs[0], 1u);
+        } else {
+            ru::log::Warn(
+                "UiAndWorldInterpolation: BreakableLaunchClamp signature/const mismatch (const=%.4f); skipping.",
+                vanillaClampMps);
         }
+        (void)ru::hooks::InstallMidHookTable(&kBreakableSpecs[1], 3u);
 
         constexpr uintptr_t kAddrDebrisMgrReorderHook = 0x1401D2041ULL;
         constexpr uintptr_t kAddrDebrisMgrPollVfi     = 0x1401D2780ULL;
@@ -2423,18 +2252,18 @@ void InstallUiAndWorldInterpolation() {
             0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00, 0x0F,
         };
         if (ru::hooks::VerifyPrologueBytes(
-                kAddrDebrisMgrReorderHook, kSigDebrisMgrReorder, sizeof(kSigDebrisMgrReorder),
-                "DebrisManagerUpdateReorder") &&
-            ru::hooks::VerifyPrologueBytes(
                 kAddrDebrisMgrPollVfi, kSigDebrisMgrPollVfi, sizeof(kSigDebrisMgrPollVfi),
                 "DebrisManagerPollVfi") &&
             ru::hooks::VerifyPrologueBytes(
                 kAddrDebrisMgrPushPool, kSigDebrisMgrPushPool, sizeof(kSigDebrisMgrPushPool),
                 "DebrisManagerPushPool")) {
-            TryInstallVerifiedMidHook(
+            const ru::hooks::MidHookSpec kReorderSpec{
+                &g_debrisManagerUpdateMidHook,
                 kAddrDebrisMgrReorderHook,
                 0x1401D1FD0ULL,
                 0x1401D207EULL,
+                kSigDebrisMgrReorder,
+                sizeof(kSigDebrisMgrReorder),
                 [](SafetyHookContext& ctx) {
                     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                     if (!ru::seh::IsPlausibleUserPtr(ctx.rbx)) {
@@ -2486,8 +2315,10 @@ void InstallUiAndWorldInterpolation() {
                     // Resume at `0x1401D2064: mov bl, 1` -> SRW unlock -> epilogue.
                     ctx.rip = 0x1401D2064ULL;
                 },
-                g_debrisManagerUpdateMidHook,
-                "DebrisManagerUpdateReorder");
+                "DebrisManagerUpdateReorder",
+                true,
+            };
+            (void)ru::hooks::InstallMidHookTable(&kReorderSpec, 1u);
         }
 
         // DebrisManager::pollPhysicsTransforms skips writing [rsp+0x20..0x5F] when
@@ -2501,33 +2332,34 @@ void InstallUiAndWorldInterpolation() {
             0x83, 0xE0, 0x0F,       // and eax, 0xf
             0x3C, 0x07,             // cmp al, 7
         };
-        if (ru::hooks::VerifyPrologueBytes(
-                kAddrDebrisPollCheckSite, kSigDebrisPollCheck, sizeof(kSigDebrisPollCheck),
-                "DebrisPollUninitGuard")) {
-            TryInstallVerifiedMidHook(
-                kAddrDebrisPollCheckSite,
-                kAddrDebrisPollChunkBeg,
-                kAddrDebrisPollChunkEnd,
-                [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                    if ((ctx.rax & 0xFULL) == 7ULL || !ru::seh::IsPlausibleUserPtr(ctx.rsi)) {
+        const ru::hooks::MidHookSpec kPollGuardSpec{
+            &g_debrisPollUninitGuardMidHook,
+            kAddrDebrisPollCheckSite,
+            kAddrDebrisPollChunkBeg,
+            kAddrDebrisPollChunkEnd,
+            kSigDebrisPollCheck,
+            sizeof(kSigDebrisPollCheck),
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                if ((ctx.rax & 0xFULL) == 7ULL || !ru::seh::IsPlausibleUserPtr(ctx.rsi)) {
+                    return;
+                }
+                uintptr_t existingTransform[8]{};
+                for (size_t i = 0u; i < 8u; ++i) {
+                    if (!ru::seh::SafeReadPtr(ctx.rsi + i * sizeof(uintptr_t), existingTransform[i])) {
                         return;
                     }
-                    uintptr_t existingTransform[8]{};
-                    for (size_t i = 0u; i < 8u; ++i) {
-                        if (!ru::seh::SafeReadPtr(ctx.rsi + i * sizeof(uintptr_t), existingTransform[i])) {
-                            return;
-                        }
-                    }
-                    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
-                    for (size_t i = 0u; i < 8u; ++i) {
-                        (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(
-                            origRsp + 0x20ULL + i * sizeof(uintptr_t), existingTransform[i]);
-                    }
-                },
-                g_debrisPollUninitGuardMidHook,
-                "DebrisPollUninitGuard");
-        }
+                }
+                const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
+                for (size_t i = 0u; i < 8u; ++i) {
+                    (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(
+                        origRsp + 0x20ULL + i * sizeof(uintptr_t), existingTransform[i]);
+                }
+            },
+            "DebrisPollUninitGuard",
+            true,
+        };
+        (void)ru::hooks::InstallMidHookTable(&kPollGuardSpec, 1u);
     }
 
     ru::log::Debug(

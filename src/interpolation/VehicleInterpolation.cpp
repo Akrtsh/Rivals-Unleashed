@@ -21,9 +21,11 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
+#include "core/Time.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
+#include "interpolation/InterpCommon.h"
 
 namespace ru::interp {
 
@@ -143,7 +145,6 @@ using ReplicationWorldTransformFn = fb::LinearTransform*(__fastcall*)(
     void* repSelf, fb::LinearTransform* outTransform);
 using OwnerTransformChangedFn = void(__fastcall*)(void* component);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline>         g_ctorHook{};
 std::atomic<OnDeinitFn>                  g_origOnDeinit{nullptr};
 std::atomic<DeletingDtorFn>              g_origDeletingDtor{nullptr};
@@ -163,7 +164,6 @@ bool IsReplicationController(const void* controller) noexcept {
 }
 
 ru::NoDestruct<ru::SideTable<ClientRaceVehicleComponentLayout, VehicleExtraState>> g_vehicleExtra{};
-static_assert(std::is_trivially_destructible_v<decltype(g_vehicleExtra)>);
 std::atomic<bool> g_vehicleInterpActive{false};
 std::atomic<uint32_t> g_activeVehicleHookCalls{0};
 std::atomic<int64_t> g_lastFrameDeltaQpc{0};
@@ -174,16 +174,15 @@ void RecordRenderFrameDeltaOncePerFrame(float deltaTime) {
         return;
     }
 
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
+    const int64_t now = ru::time::NowQpc();
 
     int64_t prev = g_lastFrameDeltaQpc.load(std::memory_order_relaxed);
-    if (g_qpcMinFrameInterval > 0 && (now.QuadPart - prev) < g_qpcMinFrameInterval) {
+    if (g_qpcMinFrameInterval > 0 && (now - prev) < g_qpcMinFrameInterval) {
         return;
     }
 
     if (g_lastFrameDeltaQpc.compare_exchange_strong(
-            prev, now.QuadPart, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            prev, now, std::memory_order_relaxed, std::memory_order_relaxed)) {
         ru::state::UpdateFrameDelta(deltaTime);
     }
 }
@@ -342,37 +341,20 @@ void __fastcall hkOnDeinit(ClientRaceVehicleComponentLayout* self) {
     }
 }
 
-void* __fastcall hkDeletingDtor(
-    ClientRaceVehicleComponentLayout* self,
-    uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleHookCalls);
+void CleanupVehicleExtra(ClientRaceVehicleComponentLayout* self) {
     g_vehicleExtra->WithFoundMut(self, [](VehicleExtraState& extra) {
         extra.hasValidHistory.store(false, std::memory_order_release);
         extra.lastInterpFactor = -1.0f;
         extra.postPhysicsSeenSinceWrap = false;
     });
     g_vehicleExtra->Erase(self);
-    const DeletingDtorFn orig = g_origDeletingDtor.load(std::memory_order_acquire);
-    return (orig != nullptr) ? orig(self, flags) : nullptr;
 }
 
-template <size_t SubOffset>
-void* __fastcall hkSubDeletingDtor(void* subSelf, uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleHookCalls);
-    if (subSelf == nullptr) {
-        return nullptr;
-    }
-    auto* primarySelf = reinterpret_cast<ClientRaceVehicleComponentLayout*>(
-        reinterpret_cast<uintptr_t>(subSelf) - SubOffset);
-    g_vehicleExtra->WithFoundMut(primarySelf, [](VehicleExtraState& extra) {
-        extra.hasValidHistory.store(false, std::memory_order_release);
-        extra.lastInterpFactor = -1.0f;
-        extra.postPhysicsSeenSinceWrap = false;
-    });
-    g_vehicleExtra->Erase(primarySelf);
-    const DeletingDtorFn orig = g_origDeletingDtor.load(std::memory_order_acquire);
-    return (orig != nullptr) ? orig(primarySelf, flags) : nullptr;
-}
+using VehicleDtorBridge = MiDtorBridge<
+    ClientRaceVehicleComponentLayout,
+    g_origDeletingDtor,
+    g_activeVehicleHookCalls,
+    &CleanupVehicleExtra>;
 
 void __fastcall hkOnPostPhysicsUpdateSync(
     ClientRaceVehicleComponentLayout* self,
@@ -711,7 +693,6 @@ constexpr uintptr_t kAddrConsumeNosStart          = 0x14081D900ULL;
 constexpr uintptr_t kAddrConsumeNosEnd            = 0x14081DAA3ULL;
 constexpr uintptr_t kAddrConsumeNosForceSite      = 0x14081DA63ULL;
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid>    g_suspSlowMoHook{};
 ru::NoDestruct<SafetyHookInline> g_forceFieldComputeHook{};
 ru::NoDestruct<SafetyHookMid>    g_forceFieldVehPosHook{};
@@ -925,30 +906,6 @@ bool TryReadVehiclePhysicsCoMSeh(uintptr_t victimEntityAddr, uintptr_t physCompA
     return true;
 }
 
-bool SafeReadLinearTransformSeh(uintptr_t addr, fb::LinearTransform& out) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr) || addr > (0x00007FFFFFFEFFFFULL - sizeof(fb::LinearTransform))) {
-        return false;
-    }
-    __try {
-        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(fb::LinearTransform));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SafeWriteLinearTransformSeh(uintptr_t addr, const fb::LinearTransform& in) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr) || addr > (0x00007FFFFFFEFFFFULL - sizeof(fb::LinearTransform))) {
-        return false;
-    }
-    __try {
-        std::memcpy(reinterpret_cast<void*>(addr), &in, sizeof(fb::LinearTransform));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool TryReadVehiclePhysicsBodyTransformSeh(
     uintptr_t entityAddr,
     uintptr_t physCompAddr,
@@ -966,7 +923,7 @@ bool TryReadVehiclePhysicsBodyTransformSeh(
     // IRaceVehicle::getBodyTransform (0x140586E20) copies the authoritative t=1.0 64-byte LinearTransform
     // directly from [raceVehicle + 0x1160..0x119F].
     fb::LinearTransform bodyT(fb::LinearTransform::Identity);
-    if (!SafeReadLinearTransformSeh(raceVehicle + 0x1160ULL, bodyT)) {
+    if (!ru::seh::SafeReadBytes(raceVehicle + 0x1160ULL, &bodyT, sizeof(bodyT))) {
         return false;
     }
     if (!fb::IsFiniteLinearTransform(bodyT)) {
@@ -1094,7 +1051,7 @@ void OnPhysModImpulseTransformMid(SafetyHookContext& ctx) {
     //   [rbp - 0x70] = victimTransform just copied from ComponentCollection->worldTransform.
     const uintptr_t victimTfAddr = ctx.rbp - 0x70ULL;
     fb::LinearTransform staleVictimT(fb::LinearTransform::Identity);
-    if (!SafeReadLinearTransformSeh(victimTfAddr, staleVictimT)) {
+    if (!ru::seh::SafeReadBytes(victimTfAddr, &staleVictimT, sizeof(staleVictimT))) {
         return;
     }
     fb::LinearTransform liveBodyT(fb::LinearTransform::Identity);
@@ -1111,7 +1068,7 @@ void OnPhysModImpulseTransformMid(SafetyHookContext& ctx) {
     }
     fb::LinearTransform patchedVictimT = liveBodyT;
     patchedVictimT.trans.simdValue.m128_u32[3] = staleVictimT.trans.simdValue.m128_u32[3];
-    (void)SafeWriteLinearTransformSeh(victimTfAddr, patchedVictimT);
+    (void)SafeWriteBytesNoProtect(victimTfAddr, &patchedVictimT, sizeof(patchedVictimT));
 
     // On replicated AI/MP victims, ClientVehicleWeaponEffectEntity::vfunc_35 -> vfunc_25_25
     // captured the victim's VFI-rewound PostSim transform into [rbx + 0x40..+0x7F]. Sync it
@@ -1121,7 +1078,7 @@ void OnPhysModImpulseTransformMid(SafetyHookContext& ctx) {
         ru::seh::SafeReadPtr(vehCompAddr + offsetof(ClientRaceVehicleComponentLayout, m_controller), ctrlAddr) &&
         IsReplicationController(reinterpret_cast<const void*>(ctrlAddr))) {
         fb::LinearTransform curModT(fb::LinearTransform::Identity);
-        if (SafeReadLinearTransformSeh(ctx.rbx + 0x40ULL, curModT)) {
+        if (ru::seh::SafeReadBytes(ctx.rbx + 0x40ULL, &curModT, sizeof(curModT))) {
             const float mdx = liveBodyT.trans.x - curModT.trans.x;
             const float mdy = liveBodyT.trans.y - curModT.trans.y;
             const float mdz = liveBodyT.trans.z - curModT.trans.z;
@@ -1129,7 +1086,7 @@ void OnPhysModImpulseTransformMid(SafetyHookContext& ctx) {
             if (std::isfinite(modDistSq) && modDistSq > 1e-8f && modDistSq <= kTeleportDistanceSqThreshold) {
                 fb::LinearTransform patchedModT = liveBodyT;
                 patchedModT.trans.simdValue.m128_u32[3] = curModT.trans.simdValue.m128_u32[3];
-                (void)SafeWriteLinearTransformSeh(ctx.rbx + 0x40ULL, patchedModT);
+                (void)SafeWriteBytesNoProtect(ctx.rbx + 0x40ULL, &patchedModT, sizeof(patchedModT));
             }
         }
     }
@@ -1355,194 +1312,87 @@ void InstallSlowMoPhysicsFixes() {
         0x48, 0x8B, 0x11,                               // mov rdx, [rcx]
     };
 
-    bool suspOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrSuspSolveSite, kAddrSuspSolveChunkStart, kAddrSuspSolveChunkEnd, "RaceCarChassis::solveSuspensionCore", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_suspSlowMoHook, kAddrSuspSolveSite, kSigSuspSolve, sizeof(kSigSuspSolve), &OnSuspensionSolveGainMid, "RaceCarChassis::solveSuspensionCore")) {
-            tx.Commit();
-            suspOk = true;
-        }
-    }
+    const ru::hooks::MidHookSpec kSingleMidSpecs[] = {
+        {&g_suspSlowMoHook, kAddrSuspSolveSite, kAddrSuspSolveChunkStart, kAddrSuspSolveChunkEnd, kSigSuspSolve, sizeof(kSigSuspSolve), &OnSuspensionSolveGainMid, "RaceCarChassis::solveSuspensionCore", true},
+        {&g_forceFieldVehPosHook, kAddrForceFieldApplyVehPosSite, kAddrForceFieldApplyBegin, kAddrForceFieldApplyEnd, kSigForceFieldVehPos, sizeof(kSigForceFieldVehPos), &OnForceFieldVehicleImpulsePosMid, "ClientForceFieldEntity::applyToEntity(VehCoM)", true},
+        {&g_projAttachSyncHook, kAddrProjAttachSyncSite, kAddrProjAttachSyncChunkBegin, kAddrProjAttachSyncChunkEnd, kSigProjAttachSync, sizeof(kSigProjAttachSync), &OnProjAttachSyncTransformMid, "Proj::syncAttachmentTransform", true},
+        {&g_physModImpulseTfHook, kAddrPhysModImpulseTfSite, kAddrPhysModImpulseChunk1Begin, kAddrPhysModImpulseChunk1End, kSigPhysModImpulseTf, sizeof(kSigPhysModImpulseTf), &OnPhysModImpulseTransformMid, "ClientVehiclePhysicsModifierComponent::applyImpulse(Tf)", true},
+        {&g_physModImpulseDivHook, kAddrPhysModImpulseDivSite, kAddrPhysModImpulseChunk4Begin, kAddrPhysModImpulseChunk4End, kSigPhysModImpulseDiv, sizeof(kSigPhysModImpulseDiv), &OnPhysModImpulseDivGuardMid, "ClientVehiclePhysicsModifierComponent::applyImpulse(DivGuard)", true},
+        {&g_weaponForceFieldDtHook, kAddrWeaponForceFieldDtSite, kAddrWeaponForceFieldBegin, kAddrWeaponForceFieldEnd, kSigWeaponForceFieldDt, sizeof(kSigWeaponForceFieldDt), &OnWeaponForceFieldDtMid, "ClientVehicleWeaponEntity::onCollision(dt)", true},
+        {&g_debrisForceFieldDtHook, kAddrDebrisForceFieldDtSite, kAddrDebrisForceFieldBegin, kAddrDebrisForceFieldEnd, kSigDebrisForceFieldDt, sizeof(kSigDebrisForceFieldDt), &OnDebrisForceFieldDtMid, "DebrisCluster::applyForceField(dt)", true},
+        {&g_applyHardKeyFrameHook, kAddrApplyHardKeyFrameBegin, kAddrApplyHardKeyFrameBegin, kAddrApplyHardKeyFrameEnd, kSigApplyHardKeyFrame, sizeof(kSigApplyHardKeyFrame), &OnApplyHardKeyFrameMid, "hkpKeyFrameUtility::applyHardKeyFrame", true},
+        {&g_wheelSpinSlowMoHook, kAddrWheelSpinFixedSite, kAddrWheelSpinFixedStart, kAddrWheelSpinFixedEnd, kSigWheelSpinFixed, sizeof(kSigWheelSpinFixed), &OnWheelSpinFixed30HzMid, "WheelNFS::integrateSpinFixed30Hz", true},
+        {&g_consumeNosDtHook, kAddrConsumeNosForceSite, kAddrConsumeNosStart, kAddrConsumeNosEnd, kSigConsumeNosForce, sizeof(kSigConsumeNosForce), &OnConsumeNosForceDtMid, "ClientNOSComponent::consumeNos", true},
+    };
+    const size_t singleMidOk = ru::hooks::InstallMidHookTable(kSingleMidSpecs, sizeof(kSingleMidSpecs) / sizeof(kSingleMidSpecs[0]));
 
-    bool forceFieldOk = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddInlineVerified(
-                g_forceFieldComputeHook,
-                kAddrForceFieldCompute,
-                kAddrForceFieldComputeEnd,
-                kSigForceFieldCompute,
-                sizeof(kSigForceFieldCompute),
-                reinterpret_cast<void*>(&hkForceFieldComputeForceAndMag),
-                "ClientForceFieldEntity::computeForceAndMagnitude",
-                true)) {
-            tx.Commit();
-            forceFieldOk = true;
-        }
-    }
+    const ru::hooks::InlineHookSpec kForceFieldInlineSpec{
+        &g_forceFieldComputeHook,
+        kAddrForceFieldCompute,
+        kAddrForceFieldComputeEnd,
+        kSigForceFieldCompute,
+        sizeof(kSigForceFieldCompute),
+        reinterpret_cast<void*>(&hkForceFieldComputeForceAndMag),
+        "ClientForceFieldEntity::computeForceAndMagnitude",
+        true,
+    };
+    const bool forceFieldOk = ru::hooks::InstallInlineHookTable(&kForceFieldInlineSpec, 1u) == 1u;
 
-    bool forceFieldVehPosOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrForceFieldApplyVehPosSite, kAddrForceFieldApplyBegin, kAddrForceFieldApplyEnd, "ClientForceFieldEntity::applyToEntity(VehCoM)", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_forceFieldVehPosHook, kAddrForceFieldApplyVehPosSite, kSigForceFieldVehPos, sizeof(kSigForceFieldVehPos), &OnForceFieldVehicleImpulsePosMid, "ClientForceFieldEntity::applyToEntity(VehCoM)")) {
-            tx.Commit();
-            forceFieldVehPosOk = true;
-        }
-    }
-
-    bool projAttachSyncOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrProjAttachSyncSite, kAddrProjAttachSyncChunkBegin, kAddrProjAttachSyncChunkEnd, "Proj::syncAttachmentTransform", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_projAttachSyncHook, kAddrProjAttachSyncSite, kSigProjAttachSync, sizeof(kSigProjAttachSync), &OnProjAttachSyncTransformMid, "Proj::syncAttachmentTransform")) {
-            tx.Commit();
-            projAttachSyncOk = true;
-        }
-    }
-
-    bool physModImpulseTfOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPhysModImpulseTfSite, kAddrPhysModImpulseChunk1Begin, kAddrPhysModImpulseChunk1End, "ClientVehiclePhysicsModifierComponent::applyImpulse(Tf)", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_physModImpulseTfHook, kAddrPhysModImpulseTfSite, kSigPhysModImpulseTf, sizeof(kSigPhysModImpulseTf), &OnPhysModImpulseTransformMid, "ClientVehiclePhysicsModifierComponent::applyImpulse(Tf)")) {
-            tx.Commit();
-            physModImpulseTfOk = true;
-        }
-    }
-
-    bool physModImpulseDivOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPhysModImpulseDivSite, kAddrPhysModImpulseChunk4Begin, kAddrPhysModImpulseChunk4End, "ClientVehiclePhysicsModifierComponent::applyImpulse(DivGuard)", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_physModImpulseDivHook, kAddrPhysModImpulseDivSite, kSigPhysModImpulseDiv, sizeof(kSigPhysModImpulseDiv), &OnPhysModImpulseDivGuardMid, "ClientVehiclePhysicsModifierComponent::applyImpulse(DivGuard)")) {
-            tx.Commit();
-            physModImpulseDivOk = true;
-        }
-    }
-
-    bool suspDamperClampOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
+    const bool suspDamperClampOk =
+        ru::hooks::VerifyFunctionPdataContaining(
             kAddrSuspDamperBlowoffSite, kAddrSuspSolveChunkStart, kAddrSuspSolveChunkEnd, "RaceCarChassis::solveSuspensionCore(damperClamp)", true) &&
         ru::mem::PatchBytesVerified(
             kAddrSuspDamperBlowoffSite,
             kSigSuspDamperBlowoff,
             kPatchSuspDamperClamp,
             sizeof(kSigSuspDamperBlowoff),
-            "RaceCarChassis::solveSuspensionCore(damperClamp)")) {
-        suspDamperClampOk = true;
-    }
+            "RaceCarChassis::solveSuspensionCore(damperClamp)");
 
-    bool contactDecayOk = false;
-    bool shoveApplyOk   = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrContactDecaySite, kAddrContactDecayStart, kAddrContactDecayEnd, "RaceVehicleContactListener::decayPostStep", true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrShoveApplySite, kAddrShoveApplyChunkStart, kAddrShoveApplyChunkEnd, "RaceVehicle::applyPhysicsOutput(shoveScale)", true)) {
+    const ru::hooks::MidHookSpec kContactShoveSpecs[] = {
+        {&g_contactDecayHook, kAddrContactDecaySite, kAddrContactDecayStart, kAddrContactDecayEnd, kSigContactDecay, sizeof(kSigContactDecay), &OnContactDecayMid, "RaceVehicleContactListener::decayPostStep", true},
+        {&g_shoveApplyScaleHook, kAddrShoveApplySite, kAddrShoveApplyChunkStart, kAddrShoveApplyChunkEnd, kSigShoveApplyScale, sizeof(kSigShoveApplyScale), &OnShoveApplyScaleMid, "RaceVehicle::applyPhysicsOutput(shoveScale)", true},
+    };
+    bool contactShoveOk = false;
+    {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_contactDecayHook, kAddrContactDecaySite, kSigContactDecay, sizeof(kSigContactDecay), &OnContactDecayMid, "RaceVehicleContactListener::decayPostStep") &&
-            tx.AddMidVerified(g_shoveApplyScaleHook, kAddrShoveApplySite, kSigShoveApplyScale, sizeof(kSigShoveApplyScale), &OnShoveApplyScaleMid, "RaceVehicle::applyPhysicsOutput(shoveScale)")) {
+        if (tx.AddMidTable(kContactShoveSpecs, sizeof(kContactShoveSpecs) / sizeof(kContactShoveSpecs[0]))) {
             tx.Commit();
-            contactDecayOk = true;
-            shoveApplyOk   = true;
+            contactShoveOk = true;
         } else {
             tx.Rollback();
         }
     }
 
-    bool weaponForceFieldDtOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrWeaponForceFieldDtSite, kAddrWeaponForceFieldBegin, kAddrWeaponForceFieldEnd, "ClientVehicleWeaponEntity::onCollision(dt)", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_weaponForceFieldDtHook, kAddrWeaponForceFieldDtSite, kSigWeaponForceFieldDt, sizeof(kSigWeaponForceFieldDt), &OnWeaponForceFieldDtMid, "ClientVehicleWeaponEntity::onCollision(dt)")) {
-            tx.Commit();
-            weaponForceFieldDtOk = true;
-        }
-    }
-
-    bool debrisForceFieldDtOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrDebrisForceFieldDtSite, kAddrDebrisForceFieldBegin, kAddrDebrisForceFieldEnd, "DebrisCluster::applyForceField(dt)", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_debrisForceFieldDtHook, kAddrDebrisForceFieldDtSite, kSigDebrisForceFieldDt, sizeof(kSigDebrisForceFieldDt), &OnDebrisForceFieldDtMid, "DebrisCluster::applyForceField(dt)")) {
-            tx.Commit();
-            debrisForceFieldDtOk = true;
-        }
-    }
-
-    bool applyHardKfOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrApplyHardKeyFrameBegin, kAddrApplyHardKeyFrameBegin, kAddrApplyHardKeyFrameEnd, "hkpKeyFrameUtility::applyHardKeyFrame", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_applyHardKeyFrameHook, kAddrApplyHardKeyFrameBegin, kSigApplyHardKeyFrame, sizeof(kSigApplyHardKeyFrame), &OnApplyHardKeyFrameMid, "hkpKeyFrameUtility::applyHardKeyFrame")) {
-            tx.Commit();
-            applyHardKfOk = true;
-        }
-    }
-
-    bool wheelSpinOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrWheelSpinFixedSite, kAddrWheelSpinFixedStart, kAddrWheelSpinFixedEnd, "WheelNFS::integrateSpinFixed30Hz", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_wheelSpinSlowMoHook, kAddrWheelSpinFixedSite, kSigWheelSpinFixed, sizeof(kSigWheelSpinFixed), &OnWheelSpinFixed30HzMid, "WheelNFS::integrateSpinFixed30Hz")) {
-            tx.Commit();
-            wheelSpinOk = true;
-        }
-    }
-
-    bool consumeNosOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrConsumeNosForceSite, kAddrConsumeNosStart, kAddrConsumeNosEnd, "ClientNOSComponent::consumeNos", true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_consumeNosDtHook, kAddrConsumeNosForceSite, kSigConsumeNosForce, sizeof(kSigConsumeNosForce), &OnConsumeNosForceDtMid, "ClientNOSComponent::consumeNos")) {
-            tx.Commit();
-            consumeNosOk = true;
-        }
-    }
-
-    uint32_t simpleUpdatersOk = 0u;
+    ru::hooks::MidHookSpec simpleSpecs[kSimpleUpdaterSlowMoCount]{};
     for (size_t i = 0u; i < kSimpleUpdaterSlowMoCount; ++i) {
-        const auto& spec = kSimpleUpdaterSlowMoSpecs[i];
-        if (!ru::hooks::VerifyFunctionPdataContaining(spec.site, spec.pdataStart, spec.pdataEnd, spec.name, true)) {
-            continue;
-        }
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(
-                g_simpleUpdaterSlowMoHooks[i],
-                spec.site,
-                spec.sig,
-                spec.sigLen,
-                spec.callback,
-                spec.name)) {
-            tx.Commit();
-            ++simpleUpdatersOk;
-        }
+        const auto& src = kSimpleUpdaterSlowMoSpecs[i];
+        simpleSpecs[i] = {
+            &g_simpleUpdaterSlowMoHooks[i],
+            src.site,
+            src.pdataStart,
+            src.pdataEnd,
+            src.sig,
+            src.sigLen,
+            src.callback,
+            src.name,
+            true,
+        };
     }
+    const uint32_t simpleUpdatersOk = static_cast<uint32_t>(
+        ru::hooks::InstallMidHookTable(simpleSpecs, kSimpleUpdaterSlowMoCount));
 
-    if (!suspOk && !suspDamperClampOk && !forceFieldOk && !forceFieldVehPosOk && !projAttachSyncOk && !physModImpulseTfOk && !physModImpulseDivOk && !contactDecayOk && !shoveApplyOk && !weaponForceFieldDtOk && !debrisForceFieldDtOk && !applyHardKfOk && !wheelSpinOk && !consumeNosOk && simpleUpdatersOk == 0u) {
+    if (singleMidOk == 0u && !suspDamperClampOk && !forceFieldOk && !contactShoveOk && simpleUpdatersOk == 0u) {
         g_physicsFixesInstalled.store(false, std::memory_order_release);
     }
 
     ru::log::Debug(
-        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, damperClamp=%d, forceField=%d, forceFieldCoM=%d, projAttach=%d, physModTf=%d, physModDiv=%d, contactDecay=%d, shoveScale=%d, wpnFfDt=%d, debrisFfDt=%d, hardKf=%d, wheelSpin=%d, nosDt=%d, simpleUpdaters=%u/%zu).",
-        suspOk ? 1 : 0, suspDamperClampOk ? 1 : 0, forceFieldOk ? 1 : 0, forceFieldVehPosOk ? 1 : 0, projAttachSyncOk ? 1 : 0,
-        physModImpulseTfOk ? 1 : 0, physModImpulseDivOk ? 1 : 0, contactDecayOk ? 1 : 0, shoveApplyOk ? 1 : 0,
-        weaponForceFieldDtOk ? 1 : 0, debrisForceFieldDtOk ? 1 : 0, applyHardKfOk ? 1 : 0,
-        wheelSpinOk ? 1 : 0, consumeNosOk ? 1 : 0,
+        "VehicleInterpolation: slow-mo physics fixes installed (singleMid=%zu/%zu, damperClamp=%d, forceField=%d, contactShove=%d, simpleUpdaters=%u/%zu).",
+        singleMidOk,
+        sizeof(kSingleMidSpecs) / sizeof(kSingleMidSpecs[0]),
+        suspDamperClampOk ? 1 : 0,
+        forceFieldOk ? 1 : 0,
+        contactShoveOk ? 1 : 0,
         simpleUpdatersOk, kSimpleUpdaterSlowMoCount);
 }
 
@@ -1651,10 +1501,11 @@ bool TryGetLiveVehicleInterpolatedBodyTransform(
             return;
         }
         fb::LinearTransform bodyT(fb::LinearTransform::Identity);
-        if (SafeReadLinearTransformSeh(
+        if (ru::seh::SafeReadBytes(
                 reinterpret_cast<uintptr_t>(comp) +
                     offsetof(ClientRaceVehicleComponentLayout, m_interpolatedBodyTransform),
-                bodyT) &&
+                &bodyT,
+                sizeof(bodyT)) &&
             fb::IsFiniteLinearTransform(bodyT)) {
             outTransform = bodyT;
             copied = true;
@@ -1672,11 +1523,8 @@ fb::IRaceVehicle* TryGetVehiclePhysics(const void* clientRaceVehicleComponent) {
 }
 
 void InstallVehicleInterpolation() {
-    LARGE_INTEGER freq{};
-    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-        // Deduplicate per-vehicle UpdateFrameDelta calls within ~0.25 ms (supports up to 4000 FPS).
-        g_qpcMinFrameInterval = freq.QuadPart / 4000;
-    }
+    // Deduplicate per-vehicle UpdateFrameDelta calls within ~0.25 ms (supports up to 4000 FPS).
+    g_qpcMinFrameInterval = ru::time::QpcFreq() / 4000;
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeVehicleHookCalls, 200);
@@ -1735,48 +1583,31 @@ void InstallVehicleInterpolation() {
     void* origDeinit = reinterpret_cast<void*>(kExpectedVehicleOnDeinit);
     void* origDtor   = reinterpret_cast<void*>(kExpectedVehicleDtor);
     g_origOnDeinit.store(reinterpret_cast<OnDeinitFn>(origDeinit), std::memory_order_release);
-    g_origDeletingDtor.store(reinterpret_cast<DeletingDtorFn>(origDtor), std::memory_order_release);
+    VehicleDtorBridge::StoreOrig(origDtor);
 
-    if (!tx.AddInlineVerified(
-            g_ctorHook,
-            0x1408184B0ULL,
-            0x140819995ULL,
-            nullptr,
-            0,
-            reinterpret_cast<void*>(&hkCtor),
-            "ClientRaceVehicleComponent::ctor",
-            true) ||
-        !tx.AddInlineVerified(
-            g_postPhysicsHook,
-            0x140822400ULL,
-            0x1408225ECULL,
-            nullptr,
-            0,
-            reinterpret_cast<void*>(&hkOnPostPhysicsUpdateSync),
-            "ClientRaceVehicleComponent::onPostPhysicsUpdateSync",
-            true) ||
-        !tx.AddInlineVerified(
-            g_frameInterpHook,
-            0x1408202E0ULL,
-            0x140820341ULL,
-            nullptr,
-            0,
-            reinterpret_cast<void*>(&hkOnFrameInterpolationUpdate),
-            "ClientRaceVehicleComponent::onFrameInterpolationUpdate",
-            true) ||
-        !tx.AddVtablePatch(kAddrVehicleSlotOnDeinit, reinterpret_cast<void*>(&hkOnDeinit), &origDeinit, "ClientRaceVehicleComponent::onDeinit") ||
-        !tx.AddVtablePatch(kAddrVehicleSlotDtor, reinterpret_cast<void*>(&hkDeletingDtor), &origDtor, "ClientRaceVehicleComponent::dtor") ||
-        !tx.AddVtablePatch(kAddrVehicleSlotSub70, reinterpret_cast<void*>(&hkSubDeletingDtor<0x70>), nullptr, "ClientRaceVehicleComponent::sub70_dtor") ||
-        !tx.AddVtablePatch(kAddrVehicleSlotSub2F0, reinterpret_cast<void*>(&hkSubDeletingDtor<0x2F0>), nullptr, "ClientRaceVehicleComponent::sub2F0_dtor")) {
+    const ru::hooks::InlineHookSpec kVehInlineSpecs[] = {
+        {&g_ctorHook, 0x1408184B0ULL, 0x140819995ULL, nullptr, 0u, reinterpret_cast<void*>(&hkCtor), "ClientRaceVehicleComponent::ctor", true},
+        {&g_postPhysicsHook, 0x140822400ULL, 0x1408225ECULL, nullptr, 0u, reinterpret_cast<void*>(&hkOnPostPhysicsUpdateSync), "ClientRaceVehicleComponent::onPostPhysicsUpdateSync", true},
+        {&g_frameInterpHook, 0x1408202E0ULL, 0x140820341ULL, nullptr, 0u, reinterpret_cast<void*>(&hkOnFrameInterpolationUpdate), "ClientRaceVehicleComponent::onFrameInterpolationUpdate", true},
+    };
+    const ru::hooks::VtablePatchSpec kVehVtSpecs[] = {
+        {kAddrVehicleSlotOnDeinit, kExpectedVehicleOnDeinit, reinterpret_cast<void*>(&hkOnDeinit), &origDeinit, "ClientRaceVehicleComponent::onDeinit"},
+        {kAddrVehicleSlotDtor, kExpectedVehicleDtor, reinterpret_cast<void*>(&VehicleDtorBridge::Primary), &origDtor, "ClientRaceVehicleComponent::dtor"},
+        {kAddrVehicleSlotSub70, kExpectedVehicleSub70, reinterpret_cast<void*>(&VehicleDtorBridge::SubDtor<0x70>), nullptr, "ClientRaceVehicleComponent::sub70_dtor"},
+        {kAddrVehicleSlotSub2F0, kExpectedVehicleSub2F0, reinterpret_cast<void*>(&VehicleDtorBridge::SubDtor<0x2F0>), nullptr, "ClientRaceVehicleComponent::sub2F0_dtor"},
+    };
+
+    if (!tx.AddInlineTable(kVehInlineSpecs, sizeof(kVehInlineSpecs) / sizeof(kVehInlineSpecs[0])) ||
+        !tx.AddVtablePatchTable(kVehVtSpecs, sizeof(kVehVtSpecs) / sizeof(kVehVtSpecs[0]))) {
         tx.Rollback();
         g_origOnDeinit.store(nullptr, std::memory_order_release);
-        g_origDeletingDtor.store(nullptr, std::memory_order_release);
+        VehicleDtorBridge::ClearOrig();
         ru::log::Error("VehicleInterpolation: one or more ClientRaceVehicleComponent hooks/vtable patches failed; rolled back.");
         return;
     }
     tx.Commit();
     g_origOnDeinit.store(reinterpret_cast<OnDeinitFn>(origDeinit), std::memory_order_release);
-    g_origDeletingDtor.store(reinterpret_cast<DeletingDtorFn>(origDtor), std::memory_order_release);
+    VehicleDtorBridge::StoreOrig(origDtor);
 
     // 4. Redirect ClientRaceVehicleComponentPrediction::worldTransform (0x141542188: 0x14082A0E0 -> 0x1402EC1B0
     //    ClientChassisComponentPrediction::worldTransform).

@@ -10,6 +10,7 @@
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
+#include "interpolation/InterpCommon.h"
 
 #include <windows.h>
 
@@ -52,7 +53,6 @@ struct alignas(16) WeaponInterpState {
 };
 
 ru::NoDestruct<ru::SideTable<ClientVehicleWeaponEntityNative, WeaponInterpState>> g_weaponStates{};
-static_assert(std::is_trivially_destructible_v<decltype(g_weaponStates)>);
 
 ru::NoDestruct<SafetyHookMid> g_weaponCreateMidHook{};
 ru::NoDestruct<SafetyHookMid> g_weaponPostPhysicsMidHook{};
@@ -147,25 +147,15 @@ void __fastcall Hooked_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, co
     }
 }
 
-void* __fastcall Hooked_Weapon_Dtor(ClientVehicleWeaponEntityNative* self, uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
+void CleanupWeaponState(ClientVehicleWeaponEntityNative* self) {
     g_weaponStates->Erase(self);
-    const WeaponDtorFn orig = o_weaponDtor.load(std::memory_order_acquire);
-    return orig ? orig(self, flags) : nullptr;
 }
 
-template <size_t SubOffset>
-void* __fastcall Hooked_Weapon_SubDtor(void* subSelf, uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
-    if (!subSelf) {
-        return nullptr;
-    }
-    auto* primarySelf = reinterpret_cast<ClientVehicleWeaponEntityNative*>(
-        reinterpret_cast<uintptr_t>(subSelf) - SubOffset);
-    g_weaponStates->Erase(primarySelf);
-    const WeaponDtorFn orig = o_weaponDtor.load(std::memory_order_acquire);
-    return orig ? orig(primarySelf, flags) : nullptr;
-}
+using WeaponDtorBridge = MiDtorBridge<
+    ClientVehicleWeaponEntityNative,
+    o_weaponDtor,
+    g_activeWeaponCalls,
+    &CleanupWeaponState>;
 
 } // namespace
 
@@ -181,12 +171,8 @@ void InstallWeaponInterpolation() {
         0x85, 0xC0, 0x74, 0x0C, 0x48, 0x8B, 0x00,
     };
     if (!ru::mem::IsMemoryReadable(kAddrWeaponCreateMid, 16) ||
-        !ru::hooks::VerifyFunctionPdataContaining(
-            kAddrWeaponCreateMid, 0x1408F2830ULL, 0x1408F28BBULL, "WeaponInterpolation::createMid", true) ||
-        !ru::mem::IsMemoryReadable(kAddrWeaponPostPhysicsMid, 16) ||
-        !ru::hooks::VerifyFunctionPdataContaining(
-            kAddrWeaponPostPhysicsMid, 0x1408FFD17ULL, 0x1408FFFBFULL, "WeaponInterpolation::postPhysicsMid", true)) {
-        ru::log::Warn("WeaponInterpolation: target mid-hook .pdata bounds mismatch; skipping.");
+        !ru::mem::IsMemoryReadable(kAddrWeaponPostPhysicsMid, 16)) {
+        ru::log::Warn("WeaponInterpolation: target mid-hook addresses unreadable; skipping.");
         return;
     }
 
@@ -206,186 +192,141 @@ void InstallWeaponInterpolation() {
     void* origOnDeinit = reinterpret_cast<void*>(kExpectedWeaponOnDeinit);
     void* origDtor     = reinterpret_cast<void*>(kExpectedWeaponDtor);
     o_weaponOnDeinit.store(reinterpret_cast<WeaponOnDeinitFn>(origOnDeinit), std::memory_order_release);
-    o_weaponDtor.store(reinterpret_cast<WeaponDtorFn>(origDtor), std::memory_order_release);
+    WeaponDtorBridge::StoreOrig(origDtor);
 
-    auto addVerifiedSlot = [](
-        ru::hooks::HookTransaction& tx,
-        uintptr_t slotAddr,
-        uintptr_t expectedFunc,
-        void* detour,
-        void** outOrig,
-        const char* label) -> bool {
-        if (*reinterpret_cast<const uintptr_t*>(slotAddr) != expectedFunc) {
-            ru::log::Warn("WeaponInterpolation: vtable slot 0x%llX mismatch for %s.",
-                           static_cast<unsigned long long>(slotAddr), label);
-            return false;
-        }
-        return tx.AddVtablePatch(slotAddr, detour, outOrig, label);
+    const ru::hooks::MidHookSpec midSpecs[] = {
+        {
+            &g_weaponCreateMidHook,
+            kAddrWeaponCreateMid,
+            0x1408F2830ULL,
+            0x1408F28BBULL,
+            kExpectedWeaponCreateMidBytes,
+            sizeof(kExpectedWeaponCreateMidBytes),
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
+                auto* entity = reinterpret_cast<ClientVehicleWeaponEntityNative*>(ctx.rdi);
+                const auto* params = reinterpret_cast<const fb::EntityFactoryParams*>(ctx.rsi);
+                if (!entity || !params || !params->base.entityBus || !params->data) {
+                    return;
+                }
+
+                ru::frostbite::NotifyEntityBus(params->base.entityBus, params->data);
+
+                fb::PropertyWriter<fb::LinearTransform> writer{};
+                fb::LinearTransform ident(fb::LinearTransform::Identity);
+                ident.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
+                using CreateFieldOverrideFn = fb::PropertyWriterBase*(__fastcall*)(
+                    void*, fb::PropertyWriterBase*, const void*, int32_t, uintptr_t, void*);
+                auto createFieldOverride = reinterpret_cast<CreateFieldOverrideFn>(0x14023FC00ULL);
+                createFieldOverride(
+                    params->base.entityBus,
+                    &writer,
+                    params->data,
+                    kFieldHash_InterpolatedTransform,
+                    0x1419F5640ULL,
+                    &ident);
+
+                g_weaponStates->WithOrCreateMut(entity, [&writer](WeaponInterpState& st) {
+                    st = WeaponInterpState{};
+                    st.interpolatedTransform = writer;
+                });
+            },
+            "ClientVehicleWeaponEntity::createMid",
+            true,
+        },
+        {
+            &g_weaponPostPhysicsMidHook,
+            kAddrWeaponPostPhysicsMid,
+            0x1408FFD17ULL,
+            0x1408FFFBFULL,
+            kExpectedWeaponPostPhysicsMidBytes,
+            sizeof(kExpectedWeaponPostPhysicsMidBytes),
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
+                auto* self = reinterpret_cast<ClientVehicleWeaponEntityNative*>(ctx.rbx);
+                const auto* updateInfo = reinterpret_cast<const fb::EntityUpdateInfo*>(ctx.rbp);
+                if (!self || !updateInfo) {
+                    return;
+                }
+
+                const fb::LinearTransform currTrans = self->m_transformOutput.get();
+                const fb::Quat currRot(currTrans);
+                if (!std::isfinite(currTrans.trans.x) || !std::isfinite(currTrans.trans.y) ||
+                    !std::isfinite(currTrans.trans.z) || !std::isfinite(currRot.vec.x) ||
+                    !std::isfinite(currRot.vec.y) || !std::isfinite(currRot.vec.z) ||
+                    !std::isfinite(currRot.vec.w)) {
+                    return;
+                }
+
+                WeaponInterpSnapshot snap{};
+                const bool found = g_weaponStates->WithFoundMut(self, [&](WeaponInterpState& st) {
+                    if (!st.interpolatedTransform.hasOutgoingConnections()) {
+                        return;
+                    }
+                    st.transTagW = currTrans.trans.simdValue.m128_u32[3];
+
+                    constexpr float kTeleportThresholdSq = 400.0f;
+                    if (!st.hasValidHistory || fb::DistanceSqVec3(currTrans.trans, st.currentPosition) > kTeleportThresholdSq) {
+                        st.prevPosition = currTrans.trans;
+                        st.currentPosition = currTrans.trans;
+                        st.prevOrientation = currRot;
+                        st.currentOrientation = currRot;
+                        st.hasValidHistory = true;
+                    } else {
+                        st.prevPosition = st.currentPosition;
+                        st.currentPosition = currTrans.trans;
+                        st.prevOrientation = st.currentOrientation;
+                        st.currentOrientation = currRot;
+                    }
+
+                    snap.writer             = st.interpolatedTransform;
+                    snap.prevOrientation    = st.prevOrientation;
+                    snap.currentOrientation = st.currentOrientation;
+                    snap.prevPosition       = st.prevPosition;
+                    snap.currentPosition    = st.currentPosition;
+                    snap.transTagW          = st.transTagW;
+                    snap.hasValidHistory    = st.hasValidHistory;
+                });
+                if (found) {
+                    ApplyWeaponStateInterpolation(snap, updateInfo->interpolationFactor);
+                }
+            },
+            "ClientVehicleWeaponEntity::postPhysicsMid",
+            true,
+        },
+    };
+
+    const ru::hooks::VtablePatchSpec vtSpecs[] = {
+        {kSlotWeaponNeedFI, kExpectedWeaponNeedFI, reinterpret_cast<void*>(ru::frostbite::kAddrStubReturnTrue), nullptr, "ClientVehicleWeaponEntity::needFrameInterpolationUpdate"},
+        {kSlotWeaponOnFI, kExpectedWeaponOnFI, reinterpret_cast<void*>(&Hooked_Weapon_FrameInterpolationUpdate), nullptr, "ClientVehicleWeaponEntity::onFrameInterpolationUpdate"},
+        {kSlotWeaponOnDeinit, kExpectedWeaponOnDeinit, reinterpret_cast<void*>(&Hooked_Weapon_OnDeinit), &origOnDeinit, "ClientVehicleWeaponEntity::onDeinit"},
+        {kSlotWeaponDtor, kExpectedWeaponDtor, reinterpret_cast<void*>(&WeaponDtorBridge::Primary), &origDtor, "ClientVehicleWeaponEntity::dtor"},
+        {kSlotWeaponSub58, kExpectedWeaponSub58, reinterpret_cast<void*>(&WeaponDtorBridge::SubDtor<0x58>), nullptr, "ClientVehicleWeaponEntity::sub58::dtor"},
+        {kSlotWeaponSubB0, kExpectedWeaponSubB0, reinterpret_cast<void*>(&WeaponDtorBridge::SubDtor<0xB0>), nullptr, "ClientVehicleWeaponEntity::subB0::dtor"},
+        {kSlotWeaponSubC8, kExpectedWeaponSubC8, reinterpret_cast<void*>(&WeaponDtorBridge::SubDtor<0xC8>), nullptr, "ClientVehicleWeaponEntity::subC8::dtor"},
     };
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeWeaponCalls, 200);
 
     // Hook inside sub_1408F2830 (ClientVehicleWeaponEntity creator helper) to register InterpolatedTransform
-    // into our SideTable without expanding ClientVehicleWeaponEntity's 0x710 arena allocation.
-    const bool okCreate = tx.AddMidVerified(
-        g_weaponCreateMidHook,
-        kAddrWeaponCreateMid,
-        kExpectedWeaponCreateMidBytes,
-        sizeof(kExpectedWeaponCreateMidBytes),
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
-            auto* entity = reinterpret_cast<ClientVehicleWeaponEntityNative*>(ctx.rdi);
-            const auto* params = reinterpret_cast<const fb::EntityFactoryParams*>(ctx.rsi);
-            if (!entity || !params || !params->base.entityBus || !params->data) {
-                return;
-            }
-
-            ru::frostbite::NotifyEntityBus(params->base.entityBus, params->data);
-
-            fb::PropertyWriter<fb::LinearTransform> writer{};
-            fb::LinearTransform ident(fb::LinearTransform::Identity);
-            ident.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
-            using CreateFieldOverrideFn = fb::PropertyWriterBase*(__fastcall*)(
-                void*, fb::PropertyWriterBase*, const void*, int32_t, uintptr_t, void*);
-            auto createFieldOverride = reinterpret_cast<CreateFieldOverrideFn>(0x14023FC00ULL);
-            createFieldOverride(
-                params->base.entityBus,
-                &writer,
-                params->data,
-                kFieldHash_InterpolatedTransform,
-                0x1419F5640ULL,
-                &ident);
-
-            g_weaponStates->WithOrCreateMut(entity, [&writer](WeaponInterpState& st) {
-                st = WeaponInterpState{};
-                st.interpolatedTransform = writer;
-            });
-        },
-        "ClientVehicleWeaponEntity::createMid");
-
-    // Hook inside ClientVehicleWeaponEntity::postPhysicsUpdate (0x1408FFD95)
-    const bool okPostPhysics = okCreate && tx.AddMidVerified(
-        g_weaponPostPhysicsMidHook,
-        kAddrWeaponPostPhysicsMid,
-        kExpectedWeaponPostPhysicsMidBytes,
-        sizeof(kExpectedWeaponPostPhysicsMidBytes),
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
-            auto* self = reinterpret_cast<ClientVehicleWeaponEntityNative*>(ctx.rbx);
-            const auto* updateInfo = reinterpret_cast<const fb::EntityUpdateInfo*>(ctx.rbp);
-            if (!self || !updateInfo) {
-                return;
-            }
-
-            const fb::LinearTransform currTrans = self->m_transformOutput.get();
-            const fb::Quat currRot(currTrans);
-            if (!std::isfinite(currTrans.trans.x) || !std::isfinite(currTrans.trans.y) ||
-                !std::isfinite(currTrans.trans.z) || !std::isfinite(currRot.vec.x) ||
-                !std::isfinite(currRot.vec.y) || !std::isfinite(currRot.vec.z) ||
-                !std::isfinite(currRot.vec.w)) {
-                return;
-            }
-
-            WeaponInterpSnapshot snap{};
-            const bool found = g_weaponStates->WithFoundMut(self, [&](WeaponInterpState& st) {
-                if (!st.interpolatedTransform.hasOutgoingConnections()) {
-                    return;
-                }
-                st.transTagW = currTrans.trans.simdValue.m128_u32[3];
-
-                constexpr float kTeleportThresholdSq = 400.0f;
-                if (!st.hasValidHistory || fb::DistanceSqVec3(currTrans.trans, st.currentPosition) > kTeleportThresholdSq) {
-                    st.prevPosition = currTrans.trans;
-                    st.currentPosition = currTrans.trans;
-                    st.prevOrientation = currRot;
-                    st.currentOrientation = currRot;
-                    st.hasValidHistory = true;
-                } else {
-                    st.prevPosition = st.currentPosition;
-                    st.currentPosition = currTrans.trans;
-                    st.prevOrientation = st.currentOrientation;
-                    st.currentOrientation = currRot;
-                }
-
-                snap.writer             = st.interpolatedTransform;
-                snap.prevOrientation    = st.prevOrientation;
-                snap.currentOrientation = st.currentOrientation;
-                snap.prevPosition       = st.prevPosition;
-                snap.currentPosition    = st.currentPosition;
-                snap.transTagW          = st.transTagW;
-                snap.hasValidHistory    = st.hasValidHistory;
-            });
-            if (found) {
-                ApplyWeaponStateInterpolation(snap, updateInfo->interpolationFactor);
-            }
-        },
-        "ClientVehicleWeaponEntity::postPhysicsMid");
-
-    // Opt ClientVehicleWeaponEntity into UpdatePass_FrameInterpolation and hook lifecycle cleanup
-    // with reverse-order rollback on partial failure.
-    const bool okAll = okPostPhysics &&
-        addVerifiedSlot(
-            tx,
-            kSlotWeaponNeedFI,
-            kExpectedWeaponNeedFI,
-            reinterpret_cast<void*>(ru::frostbite::kAddrStubReturnTrue),
-            nullptr,
-            "ClientVehicleWeaponEntity::needFrameInterpolationUpdate") &&
-        addVerifiedSlot(
-            tx,
-            kSlotWeaponOnFI,
-            kExpectedWeaponOnFI,
-            reinterpret_cast<void*>(&Hooked_Weapon_FrameInterpolationUpdate),
-            nullptr,
-            "ClientVehicleWeaponEntity::onFrameInterpolationUpdate") &&
-        addVerifiedSlot(
-            tx,
-            kSlotWeaponOnDeinit,
-            kExpectedWeaponOnDeinit,
-            reinterpret_cast<void*>(&Hooked_Weapon_OnDeinit),
-            &origOnDeinit,
-            "ClientVehicleWeaponEntity::onDeinit") &&
-        addVerifiedSlot(
-            tx,
-            kSlotWeaponDtor,
-            kExpectedWeaponDtor,
-            reinterpret_cast<void*>(&Hooked_Weapon_Dtor),
-            &origDtor,
-            "ClientVehicleWeaponEntity::dtor") &&
-        addVerifiedSlot(
-            tx,
-            kSlotWeaponSub58,
-            kExpectedWeaponSub58,
-            reinterpret_cast<void*>(&Hooked_Weapon_SubDtor<0x58>),
-            nullptr,
-            "ClientVehicleWeaponEntity::sub58::dtor") &&
-        addVerifiedSlot(
-            tx,
-            kSlotWeaponSubB0,
-            kExpectedWeaponSubB0,
-            reinterpret_cast<void*>(&Hooked_Weapon_SubDtor<0xB0>),
-            nullptr,
-            "ClientVehicleWeaponEntity::subB0::dtor") &&
-        addVerifiedSlot(
-            tx,
-            kSlotWeaponSubC8,
-            kExpectedWeaponSubC8,
-            reinterpret_cast<void*>(&Hooked_Weapon_SubDtor<0xC8>),
-            nullptr,
-            "ClientVehicleWeaponEntity::subC8::dtor");
+    // into our SideTable without expanding ClientVehicleWeaponEntity's 0x710 arena allocation,
+    // opt into UpdatePass_FrameInterpolation, and install lifecycle cleanup atomically.
+    const bool okAll =
+        tx.AddMidTable(midSpecs, sizeof(midSpecs) / sizeof(midSpecs[0])) &&
+        tx.AddVtablePatchTable(vtSpecs, sizeof(vtSpecs) / sizeof(vtSpecs[0]));
 
     if (!okAll) {
         tx.Rollback();
         o_weaponOnDeinit.store(nullptr, std::memory_order_release);
-        o_weaponDtor.store(nullptr, std::memory_order_release);
+        WeaponDtorBridge::ClearOrig();
         ru::log::Error("WeaponInterpolation: hook/vtable installation failed; rolled back all weapon hooks.");
         return;
     }
 
     tx.Commit();
     o_weaponOnDeinit.store(reinterpret_cast<WeaponOnDeinitFn>(origOnDeinit), std::memory_order_release);
-    o_weaponDtor.store(reinterpret_cast<WeaponDtorFn>(origDtor), std::memory_order_release);
+    WeaponDtorBridge::StoreOrig(origDtor);
 
     ru::log::Debug("WeaponInterpolation: installed (ClientVehicleWeaponEntity SideTable + dtor hooks).");
 }

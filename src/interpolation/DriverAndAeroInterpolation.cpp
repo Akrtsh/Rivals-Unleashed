@@ -15,6 +15,7 @@
 #include "core/SideTable.h"
 #include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
+#include "interpolation/InterpCommon.h"
 #include "interpolation/VehicleInterpolation.h"
 
 namespace ru::interp {
@@ -251,7 +252,6 @@ std::atomic<AnimOnDeinitFn>     g_origAnimOnDeinit{nullptr};
 std::atomic<AnimDeletingDtorFn> g_origAnimDtor{nullptr};
 
 ru::NoDestruct<ru::SideTable<ClientAnimationComponentLayout, AeroHistoryState>> g_aeroStates{};
-static_assert(std::is_trivially_destructible_v<decltype(g_aeroStates)>);
 
 constexpr size_t kMaxPhotoModeAeroOverrides = 8;
 std::atomic<uintptr_t> g_photoModeAeroOverrideComps[kMaxPhotoModeAeroOverrides]{};
@@ -349,13 +349,16 @@ void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self) {
     }
 }
 
-void* __fastcall hkAnimDeletingDtor(ClientAnimationComponentLayout* self, uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDriverAeroCalls);
+void CleanupAnimAeroState(ClientAnimationComponentLayout* self) {
     ClearAeroPhotoModeOverrideSlot(self);
     g_aeroStates->Erase(self);
-    const AnimDeletingDtorFn orig = g_origAnimDtor.load(std::memory_order_acquire);
-    return orig ? orig(self, flags) : nullptr;
 }
+
+using AnimDtorBridge = MiDtorBridge<
+    ClientAnimationComponentLayout,
+    g_origAnimDtor,
+    g_activeDriverAeroCalls,
+    &CleanupAnimAeroState>;
 
 void __fastcall hkAnimOnPostPhysicsUpdateSync(
     ClientAnimationComponentLayout* self,
@@ -527,30 +530,30 @@ void ApplyActiveAeroPatches() {
     void* origOnDeinit = reinterpret_cast<void*>(kExpectedAnimOnDeinit);
     void* origDtor     = reinterpret_cast<void*>(kExpectedAnimDtor);
     g_origAnimOnDeinit.store(reinterpret_cast<AnimOnDeinitFn>(origOnDeinit), std::memory_order_release);
-    g_origAnimDtor.store(reinterpret_cast<AnimDeletingDtorFn>(origDtor), std::memory_order_release);
+    AnimDtorBridge::StoreOrig(origDtor);
+
+    const ru::hooks::VtablePatchSpec vtSpecs[] = {
+        {kAddrAnimSlotOnDeinit, kExpectedAnimOnDeinit, reinterpret_cast<void*>(&hkAnimOnDeinit), &origOnDeinit, "ClientAnimationComponent::onDeinit"},
+        {kAddrAnimSlotDtor, kExpectedAnimDtor, reinterpret_cast<void*>(&AnimDtorBridge::Primary), &origDtor, "ClientAnimationComponent::dtor"},
+        {kAddrAnimSlotReqFI, kFnReturnFalse, reinterpret_cast<void*>(kFnReturnTrue), nullptr, "ClientAnimationComponent::componentFrameInterpolationUpdateRequired"},
+        {kAddrAnimSlotPostPhys, kExpectedAnimPostPhys, reinterpret_cast<void*>(&hkAnimOnPostPhysicsUpdateSync), nullptr, "ClientAnimationComponent::onPostPhysicsUpdateSync"},
+        {kAddrAnimSlotOnFI, kFnNoopStub, reinterpret_cast<void*>(&hkAnimOnFrameInterpolationUpdate), nullptr, "ClientAnimationComponent::onFrameInterpolationUpdate"},
+    };
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeDriverAeroCalls, 200);
-    if (!tx.AddVtablePatch(kAddrAnimSlotOnDeinit, reinterpret_cast<void*>(&hkAnimOnDeinit), &origOnDeinit, "ClientAnimationComponent::onDeinit") ||
-        !tx.AddVtablePatch(kAddrAnimSlotDtor, reinterpret_cast<void*>(&hkAnimDeletingDtor), &origDtor, "ClientAnimationComponent::dtor") ||
-        !tx.AddVtablePatch(
-            kAddrAnimSlotReqFI,
-            reinterpret_cast<void*>(kFnReturnTrue),
-            nullptr,
-            "ClientAnimationComponent::componentFrameInterpolationUpdateRequired") ||
-        !tx.AddVtablePatch(kAddrAnimSlotPostPhys, reinterpret_cast<void*>(&hkAnimOnPostPhysicsUpdateSync), nullptr, "ClientAnimationComponent::onPostPhysicsUpdateSync") ||
-        !tx.AddVtablePatch(kAddrAnimSlotOnFI, reinterpret_cast<void*>(&hkAnimOnFrameInterpolationUpdate), nullptr, "ClientAnimationComponent::onFrameInterpolationUpdate")) {
+    if (!tx.AddVtablePatchTable(vtSpecs, sizeof(vtSpecs) / sizeof(vtSpecs[0]))) {
         tx.Rollback();
         if (g_activeDriverAeroCalls.load(std::memory_order_acquire) == 0u) {
             g_origAnimOnDeinit.store(nullptr, std::memory_order_release);
-            g_origAnimDtor.store(nullptr, std::memory_order_release);
+            AnimDtorBridge::ClearOrig();
         }
         ru::log::Error("DriverAndAeroInterpolation: partial active-aero patch failure; rolled back.");
         return;
     }
     tx.Commit();
     g_origAnimOnDeinit.store(reinterpret_cast<AnimOnDeinitFn>(origOnDeinit), std::memory_order_release);
-    g_origAnimDtor.store(reinterpret_cast<AnimDeletingDtorFn>(origDtor), std::memory_order_release);
+    AnimDtorBridge::StoreOrig(origDtor);
 
     g_activeAeroPatched.store(true, std::memory_order_release);
     ru::log::Debug("DriverAndAeroInterpolation: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");
@@ -573,7 +576,6 @@ constexpr uintptr_t kAddrLoosePartConstrainedStart   = 0x140826DC3ULL;
 constexpr uintptr_t kAddrLoosePartConstrainedEnd     = 0x140826EA9ULL;
 constexpr uintptr_t kAddrLoosePartConstrainedSite    = 0x140826E54ULL;
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_loosePartUnconstrainedHook{};
 ru::NoDestruct<SafetyHookMid> g_loosePartConstrainedHook{};
 std::atomic<uint32_t>         g_activeLoosePartCalls{0u};
@@ -606,38 +608,34 @@ void ApplyLoosePartWindFlutterFix() {
         0xF3, 0x0F, 0x58, 0x73, 0x04,       // addss xmm6, dword ptr [rbx + 4]
     };
 
-    if (!ru::hooks::VerifyFunctionPdataContaining(
+    const ru::hooks::MidHookSpec midSpecs[] = {
+        {
+            &g_loosePartUnconstrainedHook,
             kAddrLoosePartUnconstrainedSite,
             kAddrLoosePartUnconstrainedStart,
             kAddrLoosePartUnconstrainedEnd,
-            "LoosePartConstraintState::stepHingePendulum (unconstrained)",
-            true) ||
-        !ru::hooks::VerifyFunctionPdataContaining(
-            kAddrLoosePartConstrainedSite,
-            kAddrLoosePartConstrainedStart,
-            kAddrLoosePartConstrainedEnd,
-            "LoosePartConstraintState::stepHingePendulum (constrained)",
-            true)) {
-        ru::log::Warn("DriverAndAeroInterpolation: .pdata mismatch for LoosePartConstraintState::stepHingePendulum; skipping wind flutter fix.");
-        return;
-    }
-
-    ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activeLoosePartCalls, 200);
-    if (!tx.AddMidVerified(
-            g_loosePartUnconstrainedHook,
-            kAddrLoosePartUnconstrainedSite,
             kSigUnconstrained,
             sizeof(kSigUnconstrained),
             &OnLoosePartWindFlutterMid,
-            "LoosePartConstraintState::stepHingePendulum (unconstrained wind)") ||
-        !tx.AddMidVerified(
-            g_loosePartConstrainedHook,
+            "LoosePartConstraintState::stepHingePendulum (unconstrained wind)",
+            true,
+        },
+        {
+            &g_loosePartConstrainedHook,
             kAddrLoosePartConstrainedSite,
+            kAddrLoosePartConstrainedStart,
+            kAddrLoosePartConstrainedEnd,
             kSigConstrained,
             sizeof(kSigConstrained),
             &OnLoosePartWindFlutterMid,
-            "LoosePartConstraintState::stepHingePendulum (constrained wind)")) {
+            "LoosePartConstraintState::stepHingePendulum (constrained wind)",
+            true,
+        },
+    };
+
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeLoosePartCalls, 200);
+    if (!tx.AddMidTable(midSpecs, sizeof(midSpecs) / sizeof(midSpecs[0]))) {
         tx.Rollback();
         ru::log::Warn("DriverAndAeroInterpolation: failed to install LoosePartConstraintState wind flutter hooks.");
         return;
