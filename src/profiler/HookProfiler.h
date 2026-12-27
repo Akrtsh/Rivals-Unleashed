@@ -10,10 +10,6 @@ namespace ru::profiler {
 
 void RegisterHookProfilerCallbacks() noexcept;
 
-void* WrapMidHook(uintptr_t target, void* origDetour, const char* label) noexcept;
-void RecordInstalledHook(uint8_t kind, uintptr_t target, const char* label) noexcept;
-
-size_t GetMidHookSlotCount() noexcept;
 size_t CopyInstalledHooks(InstalledHookRecord* out, size_t maxCount) noexcept;
 
 // Resets per-frame counters and returns the top mid-hooks sorted by frame time.

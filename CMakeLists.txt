@@ -136,8 +136,10 @@ target_link_libraries(ru_d3d11_util PUBLIC
 # Layer 2a: D3D11/DX12 RHI optimizations and FidelityFX DX12 interop bridge
 add_library(ru_rhi STATIC
     src/display/Dx11RhiOpt.cpp
+    src/display/FsrDx12AmdBypass.cpp
     src/display/FsrDx12Bridge.cpp
     src/display/FsrDx12Bridge.h
+    src/display/FsrDx12Dred.cpp
     src/display/UpscalerTypes.h
 )
 ru_configure_static_lib(ru_rhi)
@@ -149,6 +151,7 @@ target_link_libraries(ru_rhi PUBLIC
 # Layer 2b: Frostbite engine hooks, bootstrap, settings, and blueprint patching
 add_library(ru_frostbite STATIC
     src/frostbite/Bootstrap.cpp
+    src/frostbite/EngineLoadingOpt.cpp
     src/frostbite/EnginePatches.cpp
     src/frostbite/EngineSettings.cpp
     src/frostbite/Math.cpp
@@ -160,6 +163,7 @@ add_library(ru_frostbite STATIC
     src/frostbite/EnlightenFix.cpp
     src/frostbite/HavokPhysicsFix.cpp
     src/frostbite/JobSystemOpt.cpp
+    src/frostbite/MainStateObserver.cpp
     src/frostbite/PathfindingFix.cpp
     src/frostbite/RendererParticleFix.cpp
     src/frostbite/ShaderSystemFix.cpp
@@ -192,6 +196,7 @@ target_link_libraries(ru_gameplay PUBLIC ru_core ru_frostbite)
 
 add_library(ru_input STATIC
     src/input/ImpulseTriggerFix.cpp
+    src/input/MenuInputFix.cpp
     src/input/RawInputFix.cpp
 )
 ru_configure_static_lib(ru_input)
@@ -202,6 +207,7 @@ add_library(ru_audio STATIC
     src/audio/GinsuAudioFix.cpp
     src/audio/HeadphoneBinauralDsp.cpp
     src/audio/HeadphoneBinauralFix.cpp
+    src/audio/SoundDataManagerFix.cpp
 )
 ru_configure_static_lib(ru_audio)
 target_link_libraries(ru_audio PUBLIC ru_core ru_frostbite)
@@ -220,10 +226,10 @@ target_link_libraries(ru_interpolation PUBLIC ru_core ru_frostbite)
 
 # Layer 4a: windowing, swapchain hub, low-latency pacing, and HUD scaling
 add_library(ru_window STATIC
+    src/display/LowLatencyCommon.cpp
     src/display/AntiLag2.cpp
     src/display/NvidiaReflex.cpp
     src/display/DisplayHub.cpp
-    src/display/HudScalingFix.cpp
 )
 ru_configure_static_lib(ru_window)
 target_link_libraries(ru_window PUBLIC ru_core ru_frostbite ru_rhi)
@@ -234,6 +240,8 @@ add_library(ru_render STATIC
     src/display/AutoExposureFix.cpp
     src/display/DiaphragmDof.cpp
     src/display/DynamicEnvmapOpt.cpp
+    src/display/HbaoTemporalFix.cpp
+    src/display/HudScalingFix.cpp
     src/display/JitterController.cpp
     src/display/MotionBlur.cpp
     src/display/MotionVectors.cpp
@@ -256,6 +264,8 @@ add_library(ru_render STATIC
     src/display/UnleashedShadows.cpp
     src/display/Upscaler.cpp
     src/display/Upscaler.h
+    src/display/VehicleRenderFix.cpp
+    src/display/WorldRenderPatches.cpp
     src/display/Gtao.cpp
 )
 ru_configure_static_lib(ru_render)
@@ -280,8 +290,6 @@ ru_configure_static_lib(ru_ui)
 target_link_libraries(ru_ui PUBLIC
     ru_core
     ru_frostbite
-    ru_rhi
-    ru_window
 )
 
 add_library(ru_photomode STATIC
@@ -293,6 +301,8 @@ add_library(ru_photomode STATIC
     src/photomode/PhotoModeUi.cpp
     src/photomode/PhotoModeUiBuilder.cpp
     src/photomode/PhotoModeWorld.cpp
+    src/photomode/PhotoModeWorldEnv.cpp
+    src/photomode/PhotoModeWorldVehicle.cpp
 )
 ru_configure_static_lib(ru_photomode)
 target_link_libraries(ru_photomode PUBLIC
@@ -328,6 +338,12 @@ set_target_properties(dinput8 PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
     PDB_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
 )
+add_custom_command(TARGET dinput8 POST_BUILD
+    COMMAND ${CMAKE_COMMAND}
+        "-DPE_PATH=$<TARGET_FILE:dinput8>"
+        -P "${CMAKE_SOURCE_DIR}/cmake/CheckZeroTls.cmake"
+    COMMENT "Checking zero PE TLS directory for dinput8.dll"
+)
 
 # Main mod plugin -> build/<Config>/Scripts/RivalsUnleashed.asi
 add_library(rivals_unleashed_asi SHARED
@@ -356,6 +372,12 @@ set_target_properties(rivals_unleashed_asi PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${RU_STAGING_DIR}/Scripts"
     ARCHIVE_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
     PDB_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
+)
+add_custom_command(TARGET rivals_unleashed_asi POST_BUILD
+    COMMAND ${CMAKE_COMMAND}
+        "-DPE_PATH=$<TARGET_FILE:rivals_unleashed_asi>"
+        -P "${CMAKE_SOURCE_DIR}/cmake/CheckZeroTls.cmake"
+    COMMENT "Checking zero PE TLS directory for RivalsUnleashed.asi"
 )
 
 # Optional Tracy client for standalone profiler plugin
@@ -389,6 +411,7 @@ endif()
 # Standalone profiler plugin -> build/<Config>/Scripts/RivalsProfiler.asi
 add_library(rivals_profiler_asi SHARED EXCLUDE_FROM_ALL
     src/profiler/ProfilerEntry.cpp
+    src/profiler/BootLoadProfiler.cpp
     src/profiler/BufferViewer.cpp
     src/profiler/HookProfiler.cpp
     src/profiler/ProfilerCore.cpp

@@ -14,14 +14,6 @@ bool TryInitNvidiaReflex(IUnknown* pDevice = nullptr) noexcept;
 // Returns true once NVIDIA Reflex DX11 has been detected and initialized on the active device.
 bool IsNvidiaReflexAvailable() noexcept;
 
-// Applies any changed Reflex mode / FPS interval, executes NvAPI_D3D_Sleep on the main thread
-// before input polling, and emits SIMULATION_START when markers are available.
-// Returns true if SIMULATION_START was emitted and EndNvidiaReflexSimulation() should run after update.
-bool StepNvidiaReflexBeforeInput() noexcept;
-
-// Emits SIMULATION_END for the active frame started by StepNvidiaReflexBeforeInput().
-void EndNvidiaReflexSimulation() noexcept;
-
 // Emits PRESENT_START / PRESENT_END around the primary swapchain Present() call when a valid
 // frameID is active on the render thread. Callers must skip DXGI_PRESENT_TEST probes.
 // Returns true when PRESENT_START was emitted and NotifyNvidiaReflexPresentEnd() must run.
@@ -32,11 +24,5 @@ void NotifyNvidiaReflexPresentEnd() noexcept;
 // emitting PC_LATENCY_PING (marker 8) to both PCLStats ETW and NVAPI.
 // Returns true if msg matched the registered PCLStats ping message.
 bool HandleNvidiaReflexWindowMessage(unsigned int msg) noexcept;
-
-// Suppresses NVAPI Reflex sleep and latency markers across swapchain mode/buffer transitions
-// (SetFullscreenState, ResizeBuffers, ResizeTarget) so neither Thread 1 nor WndProc pings
-// re-enter the driver mid-transition.
-void BeginNvidiaReflexSwapChainTransition() noexcept;
-void EndNvidiaReflexSwapChainTransition() noexcept;
 
 } // namespace ru::display

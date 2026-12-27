@@ -83,7 +83,7 @@ Unlocks the render framerate while keeping simulation locked at 30 Hz and preven
   - raises Frostbite's cap to `10000` when uncapped or when Anti-Lag 2 / Reflex caps frames so limiters never fight each other
 - Bypasses `GameTime::tick` Mode 4's trailing 8-sample sim-frame average clamp so occasional slow 30 Hz ticks cannot drag down render pacing
 - Disables `GameTimeSettings.DoubleNoTickWait` to eliminate redundant sleeps on non-sim frames
-- Extends `fb::isWindowVisible` to require foreground focus so Borderless and Windowed modes engage Frostbite's 10 FPS background throttle on Alt-Tab
+- Extends `fb::isWindowVisible` to require foreground focus and raises `GameTimeSettings.MaxInactiveVariableFps` from 10 to 30 so unfocused Borderless/Windowed and minimized windows throttle to 30 FPS without dropping below the 30 Hz simulation and network tick rate
 - Re-syncs 11 Frostbite settings containers via live reflection on Lua, settings, console flushes, and periodic Present checks so the engine cannot revert mod settings
   - caches validated `SettingsManager` container pointers across 500 ms ticks and throttles unchanged `GstInput` deadzone sync to 5 s to cut periodic overhead
 - Unlocks `JobManager`'s processor cap from 6 up to 16 logical cores (`JobSystemOpt`) to scale CPU workloads across modern multi-core CPUs
@@ -467,13 +467,12 @@ Adds native Single-Player pause, intro skipping, faster loading, save integrity 
   - bypasses FreeRoam wait timeouts caused by aggroed cops, handles 15 s timeout and 0-participant launch fallbacks, and replaces `-NaN` centroids with the player's start position
 
 ## 11. Online, Networking & Discord Rich Presence
-Handles offline sign-in, in-process Blaze forwarding, multiplayer packet pacing, online parser security fixes, and Discord Rich Presence.
+Handles offline sign-in, multiplayer packet pacing, online parser security fixes, and Discord Rich Presence.
 - Bypasses dead EA `00090005` server shutdown boot popups via native offline singleplayer sign-in while preserving local saves and DLC
   - probes `gosredirector.ea.com` asynchronously (ignoring dead `159.153.0.0/16` EA IPs and unlistening loopback entries via live port `42127` checks) so custom servers like TurboRivals sign in automatically
-- Forwards 7 Blaze hostnames in-process via `WS2_32.dll!gethostbyname` IAT (`BlazeRedirector`) so custom servers work without editing Windows `hosts`
 - Fixes AllDrive multi-peer high-FPS packet flooding (`EnginePeer::sendPackets`) by keeping multi-peer hosts on `dt`-paced send timers
 - Moves `ClientSessionStatsEntity` from `PostFrame` to `PostSim` (30 Hz) to cut 2x-8x redundant FreeDrive CPU work
-- Fixes online, XML, JSON, DIME, and Origin Rich Presence bugs (`IntroSkipFix`) for security and stability
+- Fixes online, XML, JSON, DIME, and Origin Rich Presence bugs (`OnlineNetworkFix`) for security and stability
   - patches `Blaze::QosManager::qosCallback` from `or` to `test` so uncontacted QoS probes stop corrupting external IP/port state
   - bounds-checks `Blaze::Xml2Decoder::startElement` stack depth (`< 31`) and clamps `DirtySDK::QosApiParseFirewallResponse` `numinterfaces` (`[0, 2]`) against remote heap overflows
   - fixes `Blaze::HttpProtocolUtil::getContentTypeFromMimeType` length mismatch (`0x17` to `0x11`) for `"application/heat;"`

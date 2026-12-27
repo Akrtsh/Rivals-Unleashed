@@ -41,7 +41,6 @@ EffectiveAaScaleState ResolveEffectiveAaScaleState() noexcept;
 
 void SetJitterModeOverride(JitterMode mode) noexcept; // Profiler Ctrl+F7 / upscaler control
 void ClearJitterModeOverride() noexcept;
-JitterMode GetEffectiveJitterMode(uint32_t worldRendererAaMode) noexcept;
 
 // Sets Halton period (using explicitPeriod when > 0, else ratio-derived period)
 // and writes ShaderSystemSettings::MipmapBias (+0x34).
@@ -49,6 +48,10 @@ void SetUpscaleRatioForJitter(
     float ratio,
     MipBiasMode biasMode = MipBiasMode::NonTemporal,
     uint32_t explicitPeriod = 0u) noexcept;
+// Sets or clears the upscaler-owned Halton period override so
+// WorldRenderSettingsSync preserves it in FidelityFX mode.
+void SetUpscalerJitterPeriodOverride(uint32_t period) noexcept;
+void ClearUpscalerJitterPeriodOverride() noexcept;
 uint32_t GetConfiguredHaltonPeriod() noexcept;
 float GetAppliedMipmapBias() noexcept;
 

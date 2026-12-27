@@ -9,6 +9,7 @@
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/HavokPhysicsFix.h"
 #include "frostbite/Types.h"
 #include "interpolation/CameraInterpolation.h"
@@ -193,7 +194,9 @@ ScreenEffectEntityNative* __fastcall Hooked_ScreenEffect_Ctor(
         ret->m_rotationZ = 0.0f;
         ret->m_prevRotationZ = 0.0f;
         ret->m_prevDeltaTime = 1.0f / 30.0f;
-        *g_screenEffectStates->GetOrCreateShared(ret) = ScreenEffectInterpState{};
+        g_screenEffectStates->WithOrCreateMut(ret, [](ScreenEffectInterpState& st) {
+            st = ScreenEffectInterpState{};
+        });
     }
     return ret;
 }
@@ -211,10 +214,10 @@ void __fastcall Hooked_ScreenEffect_OnInit(ScreenEffectEntityNative* self, const
 
 void __fastcall Hooked_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, const EntityDeinitInfo& info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-    if (auto st = g_screenEffectStates->FindShared(self)) {
-        st->simInitialized = false;
-        st->rotInitialized = false;
-    }
+    (void)g_screenEffectStates->WithFoundMut(self, [](ScreenEffectInterpState& st) {
+        st.simInitialized = false;
+        st.rotInitialized = false;
+    });
     if (const ScreenEffectOnDeinitFn orig = o_screenEffectOnDeinit.load(std::memory_order_acquire)) {
         orig(self, info);
     }
@@ -245,31 +248,33 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
         return;
     }
 
-    auto st = g_screenEffectStates->GetOrCreateShared(this);
-
     if (info.updatePass == fb::UpdatePass_PostSim) {
         fb::Vec3 curVel{};
-        if (vehicle->tryGetLinearVelocity(curVel)) {
-            const fb::Vec3 curAcc = vehicle->accelerationWorldSpace();
-            if (!st->simInitialized) {
-                st->prevVehicleVel = curVel;
-                st->currentVehicleVel = curVel;
-                st->prevVehicleAccel = curAcc;
-                st->currentVehicleAccel = curAcc;
-                st->simInitialized = true;
-            } else {
-                st->prevVehicleVel = st->currentVehicleVel;
-                st->currentVehicleVel = curVel;
-                st->prevVehicleAccel = st->currentVehicleAccel;
-                st->currentVehicleAccel = curAcc;
+        const bool hasVel = vehicle->tryGetLinearVelocity(curVel);
+        const fb::Vec3 curAcc = hasVel ? vehicle->accelerationWorldSpace() : fb::Vec3{};
+        g_screenEffectStates->WithOrCreateMut(this, [&](ScreenEffectInterpState& st) {
+            if (!hasVel) {
+                return;
             }
-        }
+            if (!st.simInitialized) {
+                st.prevVehicleVel = curVel;
+                st.currentVehicleVel = curVel;
+                st.prevVehicleAccel = curAcc;
+                st.currentVehicleAccel = curAcc;
+                st.simInitialized = true;
+            } else {
+                st.prevVehicleVel = st.currentVehicleVel;
+                st.currentVehicleVel = curVel;
+                st.prevVehicleAccel = st.currentVehicleAccel;
+                st.currentVehicleAccel = curAcc;
+            }
+        });
 
         const bool prevIsElectrified = m_isElectrified;
         m_isElectrified = vehicle->electrifiedAmount() > 0.000001f;
         if (m_isElectrified != prevIsElectrified) {
             using FireEventFn = void(__fastcall*)(void*, void*, void*, int32_t);
-            auto fireEvent = reinterpret_cast<FireEventFn>(0x140240550ULL);
+            auto fireEvent = reinterpret_cast<FireEventFn>(ru::frostbite::kAddrEntityFireEvent);
             fireEvent(
                 this,
                 m_entityBus,
@@ -295,11 +300,16 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
     fb::LinearTransform cameraTransform = activeCamera->getTransform();
     (void)TryEvaluateInterpolatedCameraTransform(activeCamera, t, cameraTransform);
 
-    if (st->simInitialized) {
-        const fb::Vec3 lerpVel = fb::LerpVec3(st->prevVehicleVel, st->currentVehicleVel, t);
+    ScreenEffectInterpState snapshot{};
+    (void)g_screenEffectStates->WithFoundConst(this, [&snapshot](const ScreenEffectInterpState& st) {
+        snapshot = st;
+    });
+
+    if (snapshot.simInitialized) {
+        const fb::Vec3 lerpVel = fb::LerpVec3(snapshot.prevVehicleVel, snapshot.currentVehicleVel, t);
         m_velocity = fb::invRotate(lerpVel, cameraTransform);
 
-        const fb::Vec3 lerpAccel = fb::LerpVec3(st->prevVehicleAccel, st->currentVehicleAccel, t);
+        const fb::Vec3 lerpAccel = fb::LerpVec3(snapshot.prevVehicleAccel, snapshot.currentVehicleAccel, t);
         m_acceleration = fb::invRotate(lerpAccel, cameraTransform);
     }
 
@@ -312,29 +322,41 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
         auto getRotationZ = reinterpret_cast<GetRotationZFn>(0x1402AEC20ULL);
         const float rotationZ = getRotationZ(&cameraTransform);
 
-        if (!st->rotInitialized) {
+        // Wrap per-frame heading delta into [-pi, pi] to prevent +/-180 deg discontinuity spikes,
+        // and exponentially smooth over a constant 1/30 s time horizon (~66.7 ms settle, matching
+        // vanilla 30 FPS 2-frame differentiation without amplifying angular jitter at 60-240 FPS).
+        constexpr float kTwoPi = 6.283185307179586f;
+        const float dt = (std::isfinite(info.deltaTime) && info.deltaTime > 1e-5f)
+                             ? info.deltaTime
+                             : 0.0f;
+        const float deltaRot   = (dt > 0.0f) ? std::remainder(rotationZ - m_rotationZ, kTwoPi) : 0.0f;
+        const float instAngVel = (dt > 0.0f) ? (deltaRot / dt) : 0.0f;
+        const float alpha      = (dt > 0.0f) ? (1.0f - std::exp(-dt * 30.0f)) : 0.0f;
+
+        bool wasRotInit = false;
+        float outSmoothedAngVelZ = 0.0f;
+        g_screenEffectStates->WithOrCreateMut(this, [&](ScreenEffectInterpState& st) {
+            wasRotInit = st.rotInitialized;
+            if (!st.rotInitialized) {
+                st.smoothedAngVelZ = 0.0f;
+                st.rotInitialized = true;
+                outSmoothedAngVelZ = 0.0f;
+            } else if (dt > 0.0f) {
+                const float prevSmoothed = std::isfinite(st.smoothedAngVelZ) ? st.smoothedAngVelZ : 0.0f;
+                const float smoothed     = prevSmoothed + (instAngVel - prevSmoothed) * alpha;
+                st.smoothedAngVelZ       = std::isfinite(smoothed) ? smoothed : 0.0f;
+                outSmoothedAngVelZ       = st.smoothedAngVelZ;
+            }
+        });
+
+        if (!wasRotInit) {
             m_rotationZ = rotationZ;
             m_prevRotationZ = rotationZ;
             m_prevDeltaTime = (info.deltaTime > 1e-5f) ? info.deltaTime : (1.0f / 30.0f);
-            st->smoothedAngVelZ = 0.0f;
             m_cameraAngularVelocityZ = 0.0f;
-            st->rotInitialized = true;
         } else {
-            // Wrap per-frame heading delta into [-pi, pi] to prevent +/-180 deg discontinuity spikes,
-            // and exponentially smooth over a constant 1/30 s time horizon (~66.7 ms settle, matching
-            // vanilla 30 FPS 2-frame differentiation without amplifying angular jitter at 60-240 FPS).
-            constexpr float kTwoPi = 6.283185307179586f;
-            const float dt = (std::isfinite(info.deltaTime) && info.deltaTime > 1e-5f)
-                                 ? info.deltaTime
-                                 : 0.0f;
             if (dt > 0.0f) {
-                const float deltaRot   = std::remainder(rotationZ - m_rotationZ, kTwoPi);
-                const float instAngVel = deltaRot / dt;
-                const float alpha      = 1.0f - std::exp(-dt * 30.0f);
-                const float prevSmoothed = std::isfinite(st->smoothedAngVelZ) ? st->smoothedAngVelZ : 0.0f;
-                const float smoothed     = prevSmoothed + (instAngVel - prevSmoothed) * alpha;
-                st->smoothedAngVelZ      = std::isfinite(smoothed) ? smoothed : 0.0f;
-                m_cameraAngularVelocityZ = st->smoothedAngVelZ;
+                m_cameraAngularVelocityZ = outSmoothedAngVelZ;
                 m_prevDeltaTime          = dt;
             }
             m_prevRotationZ = m_rotationZ;
@@ -424,21 +446,36 @@ std::atomic<TransformMulDtorFn>     o_transformMulDtor{nullptr};
 ru::NoDestruct<SafetyHookInline> g_transformMulWriteOutHook{};
 
 bool __fastcall IsTransformMulInstanceActive(const TransformMultiplierNative* self) {
-    const auto st = g_transformMulStates->FindShared(self);
-    return st != nullptr && st->optedIn && st->registeredInUpdater.load(std::memory_order_acquire);
+    bool active = false;
+    (void)g_transformMulStates->WithFoundConst(self, [&active](const TransformMulInterpState& st) {
+        active = st.optedIn && st.registeredInUpdater.load(std::memory_order_acquire);
+    });
+    return active;
 }
 
-void UnregisterTransformMulFromUpdater(TransformMultiplierNative* self, TransformMulInterpState& st) {
+void UnregisterTransformMulFromUpdater(TransformMultiplierNative* self) {
+    bool exists = false;
+    (void)g_transformMulStates->WithFoundConst(self, [&exists](const TransformMulInterpState&) {
+        exists = true;
+    });
+    if (!exists) {
+        return;
+    }
     fb::UpdaterSrwLockGuard guard(TransformMulDualUpdater::lock());
-    if (st.registeredInUpdater.load(std::memory_order_relaxed)) {
-        if (g_transformMulUpdater != nullptr &&
-            st.registeredUpdater == static_cast<fb::Updater*>(g_transformMulUpdater)) {
-            g_transformMulUpdater->removeInstance(self);
-        }
+    fb::Updater* registeredUpdater = nullptr;
+    bool wasRegistered = false;
+    const bool found = g_transformMulStates->WithFoundMut(self, [&](TransformMulInterpState& st) {
+        wasRegistered = st.registeredInUpdater.load(std::memory_order_relaxed);
+        registeredUpdater = st.registeredUpdater;
         st.registeredUpdater = nullptr;
         st.registeredInUpdater.store(false, std::memory_order_release);
+        st.hasValidHistory = false;
+    });
+    if (found && wasRegistered &&
+        g_transformMulUpdater != nullptr &&
+        registeredUpdater == static_cast<fb::Updater*>(g_transformMulUpdater)) {
+        g_transformMulUpdater->removeInstance(self);
     }
-    st.hasValidHistory = false;
 }
 
 void __fastcall Hooked_TransformMul_OnCreate(TransformMultiplierNative* self, const EntityCreationInfoStub& info) {
@@ -446,10 +483,8 @@ void __fastcall Hooked_TransformMul_OnCreate(TransformMultiplierNative* self, co
     if (*g_transformMulOnCreateHook) {
         g_transformMulOnCreateHook->call<void, TransformMultiplierNative*, const EntityCreationInfoStub&>(self, info);
     }
-    if (auto prevSt = g_transformMulStates->FindShared(self)) {
-        UnregisterTransformMulFromUpdater(self, *prevSt);
-        g_transformMulStates->Erase(self);
-    }
+    UnregisterTransformMulFromUpdater(self);
+    g_transformMulStates->Erase(self);
 
     if (!self->m_data || !info.entityBus) {
         return;
@@ -458,21 +493,24 @@ void __fastcall Hooked_TransformMul_OnCreate(TransformMultiplierNative* self, co
     ru::frostbite::NotifyEntityBus(info.entityBus, self->m_data);
 
     if (ru::frostbite::IsInterpolatedMultiplierData(self->m_data)) {
-        auto st = g_transformMulStates->GetOrCreateShared(self);
-        st->ResetForCreate();
-        st->optedIn = true;
-
+        fb::PropertyWriter<fb::LinearTransform> createdOut{};
         fb::LinearTransform ident(fb::LinearTransform::Identity);
         using CreateFieldOverrideFn = fb::PropertyWriterBase*(__fastcall*)(
             void*, fb::PropertyWriterBase*, void*, int32_t, uintptr_t, void*);
         auto createFieldOverride = reinterpret_cast<CreateFieldOverrideFn>(0x14023FC00ULL);
         createFieldOverride(
             info.entityBus,
-            &st->interpolatedOut,
+            &createdOut,
             self->m_data,
             kFieldHash_InterpolatedOut,
             0x1419F5640ULL,
             &ident);
+
+        g_transformMulStates->WithOrCreateMut(self, [&createdOut](TransformMulInterpState& st) {
+            st.ResetForCreate();
+            st.optedIn = true;
+            st.interpolatedOut = createdOut;
+        });
     }
 }
 
@@ -482,13 +520,25 @@ void __fastcall Hooked_TransformMul_OnInit(TransformMultiplierNative* self, cons
         g_transformMulOnInitHook->call<void, TransformMultiplierNative*, const EntityInitInfo&>(self, info);
     }
 
-    auto st = g_transformMulStates->FindShared(self);
-    if (!st || !st->optedIn || !st->interpolatedOut.hasOutgoingConnections()) {
+    bool shouldRegister = false;
+    (void)g_transformMulStates->WithFoundConst(self, [&shouldRegister](const TransformMulInterpState& st) {
+        shouldRegister = st.optedIn && st.interpolatedOut.hasOutgoingConnections();
+    });
+    if (!shouldRegister) {
         return;
     }
 
     fb::UpdaterSrwLockGuard guard(TransformMulDualUpdater::lock());
-    st->hasValidHistory = false;
+    bool optedIn = false;
+    const bool found = g_transformMulStates->WithFoundMut(self, [&optedIn](TransformMulInterpState& st) {
+        optedIn = st.optedIn && st.interpolatedOut.hasOutgoingConnections();
+        if (optedIn) {
+            st.hasValidHistory = false;
+        }
+    });
+    if (!found || !optedIn) {
+        return;
+    }
 
     if (!g_transformMulUpdater && fb::s_levelArena) {
         g_transformMulUpdater = new (*fb::s_levelArena) TransformMulDualUpdater(
@@ -503,20 +553,26 @@ void __fastcall Hooked_TransformMul_OnInit(TransformMultiplierNative* self, cons
 
     if (g_transformMulUpdater) {
         auto* updaterAsBase = static_cast<fb::Updater*>(g_transformMulUpdater);
-        if (!st->registeredInUpdater.load(std::memory_order_relaxed) ||
-            st->registeredUpdater != updaterAsBase) {
+        bool needsAdd = false;
+        (void)g_transformMulStates->WithFoundConst(self, [&](const TransformMulInterpState& st) {
+            needsAdd = st.optedIn &&
+                       st.interpolatedOut.hasOutgoingConnections() &&
+                       (!st.registeredInUpdater.load(std::memory_order_relaxed) ||
+                        st.registeredUpdater != updaterAsBase);
+        });
+        if (needsAdd) {
             g_transformMulUpdater->addInstance(self);
-            st->registeredUpdater = updaterAsBase;
-            st->registeredInUpdater.store(true, std::memory_order_release);
+            (void)g_transformMulStates->WithFoundMut(self, [updaterAsBase](TransformMulInterpState& st) {
+                st.registeredUpdater = updaterAsBase;
+                st.registeredInUpdater.store(true, std::memory_order_release);
+            });
         }
     }
 }
 
 void __fastcall Hooked_TransformMul_OnDeinit(TransformMultiplierNative* self, const EntityDeinitInfo& info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-    if (auto st = g_transformMulStates->FindShared(self)) {
-        UnregisterTransformMulFromUpdater(self, *st);
-    }
+    UnregisterTransformMulFromUpdater(self);
     if (const TransformMulOnDeinitFn orig = o_transformMulOnDeinit.load(std::memory_order_acquire)) {
         orig(self, info);
     }
@@ -524,10 +580,7 @@ void __fastcall Hooked_TransformMul_OnDeinit(TransformMultiplierNative* self, co
 
 void* __fastcall Hooked_TransformMul_Dtor(TransformMultiplierNative* self, uintptr_t flags) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-    auto st = g_transformMulStates->FindShared(self);
-    if (st) {
-        UnregisterTransformMulFromUpdater(self, *st);
-    }
+    UnregisterTransformMulFromUpdater(self);
     g_transformMulStates->Erase(self);
     const TransformMulDtorFn orig = o_transformMulDtor.load(std::memory_order_acquire);
     return orig ? orig(self, flags) : nullptr;
@@ -535,8 +588,11 @@ void* __fastcall Hooked_TransformMul_Dtor(TransformMultiplierNative* self, uintp
 
 void __fastcall Hooked_TransformMul_WriteOut(TransformMultiplierNative* self) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-    auto st = g_transformMulStates->FindShared(self);
-    if (!st || !st->optedIn) {
+    bool optedIn = false;
+    (void)g_transformMulStates->WithFoundConst(self, [&optedIn](const TransformMulInterpState& st) {
+        optedIn = st.optedIn;
+    });
+    if (!optedIn) {
         // Fast path for the 99.9% of TransformMultiplierEntity instances that do not interpolate.
         if (*g_transformMulWriteOutHook) {
             g_transformMulWriteOutHook->call<void>(self);
@@ -558,52 +614,95 @@ void __fastcall Hooked_TransformMul_WriteOut(TransformMultiplierNative* self) {
     }
     self->m_out = mul;
 
-    if (st->interpolatedOut.hasOutgoingConnections()) {
-        st->outCache = mul;
-    }
+    (void)g_transformMulStates->WithFoundMut(self, [&mul](TransformMulInterpState& st) {
+        if (st.interpolatedOut.hasOutgoingConnections()) {
+            st.outCache = mul;
+        }
+    });
 }
 
 void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-    auto st = g_transformMulStates->FindShared(this);
-    if (!st ||
-        !st->optedIn ||
-        !st->registeredInUpdater.load(std::memory_order_acquire) ||
-        !st->interpolatedOut.hasOutgoingConnections()) {
+
+    if (info.updatePass == fb::UpdatePass_PostSim) {
+        bool active = false;
+        fb::LinearTransform outCacheSnapshot(fb::LinearTransform::Identity);
+        (void)g_transformMulStates->WithFoundConst(this, [&](const TransformMulInterpState& st) {
+            if (!st.optedIn ||
+                !st.registeredInUpdater.load(std::memory_order_acquire) ||
+                !st.interpolatedOut.hasOutgoingConnections()) {
+                return;
+            }
+            outCacheSnapshot = st.outCache;
+            active = true;
+        });
+        if (!active) {
+            return;
+        }
+
+        const fb::Quat curRot(outCacheSnapshot);
+        constexpr float kTeleportThresholdSq = 400.0f;
+        (void)g_transformMulStates->WithFoundMut(this, [&](TransformMulInterpState& st) {
+            if (!st.optedIn ||
+                !st.registeredInUpdater.load(std::memory_order_relaxed) ||
+                !st.interpolatedOut.hasOutgoingConnections()) {
+                return;
+            }
+            if (!st.hasValidHistory ||
+                fb::DistanceSqVec3(outCacheSnapshot.trans, st.currentPosition) > kTeleportThresholdSq) {
+                st.prevPosition = outCacheSnapshot.trans;
+                st.currentPosition = outCacheSnapshot.trans;
+                st.prevOrientation = curRot;
+                st.currentOrientation = curRot;
+                st.hasValidHistory = true;
+            } else {
+                st.prevPosition = st.currentPosition;
+                st.currentPosition = outCacheSnapshot.trans;
+                st.prevOrientation = st.currentOrientation;
+                st.currentOrientation = curRot;
+            }
+        });
         return;
     }
 
-    if (info.updatePass == fb::UpdatePass_PostSim) {
-        const fb::Quat curRot(st->outCache);
-        constexpr float kTeleportThresholdSq = 400.0f;
-        if (!st->hasValidHistory || fb::DistanceSqVec3(st->outCache.trans, st->currentPosition) > kTeleportThresholdSq) {
-            st->prevPosition = st->outCache.trans;
-            st->currentPosition = st->outCache.trans;
-            st->prevOrientation = curRot;
-            st->currentOrientation = curRot;
-            st->hasValidHistory = true;
-        } else {
-            st->prevPosition = st->currentPosition;
-            st->currentPosition = st->outCache.trans;
-            st->prevOrientation = st->currentOrientation;
-            st->currentOrientation = curRot;
+    if (info.updatePass == fb::UpdatePass_PostFrame && !ru::state::IsSimulationPaused()) {
+        bool active = false;
+        fb::Vec3 prevPos{};
+        fb::Vec3 currPos{};
+        fb::Quat prevRot{};
+        fb::Quat currRot{};
+        uint32_t outCacheTagW = 0u;
+        fb::PropertyWriter<fb::LinearTransform> outWriter{};
+        (void)g_transformMulStates->WithFoundConst(this, [&](const TransformMulInterpState& st) {
+            if (!st.optedIn ||
+                !st.registeredInUpdater.load(std::memory_order_acquire) ||
+                !st.interpolatedOut.hasOutgoingConnections() ||
+                !st.hasValidHistory) {
+                return;
+            }
+            prevPos = st.prevPosition;
+            currPos = st.currentPosition;
+            prevRot = st.prevOrientation;
+            currRot = st.currentOrientation;
+            outCacheTagW = st.outCache.trans.simdValue.m128_u32[3];
+            outWriter = st.interpolatedOut;
+            active = true;
+        });
+        if (!active) {
+            return;
         }
-    }
 
-    if (info.updatePass == fb::UpdatePass_PostFrame &&
-        st->hasValidHistory &&
-        !ru::state::IsSimulationPaused()) {
         const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
-        const fb::Vec3 interpPos = fb::LerpVec3(st->prevPosition, st->currentPosition, t);
-        const fb::Quat interpRot = fb::slerp(st->prevOrientation, st->currentOrientation, t);
+        const fb::Vec3 interpPos = fb::LerpVec3(prevPos, currPos, t);
+        const fb::Quat interpRot = fb::slerp(prevRot, currRot, t);
         fb::LinearTransform interpT(interpRot, interpPos);
-        if (st->outCache.trans.simdValue.m128_u32[3] == kWorldSpaceTransformTag) {
+        if (outCacheTagW == kWorldSpaceTransformTag) {
             interpT.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
         }
-        if (!st->interpolatedOut.hasValue() ||
-            interpT != st->interpolatedOut.get() ||
-            (_mm_movemask_ps(_mm_cmpeq_ps(interpT.trans.simdValue, st->interpolatedOut.get().trans.simdValue)) != 0xF)) {
-            st->interpolatedOut = interpT;
+        if (!outWriter.hasValue() ||
+            interpT != outWriter.get() ||
+            (_mm_movemask_ps(_mm_cmpeq_ps(interpT.trans.simdValue, outWriter.get().trans.simdValue)) != 0xF)) {
+            outWriter = interpT;
         }
     }
 }
@@ -682,30 +781,43 @@ uintptr_t ResolveWeakEntityPtrSeh(uintptr_t weakTokSlotAddr) noexcept {
 }
 
 bool __fastcall IsEmpTargetInstanceActive(const EmpTargetEntityNative* self) {
-    const auto st = g_empTargetStates->FindShared(self);
-    return st != nullptr && st->registeredInUpdater.load(std::memory_order_acquire);
+    bool active = false;
+    (void)g_empTargetStates->WithFoundConst(self, [&active](const EmpTargetInterpState& st) {
+        active = st.registeredInUpdater.load(std::memory_order_acquire);
+    });
+    return active;
 }
 
-void UnregisterEmpTargetFromUpdater(EmpTargetEntityNative* self, EmpTargetInterpState& st) {
+void UnregisterEmpTargetFromUpdater(EmpTargetEntityNative* self) {
+    bool exists = false;
+    (void)g_empTargetStates->WithFoundConst(self, [&exists](const EmpTargetInterpState&) {
+        exists = true;
+    });
+    if (!exists) {
+        return;
+    }
     fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
-    if (st.registeredInUpdater.load(std::memory_order_relaxed)) {
-        if (g_empTargetUpdater != nullptr &&
-            st.registeredUpdater == static_cast<fb::Updater*>(g_empTargetUpdater)) {
-            g_empTargetUpdater->removeInstance(self);
-        }
+    fb::Updater* registeredUpdater = nullptr;
+    bool wasRegistered = false;
+    const bool found = g_empTargetStates->WithFoundMut(self, [&](EmpTargetInterpState& st) {
+        wasRegistered = st.registeredInUpdater.load(std::memory_order_relaxed);
+        registeredUpdater = st.registeredUpdater;
         st.registeredUpdater = nullptr;
         st.registeredInUpdater.store(false, std::memory_order_release);
+        st.hasTarget = false;
+        st.targetVehComp = nullptr;
+        st.postSimSeenThisTick = false;
+    });
+    if (found && wasRegistered &&
+        g_empTargetUpdater != nullptr &&
+        registeredUpdater == static_cast<fb::Updater*>(g_empTargetUpdater)) {
+        g_empTargetUpdater->removeInstance(self);
     }
-    st.hasTarget = false;
-    st.targetVehComp = nullptr;
-    st.postSimSeenThisTick = false;
 }
 
 void __fastcall Hooked_EmpTarget_OnDeinit(EmpTargetEntityNative* self, const EntityDeinitInfo& info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-    if (auto st = g_empTargetStates->FindShared(self)) {
-        UnregisterEmpTargetFromUpdater(self, *st);
-    }
+    UnregisterEmpTargetFromUpdater(self);
     if (const EmpTargetOnDeinitFn orig = o_empTargetOnDeinit.load(std::memory_order_acquire)) {
         orig(self, info);
     }
@@ -713,9 +825,7 @@ void __fastcall Hooked_EmpTarget_OnDeinit(EmpTargetEntityNative* self, const Ent
 
 void* __fastcall Hooked_EmpTarget_Dtor(EmpTargetEntityNative* self, uintptr_t flags) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-    if (auto st = g_empTargetStates->FindShared(self)) {
-        UnregisterEmpTargetFromUpdater(self, *st);
-    }
+    UnregisterEmpTargetFromUpdater(self);
     g_empTargetStates->Erase(self);
     const EmpTargetDtorFn orig = o_empTargetDtor.load(std::memory_order_acquire);
     return orig ? orig(self, flags) : nullptr;
@@ -761,12 +871,11 @@ void __fastcall Hooked_TargetSlot_Update(void* slot, const fb::UpdateInfo& info)
     if (!ru::seh::SafeReadI32(slotAddr + 0x2CULL, state) ||
         afterTargetVeh == 0ULL ||
         (state != 3 && state != 4 && state != 5)) {
-        if (auto st = g_empTargetStates->FindShared(targetEntity)) {
-            fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
-            st->hasTarget = false;
-            st->targetVehComp = nullptr;
-            st->postSimSeenThisTick = false;
-        }
+        (void)g_empTargetStates->WithFoundMut(targetEntity, [](EmpTargetInterpState& st) {
+            st.hasTarget = false;
+            st.targetVehComp = nullptr;
+            st.postSimSeenThisTick = false;
+        });
         return;
     }
 
@@ -776,12 +885,11 @@ void __fastcall Hooked_TargetSlot_Update(void* slot, const fb::UpdateInfo& info)
         !ru::seh::IsPlausibleUserPtr(vehCompAddr) ||
         !ru::seh::SafeReadPtr(vehCompAddr, vehCompVft) ||
         vehCompVft != kVtableClientRaceVehCompEmp) {
-        if (auto st = g_empTargetStates->FindShared(targetEntity)) {
-            fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
-            st->hasTarget = false;
-            st->targetVehComp = nullptr;
-            st->postSimSeenThisTick = false;
-        }
+        (void)g_empTargetStates->WithFoundMut(targetEntity, [](EmpTargetInterpState& st) {
+            st.hasTarget = false;
+            st.targetVehComp = nullptr;
+            st.postSimSeenThisTick = false;
+        });
         return;
     }
 
@@ -806,17 +914,18 @@ void __fastcall Hooked_TargetSlot_Update(void* slot, const fb::UpdateInfo& info)
         ? beforeLoseElapsed
         : ((!sameTarget && afterLoseElapsed > 0.0f && afterLoseElapsed < 0.05f) ? 0.0f : afterLoseElapsed);
 
-    auto st = g_empTargetStates->GetOrCreateShared(targetEntity);
     fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
-    st->targetVehComp       = reinterpret_cast<const void*>(vehCompAddr);
-    st->prevLockElapsed     = prevLock;
-    st->currLockElapsed     = afterLockElapsed;
-    st->lockTime            = afterLockTime;
-    st->prevLoseElapsed     = prevLose;
-    st->currLoseElapsed     = afterLoseElapsed;
-    st->loseTime            = afterLoseTime;
-    st->hasTarget           = true;
-    st->postSimSeenThisTick = true;
+    g_empTargetStates->WithOrCreateMut(targetEntity, [&](EmpTargetInterpState& st) {
+        st.targetVehComp       = reinterpret_cast<const void*>(vehCompAddr);
+        st.prevLockElapsed     = prevLock;
+        st.currLockElapsed     = afterLockElapsed;
+        st.lockTime            = afterLockTime;
+        st.prevLoseElapsed     = prevLose;
+        st.currLoseElapsed     = afterLoseElapsed;
+        st.loseTime            = afterLoseTime;
+        st.hasTarget           = true;
+        st.postSimSeenThisTick = true;
+    });
 
     if (!g_empTargetUpdater && fb::s_levelArena) {
         g_empTargetUpdater = new (*fb::s_levelArena) EmpTargetPostFrameUpdater(
@@ -831,11 +940,17 @@ void __fastcall Hooked_TargetSlot_Update(void* slot, const fb::UpdateInfo& info)
 
     if (g_empTargetUpdater) {
         auto* updaterAsBase = static_cast<fb::Updater*>(g_empTargetUpdater);
-        if (!st->registeredInUpdater.load(std::memory_order_relaxed) ||
-            st->registeredUpdater != updaterAsBase) {
+        bool needsAdd = false;
+        (void)g_empTargetStates->WithFoundConst(targetEntity, [&](const EmpTargetInterpState& st) {
+            needsAdd = !st.registeredInUpdater.load(std::memory_order_relaxed) ||
+                       st.registeredUpdater != updaterAsBase;
+        });
+        if (needsAdd) {
             g_empTargetUpdater->addInstance(targetEntity);
-            st->registeredUpdater = updaterAsBase;
-            st->registeredInUpdater.store(true, std::memory_order_release);
+            (void)g_empTargetStates->WithFoundMut(targetEntity, [updaterAsBase](EmpTargetInterpState& st) {
+                st.registeredUpdater = updaterAsBase;
+                st.registeredInUpdater.store(true, std::memory_order_release);
+            });
         }
     }
 }
@@ -846,11 +961,6 @@ void EmpTargetEntityNative::update(const fb::UpdateInfo& info) {
         return;
     }
 
-    auto st = g_empTargetStates->FindShared(this);
-    if (!st) {
-        return;
-    }
-
     const void* vehComp = nullptr;
     float prevLock = 0.0f;
     float currLock = 0.0f;
@@ -858,37 +968,44 @@ void EmpTargetEntityNative::update(const fb::UpdateInfo& info) {
     float prevLose = 0.0f;
     float currLose = 0.0f;
     float loseTime = 0.0f;
-    {
-        fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
-        if (!st->hasTarget || st->targetVehComp == nullptr) {
+    bool active = false;
+    (void)g_empTargetStates->WithFoundMut(this, [&](EmpTargetInterpState& st) {
+        if (!st.hasTarget || st.targetVehComp == nullptr) {
             return;
         }
         // EntityWorld::postFrameUpdate (0x1403AE460) stores simTicks in low 16 bits of info.ticks.
         // If a sim tick ran on this frame without ClientTargetingEntity updating this slot, the target
         // was cleared or the targeting entity went inactive; stop pushing updates immediately.
         if ((info.ticks & 0xFFFFu) != 0u) {
-            if (!st->postSimSeenThisTick) {
-                st->hasTarget = false;
-                st->targetVehComp = nullptr;
+            if (!st.postSimSeenThisTick) {
+                st.hasTarget = false;
+                st.targetVehComp = nullptr;
                 return;
             }
-            st->postSimSeenThisTick = false;
+            st.postSimSeenThisTick = false;
         }
-        vehComp  = st->targetVehComp;
-        prevLock = st->prevLockElapsed;
-        currLock = st->currLockElapsed;
-        lockTime = st->lockTime;
-        prevLose = st->prevLoseElapsed;
-        currLose = st->currLoseElapsed;
-        loseTime = st->loseTime;
+        vehComp  = st.targetVehComp;
+        prevLock = st.prevLockElapsed;
+        currLock = st.currLockElapsed;
+        lockTime = st.lockTime;
+        prevLose = st.prevLoseElapsed;
+        currLose = st.currLoseElapsed;
+        loseTime = st.loseTime;
+        active   = true;
+    });
+    if (!active) {
+        return;
     }
 
     alignas(16) fb::LinearTransform interpT(fb::LinearTransform::Identity);
     if (!TryGetLiveVehicleInterpolatedBodyTransform(vehComp, interpT)) {
-        fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
-        st->hasTarget = false;
-        st->targetVehComp = nullptr;
-        st->postSimSeenThisTick = false;
+        (void)g_empTargetStates->WithFoundMut(this, [vehComp](EmpTargetInterpState& st) {
+            if (st.targetVehComp == vehComp) {
+                st.hasTarget = false;
+                st.targetVehComp = nullptr;
+                st.postSimSeenThisTick = false;
+            }
+        });
         return;
     }
 
@@ -924,11 +1041,8 @@ ru::NoDestruct<SafetyHookMid> g_uiCursorIntegrateMidHook{};
 ru::NoDestruct<SafetyHookMid> g_uiMapZoomMidHook{};
 ru::NoDestruct<SafetyHookMid> g_uiMapPanMidHook{};
 ru::NoDestruct<SafetyHookMid> g_allDriveMapRingMidHook{};
-ru::NoDestruct<SafetyHookMid> g_menuRenderRateInputMidHook{};
-ru::NoDestruct<SafetyHookMid> g_uiInputRepeatMidHook{};
 ru::NoDestruct<SafetyHookMid> g_hudBarRenderMidHook{};
 ru::NoDestruct<SafetyHookMid> g_hudMeterRenderMidHook{};
-ru::NoDestruct<SafetyHookMid> g_hudRotBarRenderMidHook{};
 ru::NoDestruct<SafetyHookMid> g_hudTexBarClipMidHook{};
 ru::NoDestruct<SafetyHookMid> g_rigidMeshProcAnimMidHook{};
 ru::NoDestruct<SafetyHookMid> g_rigidMeshProcAnimSimpleMidHook{};
@@ -1289,7 +1403,7 @@ bool ReadBuilderSimDeltaTime(uintptr_t builderAddr, float& outSimDt) noexcept {
 bool ReadStaticProxySimDeltaTime(const SafetyHookContext& ctx, float& outSimDt) noexcept {
     // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8;
     // orig_rsp + 0x48 (StaticModelProxy::cullCallback builder slot) lives at ctx.rsp + 0x50.
-    constexpr size_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+    using ru::hooks::kSafetyHookMidRspShift;
     uintptr_t builderAddr = 0;
     if (!ctx.rsp ||
         !ru::seh::SafeReadPtr(ctx.rsp + 0x48ULL + kSafetyHookMidRspShift, builderAddr)) {
@@ -1549,24 +1663,19 @@ void InstallUiAndWorldInterpolation() {
         constexpr uint8_t kPat2[2] = {0x00, 0x14};
         constexpr uint8_t kPat3[2] = {0x10, 0x14};
         constexpr uint8_t kPat4[2] = {0x20, 0x14};
-        const bool ok1 = ru::mem::PatchBytesVerified(
-            0x140914CAFULL, kExp1, kPat1, sizeof(kPat1), "ClientUIVehicleDisplayEntity::update(+0x13F0)");
-        const bool ok2 = ok1 && ru::mem::PatchBytesVerified(
-            0x140914CB7ULL, kExp2, kPat2, sizeof(kPat2), "ClientUIVehicleDisplayEntity::update(+0x1400)");
-        const bool ok3 = ok2 && ru::mem::PatchBytesVerified(
-            0x140914CBFULL, kExp3, kPat3, sizeof(kPat3), "ClientUIVehicleDisplayEntity::update(+0x1410)");
-        const bool ok4 = ok3 && ru::mem::PatchBytesVerified(
-            0x140914CC6ULL, kExp4, kPat4, sizeof(kPat4), "ClientUIVehicleDisplayEntity::update(+0x1420)");
-        if (!ok4) {
-            if (ok3) {
-                ru::mem::PatchBytes(0x140914CBFULL, kExp3, sizeof(kExp3));
-            }
-            if (ok2) {
-                ru::mem::PatchBytes(0x140914CB7ULL, kExp2, sizeof(kExp2));
-            }
-            if (ok1) {
-                ru::mem::PatchBytes(0x140914CAFULL, kExp1, sizeof(kExp1));
-            }
+        ru::hooks::HookTransaction uiVehTx;
+        uiVehTx.SetDrainCounter(&g_activeUiWorldCalls, 200);
+        if (uiVehTx.AddBytePatchVerified(
+                0x140914CAFULL, kExp1, kPat1, sizeof(kPat1), "ClientUIVehicleDisplayEntity::update(+0x13F0)") &&
+            uiVehTx.AddBytePatchVerified(
+                0x140914CB7ULL, kExp2, kPat2, sizeof(kPat2), "ClientUIVehicleDisplayEntity::update(+0x1400)") &&
+            uiVehTx.AddBytePatchVerified(
+                0x140914CBFULL, kExp3, kPat3, sizeof(kPat3), "ClientUIVehicleDisplayEntity::update(+0x1410)") &&
+            uiVehTx.AddBytePatchVerified(
+                0x140914CC6ULL, kExp4, kPat4, sizeof(kPat4), "ClientUIVehicleDisplayEntity::update(+0x1420)")) {
+            uiVehTx.Commit();
+        } else {
+            uiVehTx.Rollback();
         }
     }
 
@@ -1778,10 +1887,6 @@ void InstallUiAndWorldInterpolation() {
             0xF3, 0x0F, 0x11, 0x44, 0x24, 0x28, // movss dword ptr [rsp + 0x28], xmm0
             0x4C, 0x89, 0x4C, 0x24, 0x20,       // mov qword ptr [rsp + 0x20], r9
         };
-        static constexpr uint8_t kSigHudRotBarRender[11] = {
-            0xE8, 0x34, 0xBB, 0xFF, 0xFF, // call 0x14090edb0
-            0x8B, 0x93, 0xF4, 0x00, 0x00, 0x00, // mov edx, dword ptr [rbx + 0xf4]
-        };
         static constexpr uint8_t kSigHudTexBarClip[11] = {
             0x48, 0x63, 0x83, 0x00, 0x01, 0x00, 0x00, // movsxd rax, dword ptr [rbx + 0x100]
             0xF3, 0x0F, 0x5C, 0xF0,                   // subss xmm6, xmm0
@@ -1818,22 +1923,6 @@ void InstallUiAndWorldInterpolation() {
             "HudMeterRenderSmooth",
             kSigHudMeterRender,
             sizeof(kSigHudMeterRender));
-
-        TryInstallVerifiedMidHook(
-            0x140913277ULL,
-            0x140913220ULL,
-            0x1409132FDULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
-                    return;
-                }
-                ctx.xmm3.f32[0] = SmoothHudGaugeValue(ctx.rax, ctx.xmm3.f32[0]);
-            },
-            g_hudRotBarRenderMidHook,
-            "HudRotBarRenderSmooth",
-            kSigHudRotBarRender,
-            sizeof(kSigHudRotBarRender));
 
         TryInstallVerifiedMidHook(
             0x140909E95ULL,
@@ -2088,7 +2177,7 @@ void InstallUiAndWorldInterpolation() {
         constexpr uintptr_t kRetAddrPartComponentVel       = 0x14026B633ULL;
         constexpr uintptr_t kRetAddrStaticModelGroupVel    = 0x14026B545ULL;
         // orig_rsp + 0x78 (push r14 + sub rsp, 0x70), shifted +8 by SafetyHookMid trampoline push.
-        constexpr uintptr_t kApplyDetachedVelRetAddrOffset = 0x78ULL + sizeof(uintptr_t);
+        constexpr uintptr_t kApplyDetachedVelRetAddrOffset = 0x78ULL + ru::hooks::kSafetyHookMidRspShift;
         if (okClampConst &&
             ru::hooks::VerifyPrologueBytes(
                 kAddrBreakableLoadClamp, kSigBreakableLoadClamp, sizeof(kSigBreakableLoadClamp),
@@ -2430,7 +2519,7 @@ void InstallUiAndWorldInterpolation() {
                             return;
                         }
                     }
-                    const uintptr_t origRsp = ctx.rsp + sizeof(uintptr_t);
+                    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
                     for (size_t i = 0u; i < 8u; ++i) {
                         (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(
                             origRsp + 0x20ULL + i * sizeof(uintptr_t), existingTransform[i]);
@@ -2441,103 +2530,9 @@ void InstallUiAndWorldInterpolation() {
         }
     }
 
-    // Client::update (0x140281470..0x140281D07) skips Client::updateInput on ticks == 0 render
-    // frames whenever TimeScale > 1e-6 and !Main::isPaused(). In Hideout / Command Post / unpaused
-    // menus, that quantizes UI navigation input to 30 Hz (up to 33.3 ms lag and dropped fast taps).
-    // When ClientUIMenuRootWidgetEntity singleton (0x141D9ECF0) is active, route ticks == 0 frames
-    // into Client::updateInput(self, realDt, 0) (matching SP Pause behavior) while leaving live
-    // driving input cadence 100% untouched.
-    {
-        constexpr uintptr_t kAddrClientUpdateBegin  = 0x140281470ULL;
-        constexpr uintptr_t kAddrClientUpdateEnd    = 0x140281D07ULL;
-        constexpr uintptr_t kAddrMenuInputGateSite  = 0x140281A52ULL;
-        constexpr uintptr_t kAddrMenuInputCallSite  = 0x140281A5FULL;
-        constexpr uintptr_t kGlobalMenuRootPtr      = 0x141D9ECF0ULL;
-        constexpr uintptr_t kVtableMenuRootWidget   = 0x1415BE8A0ULL;
-        constexpr uint8_t   kSigMenuInputGate[13]   = {
-            0x48, 0x8B, 0x43, 0x50,
-            0x80, 0xB8, 0xDB, 0x00, 0x00, 0x00, 0x00,
-            0x74, 0x11,
-        };
-        if (ru::hooks::VerifyPrologueBytes(
-                kAddrMenuInputGateSite, kSigMenuInputGate, sizeof(kSigMenuInputGate),
-                "Client::update(MenuRenderRateInput)")) {
-            TryInstallVerifiedMidHook(
-                kAddrMenuInputGateSite,
-                kAddrClientUpdateBegin,
-                kAddrClientUpdateEnd,
-                [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                    uintptr_t menuRoot = 0ULL;
-                    uintptr_t menuVft  = 0ULL;
-                    if (ru::seh::SafeReadPtr(kGlobalMenuRootPtr, menuRoot) &&
-                        ru::seh::IsPlausibleUserPtr(menuRoot) &&
-                        ru::seh::SafeReadPtr(menuRoot, menuVft) &&
-                        menuVft == kVtableMenuRootWidget) {
-                        ctx.rip = kAddrMenuInputCallSite;
-                    }
-                },
-                g_menuRenderRateInputMidHook,
-                "Client::update(MenuRenderRateInput)");
-        }
-
-        // UIInputManager::updateActions (0x1403570A0..0x14035723F) runs at render FPS via
-        // UISystem::update and resets m_repeatTimer ([rax+0x28]) to 0 on fire without carrying
-        // fractional overshoot or accounting for the skipped dt on the fire frame. At 30 FPS its
-        // period is T_30 = (ceil(interval / (1/30)) + 1) * (1/30), whereas at 120/240 FPS it
-        // accelerates +23%..+85%. Preserve bit-exact 0.0f reset at <= 30 FPS and carry overshoot
-        // against T_30 at > 30 FPS so menu/EasyDrive repeat matches 30 FPS vanilla 1:1.
-        constexpr uintptr_t kAddrUiInputActionsBegin = 0x1403570A0ULL;
-        constexpr uintptr_t kAddrUiInputActionsEnd   = 0x14035723FULL;
-        constexpr uintptr_t kAddrUiRepeatResetSite   = 0x14035718BULL;
-        constexpr uintptr_t kAddrUiRepeatResumeSite  = 0x140357194ULL;
-        constexpr uint8_t   kSigUiRepeatReset[9]     = {
-            0xF3, 0x0F, 0x11, 0x50, 0x2C,             // movss dword ptr [rax + 0x2c], xmm2
-            0x44, 0x89, 0x60, 0x28,                   // mov dword ptr [rax + 0x28], r12d
-        };
-        if (ru::hooks::VerifyPrologueBytes(
-                kAddrUiRepeatResetSite, kSigUiRepeatReset, sizeof(kSigUiRepeatReset),
-                "UIInputManager::updateActions(RepeatCadence)")) {
-            TryInstallVerifiedMidHook(
-                kAddrUiRepeatResetSite,
-                kAddrUiInputActionsBegin,
-                kAddrUiInputActionsEnd,
-                [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                    float interval = 0.0f;
-                    if (!ru::seh::IsPlausibleUserPtr(ctx.rax) ||
-                        !ru::seh::SafeReadF32(ctx.rax + 0x20ULL, interval)) {
-                        return;
-                    }
-                    const float dt    = ctx.xmm6.f32[0];
-                    const float timer = ctx.xmm0.f32[0];
-                    float nextTimer   = 0.0f;
-                    constexpr float kRefDt30 = 1.0f / 30.0f;
-                    if (std::isfinite(dt) && dt > 1e-5f && dt < kRefDt30 - 1e-4f &&
-                        std::isfinite(interval) && interval >= 0.0f && std::isfinite(timer)) {
-                        const float refSteps =
-                            std::ceil((std::max)(0.0f, interval * 30.0f - 1e-4f)) + 1.0f;
-                        const float targetPeriod = refSteps * kRefDt30;
-                        const float minPreRoll   = interval - targetPeriod;
-                        const float maxCarry     = (interval > 1e-5f) ? (interval - 1e-5f) : -1e-5f;
-                        nextTimer = fb::clamp(timer + dt - targetPeriod, minPreRoll, maxCarry);
-                    }
-                    if (!SafeWriteF32(ctx.rax + 0x2CULL, ctx.xmm2.f32[0]) ||
-                        !SafeWriteF32(ctx.rax + 0x28ULL, nextTimer)) {
-                        return;
-                    }
-                    ctx.rip = kAddrUiRepeatResumeSite;
-                },
-                g_uiInputRepeatMidHook,
-                "UIInputManager::updateActions(RepeatCadence)");
-        }
-    }
-
-    ru::log::Info(
-        "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, UiRepeat=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/skipVel=%d/skipShard=%d/budget=%d/debrisOrder=%d).",
+    ru::log::Debug(
+        "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/skipVel=%d/skipShard=%d/budget=%d/debrisOrder=%d).",
         static_cast<bool>(*g_targetSlotUpdateHook) ? 1 : 0,
-        static_cast<bool>(*g_menuRenderRateInputMidHook) ? 1 : 0,
-        static_cast<bool>(*g_uiInputRepeatMidHook) ? 1 : 0,
         static_cast<bool>(*g_uiCursorMidHook) ? 1 : 0,
         static_cast<bool>(*g_uiCursorAccelMidHook) ? 1 : 0,
         static_cast<bool>(*g_uiCursorIntegrateMidHook) ? 1 : 0,
@@ -2545,7 +2540,6 @@ void InstallUiAndWorldInterpolation() {
         static_cast<bool>(*g_uiMapPanMidHook) ? 1 : 0,
         static_cast<bool>(*g_hudBarRenderMidHook) ? 1 : 0,
         static_cast<bool>(*g_hudMeterRenderMidHook) ? 1 : 0,
-        static_cast<bool>(*g_hudRotBarRenderMidHook) ? 1 : 0,
         static_cast<bool>(*g_hudTexBarClipMidHook) ? 1 : 0,
         static_cast<bool>(*g_rigidMeshProcAnimMidHook) ? 1 : 0,
         static_cast<bool>(*g_rigidMeshProcAnimSimpleMidHook) ? 1 : 0,

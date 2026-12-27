@@ -2,11 +2,13 @@
 #include "display/TiledLightsFix.h"
 #include "display/D3d11Helpers.h"
 
+#include "core/Callbacks.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -54,7 +56,7 @@ constexpr uint8_t kSigDrawTiledCsDispatch[8] = {
 };
 
 constexpr uint32_t  kShaderIdDeferredPointLightCs = 0x89u;
-constexpr uintptr_t kOffDx11CtxD3dContext         = 0x0018ULL;
+constexpr uintptr_t kOffDx11CtxD3dContext         = ru::frostbite::render::kOffDx11CtxD3dContext;
 constexpr uintptr_t kOffDx11CtxCachedCs           = 0x1D18ULL;
 constexpr uintptr_t kOffDx11CtxShaderId           = 0x1F4CULL;
 constexpr uintptr_t kOffPassParamsTwoUav          = 0x00D1ULL;
@@ -373,6 +375,7 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_dispatchMidHook{};
 std::atomic<uint32_t>         g_activeCalls{0u};
 std::atomic<bool>             g_installed{false};
+std::atomic<bool>             g_shuttingDown{false};
 std::atomic<bool>             g_loggedActive{false};
 
 SRWLOCK              g_shaderLock = SRWLOCK_INIT;
@@ -389,7 +392,7 @@ void ReleaseShadersLocked() noexcept {
 
 bool EnsureShadersReady(ID3D11DeviceContext* d3dCtx, bool twoUav, ID3D11ComputeShader*& outCs) noexcept {
     outCs = nullptr;
-    if (!d3dCtx) {
+    if (!d3dCtx || g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
 
@@ -400,6 +403,11 @@ bool EnsureShadersReady(ID3D11DeviceContext* d3dCtx, bool twoUav, ID3D11ComputeS
     }
 
     AcquireSRWLockExclusive(&g_shaderLock);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_shaderLock);
+        dev->Release();
+        return false;
+    }
     if (g_cachedDevice != dev) {
         ReleaseShadersLocked();
         g_cachedDevice  = dev;
@@ -460,6 +468,9 @@ bool EnsureShadersReady(ID3D11DeviceContext* d3dCtx, bool twoUav, ID3D11ComputeS
 
 void OnDrawTiledCsDispatchMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
 
     const uintptr_t renderCtx = ctx.rcx;
     const uintptr_t passParams = ctx.r14;
@@ -523,9 +534,23 @@ void OnDrawTiledCsDispatchMid(SafetyHookContext& ctx) noexcept {
     (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(renderCtx + kOffDx11CtxCachedCs, 0ULL);
 
     if (!g_loggedActive.exchange(true, std::memory_order_acq_rel)) {
-        ru::log::Info("TiledLightsFix: optimized DeferredPointLightCS active (6-plane + 2.5D Z-mask, %s).",
+        ru::log::Debug("TiledLightsFix: optimized DeferredPointLightCS active (6-plane + 2.5D Z-mask, %s).",
                       twoUavFlag != 0u ? "2-UAV SSSS" : "1-UAV");
     }
+}
+
+void ShutdownTiledLightsFix() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
+        ru::log::Warn("TiledLightsFix: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
+        return;
+    }
+    AcquireSRWLockExclusive(&g_shaderLock);
+    ReleaseShadersLocked();
+    g_compileFailed = false;
+    ReleaseSRWLockExclusive(&g_shaderLock);
 }
 
 } // namespace
@@ -560,7 +585,7 @@ void InstallTiledLightsFix() noexcept {
                 sizeof(kPatchedIntelJmp),
                 "TiledLightsFix::unblacklistIntel")) {
             anyInstalled = true;
-            ru::log::Info("TiledLightsFix: un-blacklisted Intel GPUs (0x8086) for tiled compute point lights @ 0x%llX.",
+            ru::log::Debug("TiledLightsFix: un-blacklisted Intel GPUs (0x8086) for tiled compute point lights @ 0x%llX.",
                           static_cast<unsigned long long>(kAddrIntelBlacklistJne));
         }
     }
@@ -581,7 +606,9 @@ void InstallTiledLightsFix() noexcept {
                 sizeof(kSigDrawTiledCsDispatch),
                 &OnDrawTiledCsDispatchMid,
                 "TiledLightsFix::dispatch")) {
+            g_shuttingDown.store(false, std::memory_order_release);
             tx.Commit();
+            ru::events::RegisterOnCleanExit(&ShutdownTiledLightsFix);
             anyInstalled = true;
             PrecompileHlslShaderAsync(
                 "TiledLightsFix",
@@ -599,7 +626,7 @@ void InstallTiledLightsFix() noexcept {
                 "CS_DeferredPointLight",
                 "cs_5_0",
                 kMacrosTwoUav);
-            ru::log::Info("TiledLightsFix: armed DeferredPointLightCS replacement @ 0x%llX.",
+            ru::log::Debug("TiledLightsFix: armed DeferredPointLightCS replacement @ 0x%llX.",
                           static_cast<unsigned long long>(kAddrDrawTiledCsDispatchCall));
         } else {
             tx.Rollback();

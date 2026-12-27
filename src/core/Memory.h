@@ -81,22 +81,6 @@ inline bool AsciiEqualsIgnoreCase(const char* a, const char* b, size_t maxLen = 
     return false;
 }
 
-inline bool AsciiEqualsIgnoreCase(const char* a, size_t aLen, const char* b) noexcept {
-    if (!a || !b) {
-        return false;
-    }
-    for (size_t i = 0; i < aLen; ++i) {
-        const char bc = b[i];
-        if (bc == '\0') {
-            return false;
-        }
-        if (AsciiLower(a[i]) != AsciiLower(bc)) {
-            return false;
-        }
-    }
-    return b[aLen] == '\0';
-}
-
 inline void CopySafeAsciiName(const char* src, char* dst, size_t dstSize) noexcept {
     if (!dst || dstSize == 0u) {
         return;

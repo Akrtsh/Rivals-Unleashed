@@ -3,7 +3,6 @@
 
 #include "display/D3d11Helpers.h"
 #include "display/DiaphragmDof.h"
-#include "display/FsrDx12Bridge.h"
 #include "display/JitterController.h"
 #include "display/MotionBlur.h"
 #include "display/MotionVectors.h"
@@ -17,6 +16,7 @@
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/EngineSettings.h"
+#include "frostbite/RendererLayout.h"
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -61,16 +61,16 @@ constexpr uint8_t   kSigWorldOverlayMid[12] = {
     0x49, 0x83, 0xBC, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x84, 0x96,
 };
 
-constexpr size_t kOffViewIndex                 = 0x00560ULL;
+constexpr size_t kOffViewIndex                 = ru::frostbite::render::kOffViewIndex;
 constexpr size_t kOffViewWorldViewMode         = 0x00588ULL;
 constexpr size_t kOffViewCurrRenderView        = 0x005D0ULL;
 constexpr size_t kOffViewIsCameraCut           = 0x01810ULL;
-constexpr size_t kOffViewInternalWidth         = 0x329B0ULL;
-constexpr size_t kOffViewInternalHeight        = 0x329B4ULL;
+constexpr size_t kOffViewInternalWidth         = ru::frostbite::render::kOffViewInternalWidth;
+constexpr size_t kOffViewInternalHeight        = ru::frostbite::render::kOffViewInternalHeight;
 constexpr size_t kOffViewOutputRenderTarget    = 0x329C0ULL;
 constexpr size_t kOffViewOutputViewport        = 0x329D0ULL;
 
-constexpr size_t kOffRenderViewViewportOffset  = 0x0040ULL;
+constexpr size_t kOffRenderViewViewportOffset  = ru::frostbite::render::kOffRenderViewViewportOff;
 constexpr size_t kOffRenderViewNearPlane       = 0x006CULL;
 constexpr size_t kOffRenderViewFarPlane        = 0x0070ULL;
 constexpr size_t kOffRenderViewProjMatrix      = 0x02D0ULL;
@@ -81,7 +81,7 @@ constexpr size_t kOffFinalPostViewport         = 0x0090ULL;
 constexpr size_t kOffFinalPostDstLdrRt         = 0x00A0ULL;
 constexpr size_t kOffFinalPostDstLdrTex        = 0x00A8ULL;
 
-constexpr size_t kOffDx11CtxD3dContext         = 0x0018ULL;
+constexpr size_t kOffDx11CtxD3dContext         = ru::frostbite::render::kOffDx11CtxD3dContext;
 
 constexpr size_t kOffDx11RefCount              = 0x0008ULL;
 constexpr size_t kDx11TextureCopyBytes         = 0x00C0ULL;
@@ -89,20 +89,20 @@ constexpr size_t kDx11TextureProxyBytes        = 0x0100ULL;
 constexpr size_t kOffDx11TextureWidth          = 0x0030ULL;
 constexpr size_t kOffDx11TextureHeight         = 0x0034ULL;
 constexpr size_t kOffDx11TextureFormat         = 0x0048ULL;
-constexpr size_t kOffDx11TextureD3dRes         = 0x0098ULL;
-constexpr size_t kOffDx11TextureSrvLinear      = 0x00A8ULL;
-constexpr size_t kOffDx11TextureSrv            = 0x00B0ULL;
+constexpr size_t kOffDx11TextureD3dRes         = ru::frostbite::render::kOffDx11TextureD3dRes;
+constexpr size_t kOffDx11TextureSrvLinear      = ru::frostbite::render::kOffDx11TextureSrvLinear;
+constexpr size_t kOffDx11TextureSrv            = ru::frostbite::render::kOffDx11TextureSrv;
 
 constexpr size_t    kDx11RenderTargetBytes     = 0x0128ULL;
 constexpr size_t    kDx11RenderTargetSetBytes  = 0x0180ULL;
 constexpr size_t    kDx11RtSetInnerOffset      = 0x0010ULL;
-constexpr uintptr_t kVtblDx11RenderTarget      = 0x1414E50A0ULL;
-constexpr uintptr_t kVtblDxRenderTargetSet     = 0x1414E5110ULL;
+constexpr uintptr_t kVtblDx11RenderTarget      = ru::frostbite::render::kVtblDx11RenderTarget;
+constexpr uintptr_t kVtblDxRenderTargetSet     = ru::frostbite::render::kVtblDxRenderTargetSet;
 constexpr size_t    kOffDx11RtWidth            = 0x0014ULL;
 constexpr size_t    kOffDx11RtHeight           = 0x0018ULL;
 constexpr size_t    kOffDx11RtRtvCount         = 0x0020ULL;
-constexpr size_t    kOffDx11RtRtv0             = 0x0028ULL;
-constexpr size_t    kOffDx11RtDsv              = 0x0068ULL;
+constexpr size_t    kOffDx11RtRtv0             = ru::frostbite::render::kOffDx11RtRtv0;
+constexpr size_t    kOffDx11RtDsv              = ru::frostbite::render::kOffDx11RtDsv;
 constexpr size_t    kOffDx11RtSetColorTex0     = 0x0138ULL;
 constexpr size_t    kOffDx11RtSetDepthTex      = 0x0178ULL;
 
@@ -1317,12 +1317,20 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
         return;
     }
 
-    if (!g_probedCapabilitiesInFinalPost.exchange(true, std::memory_order_acq_rel)) {
-        (void)ProbeFsrDx12Support(dev);
+    const UpscalerDelegate* del = g_upscalerDelegate.load(std::memory_order_acquire);
+    if (del != nullptr && !g_probedCapabilitiesInFinalPost.exchange(true, std::memory_order_acq_rel)) {
+        if (IsFidelityFxTemporalUpscaler(Config::Get().antiAliasing)) {
+            if (del->probeSupport != nullptr) {
+                del->probeSupport(dev);
+            }
+        } else if (del->startAsyncProbe != nullptr) {
+            del->startAsyncProbe(dev);
+        }
     }
 
     const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
-    const MotionVectorViewResources mvRes = GetMotionVectorViewResources(0u);
+    const ScopedMotionVectorViewResources mvGuard{ GetMotionVectorViewResources(0u) };
+    const MotionVectorViewResources& mvRes = mvGuard.res;
     const JitterViewState jit = GetJitterViewState(0u);
     float frameJxPx = jit.jitterPxX;
     float frameJyPx = jit.jitterPxY;
@@ -1373,7 +1381,6 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
     ReleaseSRWLockExclusive(&g_state->lock);
 
     // Path: Registered DX12 FidelityFX Upscaler Delegate (FSR 3.x / FSR 4.x).
-    const UpscalerDelegate* del = g_upscalerDelegate.load(std::memory_order_acquire);
     const bool useTemporalUpscalerPath =
         (del != nullptr && del->tryRunTemporalUpscale != nullptr &&
          IsFidelityFxTemporalUpscaler(aa.effectiveAa) && aa.effectiveScale <= 1.001f);
@@ -1403,7 +1410,8 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
                 ID3D11Resource*           finalRes   = cleanTex;
                 ID3D11ShaderResourceView* finalSrv   = cleanSrv;
                 bool                      finalOwned = false;
-                if (!IsFsrDebugViewActive()) {
+                const bool fsrDebugView = (del->isDebugViewActive != nullptr) && del->isDebugViewActive();
+                if (!fsrDebugView) {
                     (void)RunPostAaDofAndMotionBlurHdr(
                         dev, fpIn.d3dCtx, cleanTex, cleanSrv, dspW, dspH,
                         finalRes, finalSrv, finalOwned);
@@ -1485,7 +1493,8 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
             ID3D11Resource*           finalRes   = upRes;
             ID3D11ShaderResourceView* finalSrv   = upOut.upscaledHdrSrv;
             bool                      finalOwned = false;
-            if (!IsFsrDebugViewActive() && upRes != nullptr) {
+            const bool fsrDebugView = (del->isDebugViewActive != nullptr) && del->isDebugViewActive();
+            if (!fsrDebugView && upRes != nullptr) {
                 (void)RunPostAaDofAndMotionBlurHdr(
                     dev, fpIn.d3dCtx, upRes, upOut.upscaledHdrSrv, dspW, dspH,
                     finalRes, finalSrv, finalOwned);
@@ -1555,6 +1564,51 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
     if (*g_drawFinalPostHook) {
         g_drawFinalPostHook->call<void>(ppSystem, dx11RenderCtx, finalPostParams);
     }
+}
+
+void ShutdownTemporalAa() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    if (g_installed.exchange(false, std::memory_order_acq_rel)) {
+        g_worldOverlayMidHook->reset();
+        g_drawFinalPostHook->reset();
+        g_drawRootViewHook->reset();
+        ru::hooks::DrainActiveCalls(g_activeCalls, 200);
+    }
+
+    const UpscalerDelegate* del = g_upscalerDelegate.exchange(nullptr, std::memory_order_acq_rel);
+    if (del != nullptr && del->onShutdown != nullptr) {
+        del->onShutdown();
+    }
+
+    AcquireSRWLockExclusive(&g_state->lock);
+    for (uint32_t i = 0u; i < kMaxViews; ++i) {
+        g_viewProducedDisplayResInFinalPost[i].store(false, std::memory_order_release);
+    }
+    ReleaseDisplayLdrLocked(g_state->dispLdr);
+    g_state->postHdrA.Release();
+    g_state->postHdrB.Release();
+    g_state->ldrSrcCopy.Release();
+    g_state->ldrDstScratch.Release();
+    SafeRelease(g_state->postAaResampleSrv);
+    g_state->postAaResampleW = 0u;
+    g_state->postAaResampleH = 0u;
+    SafeRelease(g_state->cachedTargetSrgbSrv);
+    SafeRelease(g_state->cachedTargetSrgbTex);
+    g_state->cachedTargetSrgbFmt = DXGI_FORMAT_UNKNOWN;
+    ReleaseBlitLocked(g_state->blit);
+    g_state->curRootView.active    = false;
+    g_state->lastRenderedJitterPxX = 0.0f;
+    g_state->lastRenderedJitterPxY = 0.0f;
+    g_state->hasLastRenderedJitter = false;
+    g_state->pausedStaticFrames    = 0u;
+    ReleaseSRWLockExclusive(&g_state->lock);
+
+    g_settledFrames.store(0u, std::memory_order_release);
+    g_hasSettledHistory.store(false, std::memory_order_release);
+    g_pausedTemporalFrozen.store(false, std::memory_order_release);
 }
 
 } // namespace
@@ -2086,52 +2140,7 @@ void InitTemporalAa() noexcept {
         "Copy.hlsl", "PS_Copy", "ps_5_0", nullptr, kD3dCompileOptLevel3, false);
 
     ru::events::RegisterOnCleanExit(&ShutdownTemporalAa);
-    log::Info("TemporalAa: armed drawRootView/drawFinalPost/worldOverlay hooks.");
-}
-
-void ShutdownTemporalAa() noexcept {
-    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (g_installed.exchange(false, std::memory_order_acq_rel)) {
-        g_worldOverlayMidHook->reset();
-        g_drawFinalPostHook->reset();
-        g_drawRootViewHook->reset();
-        ru::hooks::DrainActiveCalls(g_activeCalls, 200);
-    }
-
-    const UpscalerDelegate* del = g_upscalerDelegate.exchange(nullptr, std::memory_order_acq_rel);
-    if (del != nullptr && del->onShutdown != nullptr) {
-        del->onShutdown();
-    }
-
-    AcquireSRWLockExclusive(&g_state->lock);
-    for (uint32_t i = 0u; i < kMaxViews; ++i) {
-        g_viewProducedDisplayResInFinalPost[i].store(false, std::memory_order_release);
-    }
-    ReleaseDisplayLdrLocked(g_state->dispLdr);
-    g_state->postHdrA.Release();
-    g_state->postHdrB.Release();
-    g_state->ldrSrcCopy.Release();
-    g_state->ldrDstScratch.Release();
-    SafeRelease(g_state->postAaResampleSrv);
-    g_state->postAaResampleW = 0u;
-    g_state->postAaResampleH = 0u;
-    SafeRelease(g_state->cachedTargetSrgbSrv);
-    SafeRelease(g_state->cachedTargetSrgbTex);
-    g_state->cachedTargetSrgbFmt = DXGI_FORMAT_UNKNOWN;
-    ReleaseBlitLocked(g_state->blit);
-    g_state->curRootView.active    = false;
-    g_state->lastRenderedJitterPxX = 0.0f;
-    g_state->lastRenderedJitterPxY = 0.0f;
-    g_state->hasLastRenderedJitter = false;
-    g_state->pausedStaticFrames    = 0u;
-    ReleaseSRWLockExclusive(&g_state->lock);
-
-    g_settledFrames.store(0u, std::memory_order_release);
-    g_hasSettledHistory.store(false, std::memory_order_release);
-    g_pausedTemporalFrozen.store(false, std::memory_order_release);
+    log::Debug("TemporalAa: armed drawRootView/drawFinalPost/worldOverlay hooks.");
 }
 
 } // namespace ru::display

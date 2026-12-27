@@ -42,6 +42,9 @@ CamMvVsOut VS_CameraMotionVectors(uint vid : SV_VertexID) {
 
 float2 PS_CameraMotionVectors(CamMvVsOut input) : SV_Target0 {
     float d = g_depthTex.Load(int3(int2(input.svPos.xy), 0));
+    if (!isfinite(d)) {
+        return float2(0.0f, 0.0f);
+    }
     bool isSky = asuint(d) >= 0x3F7FFFEFu;
     float3 base = isSky ? input.skyBase : input.geomBase;
     float3 zTerm = isSky ? g_reprojSkyZ.xyz : g_reprojZ.xyz;
@@ -50,7 +53,8 @@ float2 PS_CameraMotionVectors(CamMvVsOut input) : SV_Target0 {
         return float2(0.0f, 0.0f);
     }
     float2 prevUv = p.xy * rcp(p.z);
-    return clamp(prevUv - input.uv, -65000.0f, 65000.0f);
+    float2 mv = prevUv - input.uv;
+    return all(isfinite(mv)) ? clamp(mv, -8.0f, 8.0f) : float2(0.0f, 0.0f);
 }
 )";
 
@@ -372,7 +376,8 @@ float2 PS_VelocityOut(PSIn input) : SV_Target0 {
     }
     float2 currUv = input.currUvW.xy * rcp(input.currUvW.z);
     float2 prevUv = input.prevUvW.xy * rcp(input.prevUvW.z);
-    return clamp(prevUv - currUv, -65000.0f, 65000.0f);
+    float2 mv = prevUv - currUv;
+    return all(isfinite(mv)) ? clamp(mv, -8.0f, 8.0f) : float2(0.0f, 0.0f);
 }
 )";
 

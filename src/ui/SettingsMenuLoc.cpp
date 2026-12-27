@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "ui/SettingsMenuInternal.h"
 
-#include "display/FsrDx12Bridge.h"
+#include "core/RuntimeState.h"
 
 #include <windows.h>
 
@@ -351,10 +351,14 @@ bool ResolveCustomStringOrFallbackSeh(const char*& ioSid, char* outBuf, uint32_t
         return CopyLiteralToOutBufSeh(cfg.enablePhotoMode ? "Photo Mode" : "", outBuf, bufSize);
     }
     if (IsDynamicSidMatchSeh(ioSid, "ID_RU_AA_FSR3")) {
-        return CopyLiteralToOutBufSeh(ru::display::GetFsrDisplayName(AntiAliasingMode::Fsr3), outBuf, bufSize);
+        char buf[32]{};
+        ru::state::CopyFsr3DisplayName(buf, sizeof(buf));
+        return CopyLiteralToOutBufSeh(buf, outBuf, bufSize);
     }
     if (IsDynamicSidMatchSeh(ioSid, "ID_RU_AA_FSR4")) {
-        return CopyLiteralToOutBufSeh(ru::display::GetFsrDisplayName(AntiAliasingMode::Fsr4), outBuf, bufSize);
+        char buf[32]{};
+        ru::state::CopyFsr4DisplayName(buf, sizeof(buf));
+        return CopyLiteralToOutBufSeh(buf, outBuf, bufSize);
     }
     return SafeCopyCustomStringSeh(ioSid, outBuf, bufSize);
 }

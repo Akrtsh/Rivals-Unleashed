@@ -3,6 +3,7 @@
 #include "frostbite/EngineSettings.h"
 #include "frostbite/Singletons.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -64,8 +65,11 @@ bool g_hookedInitTerm        = false;
 bool g_hookedGetCommandLineA = false;
 std::atomic<bool> g_iatHooksClosed{false};
 std::atomic<int> g_armedIatHookCount{0};
+SRWLOCK g_watchdogLock = SRWLOCK_INIT;
 HANDLE g_watchdogStopEvent = nullptr;
 HANDLE g_watchdogThread    = nullptr;
+std::atomic<DWORD> g_watchdogTid{0u};
+bool g_watchdogWaitInProgress = false;
 
 void (*g_onEngineReadyCallback)() = nullptr;
 std::once_flag g_engineReadyOnce;
@@ -183,6 +187,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         // Deduplicate settings managed by RivalsUnleashed.ini so INI settings take clean precedence.
         const bool managedFlag =
             low == "-gametime.maxvariablefps" ||
+            low == "-gametime.maxinactivevariablefps" ||
             low == "-gametime.doublenotickwait" ||
             low == "-client.visualframeinterpolation" ||
             low == "-disable-client-correction" ||
@@ -231,7 +236,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     SetTerrainVtSlotWaitFrames(waitFrames);
 
     if (cfg.maxFps == 0) {
-        log::Info("Bootstrap: Framerate MaxFps=0 -> unlimited framerate active.");
+        log::Debug("Bootstrap: Framerate MaxFps=0 -> unlimited framerate active.");
     }
 
     args.emplace_back("-disable-client-correction");
@@ -242,6 +247,9 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
 
     args.emplace_back("-GameTime.MaxVariableFps");
     args.emplace_back(std::to_string(effectiveCliMaxFps));
+
+    args.emplace_back("-GameTime.MaxInactiveVariableFps");
+    args.emplace_back("30");
 
     // Prevent GameTime::tick Mode 4 (0x1403B73E6) from sleeping a second time on non-sim frames
     // whenever a 30 Hz simulation tick runs slower than non-sim frames.
@@ -396,19 +404,90 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     ctx.rdx = static_cast<uintptr_t>(g_persistedArgStrings->size());
     ctx.r8 = reinterpret_cast<uintptr_t>(g_persistedArgv->data());
 
-    log::Info("Bootstrap: applied ExecutionContext arguments (%zu tokens).", g_persistedArgStrings->size());
+    log::Debug("Bootstrap: applied ExecutionContext arguments (%zu tokens).", g_persistedArgStrings->size());
     if (!detectedDataPath.empty()) {
-        log::Info("Bootstrap: ExecutionContext preserving -dataPath '%s'.", detectedDataPath.c_str());
+        log::Info("Bootstrap: preserving -dataPath '%s'.", detectedDataPath.c_str());
     }
     log::Debug("Bootstrap: ExecutionContext args: %s", summary.c_str());
     log::Flush();
 }
 
+void StopAndCloseWatchdog(bool allowWait) noexcept {
+    const DWORD selfTid = GetCurrentThreadId();
+    HANDLE hThread = nullptr;
+    HANDLE hEventToClose = nullptr;
+
+    AcquireSRWLockExclusive(&g_watchdogLock);
+    if (g_watchdogStopEvent != nullptr) {
+        SetEvent(g_watchdogStopEvent);
+    }
+    if (g_watchdogThread == nullptr) {
+        if (!g_watchdogWaitInProgress && g_watchdogStopEvent != nullptr) {
+            hEventToClose = g_watchdogStopEvent;
+            g_watchdogStopEvent = nullptr;
+        }
+        ReleaseSRWLockExclusive(&g_watchdogLock);
+        if (hEventToClose != nullptr) {
+            CloseHandle(hEventToClose);
+        }
+        return;
+    }
+
+    const DWORD tid = g_watchdogTid.load(std::memory_order_acquire);
+    if (tid == selfTid) {
+        // Called from the watchdog thread itself right before returning 0.
+        // No other thread holds hThread because g_watchdogThread was still non-null under lock.
+        hThread = g_watchdogThread;
+        hEventToClose = g_watchdogStopEvent;
+        g_watchdogThread = nullptr;
+        g_watchdogStopEvent = nullptr;
+        ReleaseSRWLockExclusive(&g_watchdogLock);
+        if (hEventToClose != nullptr) {
+            CloseHandle(hEventToClose);
+        }
+        CloseHandle(hThread);
+        return;
+    }
+
+    if (!allowWait) {
+        ReleaseSRWLockExclusive(&g_watchdogLock);
+        return;
+    }
+
+    hThread = g_watchdogThread;
+    g_watchdogThread = nullptr;
+    g_watchdogWaitInProgress = true;
+    ReleaseSRWLockExclusive(&g_watchdogLock);
+
+    const DWORD waitRes = WaitForSingleObject(hThread, 500u);
+    if (waitRes == WAIT_OBJECT_0) {
+        CloseHandle(hThread);
+        AcquireSRWLockExclusive(&g_watchdogLock);
+        hEventToClose = g_watchdogStopEvent;
+        g_watchdogStopEvent = nullptr;
+        g_watchdogWaitInProgress = false;
+        ReleaseSRWLockExclusive(&g_watchdogLock);
+        if (hEventToClose != nullptr) {
+            CloseHandle(hEventToClose);
+        }
+    } else {
+        AcquireSRWLockExclusive(&g_watchdogLock);
+        g_watchdogThread = hThread;
+        g_watchdogWaitInProgress = false;
+        ReleaseSRWLockExclusive(&g_watchdogLock);
+    }
+}
+
+void OnCleanExitShutdownWatchdog() noexcept {
+    StopAndCloseWatchdog(true);
+}
+
 void FireEngineReadyInternal(const char* triggerSource) {
     std::call_once(g_engineReadyOnce, [triggerSource]() {
         RestoreEarlyIatHooks();
+        StopAndCloseWatchdog(true);
 
-        log::Info("Bootstrap: engine unpack barrier passed via %s; installing hooks.", triggerSource ? triggerSource : "unknown");
+        log::Debug("Bootstrap: engine unpack barrier passed via %s; installing hooks.", triggerSource ? triggerSource : "unknown");
 
         // Pre-warm SafetyHook's global allocator on this single bootstrap thread before
         // installing any hook (mitigates /Zc:threadSafeInit- static init races).
@@ -464,7 +543,7 @@ void FireEngineReadyInternal(const char* triggerSource) {
                     &OnExecutionContextCtor,
                     "fb::ExecutionContext::ctor")) {
                 tx.Commit();
-                log::Info("Bootstrap: installed ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
+                log::Debug("Bootstrap: installed ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
             } else {
                 tx.Rollback();
                 log::Error("Bootstrap: failed to install ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
@@ -588,15 +667,20 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
     ReleaseSRWLockExclusive(&g_iatHookLock);
 
     if (logDiagnostics) {
-        log::Info("Bootstrap: armed %d early IAT hook(s).", totalArmed);
+        log::Debug("Bootstrap: armed %d early IAT hook(s).", totalArmed);
     } else if (newlyArmed > 0) {
-        log::Info("Bootstrap: armed %d deferred IAT hook(s) (total=%d).", newlyArmed, totalArmed);
+        log::Debug("Bootstrap: armed %d deferred IAT hook(s) (total=%d).", newlyArmed, totalArmed);
     }
 
     return totalArmed;
 }
 
 DWORD WINAPI DeferredUnpackWatchdogThread(LPVOID) {
+    g_watchdogTid.store(GetCurrentThreadId(), std::memory_order_release);
+    AcquireSRWLockShared(&g_watchdogLock);
+    const HANDLE stopEvent = g_watchdogStopEvent;
+    ReleaseSRWLockShared(&g_watchdogLock);
+
     ULONGLONG unpackDetectedTick = 0;
 
     for (int attempt = 0; attempt < 12000; ++attempt) {
@@ -604,8 +688,8 @@ DWORD WINAPI DeferredUnpackWatchdogThread(LPVOID) {
             g_iatHooksClosed.load(std::memory_order_acquire)) {
             return 0;
         }
-        if (g_watchdogStopEvent != nullptr) {
-            if (WaitForSingleObject(g_watchdogStopEvent, 5) != WAIT_TIMEOUT) {
+        if (stopEvent != nullptr) {
+            if (WaitForSingleObject(stopEvent, 5) != WAIT_TIMEOUT) {
                 return 0;
             }
         } else {
@@ -649,13 +733,28 @@ void InstallEarlyExecutionContextHook(void (*onEngineReadyCallback)()) {
 
     TryArmEarlyIatHooks(true);
 
-    if (g_watchdogStopEvent == nullptr) {
-        g_watchdogStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool watchdogStarted = false;
+    AcquireSRWLockExclusive(&g_watchdogLock);
+    if (!g_engineReadyFired.load(std::memory_order_acquire) &&
+        !g_iatHooksClosed.load(std::memory_order_acquire) &&
+        g_watchdogThread == nullptr) {
+        if (g_watchdogStopEvent == nullptr) {
+            g_watchdogStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        }
+        if (g_watchdogStopEvent != nullptr) {
+            g_watchdogThread = CreateThread(nullptr, 0, &DeferredUnpackWatchdogThread, nullptr, 0, nullptr);
+            if (g_watchdogThread != nullptr) {
+                watchdogStarted = true;
+            } else {
+                CloseHandle(g_watchdogStopEvent);
+                g_watchdogStopEvent = nullptr;
+            }
+        }
     }
-    g_watchdogThread = CreateThread(nullptr, 0, &DeferredUnpackWatchdogThread, nullptr, 0, nullptr);
-    if (g_watchdogThread == nullptr && g_watchdogStopEvent != nullptr) {
-        CloseHandle(g_watchdogStopEvent);
-        g_watchdogStopEvent = nullptr;
+    ReleaseSRWLockExclusive(&g_watchdogLock);
+
+    if (watchdogStarted) {
+        ru::events::RegisterOnCleanExit(&OnCleanExitShutdownWatchdog);
     }
 }
 

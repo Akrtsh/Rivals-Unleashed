@@ -441,8 +441,8 @@ bool IsExecutableUnpacked() {
     std::call_once(g_unpackLogOnce, []() {
         const std::string execHex = FormatHex(reinterpret_cast<const uint8_t*>(0x14016860DULL), 8);
         const std::string stubHex = FormatHex(reinterpret_cast<const uint8_t*>(0x140169F90ULL), 8);
-        log::Info(
-            "Detected unpacked NFS14.exe (.text/typeinfo/fieldinf): [0x14016860D]=[%s] [0x140169F90]=[%s]",
+        log::Debug(
+            "Memory: detected unpacked NFS14.exe (.text/typeinfo/fieldinf): [0x14016860D]=[%s] [0x140169F90]=[%s]",
             execHex.c_str(),
             stubHex.c_str());
     });

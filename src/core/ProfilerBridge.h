@@ -5,7 +5,32 @@
 
 namespace ru {
 
-inline constexpr uint32_t kProfilerBridgeAbiVersion = 2u;
+inline constexpr uint32_t kProfilerBridgeAbiVersion = 3u;
+
+enum class RuProfilerAaMode : uint8_t {
+    None       = 0u,
+    FxaaLow    = 1u,
+    FxaaMedium = 2u,
+    Fxaa       = 3u,
+    Smaa       = 4u,
+    SmaaT2x    = 5u,
+    Fsr3       = 6u,
+    Fsr4       = 7u,
+};
+
+enum class RuProfilerJitterMode : uint8_t {
+    Off           = 0u,
+    SmaaT2x2Point = 1u,
+    Halton23      = 2u,
+};
+
+enum class RuProfilerMvConsumer : uint32_t {
+    SmaaT2x        = 1u << 0,
+    ProfilerViewer = 1u << 1,
+    HaltonTest     = 1u << 2,
+    MotionBlurV2   = 1u << 3,
+    Upscaler       = 1u << 4,
+};
 
 struct RuProfilerWndProcResult {
     bool     handled = false;
@@ -13,13 +38,15 @@ struct RuProfilerWndProcResult {
 };
 
 struct RuProfilerStageBTagTargets {
-    void* tagRtv   = nullptr;
-    void* psOpaque = nullptr;
-    void* psShell  = nullptr;
-    bool  active   = false;
+    uint32_t structSize = static_cast<uint32_t>(sizeof(RuProfilerStageBTagTargets));
+    void*    tagRtv     = nullptr;
+    void*    psOpaque   = nullptr;
+    void*    psShell    = nullptr;
+    bool     active     = false;
 };
 
 struct RuProfilerJitterViewState {
+    uint32_t structSize = static_cast<uint32_t>(sizeof(RuProfilerJitterViewState));
     float    jitterPxX  = 0.0f;
     float    jitterPxY  = 0.0f;
     uint32_t width      = 0u;
@@ -30,6 +57,7 @@ struct RuProfilerJitterViewState {
 };
 
 struct RuProfilerMvResources {
+    uint32_t structSize          = static_cast<uint32_t>(sizeof(RuProfilerMvResources));
     void*    mvSrv               = nullptr;
     void*    motionBlurMvSrv     = nullptr;
     void*    linearDepthSrv      = nullptr;
@@ -44,6 +72,7 @@ struct RuProfilerMvResources {
 };
 
 struct RuProfilerDebugBuffers {
+    uint32_t structSize     = static_cast<uint32_t>(sizeof(RuProfilerDebugBuffers));
     void*    linearDepthSrv = nullptr;
     void*    rawDepthSrv    = nullptr;
     void*    gbufferSrvs[4]{};
@@ -53,13 +82,15 @@ struct RuProfilerDebugBuffers {
 };
 
 struct RuProfilerGtaoDebug {
-    void*    aoSrv  = nullptr;
-    uint32_t width  = 0u;
-    uint32_t height = 0u;
-    bool     valid  = false;
+    uint32_t structSize = static_cast<uint32_t>(sizeof(RuProfilerGtaoDebug));
+    void*    aoSrv      = nullptr;
+    uint32_t width      = 0u;
+    uint32_t height     = 0u;
+    bool     valid      = false;
 };
 
 struct RuProfilerMbTileSnapshot {
+    uint32_t structSize = static_cast<uint32_t>(sizeof(RuProfilerMbTileSnapshot));
     void*    tileListSrv[9]{};
     void*    tileArgsBuf = nullptr;
     uint32_t width       = 0u;
@@ -70,6 +101,7 @@ struct RuProfilerMbTileSnapshot {
 };
 
 struct RuProfilerUpscalerDebugSrvs {
+    uint32_t structSize     = static_cast<uint32_t>(sizeof(RuProfilerUpscalerDebugSrvs));
     void*    currHdrSrv     = nullptr;
     void*    upscaledHdrSrv = nullptr;
     void*    fsr1InputSrv   = nullptr;
@@ -79,6 +111,7 @@ struct RuProfilerUpscalerDebugSrvs {
 };
 
 struct RuProfilerUpscalerTelemetry {
+    uint32_t structSize              = static_cast<uint32_t>(sizeof(RuProfilerUpscalerTelemetry));
     bool     valid                   = false;
     uint8_t  requestedAa             = 0u;
     uint8_t  effectiveAa             = 0u;
@@ -131,6 +164,7 @@ struct RuProfilerHostApi {
     // Logger forwarding
     void (*logMessage)(uint8_t level, const char* text) noexcept;
     void (*logFlush)() noexcept;
+    void (*logCrashLine)(const char* text) noexcept;
 
     // Display instrumentation & buffer viewer
     void (*setMvGpuPassHook)(RuProfilerGpuPassHook hook) noexcept;
@@ -154,6 +188,8 @@ struct RuProfilerHostApi {
     void (*getUpscalerTelemetry)(RuProfilerUpscalerTelemetry* out) noexcept;
     const char* (*getFsrDisplayName)(uint8_t aaMode) noexcept;
     void (*setEnvmapGpuPassHook)(RuProfilerGpuPassHook hook) noexcept;
+    void (*releaseMotionVectorViewResources)(RuProfilerMvResources* res) noexcept;
+    void (*releaseViewDebugSrvs)(RuProfilerDebugBuffers* srvs) noexcept;
 };
 
 using FnRuProfilerAttachHost = bool(__cdecl*)(const RuProfilerHostApi* api, const wchar_t* exeDir) noexcept;

@@ -12,7 +12,8 @@
 namespace ru::display {
 namespace {
 
-std::atomic<bool> g_installed{false};
+std::atomic<bool>                       g_installed{false};
+std::atomic<PreResampleCaptureCallback> g_preResampleCaptureCb{nullptr};
 
 void OnPreTransparentBeforeRadial(
     void* worldRenderer,
@@ -38,7 +39,7 @@ void InstallRenderPipeline() noexcept {
     }
     ru::events::RegisterOnPreTransparentBeforeRadial(&OnPreTransparentBeforeRadial);
     ru::events::RegisterOnPreTransparentAfterRadial(&OnPreTransparentAfterRadial);
-    log::Info("RenderPipeline: registered Stage 21 pre-transparent pass coordinators.");
+    log::Debug("RenderPipeline: registered Stage 21 pre-transparent pass coordinators.");
 }
 
 void NotifyPipelineDofPassthrough(uint32_t viewIndex, bool passthrough) noexcept {
@@ -63,6 +64,21 @@ ID3D11ShaderResourceView* ConsumeDeferredPostAaResampleSrv(
     uint32_t expectedW,
     uint32_t expectedH) noexcept {
     return ConsumePostAaResampleSrcSrv(expectedW, expectedH);
+}
+
+void RegisterPreResampleCaptureCallback(PreResampleCaptureCallback fn) noexcept {
+    g_preResampleCaptureCb.store(fn, std::memory_order_release);
+}
+
+void DispatchPreResampleCapture(
+    uintptr_t viewAddr,
+    uintptr_t worldRendererAddr,
+    uintptr_t renderCtxAddr,
+    uint32_t  ldrIdx) noexcept {
+    const PreResampleCaptureCallback fn = g_preResampleCaptureCb.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        fn(viewAddr, worldRendererAddr, renderCtxAddr, ldrIdx);
+    }
 }
 
 } // namespace ru::display

@@ -22,7 +22,7 @@ namespace ru::profiler {
 namespace {
 
 constexpr size_t kMaxMidSlots   = 384u;
-constexpr size_t kMaxHookRecs   = 512u;
+constexpr size_t kMaxHookRecs   = 1024u;
 
 #pragma warning(push)
 #pragma warning(disable: 4324)
@@ -65,6 +65,7 @@ bool IsUltraHotWorkerMidTarget(uintptr_t target) noexcept {
 MidSlot             g_midSlots[kMaxMidSlots]{};
 std::atomic<size_t> g_midSlotCount{0};
 std::atomic<bool>   g_loggedOverflow{false};
+std::atomic<bool>   g_loggedRecOverflow{false};
 
 SRWLOCK             g_hookRecLock = SRWLOCK_INIT;
 InstalledHookRecord g_hookRecs[kMaxHookRecs]{};
@@ -121,30 +122,6 @@ constexpr auto MakeTrampolineTable(std::index_sequence<Is...>) noexcept {
 
 constexpr auto kMidTrampolines = MakeTrampolineTable(std::make_index_sequence<kMaxMidSlots>{});
 
-void* WrapMidHookBridge(uintptr_t target, void* origDetour, const char* label) noexcept {
-    return WrapMidHook(target, origDetour, label);
-}
-
-void RecordHookBridge(uint8_t kind, uintptr_t target, const char* label) noexcept {
-    RecordInstalledHook(kind, target, label);
-}
-
-} // namespace
-
-void RegisterHookProfilerCallbacks() noexcept {
-    if (const auto* api = GetActiveProfilerHostApi()) {
-        if (api->setMidHookWrapCallback != nullptr) {
-            api->setMidHookWrapCallback(&WrapMidHookBridge);
-        }
-        if (api->setHookRecordCallback != nullptr) {
-            api->setHookRecordCallback(&RecordHookBridge);
-        }
-        return;
-    }
-    ru::events::SetMidHookWrapCallback(&WrapMidHookBridge);
-    ru::events::SetHookRecordCallback(&RecordHookBridge);
-}
-
 void* WrapMidHook(uintptr_t target, void* origDetour, const char* label) noexcept {
     if (target == 0 || origDetour == nullptr) {
         return origDetour;
@@ -191,8 +168,40 @@ void RecordInstalledHook(uint8_t kind, uintptr_t target, const char* label) noex
             target,
             (label != nullptr) ? label : "",
         };
+    } else if (!g_loggedRecOverflow.exchange(true, std::memory_order_relaxed)) {
+        ru::log::Warn("HookProfiler: installed-hook table full (%zu slots); dropping remaining records.",
+                      kMaxHookRecs);
     }
     ReleaseSRWLockExclusive(&g_hookRecLock);
+}
+
+size_t GetMidHookSlotCount() noexcept {
+    const size_t n = g_midSlotCount.load(std::memory_order_acquire);
+    return (n > kMaxMidSlots) ? kMaxMidSlots : n;
+}
+
+void* WrapMidHookBridge(uintptr_t target, void* origDetour, const char* label) noexcept {
+    return WrapMidHook(target, origDetour, label);
+}
+
+void RecordHookBridge(uint8_t kind, uintptr_t target, const char* label) noexcept {
+    RecordInstalledHook(kind, target, label);
+}
+
+} // namespace
+
+void RegisterHookProfilerCallbacks() noexcept {
+    if (const auto* api = GetActiveProfilerHostApi()) {
+        if (api->setMidHookWrapCallback != nullptr) {
+            api->setMidHookWrapCallback(&WrapMidHookBridge);
+        }
+        if (api->setHookRecordCallback != nullptr) {
+            api->setHookRecordCallback(&RecordHookBridge);
+        }
+        return;
+    }
+    ru::events::SetMidHookWrapCallback(&WrapMidHookBridge);
+    ru::events::SetHookRecordCallback(&RecordHookBridge);
 }
 
 bool IsRuHookedTarget(uintptr_t target) noexcept {
@@ -209,11 +218,6 @@ bool IsRuHookedTarget(uintptr_t target) noexcept {
     }
     ReleaseSRWLockShared(&g_hookRecLock);
     return found;
-}
-
-size_t GetMidHookSlotCount() noexcept {
-    const size_t n = g_midSlotCount.load(std::memory_order_acquire);
-    return (n > kMaxMidSlots) ? kMaxMidSlots : n;
 }
 
 size_t CopyInstalledHooks(InstalledHookRecord* out, size_t maxCount) noexcept {

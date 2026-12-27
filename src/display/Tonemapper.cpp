@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "display/Tonemapper.h"
 #include "display/D3d11Helpers.h"
+#include "display/HudScalingFix.h"
 
 #include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
@@ -58,10 +60,10 @@ constexpr uintptr_t kOffPpDrawCtxInvWidth      = 0x0010ULL; // float 1/W
 constexpr uintptr_t kOffPpDrawCtxInvHeight     = 0x0014ULL; // float 1/H
 constexpr uintptr_t kOffPpDrawCtxViewport      = 0x0020ULL; // float[4]: x, y, w, h
 constexpr uintptr_t kOffPpDrawCtxRenderContext = 0x0030ULL; // Dx11RenderContext*
-constexpr uintptr_t kOffDx11CtxD3dContext      = 0x0018ULL; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11CtxD3dContext      = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
 constexpr uintptr_t kOffDx11CtxCurrentRt       = 0x0028ULL; // Dx11RenderTarget*
-constexpr uintptr_t kOffDx11RtRtv0             = 0x0028ULL; // ID3D11RenderTargetView* rtv[0]
-constexpr uintptr_t kOffDx11TextureSrv         = 0x00B0ULL; // ID3D11ShaderResourceView* m_srv
+constexpr uintptr_t kOffDx11RtRtv0             = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView* rtv[0]
+constexpr uintptr_t kOffDx11TextureSrv         = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView* m_srv
 
 // Verified TonemapParams offsets (0x140 bytes, ctor 0x1405B71F0, consumer 0x1405CE8B0):
 constexpr uintptr_t kOffTmMainTexture          = 0x0000ULL; // Dx11Texture*
@@ -581,7 +583,7 @@ bool TryCreateFusedLut3DLocked(ID3D11Device* device, DXGI_FORMAT fmt) noexcept {
 }
 
 bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
-    if (!device) {
+    if (!device || g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
     if (g_device == device && g_vs && g_csBakeGt7 && g_csBakeAgx &&
@@ -716,7 +718,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         return failLocked();
     }
 
-    log::Info("Tonemapper: compiled fused 64^3 3D LUT (%s) GT7 / AgX DX11 Combine pipeline.",
+    log::Debug("Tonemapper: compiled fused 64^3 3D LUT (%s) GT7 / AgX DX11 Combine pipeline.",
               (g_fusedLutFormat == DXGI_FORMAT_R10G10B10A2_UNORM) ? "R10G10B10A2" : "RGBA8");
     return true;
 }
@@ -1096,10 +1098,9 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
         float rawOff = fb::SanitizeFinite(in.chromoOffset, 0.0f);
         const float invW = fb::SanitizeFinite(in.invWidth, 0.0f);
         if (rawOff != 0.0f && invW > 1e-6f && invW < 0.05f) {
-            // Preserve DisplayAndInputFix's 1920px-baseline resolution-invariant CA scaling.
-            const float wInt  = 1.0f / invW;
-            const float scale = (std::clamp)(wInt / 1920.0f, 0.25f, 8.0f);
-            rawOff *= scale;
+            // Match HudScalingFix's 1920px-baseline resolution-invariant CA scaling.
+            const float wInt = 1.0f / invW;
+            rawOff *= ComputeChromostereopsisScale(wInt);
         }
         flags |= kFlagChromo;
         cb.chromoScale   = chromoScale;
@@ -1231,12 +1232,10 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
     const int modeTag = static_cast<int>(mode);
     const int prevLogged = g_lastLoggedActiveMode.exchange(modeTag, std::memory_order_acq_rel);
     if (prevLogged != modeTag) {
-        log::Info("Tonemapper: %s active (vp=%.0fx%.0f, flags=0x%02X, path=%s).",
-                  useAgx ? "AgX" : "GT7 (Rec.2020)",
+        log::Info("Tonemapper: %s active (%.0fx%.0f).",
+                  useAgx ? "AgX" : "GT7",
                   vp.Width,
-                  vp.Height,
-                  flags,
-                  useFast07 ? "fused64-fast07" : "fused64-uber");
+                  vp.Height);
     }
     return true;
 }
@@ -1277,7 +1276,7 @@ void __fastcall Hooked_DrawTonemap(void* ppDrawCtx, const void* tonemapParams) {
         } else {
             const int prevLogged = g_lastLoggedActiveMode.exchange(0, std::memory_order_acq_rel);
             if (prevLogged > 0) {
-                log::Info("Tonemapper: switched back to vanilla Frostbite tonemapper.");
+                log::Info("Tonemapper: switched back to default Frostbite tonemapper.");
             }
         }
     }
@@ -1287,11 +1286,25 @@ void __fastcall Hooked_DrawTonemap(void* ppDrawCtx, const void* tonemapParams) {
     }
 }
 
-} // namespace
+void ShutdownTonemapper() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        log::Warn("Tonemapper: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
+        return;
+    }
+    AcquireSRWLockExclusive(&g_d3dLock);
+    ReleaseAllD3DResourcesLocked();
+    g_compileFailed = false;
+    ReleaseSRWLockExclusive(&g_d3dLock);
+}
 
 void SetTonemapperMode(TonemapperMode mode) noexcept {
     g_globalMode.store(static_cast<int>(mode), std::memory_order_release);
 }
+
+} // namespace
 
 void SetPhotoModeTonemapperOverride(TonemapperOverride overrideMode) noexcept {
     g_photoModeOverride.store(static_cast<int>(overrideMode), std::memory_order_release);
@@ -1341,6 +1354,7 @@ void InstallTonemapper() noexcept {
         g_installed.store(false, std::memory_order_release);
         return;
     }
+    ru::events::RegisterOnCleanExit(&ShutdownTonemapper);
 
     const char* modeName = "Default";
     const TonemapperMode curMode = Config::Get().tonemapper;
@@ -1361,7 +1375,7 @@ void InstallTonemapper() noexcept {
     PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
                               "TonemapCombine.hlsl", "PS_TonemapFusedUber", "ps_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
 
-    log::Info("Tonemapper: hooked PostProcessSystem::drawTonemap @ 0x%llX (mode=%s).",
+    log::Debug("Tonemapper: hooked PostProcessSystem::drawTonemap @ 0x%llX (mode=%s).",
               static_cast<unsigned long long>(kAddrDrawTonemap), modeName);
 }
 

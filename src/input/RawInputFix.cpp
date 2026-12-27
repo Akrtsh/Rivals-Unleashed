@@ -113,6 +113,7 @@ void* __fastcall Hooked_GetGamepads() noexcept {
 }
 
 void __fastcall Hooked_ReleaseGamepads(void* vec) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeInputCalls);
     if (vec == nullptr || vec == &g_emptyXGamepadVec) {
         return;
     }
@@ -128,16 +129,6 @@ struct XInputSlotPollState {
 };
 std::array<XInputSlotPollState, 4> g_xinputSlotPollState{};
 std::atomic<uint32_t>              g_inputDeviceChangeGen{1u};
-
-bool InstallInlineHookStartDisabled(
-    void* target,
-    void* detour,
-    ru::NoDestruct<SafetyHookInline>& outHook) noexcept {
-    if (!target || !detour) {
-        return false;
-    }
-    return ru::hooks::InstallInlineHook(outHook, reinterpret_cast<uintptr_t>(target), detour, "RawInputFix");
-}
 
 SRWLOCK                             g_kbStateLock = SRWLOCK_INIT;
 uint8_t                             g_rawKeyboardKeys[256]{};
@@ -647,14 +638,19 @@ void InstallRawInputFix() {
                  kSigRawKeyboardUpdate,
                  sizeof(kSigRawKeyboardUpdate)) == 0);
         if (vtableOk && leafBoundsOk && prologOk) {
-            if (InstallInlineHookStartDisabled(
-                    reinterpret_cast<void*>(kAddrRawKeyboardUpdate),
+            ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeInputCalls, 200);
+            if (tx.AddInline(
+                    g_rawKeyboardUpdateHook,
+                    kAddrRawKeyboardUpdate,
                     reinterpret_cast<void*>(&Hooked_RawKeyboardUpdate),
-                    g_rawKeyboardUpdateHook)) {
+                    "Win32RawKeyboard::update")) {
+                tx.Commit();
                 g_rawKeyboardUpdateHooked = true;
-                ru::log::Info("RawInputFix: Hooked Win32RawKeyboard::update at 0x%llX.",
+                ru::log::Debug("RawInputFix: Hooked Win32RawKeyboard::update at 0x%llX.",
                               static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
             } else {
+                tx.Rollback();
                 ru::log::Warn("RawInputFix: Failed to hook Win32RawKeyboard::update at 0x%llX.",
                               static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
             }
@@ -718,7 +714,7 @@ void InstallRawInputFix() {
                     "Win32RawMouse::wndProc button-up")) {
                 tx.Commit();
                 g_rawInputTapHooksInstalled = true;
-                ru::log::Info("RawInputFix: Installed raw keyboard/mouse fast-tap preservation hooks.");
+                ru::log::Debug("RawInputFix: Installed raw keyboard/mouse fast-tap preservation hooks.");
             } else {
                 tx.Rollback();
                 ru::log::Warn("RawInputFix: Failed to install raw keyboard/mouse fast-tap preservation hooks.");
@@ -748,7 +744,7 @@ void InstallRawInputFix() {
                 true)) {
             tx.Commit();
             g_xinputPadIsConnectedHooked = true;
-            ru::log::Info("RawInputFix: Hooked XInputPad::isConnected at 0x%llX (WM_DEVICECHANGE + 2s disconnected backoff).",
+            ru::log::Debug("RawInputFix: Hooked XInputPad::isConnected at 0x%llX (WM_DEVICECHANGE + 2s disconnected backoff).",
                           static_cast<unsigned long long>(kAddrXInputPadIsConnected));
         } else {
             tx.Rollback();
@@ -777,7 +773,7 @@ void InstallRawInputFix() {
                 true)) {
             tx.Commit();
             g_xinputPadReadHooked = true;
-            ru::log::Info("RawInputFix: Hooked XInputPad::read at 0x%llX (zero-dt NaN guard).",
+            ru::log::Debug("RawInputFix: Hooked XInputPad::read at 0x%llX (zero-dt NaN guard).",
                           static_cast<unsigned long long>(kAddrXInputPadRead));
         } else {
             tx.Rollback();
@@ -805,6 +801,7 @@ void InstallRawInputFix() {
             void* origRel  = nullptr;
 
             ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeInputCalls, 200);
             const bool ok =
                 tx.AddVtablePatch(kIatXGamepadInitialize, reinterpret_cast<void*>(&Hooked_InitializeXGamepad), &origInit, "XGamepad::InitializeXGamepad") &&
                 tx.AddVtablePatch(kIatXGamepadTerminate, reinterpret_cast<void*>(&Hooked_TerminateXGamepad), &origTerm, "XGamepad::TerminateXGamepad") &&
@@ -816,7 +813,7 @@ void InstallRawInputFix() {
                     g_origXGamepadRelease.store(reinterpret_cast<FnXGamepadRelease>(origRel), std::memory_order_release);
                 }
                 g_xgamepadBypassed = true;
-                ru::log::Info("RawInputFix: Bypassed legacy XGamepad/ControllerManager XboxGIP backend (4/4 IAT hooks armed).");
+                ru::log::Debug("RawInputFix: Bypassed legacy XGamepad/ControllerManager XboxGIP backend (4/4 IAT hooks armed).");
             } else {
                 tx.Rollback();
                 g_origXGamepadRelease.store(nullptr, std::memory_order_release);

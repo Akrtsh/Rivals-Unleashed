@@ -78,8 +78,23 @@ struct StageBTagDebugTargets {
 using StageBTagDebugHook = StageBTagDebugTargets (*)(void* d3dDevice, uint32_t width, uint32_t height) noexcept;
 void SetStageBTagDebugHook(StageBTagDebugHook hook) noexcept;
 
+// Both getters AddRef every non-null returned SRV while holding the internal lock.
+// Callers must release returned structs with the matching Release* function.
 MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex = 0u) noexcept;
+void                      ReleaseMotionVectorViewResources(MotionVectorViewResources& res) noexcept;
 DebugBufferSrvs           GetViewDebugSrvs(uint32_t viewIndex = 0u) noexcept;
+void                      ReleaseViewDebugSrvs(DebugBufferSrvs& srvs) noexcept;
+
+// Non-copyable RAII guards; do not instantiate in functions using SEH __try.
+struct ScopedMotionVectorViewResources {
+    MotionVectorViewResources res{};
+
+    explicit ScopedMotionVectorViewResources(const MotionVectorViewResources& r) noexcept : res(r) {}
+    ~ScopedMotionVectorViewResources() noexcept { ReleaseMotionVectorViewResources(res); }
+
+    ScopedMotionVectorViewResources(const ScopedMotionVectorViewResources&)            = delete;
+    ScopedMotionVectorViewResources& operator=(const ScopedMotionVectorViewResources&) = delete;
+};
 
 // Profiler instrumentation hook (no-op when nullptr).
 // passKind: 0 = Stage A (Camera MV), 1 = Stage B (Dynamic MV), 2 = Reactive Mask, 3 = Motion Blur.

@@ -37,6 +37,10 @@ void RequestImmediateSettingsSync();
 void SetTemporaryResolutionScaleOverride(float scale) noexcept;
 float GetTemporaryResolutionScaleOverride() noexcept;
 
+// Resolves the target MeshStreamingSettings.PoolSize in KiB from GstRender MeshQuality
+// (Low=200 MiB, Medium=250 MiB, High=300 MiB, Ultra=350 MiB).
+uint32_t ResolveDesiredMeshStreamingPoolSizeKiB(int32_t* outMeshQualityTier = nullptr) noexcept;
+
 // Shared VisualTerrain slot-reuse wait-frame count and locked settings clamp helper
 // used by TerrainVtFix's VisualTerrain::applySettings hook.
 uint32_t GetTerrainVtSlotWaitFrames() noexcept;

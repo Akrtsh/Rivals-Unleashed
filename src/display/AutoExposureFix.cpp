@@ -2,11 +2,13 @@
 #include "display/AutoExposureFix.h"
 #include "display/D3d11Helpers.h"
 
+#include "core/Callbacks.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -61,8 +63,8 @@ constexpr uintptr_t kOffViewCurrRenderView                = 0x05D0ULL; // Render
 constexpr uintptr_t kOffViewIsCameraCut                   = 0x1810ULL; // uint8_t isCameraCut
 
 constexpr uintptr_t kOffPpSystemSettings                  = 0x0008ULL; // GlobalPostProcessSettings*
-constexpr uintptr_t kOffDx11CtxD3dContext                 = 0x0018ULL; // ID3D11DeviceContext*
-constexpr uintptr_t kOffDx11TextureSrv                    = 0x00B0ULL; // ID3D11ShaderResourceView*
+constexpr uintptr_t kOffDx11CtxD3dContext                 = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11TextureSrv                    = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView*
 
 constexpr uintptr_t kOffFinalPostView                     = 0x0000ULL; // PostProcessView*
 constexpr uintptr_t kOffFinalPostHdrScale                 = 0x0020ULL; // float hdrScale
@@ -319,6 +321,7 @@ ViewAeState g_views[kMaxTrackedViews]{};
 uint64_t g_touchSeq = 0ULL;
 
 std::atomic<bool>      g_installed{ false };
+std::atomic<bool>      g_shuttingDown{ false };
 std::atomic<uint32_t>  g_activeCalls{ 0u };
 std::atomic<uintptr_t> g_customHandledView{ 0ULL };
 std::atomic<bool>      g_loggedFirstActive{ false };
@@ -403,6 +406,9 @@ ViewAeState* GetOrCreateViewLocked(uintptr_t ppViewAddr) noexcept {
 }
 
 bool EnsureStagingRingLocked(ID3D11Device* dev, ViewAeState& st) noexcept {
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return false;
+    }
     for (uint32_t i = 0u; i < kStagingRingLen; ++i) {
         if (st.ring[i].buf != nullptr) {
             continue;
@@ -420,7 +426,7 @@ bool EnsureStagingRingLocked(ID3D11Device* dev, ViewAeState& st) noexcept {
 }
 
 bool EnsureGpuResourcesLocked(ID3D11Device* dev) noexcept {
-    if (dev == nullptr) {
+    if (dev == nullptr || g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
     if (g_gpu.device == dev && g_gpu.csReduce1 != nullptr && g_gpu.csReduce2 != nullptr) {
@@ -689,7 +695,8 @@ bool QueryHdrTextureDimsSeh(
 // detect teleports, hideout transitions, and cinematic cuts.
 void OnDrawViewBeforeFinalPostMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
-    if (!g_installed.load(std::memory_order_acquire)) {
+    if (!g_installed.load(std::memory_order_acquire) ||
+        g_shuttingDown.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -770,7 +777,8 @@ void OnDrawFinalPostAutoExposureMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
     g_customHandledView.store(0ULL, std::memory_order_release);
 
-    if (!g_installed.load(std::memory_order_acquire)) {
+    if (!g_installed.load(std::memory_order_acquire) ||
+        g_shuttingDown.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -1030,7 +1038,7 @@ void OnDrawFinalPostAutoExposureMid(SafetyHookContext& ctx) {
     }
 
     if (!g_loggedFirstActive.exchange(true, std::memory_order_relaxed)) {
-        ru::log::Info(
+        ru::log::Debug(
             "AutoExposureFix: Active full-coverage FP32 CS luminance metering (%ux%u, rect=[%u,%u..%u,%u], logAvg=%u).",
             texW,
             texH,
@@ -1088,6 +1096,19 @@ bool __fastcall Hooked_Dx11TryMap(
         return false;
     }
     return true;
+}
+
+void ShutdownAutoExposureFix() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
+        ru::log::Warn("AutoExposureFix: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
+        return;
+    }
+    AcquireSRWLockExclusive(&g_stateLock);
+    ReleaseGpuResourcesLocked();
+    ReleaseSRWLockExclusive(&g_stateLock);
 }
 
 } // namespace
@@ -1205,15 +1226,17 @@ void InstallAutoExposureFix() noexcept {
         "Dx11RenderDevice::tryMap",
         true);
 
+    g_shuttingDown.store(false, std::memory_order_release);
     g_installed.store(true, std::memory_order_release);
     tx.Commit();
+    ru::events::RegisterOnCleanExit(&ShutdownAutoExposureFix);
 
     PrecompileHlslShaderAsync("AutoExposureFix", kAutoExposureReduce1Hlsl, std::strlen(kAutoExposureReduce1Hlsl),
                               "AutoExposureReduce1.hlsl", "CS_LogLumaReduce1", "cs_5_0");
     PrecompileHlslShaderAsync("AutoExposureFix", kAutoExposureReduce2Hlsl, std::strlen(kAutoExposureReduce2Hlsl),
                               "AutoExposureReduce2.hlsl", "CS_LogLumaReduce2", "cs_5_0");
 
-    ru::log::Info(
+    ru::log::Debug(
         "AutoExposureFix: Installed full-coverage CS metering, exponential adaptation, camera-cut reset, and tryMap guard (tryMap=%d).",
         tryMapOk ? 1 : 0);
 }

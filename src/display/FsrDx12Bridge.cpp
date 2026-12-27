@@ -1,48 +1,33 @@
 // SPDX-License-Identifier: MIT
 #include "display/FsrDx12Bridge.h"
-#include "display/D3d11Helpers.h"
-#include "display/FsrPrepCommon.h"
+#include "display/FsrDx12BridgeInternal.h"
 
 #include "core/Config.h"
-#include "core/HookTransaction.h"
-#include "core/Logger.h"
-#include "core/Memory.h"
-#include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
-#include "core/SehMemory.h"
-
-#include <d3d11_4.h>
-#include <d3d12.h>
-#include <dxgi1_4.h>
-#include <windows.h>
-
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdarg>
-#include <cstddef>
-#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
-#include <filesystem>
-#include <type_traits>
+
+namespace ru::display::fsr_detail {
+
+ru::NoDestruct<FsrBridgeState> g_bridge{};
+
+} // namespace ru::display::fsr_detail
 
 namespace ru::display {
-namespace {
 
-using ru::mem::SafeRelease;
+using namespace fsr_detail;
+
+namespace {
 
 // ============================================================================
 // FidelityFX Public C API ABI & Struct Layouts
 // ============================================================================
 
-constexpr uint32_t kAmdVendorId    = 0x1002u;
-constexpr uint32_t kAllocatorSlots = 3u;
 constexpr uint64_t kMaxEnumVersions = 16u;
 
 constexpr uint64_t kFfxApiCreateContextDescTypeBackendDx12 = 0x2ULL;
@@ -69,11 +54,6 @@ constexpr uint32_t kFfxSurfaceFormatR8Unorm           = 25u;
 
 constexpr uint32_t kFfxResourceStateUnorderedAccess = 1u << 1;
 constexpr uint32_t kFfxResourceStateComputeRead     = 1u << 2;
-
-struct FfxApiHeader {
-    uint64_t      type  = 0ULL;
-    FfxApiHeader* pNext = nullptr;
-};
 
 struct FfxQueryDescGetVersions {
     FfxApiHeader header{};
@@ -178,101 +158,9 @@ struct FfxDispatchDescUpscale {
 };
 static_assert(sizeof(FfxDispatchDescUpscale) == 0x1B8, "FfxDispatchDescUpscale size mismatch");
 
-using FnD3D12CreateDevice = HRESULT(WINAPI*)(
-    IUnknown* pAdapter,
-    D3D_FEATURE_LEVEL MinimumFeatureLevel,
-    REFIID riid,
-    void** ppDevice);
-
-using FnFfxCreateContext  = uint32_t(__cdecl*)(void** context, FfxApiHeader* desc, const void* memCb);
-using FnFfxDestroyContext = uint32_t(__cdecl*)(void** context, const void* memCb);
-using FnFfxConfigure      = uint32_t(__cdecl*)(void** context, const FfxApiHeader* desc);
-using FnFfxQuery          = uint32_t(__cdecl*)(void** context, FfxApiHeader* desc);
-using FnFfxDispatch       = uint32_t(__cdecl*)(void** context, const FfxApiHeader* desc);
-
 // ============================================================================
 // Bridge State
 // ============================================================================
-
-struct SharedTexPair {
-    ID3D11Texture2D*           d3d11Tex = nullptr;
-    ID3D11ShaderResourceView*  d3d11Srv = nullptr;
-    ID3D11UnorderedAccessView* d3d11Uav = nullptr;
-    ID3D12Resource*            d3d12Res = nullptr;
-};
-
-struct ExternalSharedTexEntry {
-    ID3D11Texture2D* d3d11Tex = nullptr;
-    ID3D12Resource*  d3d12Res = nullptr;
-    uint32_t         w        = 0u;
-    uint32_t         h        = 0u;
-    DXGI_FORMAT      fmt      = DXGI_FORMAT_UNKNOWN;
-    bool             failed   = false;
-};
-
-struct FsrBridgeState {
-    SRWLOCK lock = SRWLOCK_INIT;
-
-    bool bridgeDead     = false;
-    bool loggedActive   = false;
-    bool loggedDeviceFail = false;
-
-    HMODULE             hUpscalerDll     = nullptr;
-    HMODULE             hD3d12Dll        = nullptr;
-    HMODULE             hAmdxcffxDll     = nullptr;
-    FnD3D12CreateDevice pfnD3d12Create   = nullptr;
-    FnFfxCreateContext  pfnCreateContext = nullptr;
-    FnFfxDestroyContext pfnDestroyContext = nullptr;
-    FnFfxConfigure      pfnConfigure     = nullptr;
-    FnFfxQuery          pfnQuery         = nullptr;
-    FnFfxDispatch       pfnDispatch      = nullptr;
-
-    void*               ffxContext           = nullptr;
-    uint64_t            activeVersionId      = 0ULL;
-    bool                contextHasDebugViz   = false;
-    bool                contextHasDebugCheck = false;
-
-    ID3D11Device*       d3d11Dev             = nullptr;
-    ID3D11Device5*      d3d11Dev5            = nullptr;
-    ID3D11Device*       cachedProbeD3d11Dev  = nullptr;
-    ID3D12Device*       cachedProbeD3d12Dev  = nullptr;
-    FsrPrepObjects      prep{};
-    bool                useR11G11B10     = true;
-    bool                colorFmtChecked  = false;
-    bool                r11TestedForCtx  = false;
-
-    ID3D12Device*              d3d12Dev     = nullptr;
-    ID3D12CommandQueue*        d3d12Queue   = nullptr;
-    ID3D12CommandAllocator*    d3d12Allocs[kAllocatorSlots]{};
-    uint64_t                   allocFenceValues[kAllocatorSlots]{};
-    uint32_t                   allocIndex   = 0u;
-    ID3D12GraphicsCommandList* d3d12CmdList = nullptr;
-
-    ID3D11Fence*        d3d11Fence       = nullptr;
-    ID3D12Fence*        d3d12Fence       = nullptr;
-    HANDLE              fenceEvent       = nullptr;
-    uint64_t            fenceValue       = 0ULL;
-
-    SharedTexPair          inColor{};
-    SharedTexPair          inDepth{};
-    SharedTexPair          inMv{};
-    SharedTexPair          inReactive{};
-    SharedTexPair          outColor{};
-    ExternalSharedTexEntry extCache[4]{};
-    uint32_t               extCacheCursor      = 0u;
-    bool                   loggedZeroCopyMv    = false;
-    bool                   loggedZeroCopyReact = false;
-    bool                   loggedFusedStage24  = false;
-
-    uint32_t            intW             = 0u;
-    uint32_t            intH             = 0u;
-    uint32_t            dspW             = 0u;
-    uint32_t            dspH             = 0u;
-
-    LARGE_INTEGER       qpcFreq{};
-    LARGE_INTEGER       lastQpc{};
-    bool                hasLastQpc       = false;
-};
 
 FsrDx12CapabilityReport MakeInitialCapabilityReport(const char* reason) noexcept {
     FsrDx12CapabilityReport r{};
@@ -284,12 +172,19 @@ FsrDx12CapabilityReport MakeInitialCapabilityReport(const char* reason) noexcept
     return r;
 }
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-ru::NoDestruct<FsrBridgeState>          g_bridge{};
+// Leaf lock protecting *g_cachedCap; lock order is strictly g_bridge->lock -> g_capLock.
+SRWLOCK                                 g_capLock = SRWLOCK_INIT;
 ru::NoDestruct<FsrDx12CapabilityReport> g_cachedCap{ MakeInitialCapabilityReport("Not probed") };
 ru::NoDestruct<FsrDx12CapabilityReport> g_unprobedCap{ MakeInitialCapabilityReport("D3D11 device unavailable") };
 std::atomic<bool>                       g_capProbed{false};
 std::atomic<ID3D11Device*>              g_probedDevice{nullptr};
+
+FsrDx12CapabilityReport ReadCachedCapabilitySnapshot() noexcept {
+    AcquireSRWLockShared(&g_capLock);
+    const FsrDx12CapabilityReport snap = *g_cachedCap;
+    ReleaseSRWLockShared(&g_capLock);
+    return snap;
+}
 SRWLOCK                                 g_asyncProbeLock = SRWLOCK_INIT;
 HANDLE                                  g_asyncProbeThread = nullptr;
 HANDLE                                  g_asyncProbeDoneEvent = nullptr;
@@ -322,19 +217,6 @@ std::atomic<const char*> g_fsr3DisplayName{ g_fsr3LabelSlots[0] };
 char                     g_fsr4LabelSlots[2][24] = { "FSR 4", "FSR 4" };
 uint32_t                 g_fsr4LabelIdx          = 0u;
 std::atomic<const char*> g_fsr4DisplayName{ g_fsr4LabelSlots[0] };
-
-ru::NoDestruct<SafetyHookInline> g_amdxcVerifyHook{};
-HMODULE                          g_amdxcVerifyHookedModule = nullptr;
-std::atomic<bool>                g_bypassAmdxcSigCheck{false};
-std::atomic<uint32_t>            g_activeVerifyCalls{0u};
-ru::seh::FaultSite               g_amdxcScanFault{"FsrDx12Bridge::AmdxcPeScan"};
-
-bool    g_dirsCached = false;
-wchar_t g_exeDir[MAX_PATH * 4]{};
-wchar_t g_scriptsDir[MAX_PATH * 4]{};
-wchar_t g_selfDir[MAX_PATH * 4]{};
-
-void AnchorFuncForModulePath() noexcept {}
 
 void SetCapReason(FsrDx12CapabilityReport& report, const char* fmt, ...) noexcept {
     va_list args;
@@ -445,464 +327,6 @@ void PublishDisplayNameLocked(
     atom.store(slots[nextIdx], std::memory_order_release);
 }
 
-// ============================================================================
-// DLL Discovery & AMD Driver Signature-Check Bypass
-// ============================================================================
-
-const wchar_t* StripExtendedPathPrefix(const wchar_t* path) noexcept {
-    if (path != nullptr && _wcsnicmp(path, L"\\\\?\\", 4) == 0 && _wcsnicmp(path, L"\\\\?\\UNC\\", 8) != 0) {
-        return path + 4;
-    }
-    return path;
-}
-
-void NormalizeDirString(const wchar_t* input, wchar_t* outBuf, size_t outCap) noexcept {
-    outBuf[0] = L'\0';
-    if (input == nullptr || input[0] == L'\0' || outCap == 0u) {
-        return;
-    }
-    wchar_t fullBuf[MAX_PATH * 4]{};
-    const DWORD len = GetFullPathNameW(input, static_cast<DWORD>(_countof(fullBuf)), fullBuf, nullptr);
-    const wchar_t* src = (len > 0u && len < _countof(fullBuf)) ? fullBuf : input;
-    src = StripExtendedPathPrefix(src);
-    wcsncpy_s(outBuf, outCap, src, _TRUNCATE);
-
-    size_t outLen = wcslen(outBuf);
-    while (outLen > 3u && (outBuf[outLen - 1u] == L'\\' || outBuf[outLen - 1u] == L'/')) {
-        outBuf[--outLen] = L'\0';
-    }
-}
-
-void CacheAllowedFfxDirsLocked() noexcept {
-    if (g_dirsCached) {
-        return;
-    }
-    g_dirsCached = true;
-
-    wchar_t modBuf[MAX_PATH * 4]{};
-    const DWORD exeLen = GetModuleFileNameW(nullptr, modBuf, static_cast<DWORD>(_countof(modBuf)));
-    if (exeLen > 0u && exeLen < _countof(modBuf)) {
-        wchar_t* lastSlash = wcsrchr(modBuf, L'\\');
-        if (lastSlash != nullptr) {
-            *lastSlash = L'\0';
-            NormalizeDirString(modBuf, g_exeDir, _countof(g_exeDir));
-            if (g_exeDir[0] != L'\0') {
-                _snwprintf_s(g_scriptsDir, _countof(g_scriptsDir), _TRUNCATE, L"%ls\\Scripts", g_exeDir);
-            }
-        }
-    }
-
-    HMODULE selfMod = nullptr;
-    if (GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&AnchorFuncForModulePath),
-            &selfMod) &&
-        selfMod != nullptr) {
-        const DWORD selfLen = GetModuleFileNameW(selfMod, modBuf, static_cast<DWORD>(_countof(modBuf)));
-        if (selfLen > 0u && selfLen < _countof(modBuf)) {
-            wchar_t* lastSlash = wcsrchr(modBuf, L'\\');
-            if (lastSlash != nullptr) {
-                *lastSlash = L'\0';
-                NormalizeDirString(modBuf, g_selfDir, _countof(g_selfDir));
-            }
-        }
-    }
-}
-
-bool IsGameDirFidelityFxDllPath(LPCWSTR filePath) noexcept {
-    if (filePath == nullptr || filePath[0] == L'\0') {
-        return false;
-    }
-
-    wchar_t fullBuf[MAX_PATH * 4]{};
-    wchar_t* filePart = nullptr;
-    const DWORD len = GetFullPathNameW(filePath, static_cast<DWORD>(_countof(fullBuf)), fullBuf, &filePart);
-    if (len == 0u || len >= _countof(fullBuf) || filePart == nullptr) {
-        return false;
-    }
-
-    const wchar_t* dirStart = StripExtendedPathPrefix(fullBuf);
-    if (filePart <= dirStart) {
-        return false;
-    }
-
-    const size_t nameLen = wcslen(filePart);
-    constexpr size_t kPrefixLen = 15u; // "amd_fidelityfx_"
-    constexpr size_t kSuffixLen = 4u;  // ".dll"
-    if (nameLen <= kPrefixLen + kSuffixLen) {
-        return false;
-    }
-    if (_wcsnicmp(filePart, L"amd_fidelityfx_", kPrefixLen) != 0 ||
-        _wcsicmp(filePart + nameLen - kSuffixLen, L".dll") != 0) {
-        return false;
-    }
-
-    size_t dirLen = static_cast<size_t>(filePart - dirStart);
-    while (dirLen > 3u && (dirStart[dirLen - 1u] == L'\\' || dirStart[dirLen - 1u] == L'/')) {
-        --dirLen;
-    }
-
-    wchar_t dirBuf[MAX_PATH * 4]{};
-    if (dirLen == 0u || dirLen >= _countof(dirBuf)) {
-        return false;
-    }
-    wmemcpy(dirBuf, dirStart, dirLen);
-    dirBuf[dirLen] = L'\0';
-
-    return (g_exeDir[0] != L'\0' && _wcsicmp(dirBuf, g_exeDir) == 0) ||
-           (g_scriptsDir[0] != L'\0' && _wcsicmp(dirBuf, g_scriptsDir) == 0) ||
-           (g_selfDir[0] != L'\0' && _wcsicmp(dirBuf, g_selfDir) == 0);
-}
-
-class ScopedAmdxcBypassArm {
-public:
-    ScopedAmdxcBypassArm() noexcept
-        : m_prev(g_bypassAmdxcSigCheck.exchange(true, std::memory_order_acq_rel)) {}
-    ~ScopedAmdxcBypassArm() noexcept {
-        g_bypassAmdxcSigCheck.store(m_prev, std::memory_order_release);
-    }
-    ScopedAmdxcBypassArm(const ScopedAmdxcBypassArm&) = delete;
-    ScopedAmdxcBypassArm& operator=(const ScopedAmdxcBypassArm&) = delete;
-
-private:
-    bool m_prev = false;
-};
-
-uint32_t __fastcall DetourVerifyFfxDll(LPCWSTR filePath) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVerifyCalls);
-
-    if (filePath != nullptr && filePath[0] != L'\0') {
-        if (g_bypassAmdxcSigCheck.load(std::memory_order_acquire) ||
-            IsGameDirFidelityFxDllPath(filePath)) {
-            return 0u;
-        }
-    }
-
-    if (g_amdxcVerifyHook) {
-        return g_amdxcVerifyHook->call<uint32_t>(filePath);
-    }
-    return 1u;
-}
-
-bool ContainsAddress(const uintptr_t* list, size_t count, uintptr_t value) noexcept {
-    for (size_t i = 0u; i < count; ++i) {
-        if (list[i] == value) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void AppendUniqueAddress(uintptr_t* list, size_t& count, size_t maxCount, uintptr_t value) noexcept {
-    if (count < maxCount && !ContainsAddress(list, count, value)) {
-        list[count++] = value;
-    }
-}
-
-bool ResolveAmdxcVerifyValidator(HMODULE hMod, uintptr_t& outValidatorAddr) noexcept {
-    outValidatorAddr = 0u;
-    if (hMod == nullptr) {
-        return false;
-    }
-
-    __try {
-        const uintptr_t base = reinterpret_cast<uintptr_t>(hMod);
-        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE ||
-            dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) ||
-            dos->e_lfanew > 0x4000L) {
-            return false;
-        }
-
-        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-        if (nt->Signature != IMAGE_NT_SIGNATURE ||
-            nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
-            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-            return false;
-        }
-
-        const uint32_t imageSize = nt->OptionalHeader.SizeOfImage;
-        if (imageSize <= nt->OptionalHeader.SizeOfHeaders) {
-            return false;
-        }
-
-        const IMAGE_DATA_DIRECTORY& importDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-        if (importDir.VirtualAddress == 0u ||
-            importDir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR) ||
-            importDir.VirtualAddress >= imageSize ||
-            importDir.Size > imageSize - importDir.VirtualAddress) {
-            return false;
-        }
-
-        uintptr_t wvtIatSlot = 0u;
-        uintptr_t cqoIatSlot = 0u;
-        const uint32_t importEnd = importDir.VirtualAddress + importDir.Size;
-
-        for (uint32_t descRva = importDir.VirtualAddress;
-             descRva + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= importEnd;
-             descRva += static_cast<uint32_t>(sizeof(IMAGE_IMPORT_DESCRIPTOR))) {
-            const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + descRva);
-            if (desc->Name == 0u) {
-                break;
-            }
-            if (desc->Name >= imageSize || desc->FirstThunk >= imageSize) {
-                continue;
-            }
-
-            const char* dllName = reinterpret_cast<const char*>(base + desc->Name);
-            const bool isWintrust = (_stricmp(dllName, "WINTRUST.dll") == 0);
-            const bool isCrypt32  = (_stricmp(dllName, "CRYPT32.dll") == 0);
-            if (!isWintrust && !isCrypt32) {
-                continue;
-            }
-
-            const uint32_t iltRva = (desc->OriginalFirstThunk != 0u) ? desc->OriginalFirstThunk : desc->FirstThunk;
-            if (iltRva >= imageSize) {
-                continue;
-            }
-
-            for (uint32_t idx = 0u; ; ++idx) {
-                const uint32_t slotOff = idx * static_cast<uint32_t>(sizeof(uint64_t));
-                if (iltRva + slotOff + sizeof(uint64_t) > imageSize ||
-                    desc->FirstThunk + slotOff + sizeof(uint64_t) > imageSize) {
-                    break;
-                }
-                const uint64_t thunkVal = *reinterpret_cast<const uint64_t*>(base + iltRva + slotOff);
-                if (thunkVal == 0ULL) {
-                    break;
-                }
-                if ((thunkVal & IMAGE_ORDINAL_FLAG64) != 0ULL) {
-                    continue;
-                }
-                const uint64_t hintNameRva = thunkVal & 0x7FFFFFFFULL;
-                if (hintNameRva + 3ULL >= imageSize) {
-                    continue;
-                }
-                const char* fnName = reinterpret_cast<const char*>(base + hintNameRva + sizeof(WORD));
-                const size_t maxFnLen = static_cast<size_t>(imageSize - (hintNameRva + sizeof(WORD)));
-                if (strnlen(fnName, maxFnLen) >= maxFnLen) {
-                    continue;
-                }
-                if (isWintrust && std::strcmp(fnName, "WinVerifyTrust") == 0) {
-                    wvtIatSlot = base + desc->FirstThunk + slotOff;
-                } else if (isCrypt32 && std::strcmp(fnName, "CryptQueryObject") == 0) {
-                    cqoIatSlot = base + desc->FirstThunk + slotOff;
-                }
-            }
-        }
-
-        if (wvtIatSlot == 0u || cqoIatSlot == 0u) {
-            return false;
-        }
-
-        constexpr size_t kMaxCalls = 32u;
-        constexpr size_t kMaxThunks = 16u;
-        uintptr_t wvtCalls[kMaxCalls]{};
-        uintptr_t cqoCalls[kMaxCalls]{};
-        uintptr_t wvtThunks[kMaxThunks]{};
-        uintptr_t cqoThunks[kMaxThunks]{};
-        size_t wvtCallCount = 0u;
-        size_t cqoCallCount = 0u;
-        size_t wvtThunkCount = 0u;
-        size_t cqoThunkCount = 0u;
-
-        const IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
-        const uint16_t numSections = nt->FileHeader.NumberOfSections;
-
-        auto forEachExecSection = [&](uint32_t minSize, auto&& fn) noexcept {
-            for (uint16_t s = 0u; s < numSections; ++s) {
-                const IMAGE_SECTION_HEADER& sec = sections[s];
-                if ((sec.Characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) == 0u) {
-                    continue;
-                }
-                const uint32_t secRva = sec.VirtualAddress;
-                const uint32_t secSize = sec.Misc.VirtualSize;
-                if (secRva >= imageSize || secSize < minSize || secSize > imageSize - secRva) {
-                    continue;
-                }
-                fn(base + secRva, reinterpret_cast<const uint8_t*>(base + secRva), secSize);
-            }
-        };
-
-        forEachExecSection(6u, [&](uintptr_t secBase, const uint8_t* code, uint32_t secSize) noexcept {
-            for (uint32_t i = 0u; i + 6u <= secSize; ++i) {
-                if (code[i] == 0xFFu && (code[i + 1u] == 0x15u || code[i + 1u] == 0x25u)) {
-                    int32_t rel32 = 0;
-                    std::memcpy(&rel32, code + i + 2u, sizeof(rel32));
-                    const uintptr_t site = secBase + i;
-                    const uintptr_t target = static_cast<uintptr_t>(
-                        static_cast<intptr_t>(site + 6u) + static_cast<intptr_t>(rel32));
-                    if (target == wvtIatSlot) {
-                        if (code[i + 1u] == 0x15u) {
-                            AppendUniqueAddress(wvtCalls, wvtCallCount, kMaxCalls, site);
-                        } else {
-                            AppendUniqueAddress(wvtThunks, wvtThunkCount, kMaxThunks, site);
-                        }
-                    } else if (target == cqoIatSlot) {
-                        if (code[i + 1u] == 0x15u) {
-                            AppendUniqueAddress(cqoCalls, cqoCallCount, kMaxCalls, site);
-                        } else {
-                            AppendUniqueAddress(cqoThunks, cqoThunkCount, kMaxThunks, site);
-                        }
-                    }
-                }
-            }
-        });
-
-        if (wvtThunkCount > 0u || cqoThunkCount > 0u) {
-            forEachExecSection(5u, [&](uintptr_t secBase, const uint8_t* code, uint32_t secSize) noexcept {
-                for (uint32_t i = 0u; i + 5u <= secSize; ++i) {
-                    if (code[i] == 0xE8u) {
-                        int32_t rel32 = 0;
-                        std::memcpy(&rel32, code + i + 1u, sizeof(rel32));
-                        const uintptr_t site = secBase + i;
-                        const uintptr_t target = static_cast<uintptr_t>(
-                            static_cast<intptr_t>(site + 5u) + static_cast<intptr_t>(rel32));
-                        if (wvtThunkCount > 0u && ContainsAddress(wvtThunks, wvtThunkCount, target)) {
-                            AppendUniqueAddress(wvtCalls, wvtCallCount, kMaxCalls, site);
-                        }
-                        if (cqoThunkCount > 0u && ContainsAddress(cqoThunks, cqoThunkCount, target)) {
-                            AppendUniqueAddress(cqoCalls, cqoCallCount, kMaxCalls, site);
-                        }
-                    }
-                }
-            });
-        }
-
-        if (wvtCallCount == 0u || cqoCallCount == 0u) {
-            return false;
-        }
-
-        uintptr_t matchedFn = 0u;
-        for (size_t i = 0u; i < wvtCallCount; ++i) {
-            DWORD64 imgBase = 0ULL;
-            PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(static_cast<DWORD64>(wvtCalls[i]), &imgBase, nullptr);
-            if (rf == nullptr || imgBase != static_cast<DWORD64>(base)) {
-                continue;
-            }
-            const uintptr_t fnBegin = base + rf->BeginAddress;
-            const uintptr_t fnEnd = base + rf->EndAddress;
-            if (fnEnd <= fnBegin || rf->EndAddress > imageSize) {
-                continue;
-            }
-
-            bool hasCqoInBody = false;
-            for (size_t j = 0u; j < cqoCallCount; ++j) {
-                if (cqoCalls[j] >= fnBegin && cqoCalls[j] < fnEnd) {
-                    hasCqoInBody = true;
-                    break;
-                }
-            }
-            if (!hasCqoInBody) {
-                continue;
-            }
-
-            if (matchedFn != 0u && matchedFn != fnBegin) {
-                return false;
-            }
-            matchedFn = fnBegin;
-        }
-
-        if (matchedFn == 0u) {
-            return false;
-        }
-
-        outValidatorAddr = matchedFn;
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_amdxcScanFault, GetExceptionCode())) {
-        outValidatorAddr = 0u;
-        return false;
-    }
-}
-
-void ResetAmdxcVerifyBypassLocked() noexcept {
-    if (g_amdxcVerifyHook) {
-        (void)g_amdxcVerifyHook->disable();
-        (void)ru::hooks::DrainActiveCalls(g_activeVerifyCalls, 200);
-        g_amdxcVerifyHook->reset();
-    }
-    g_amdxcVerifyHookedModule = nullptr;
-}
-
-bool EnsureAmdxcVerifyBypassLocked(HMODULE hAmdxcffx) noexcept {
-    CacheAllowedFfxDirsLocked();
-    if (hAmdxcffx == nullptr) {
-        return false;
-    }
-    if (g_amdxcVerifyHook && g_amdxcVerifyHookedModule == hAmdxcffx) {
-        return true;
-    }
-    if (g_amdxcVerifyHook && g_amdxcVerifyHookedModule != hAmdxcffx) {
-        ResetAmdxcVerifyBypassLocked();
-    }
-
-    uintptr_t validatorAddr = 0u;
-    if (!ResolveAmdxcVerifyValidator(hAmdxcffx, validatorAddr) || validatorAddr == 0u) {
-        ru::seh::ReportFaultOnce(g_amdxcScanFault);
-        log::Warn("FsrDx12Bridge: could not locate amdxcffx64.dll signature validator function.");
-        return false;
-    }
-
-    auto res = safetyhook::InlineHook::create(
-        reinterpret_cast<void*>(validatorAddr),
-        reinterpret_cast<void*>(&DetourVerifyFfxDll),
-        safetyhook::InlineHook::StartDisabled);
-    if (!res) {
-        log::Warn("FsrDx12Bridge: SafetyHookInline create failed for amdxcffx64.dll validator.");
-        return false;
-    }
-
-    g_amdxcVerifyHook = std::move(*res);
-    if (const auto enableRes = g_amdxcVerifyHook->enable(); !enableRes) {
-        g_amdxcVerifyHook->reset();
-        log::Warn("FsrDx12Bridge: SafetyHookInline enable failed for amdxcffx64.dll validator.");
-        return false;
-    }
-
-    g_amdxcVerifyHookedModule = hAmdxcffx;
-    const uintptr_t rva = validatorAddr - reinterpret_cast<uintptr_t>(hAmdxcffx);
-    log::Info("FsrDx12Bridge: installed amdxcffx64.dll signature-check bypass at RVA 0x%llX.",
-              static_cast<unsigned long long>(rva));
-    return true;
-}
-
-std::filesystem::path GetModuleDirFromHandle(HMODULE mod) noexcept {
-    wchar_t buf[MAX_PATH * 4]{};
-    const DWORD len = GetModuleFileNameW(mod, buf, static_cast<DWORD>(_countof(buf)));
-    if (len == 0u || len >= _countof(buf)) {
-        return {};
-    }
-    return std::filesystem::path(buf).parent_path();
-}
-
-HMODULE FindAndLoadFidelityFxDllLocked(const wchar_t* dllName) noexcept {
-    if (dllName == nullptr || dllName[0] == L'\0') {
-        return nullptr;
-    }
-    if (HMODULE existing = GetModuleHandleW(dllName)) {
-        return existing;
-    }
-
-    const wchar_t* const dirs[3] = { g_exeDir, g_scriptsDir, g_selfDir };
-    wchar_t cand[MAX_PATH * 4]{};
-    for (const wchar_t* dir : dirs) {
-        if (dir[0] == L'\0') {
-            continue;
-        }
-        const int written = _snwprintf_s(cand, _countof(cand), _TRUNCATE, L"%ls\\%ls", dir, dllName);
-        if (written <= 0) {
-            continue;
-        }
-        const DWORD attrs = GetFileAttributesW(cand);
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
-            if (HMODULE loaded = LoadLibraryW(cand)) {
-                return loaded;
-            }
-        }
-    }
-    return nullptr;
-}
-
 bool LoadFidelityFxApiLocked(FsrBridgeState& b, const char*& outErr) noexcept {
     if (b.pfnCreateContext != nullptr &&
         b.pfnDestroyContext != nullptr &&
@@ -912,13 +336,22 @@ bool LoadFidelityFxApiLocked(FsrBridgeState& b, const char*& outErr) noexcept {
         return true;
     }
 
-    CacheAllowedFfxDirsLocked();
     (void)FindAndLoadFidelityFxDllLocked(L"amd_fidelityfx_loader_dx12.dll");
     if (b.hUpscalerDll == nullptr) {
         b.hUpscalerDll = FindAndLoadFidelityFxDllLocked(L"amd_fidelityfx_upscaler_dx12.dll");
+        if (b.hUpscalerDll != nullptr) {
+            wchar_t loadedPath[MAX_PATH * 4]{};
+            const DWORD pathLen = GetModuleFileNameW(
+                b.hUpscalerDll, loadedPath, static_cast<DWORD>(_countof(loadedPath)));
+            if (pathLen > 0u && pathLen < _countof(loadedPath)) {
+                log::Debug(
+                    "FsrDx12Bridge: loaded %s.",
+                    ru::mem::WideToUtf8(std::wstring_view(loadedPath, pathLen)).c_str());
+            }
+        }
     }
     if (b.hUpscalerDll == nullptr) {
-        outErr = "amd_fidelityfx_upscaler_dx12.dll not found";
+        outErr = "amd_fidelityfx_upscaler_dx12.dll not found next to RivalsUnleashed.asi";
         return false;
     }
 
@@ -954,31 +387,10 @@ bool EnsureD3d12CreateLoadedLocked(FsrBridgeState& b) noexcept {
     if (b.hD3d12Dll != nullptr) {
         b.pfnD3d12Create = reinterpret_cast<FnD3D12CreateDevice>(
             GetProcAddress(b.hD3d12Dll, "D3D12CreateDevice"));
+        b.pfnD3d12GetInterface = reinterpret_cast<FnD3D12GetInterface>(
+            GetProcAddress(b.hD3d12Dll, "D3D12GetInterface"));
     }
     return b.pfnD3d12Create != nullptr;
-}
-
-void TryArmAmdDriverBypassIfAmdLocked(FsrBridgeState& b, uint32_t vendorId) noexcept {
-    if (vendorId != kAmdVendorId) {
-        return;
-    }
-    if (b.hAmdxcffxDll != nullptr) {
-        (void)EnsureAmdxcVerifyBypassLocked(b.hAmdxcffxDll);
-        return;
-    }
-    HMODULE hAmdxc = GetModuleHandleW(L"amdxc64.dll");
-    if (hAmdxc == nullptr) {
-        return;
-    }
-    const std::filesystem::path drvDir = GetModuleDirFromHandle(hAmdxc);
-    if (drvDir.empty()) {
-        return;
-    }
-    const std::filesystem::path ffxPath = drvDir / L"amdxcffx64.dll";
-    b.hAmdxcffxDll = LoadLibraryW(ffxPath.c_str());
-    if (b.hAmdxcffxDll != nullptr) {
-        (void)EnsureAmdxcVerifyBypassLocked(b.hAmdxcffxDll);
-    }
 }
 
 bool QueryDxgiAdapterForD3d11Device(
@@ -1132,11 +544,23 @@ void ReleaseAllDeviceObjectsLocked(FsrBridgeState& b) noexcept {
 }
 
 void PublishFsrSupportStateLocked() noexcept {
+    char fsr3Name[24]{};
+    char fsr4Name[24]{};
+    AcquireSRWLockShared(&g_capLock);
+    const bool fsr3Cap = g_cachedCap->fsr3.supported;
+    const bool fsr4Cap = g_cachedCap->fsr4.supported;
+    std::memcpy(fsr3Name, g_cachedCap->fsr3.displayName, sizeof(fsr3Name));
+    std::memcpy(fsr4Name, g_cachedCap->fsr4.displayName, sizeof(fsr4Name));
+    ReleaseSRWLockShared(&g_capLock);
+    fsr3Name[sizeof(fsr3Name) - 1u] = '\0';
+    fsr4Name[sizeof(fsr4Name) - 1u] = '\0';
+    ru::state::SetFsr3DisplayName(fsr3Name);
+    ru::state::SetFsr4DisplayName(fsr4Name);
     const bool bridgeDead = g_bridgeFailed.load(std::memory_order_acquire);
     ru::state::SetFsr3Supported(
-        !bridgeDead && g_cachedCap->fsr3.supported && !g_fsr3Failed.load(std::memory_order_acquire));
+        !bridgeDead && fsr3Cap && !g_fsr3Failed.load(std::memory_order_acquire));
     ru::state::SetFsr4Supported(
-        !bridgeDead && g_cachedCap->fsr4.supported && !g_fsr4Failed.load(std::memory_order_acquire));
+        !bridgeDead && fsr4Cap && !g_fsr4Failed.load(std::memory_order_acquire));
 }
 
 void LatchBridgeFailureLocked(FsrBridgeState& b, const char* reason, HRESULT hr = S_OK) noexcept {
@@ -1147,10 +571,10 @@ void LatchBridgeFailureLocked(FsrBridgeState& b, const char* reason, HRESULT hr 
     if (!b.loggedDeviceFail) {
         b.loggedDeviceFail = true;
         if (hr != S_OK) {
-            log::Error("FsrDx12Bridge: %s (hr=0x%08lX); disabling DX12 FSR bridge.",
-                       reason, static_cast<unsigned long>(hr));
+            log::Warn("FsrDx12Bridge: %s (hr=0x%08lX); disabling DX12 FSR bridge.",
+                      reason, static_cast<unsigned long>(hr));
         } else {
-            log::Error("FsrDx12Bridge: %s; disabling DX12 FSR bridge.", reason);
+            log::Warn("FsrDx12Bridge: %s; disabling DX12 FSR bridge.", reason);
         }
     }
 }
@@ -1164,11 +588,11 @@ void LatchFamilyFailureLocked(FsrBridgeState& b, AntiAliasingMode mode, const ch
     }
     PublishFsrSupportStateLocked();
     if (hr != S_OK) {
-        log::Error("FsrDx12Bridge: %s for %s (hr=0x%08lX); disabling this version.",
-                   reason, GetFsrDisplayName(mode), static_cast<unsigned long>(hr));
+        log::Warn("FsrDx12Bridge: %s for %s (hr=0x%08lX); disabling this version.",
+                  reason, GetFsrDisplayName(mode), static_cast<unsigned long>(hr));
     } else {
-        log::Error("FsrDx12Bridge: %s for %s; disabling this version.",
-                   reason, GetFsrDisplayName(mode));
+        log::Warn("FsrDx12Bridge: %s for %s; disabling this version.",
+                  reason, GetFsrDisplayName(mode));
     }
 }
 
@@ -1211,6 +635,7 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
         if (!EnsureD3d12CreateLoadedLocked(b)) {
             return failWithAdapters("d3d12.dll or D3D12CreateDevice unavailable");
         }
+        EnableD3d12DredLocked(b);
 
         IUnknown* adapterForCreate = (matchedAdapter != nullptr)
             ? static_cast<IUnknown*>(matchedAdapter)
@@ -1244,6 +669,7 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
         LatchBridgeFailureLocked(b, "CreateCommandQueue failed", hr);
         return false;
     }
+    (void)b.d3d12Queue->SetName(L"RU_FsrDx12Queue");
 
     for (uint32_t i = 0u; i < kAllocatorSlots; ++i) {
         hr = b.d3d12Dev->CreateCommandAllocator(
@@ -1254,6 +680,9 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
             LatchBridgeFailureLocked(b, "CreateCommandAllocator failed", hr);
             return false;
         }
+        wchar_t allocName[32]{};
+        _snwprintf_s(allocName, _countof(allocName), _TRUNCATE, L"RU_FsrDx12Alloc%u", i);
+        (void)b.d3d12Allocs[i]->SetName(allocName);
         b.allocFenceValues[i] = 0ULL;
     }
     b.allocIndex = 0u;
@@ -1269,6 +698,7 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
         LatchBridgeFailureLocked(b, "CreateCommandList failed", hr);
         return false;
     }
+    (void)b.d3d12CmdList->SetName(L"RU_FsrDx12CmdList");
     (void)b.d3d12CmdList->Close();
 
     b.fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -1297,6 +727,7 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
         LatchBridgeFailureLocked(b, "ID3D12Device::OpenSharedHandle(Fence) failed", hr);
         return false;
     }
+    (void)b.d3d12Fence->SetName(L"RU_FsrDx12Fence");
 
     b.colorFmtChecked = true;
     b.useR11G11B10 = false;
@@ -1318,7 +749,7 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
 
     if (!b.loggedActive) {
         b.loggedActive = true;
-        log::Info("FsrDx12Bridge: initialized D3D11/D3D12 interop bridge on %ls (vendor=0x%04X, colorFmt=%s).",
+        log::Debug("FsrDx12Bridge: initialized D3D11/D3D12 interop bridge on %ls (vendor=0x%04X, colorFmt=%s).",
                   adapterDesc.Description, adapterDesc.VendorId,
                   b.useR11G11B10 ? "R11G11B10_FLOAT" : "RGBA16F");
     }
@@ -1334,7 +765,8 @@ bool CreateSharedTexPair(
     UINT bindFlags,
     bool createUav,
     bool createSrv,
-    SharedTexPair& out) noexcept {
+    SharedTexPair& out,
+    const wchar_t* debugName = nullptr) noexcept {
     D3D11_TEXTURE2D_DESC td{};
     td.Width            = width;
     td.Height           = height;
@@ -1385,6 +817,9 @@ bool CreateSharedTexPair(
         ReleaseSharedPair(out);
         return false;
     }
+    if (debugName != nullptr) {
+        (void)out.d3d12Res->SetName(debugName);
+    }
     return true;
 }
 
@@ -1393,7 +828,8 @@ ID3D12Resource* TryOpenExternalSharedD3d12Locked(
     ID3D11ShaderResourceView* srv,
     uint32_t                  expectedW,
     uint32_t                  expectedH,
-    DXGI_FORMAT               expectedFmt) noexcept {
+    DXGI_FORMAT               expectedFmt,
+    const wchar_t*            debugName = nullptr) noexcept {
     if (srv == nullptr || b.d3d12Dev == nullptr) {
         return nullptr;
     }
@@ -1477,6 +913,9 @@ ID3D12Resource* TryOpenExternalSharedD3d12Locked(
     if (FAILED(hrOpen) || d3d12Res == nullptr) {
         return nullptr;
     }
+    if (debugName != nullptr) {
+        (void)d3d12Res->SetName(debugName);
+    }
 
     entry.d3d12Res = d3d12Res;
     entry.failed   = false;
@@ -1534,20 +973,20 @@ bool EnsureContextAndResourcesLocked(
 
         const UINT inBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
         bool colorOk =
-            CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, allocColorFmt, inBind, true, false, b.inColor) &&
-            CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, dspW, dspH, allocColorFmt, inBind, false, true, b.outColor);
+            CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, allocColorFmt, inBind, true, false, b.inColor, L"RU_FsrInColor") &&
+            CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, dspW, dspH, allocColorFmt, inBind, false, true, b.outColor, L"RU_FsrOutColor");
         if (!colorOk && b.useR11G11B10) {
             ReleaseSharedPair(b.outColor);
             ReleaseSharedPair(b.inColor);
             b.useR11G11B10 = false;
             log::Warn("FsrDx12Bridge: R11G11B10_FLOAT shared texture creation failed; falling back to RGBA16F.");
             colorOk =
-                CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R16G16B16A16_FLOAT, inBind, true, false, b.inColor) &&
-                CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, dspW, dspH, DXGI_FORMAT_R16G16B16A16_FLOAT, inBind, false, true, b.outColor);
+                CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R16G16B16A16_FLOAT, inBind, true, false, b.inColor, L"RU_FsrInColor") &&
+                CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, dspW, dspH, DXGI_FORMAT_R16G16B16A16_FLOAT, inBind, false, true, b.outColor, L"RU_FsrOutColor");
         }
 
         if (!colorOk ||
-            !CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R32_FLOAT, inBind, true, false, b.inDepth)) {
+            !CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R32_FLOAT, inBind, true, false, b.inDepth, L"RU_FsrInDepth")) {
             LatchBridgeFailureLocked(b, "shared D3D11/D3D12 texture allocation failed");
             return false;
         }
@@ -1605,13 +1044,10 @@ bool EnsureContextAndResourcesLocked(
     b.contextHasDebugCheck = wantDebugCheck;
     b.r11TestedForCtx      = !b.useR11G11B10;
 
-    log::Info("FsrDx12Bridge: created %s context (id=0x%llX, %ux%u -> %ux%u, fmt=%s, dbgCheck=%d, dbgViz=%d).",
+    log::Info("FsrDx12Bridge: %s active (%ux%u -> %ux%u, %s).",
               GetFsrDisplayName(mode),
-              static_cast<unsigned long long>(targetVersionId),
               intW, intH, dspW, dspH,
-              b.useR11G11B10 ? "R11G11B10_FLOAT" : "RGBA16F",
-              wantDebugCheck ? 1 : 0,
-              wantDebugViz ? 1 : 0);
+              b.useR11G11B10 ? "R11G11B10_FLOAT" : "RGBA16F");
     return true;
 }
 
@@ -1680,13 +1116,30 @@ void TransitionSharedInputs(
 }
 
 uint64_t GetVersionIdForModeLocked(AntiAliasingMode mode) noexcept {
+    AcquireSRWLockShared(&g_capLock);
+    uint64_t versionId = 0ULL;
     if (mode == AntiAliasingMode::Fsr3 && g_cachedCap->fsr3.supported) {
-        return g_cachedCap->fsr3.versionId;
+        versionId = g_cachedCap->fsr3.versionId;
+    } else if (mode == AntiAliasingMode::Fsr4 && g_cachedCap->fsr4.supported) {
+        versionId = g_cachedCap->fsr4.versionId;
     }
-    if (mode == AntiAliasingMode::Fsr4 && g_cachedCap->fsr4.supported) {
-        return g_cachedCap->fsr4.versionId;
+    ReleaseSRWLockShared(&g_capLock);
+    return versionId;
+}
+
+bool IsFsrFamilySupported(AntiAliasingMode mode) noexcept {
+    if (g_bridgeFailed.load(std::memory_order_acquire)) {
+        return false;
     }
-    return 0ULL;
+    if (mode == AntiAliasingMode::Fsr3) {
+        return !g_fsr3Failed.load(std::memory_order_acquire) &&
+               ReadCachedCapabilitySnapshot().fsr3.supported;
+    }
+    if (mode == AntiAliasingMode::Fsr4) {
+        return !g_fsr4Failed.load(std::memory_order_acquire) &&
+               ReadCachedCapabilitySnapshot().fsr4.supported;
+    }
+    return false;
 }
 
 } // namespace
@@ -1711,21 +1164,21 @@ void WaitForPendingAsyncProbe(DWORD timeoutMs) noexcept {
     }
 }
 
-const FsrDx12CapabilityReport& ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device) noexcept {
+FsrDx12CapabilityReport ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device) noexcept {
     if (dx11Device == nullptr) {
         return *g_unprobedCap;
     }
 
     if (g_capProbed.load(std::memory_order_acquire) &&
         g_probedDevice.load(std::memory_order_acquire) == dx11Device) {
-        return *g_cachedCap;
+        return ReadCachedCapabilitySnapshot();
     }
 
     AcquireSRWLockExclusive(&g_bridge->lock);
     if (g_capProbed.load(std::memory_order_relaxed) &&
         g_probedDevice.load(std::memory_order_relaxed) == dx11Device) {
         ReleaseSRWLockExclusive(&g_bridge->lock);
-        return *g_cachedCap;
+        return ReadCachedCapabilitySnapshot();
     }
 
     FsrBridgeState& b = *g_bridge;
@@ -1750,6 +1203,7 @@ const FsrDx12CapabilityReport& ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device)
         } else if (b.cachedProbeD3d12Dev != nullptr && b.cachedProbeD3d11Dev == dx11Device) {
             probeD3d12Dev = b.cachedProbeD3d12Dev;
         } else if (EnsureD3d12CreateLoadedLocked(b)) {
+            EnableD3d12DredLocked(b);
             IUnknown* adapterForCreate = (matchedAdapter != nullptr)
                 ? static_cast<IUnknown*>(matchedAdapter)
                 : static_cast<IUnknown*>(dxgiAdapter);
@@ -1824,7 +1278,7 @@ const FsrDx12CapabilityReport& ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device)
                         uint32_t minor = 0u;
                         uint32_t patch = 0u;
                         ParseVersionTuple(rawName, versionIds[i], major, minor, patch);
-                        log::Info("FsrDx12Bridge: enumerated provider[%llu]: id=0x%llX name='%s' (major=%u, minor=%u, patch=%u).",
+                        log::Debug("FsrDx12Bridge: enumerated provider[%llu]: id=0x%llX name='%s' (major=%u, minor=%u, patch=%u).",
                                   static_cast<unsigned long long>(i),
                                   static_cast<unsigned long long>(versionIds[i]),
                                   rawName,
@@ -1883,14 +1337,16 @@ const FsrDx12CapabilityReport& ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device)
     SafeRelease(matchedAdapter);
     SafeRelease(dxgiAdapter);
 
+    AcquireSRWLockExclusive(&g_capLock);
     *g_cachedCap = report;
+    ReleaseSRWLockExclusive(&g_capLock);
     PublishFsrSupportStateLocked();
     g_probedDevice.store(dx11Device, std::memory_order_release);
     g_capProbed.store(true, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_bridge->lock);
 
     log::Info("FsrDx12Bridge: probe complete (%s).", report.reason);
-    return *g_cachedCap;
+    return report;
 }
 
 DWORD WINAPI FsrProbeWorkerProc(LPVOID param) noexcept {
@@ -1914,7 +1370,7 @@ DWORD WINAPI FsrProbeWorkerProc(LPVOID param) noexcept {
     return 0u;
 }
 
-const FsrDx12CapabilityReport& ProbeFsrDx12Support(ID3D11Device* dx11Device) noexcept {
+FsrDx12CapabilityReport ProbeFsrDx12Support(ID3D11Device* dx11Device) noexcept {
     WaitForPendingAsyncProbe(5000u);
     return ProbeFsrDx12SupportImpl(dx11Device);
 }
@@ -1978,21 +1434,8 @@ bool ConsumeFsrProbeCompletionDirty() noexcept {
     return g_probeCompletionDirty.exchange(false, std::memory_order_acq_rel);
 }
 
-const FsrDx12CapabilityReport& GetCachedFsrDx12Capability() noexcept {
-    return *g_cachedCap;
-}
-
-bool IsFsrFamilySupported(AntiAliasingMode mode) noexcept {
-    if (g_bridgeFailed.load(std::memory_order_acquire)) {
-        return false;
-    }
-    if (mode == AntiAliasingMode::Fsr3) {
-        return g_cachedCap->fsr3.supported && !g_fsr3Failed.load(std::memory_order_acquire);
-    }
-    if (mode == AntiAliasingMode::Fsr4) {
-        return g_cachedCap->fsr4.supported && !g_fsr4Failed.load(std::memory_order_acquire);
-    }
-    return false;
+FsrDx12CapabilityReport GetCachedFsrDx12Capability() noexcept {
+    return ReadCachedCapabilitySnapshot();
 }
 
 const char* GetFsrDisplayName(AntiAliasingMode mode) noexcept {
@@ -2146,12 +1589,23 @@ bool TryDispatchFsrDx12(
         ? std::clamp(sharpness, 0.0f, 1.0f)
         : 0.0f;
     constexpr float kDefaultFovY = 1.04719755f;
-    constexpr float kPi          = 3.14159265f;
-    const float fovY = (std::isfinite(cameraFovAngleVertical) &&
-                        cameraFovAngleVertical > 1e-4f &&
-                        cameraFovAngleVertical <= kPi)
+    const float safeNear = (std::isfinite(input.nearPlane) && input.nearPlane > 1e-4f)
+        ? std::clamp(input.nearPlane, 1e-3f, 100.0f)
+        : 0.1f;
+    const float safeFar = (std::isfinite(input.farPlane) && input.farPlane > safeNear + 1.0f)
+        ? std::clamp(input.farPlane, safeNear + 1.0f, 100000.0f)
+        : (std::max)(safeNear + 100.0f, 1000.0f);
+    const float safeFovY = (std::isfinite(cameraFovAngleVertical) &&
+                            cameraFovAngleVertical >= 0.05f &&
+                            cameraFovAngleVertical <= 3.05f)
         ? cameraFovAngleVertical
         : kDefaultFovY;
+    const float safeJitterX = std::isfinite(input.jitterPxX)
+        ? std::clamp(input.jitterPxX, -0.5f, 0.5f)
+        : 0.0f;
+    const float safeJitterY = std::isfinite(input.jitterPxY)
+        ? std::clamp(input.jitterPxY, -0.5f, 0.5f)
+        : 0.0f;
 
     bool dispatchEnableSharpening = enableSharpening && (clampedSharpness > 0.0f);
     const bool fuseStage24 =
@@ -2159,48 +1613,53 @@ bool TryDispatchFsrDx12(
         (input.stage24ExpectedHdrSrv == input.srcHdrSrv);
     ID3D12Resource* activeMvD3d12    = nullptr;
     ID3D12Resource* activeReactD3d12 = nullptr;
-    uint32_t slot = 0u;
+    bool            usedSharedMv     = false;
+    bool            usedSharedReact  = false;
+    uint64_t        signalD3d11      = 0ULL;
+    uint32_t        slot             = 0u;
     for (int attempt = 0; attempt < 2; ++attempt) {
         ID3D12Resource* extMvD3d12 = TryOpenExternalSharedD3d12Locked(
-            b, input.mvSrv, input.internalWidth, input.internalHeight, DXGI_FORMAT_R16G16_FLOAT);
+            b, input.mvSrv, input.internalWidth, input.internalHeight, DXGI_FORMAT_R16G16_FLOAT, L"RU_FsrExtMv");
         const bool sharedMv = (extMvD3d12 != nullptr);
 
         ID3D12Resource* extReactD3d12 = (!fuseStage24 && input.reactiveSrv != nullptr)
             ? TryOpenExternalSharedD3d12Locked(
-                b, input.reactiveSrv, input.internalWidth, input.internalHeight, DXGI_FORMAT_R8_UNORM)
+                b, input.reactiveSrv, input.internalWidth, input.internalHeight, DXGI_FORMAT_R8_UNORM, L"RU_FsrExtReactive")
             : nullptr;
         const bool sharedReact = (extReactD3d12 != nullptr);
 
         const UINT inBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
         if (!sharedMv && b.inMv.d3d12Res == nullptr) {
             if (!CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, input.internalWidth, input.internalHeight,
-                                     DXGI_FORMAT_R16G16_FLOAT, inBind, true, false, b.inMv)) {
+                                     DXGI_FORMAT_R16G16_FLOAT, inBind, true, false, b.inMv, L"RU_FsrInMv")) {
                 return failBridgeLocked("shared MV fallback texture allocation failed");
             }
         }
         if (!sharedReact && b.inReactive.d3d12Res == nullptr) {
             if (!CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, input.internalWidth, input.internalHeight,
-                                     DXGI_FORMAT_R8_UNORM, inBind, true, false, b.inReactive)) {
+                                     DXGI_FORMAT_R8_UNORM, inBind, true, false, b.inReactive, L"RU_FsrInReactive")) {
                 return failBridgeLocked("shared reactive fallback texture allocation failed");
             }
         }
 
         activeMvD3d12    = sharedMv ? extMvD3d12 : b.inMv.d3d12Res;
         activeReactD3d12 = sharedReact ? extReactD3d12 : b.inReactive.d3d12Res;
+        usedSharedMv     = sharedMv;
+        usedSharedReact  = sharedReact;
 
         if (sharedMv && !b.loggedZeroCopyMv) {
             b.loggedZeroCopyMv = true;
-            log::Info("FsrDx12Bridge: zero-copy shared MV active (%ux%u R16G16_FLOAT).",
+            log::Debug("FsrDx12Bridge: zero-copy shared MV active (%ux%u R16G16_FLOAT).",
                       input.internalWidth, input.internalHeight);
         }
         if (sharedReact && !b.loggedZeroCopyReact) {
             b.loggedZeroCopyReact = true;
-            log::Info("FsrDx12Bridge: zero-copy shared reactive mask active (%ux%u R8_UNORM).",
+            log::Debug("FsrDx12Bridge: zero-copy shared reactive mask active (%ux%u R8_UNORM).",
                       input.internalWidth, input.internalHeight);
         }
         if (fuseStage24 && !b.loggedFusedStage24) {
             b.loggedFusedStage24 = true;
-            log::Info("FsrDx12Bridge: fused Stage 24 reactive accum into CS_FsrPrep (halfRes=%d).",
+            log::Debug("FsrDx12Bridge: fused Stage 24 reactive accum into CS_FsrPrep (halfRes=%d).",
                       input.stage24HalfRes ? 1 : 0);
         }
 
@@ -2231,12 +1690,19 @@ bool TryDispatchFsrDx12(
             input.d3dCtx, b.prep,
             input.srcHdrSrv, depthSrv, depthIsRawNdc, input.mvSrv, input.reactiveSrv,
             fuseStage24 ? input.stage24PreTmSrv : nullptr, input.stage24HalfRes,
-            input.internalWidth, input.internalHeight, input.nearPlane, input.farPlane,
+            input.internalWidth, input.internalHeight, safeNear, safeFar,
             prepUavs, b.useR11G11B10, sharedMv, sharedReact);
 
-        const uint64_t signalD3d11 = ++b.fenceValue;
+        signalD3d11 = ++b.fenceValue;
         HRESULT hr = ctx4->Signal(b.d3d11Fence, signalD3d11);
         if (FAILED(hr)) {
+            const HRESULT hrDev = (b.d3d12Dev != nullptr) ? b.d3d12Dev->GetDeviceRemovedReason() : S_OK;
+            if (FAILED(hrDev) ||
+                hr == DXGI_ERROR_DEVICE_REMOVED ||
+                hr == DXGI_ERROR_DEVICE_RESET ||
+                hr == DXGI_ERROR_DEVICE_HUNG) {
+                LogDredReportSehLocked(b, "FsrDx12Bridge::D3D11Signal", hr);
+            }
             return failBridgeLocked("D3D11 fence Signal failed", hr);
         }
         // Submit the D3D11 prep + Signal before D3D12 waits on it so Signal and the post-FSR
@@ -2246,11 +1712,13 @@ bool TryDispatchFsrDx12(
         slot = b.allocIndex % kAllocatorSlots;
         if (!WaitForD3d12FenceCpu(b, b.allocFenceValues[slot])) {
             const HRESULT hrDev = (b.d3d12Dev != nullptr) ? b.d3d12Dev->GetDeviceRemovedReason() : S_OK;
+            LogDredReportSehLocked(b, "FsrDx12Bridge::FenceWaitTimeout", S_OK);
             return failBridgeLocked("D3D12 command allocator fence wait failed or timed out", hrDev);
         }
 
         hr = b.d3d12Queue->Wait(b.d3d12Fence, signalD3d11);
         if (FAILED(hr)) {
+            LogDredReportSehLocked(b, "FsrDx12Bridge::D3D12QueueWait", hr);
             return failBridgeLocked("D3D12 queue Wait failed", hr);
         }
 
@@ -2261,6 +1729,7 @@ bool TryDispatchFsrDx12(
             hr = b.d3d12CmdList->Reset(curAlloc, nullptr);
         }
         if (FAILED(hr)) {
+            LogDredReportSehLocked(b, "FsrDx12Bridge::CmdListReset", hr);
             return failBridgeLocked("D3D12 command list Reset failed", hr);
         }
 
@@ -2291,8 +1760,8 @@ bool TryDispatchFsrDx12(
             input.displayWidth, input.displayHeight, kFfxResourceStateUnorderedAccess);
 
         dispatchEnableSharpening   = enableSharpening && (clampedSharpness > 0.0f);
-        dd.jitterOffset.x          = -input.jitterPxX;
-        dd.jitterOffset.y          = +input.jitterPxY;
+        dd.jitterOffset.x          = -safeJitterX;
+        dd.jitterOffset.y          = +safeJitterY;
         dd.motionVectorScale.x     = static_cast<float>(input.internalWidth);
         dd.motionVectorScale.y     = static_cast<float>(input.internalHeight);
         dd.renderSize.width        = input.internalWidth;
@@ -2304,9 +1773,9 @@ bool TryDispatchFsrDx12(
         dd.frameTimeDelta          = dtMs;
         dd.preExposure             = 1.0f;
         dd.reset                   = input.historyReset || switchedContext;
-        dd.cameraNear              = input.nearPlane;
-        dd.cameraFar               = input.farPlane;
-        dd.cameraFovAngleVertical  = fovY;
+        dd.cameraNear              = safeNear;
+        dd.cameraFar               = safeFar;
+        dd.cameraFovAngleVertical  = safeFovY;
         dd.viewSpaceToMetersFactor = 1.0f;
         dd.flags                   = wantDebugView ? kFfxUpscaleFlagDrawDebugView : 0u;
 
@@ -2337,8 +1806,34 @@ bool TryDispatchFsrDx12(
 
     HRESULT hr = b.d3d12CmdList->Close();
     if (FAILED(hr)) {
+        LogDredReportSehLocked(b, "FsrDx12Bridge::CmdListClose", hr);
         return failBridgeLocked("D3D12 command list Close failed", hr);
     }
+
+    b.lastDispatch.dispatchSeq      = b.lastDispatch.dispatchSeq + 1ULL;
+    b.lastDispatch.mode             = mode;
+    b.lastDispatch.versionId        = targetVersionId;
+    b.lastDispatch.intW             = input.internalWidth;
+    b.lastDispatch.intH             = input.internalHeight;
+    b.lastDispatch.dspW             = input.displayWidth;
+    b.lastDispatch.dspH             = input.displayHeight;
+    b.lastDispatch.useR11G11B10     = b.useR11G11B10;
+    b.lastDispatch.sharedMv         = usedSharedMv;
+    b.lastDispatch.sharedReact      = usedSharedReact;
+    b.lastDispatch.fuseStage24      = fuseStage24;
+    b.lastDispatch.depthIsRawNdc    = depthIsRawNdc;
+    b.lastDispatch.enableSharpening = dispatchEnableSharpening;
+    b.lastDispatch.reset            = input.historyReset || switchedContext;
+    b.lastDispatch.jitterX          = safeJitterX;
+    b.lastDispatch.jitterY          = safeJitterY;
+    b.lastDispatch.dtMs             = dtMs;
+    b.lastDispatch.nearPlane        = safeNear;
+    b.lastDispatch.farPlane         = safeFar;
+    b.lastDispatch.fovY             = safeFovY;
+    b.lastDispatch.sharpness        = clampedSharpness;
+    b.lastDispatch.flags            = wantDebugView ? kFfxUpscaleFlagDrawDebugView : 0u;
+    b.lastDispatch.signalD3d11      = signalD3d11;
+    b.lastDispatch.signalD3d12      = 0ULL;
 
     ID3D12CommandList* cmdLists[1] = { b.d3d12CmdList };
     b.d3d12Queue->ExecuteCommandLists(1u, cmdLists);
@@ -2346,17 +1841,21 @@ bool TryDispatchFsrDx12(
     const uint64_t signalD3d12 = ++b.fenceValue;
     hr = b.d3d12Queue->Signal(b.d3d12Fence, signalD3d12);
     if (FAILED(hr)) {
+        LogDredReportSehLocked(b, "FsrDx12Bridge::D3D12QueueSignal", hr);
         return failBridgeLocked("D3D12 queue Signal failed", hr);
     }
+    b.lastDispatch.signalD3d12 = signalD3d12;
     b.allocFenceValues[slot] = signalD3d12;
     b.allocIndex = (slot + 1u) % kAllocatorSlots;
     hr = ctx4->Wait(b.d3d11Fence, signalD3d12);
     if (FAILED(hr)) {
+        LogDredReportSehLocked(b, "FsrDx12Bridge::D3D11Wait", hr);
         return failBridgeLocked("D3D11 context Wait failed", hr);
     }
 
     const HRESULT hrDev = b.d3d12Dev->GetDeviceRemovedReason();
     if (FAILED(hrDev)) {
+        LogDredReportSehLocked(b, "FsrDx12Bridge::PostDispatchRemoved", hrDev);
         return failBridgeLocked("D3D12 device removed", hrDev);
     }
 
@@ -2377,6 +1876,19 @@ void SetFsrDebugViewActive(bool active) noexcept {
 
 bool IsFsrDebugViewActive() noexcept {
     return g_fsrDebugViewActive.load(std::memory_order_acquire);
+}
+
+void LogFsrDx12DeviceRemovedDiagnostics(const char* sourceTag, long d3d11Reason) noexcept {
+    if (TryAcquireSRWLockShared(&g_bridge->lock) != 0) {
+        LogDredReportSehLocked(*g_bridge, sourceTag, static_cast<HRESULT>(d3d11Reason));
+        ReleaseSRWLockShared(&g_bridge->lock);
+    } else if (!g_loggedDredReport.exchange(true, std::memory_order_acq_rel)) {
+        log::Error(
+            "FsrDx12Bridge [DRED] source='%s' d3d11Reason=0x%08lX (bridge lock contended; skipped DRED walk).",
+            sourceTag != nullptr ? sourceTag : "<unknown>",
+            static_cast<unsigned long>(d3d11Reason));
+        log::Flush();
+    }
 }
 
 void ShutdownFsrDx12Bridge() noexcept {
@@ -2418,11 +1930,18 @@ void ShutdownFsrDx12Bridge() noexcept {
     g_bridge->pfnConfigure      = nullptr;
     g_bridge->pfnQuery          = nullptr;
     g_bridge->pfnDispatch       = nullptr;
+    g_bridge->pfnD3d12GetInterface = nullptr;
     g_bridge->bridgeDead        = false;
     g_bridge->loggedDeviceFail  = false;
+    g_bridge->dredAttempted     = false;
+    g_bridge->dredEnabled       = false;
+    g_bridge->lastDispatch      = LastFsrDispatchSnapshot{};
+    g_loggedDredReport.store(false, std::memory_order_release);
     g_bridgeFailed.store(false, std::memory_order_release);
     g_fsr3Failed.store(false, std::memory_order_release);
     g_fsr4Failed.store(false, std::memory_order_release);
+    g_capProbed.store(false, std::memory_order_release);
+    g_probedDevice.store(nullptr, std::memory_order_release);
     PublishFsrSupportStateLocked();
     ResetAmdxcVerifyBypassLocked();
     ReleaseSRWLockExclusive(&g_bridge->lock);

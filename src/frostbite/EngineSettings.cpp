@@ -6,6 +6,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -46,6 +47,7 @@ constexpr uintptr_t kClassInfoGameTimeSettings         = 0x141F6B540ULL;
 constexpr uintptr_t kClassInfoClientSettings           = 0x141F717F0ULL;
 constexpr uintptr_t kClassInfoDxDisplaySettings        = 0x141F8A060ULL;
 constexpr uintptr_t kClassInfoTerrainStreamingSettings = 0x141F90E30ULL;
+constexpr uintptr_t kClassInfoMeshStreamingSettings    = 0x141F8D4F0ULL;
 constexpr uintptr_t kClassInfoVisualTerrainSettings    = 0x141F92350ULL;
 constexpr uintptr_t kClassInfoWorldRenderSettings       = 0x141F9BBC0ULL;
 constexpr uintptr_t kClassInfoWorldRenderSettingsBase   = 0x141F9BC20ULL;
@@ -53,6 +55,8 @@ constexpr uintptr_t kClassInfoGlobalPostProcessSettings = 0x141F8D1F0ULL;
 constexpr uintptr_t kClassInfoAudioSettings             = 0x142022C60ULL;
 constexpr uintptr_t kGameRenderSettingsGlobalPtr        = 0x141A4A8E0ULL;
 constexpr uintptr_t kWorldRenderSettingsGlobalPtr       = 0x141D04600ULL;
+constexpr uintptr_t kMeshStreamingSettingsGlobalPtr     = 0x141D03670ULL;
+constexpr uintptr_t kGlobalMeshStreamingManagerPtr      = 0x141D36080ULL;
 constexpr uintptr_t kAudioSettingsGlobalPtr             = 0x141DF2BD0ULL;
 constexpr uintptr_t kPrimaryWindowHwndGlobalPtr        = ru::frostbite::kGlobalPrimaryWindowHwnd;
 constexpr uintptr_t kProfileOptionsMgrGlobalPtr        = ru::frostbite::kGlobalProfileOptionsManager;
@@ -71,6 +75,20 @@ constexpr uint8_t kPrologProfileCategorySetFloat[16]   = {
     0x48, 0xC7, 0x40, 0xB8, 0xFE, 0xFF, 0xFF, 0xFF,
 };
 constexpr size_t kOffProfileOptionsGstInput            = 0xD0ULL;
+constexpr size_t kOffProfileOptionsGstRender           = 0x70ULL;
+
+constexpr uintptr_t kAddrProfileCategoryGetInt         = 0x1402A1760ULL;
+constexpr uintptr_t kAddrProfileCategoryGetIntEnd      = 0x1402A1813ULL;
+constexpr uint8_t kPrologProfileCategoryGetInt[16]     = {
+    0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7,
+    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
+};
+constexpr size_t kFallbackOffMsPoolSize                = 0x14ULL;
+constexpr size_t kFallbackOffMsPoolHeadroomSize        = 0x18ULL;
+constexpr size_t kOffMsmLock                           = 0x10ULL;
+constexpr size_t kOffMsmPoolByteBudget0                = 0xC535CULL;
+constexpr size_t kOffMsmPoolHeadroomBytes0             = 0xC5364ULL;
+constexpr size_t kOffMsmStreamingPoolAllocator         = 0xC5620ULL;
 
 // Verified LuaOptionSetManager / SettingsManager / Console flush functions (.pdata + prologues):
 // - 0x14027D9D0..0x14027DB80: LuaOptionSetManager::flush (queues *.Enable CVars when [rcx+0x38] != 0)
@@ -86,26 +104,21 @@ constexpr uintptr_t kAddrConsoleFlushCommandsEnd       = 0x140141EE2ULL;
 
 // NFS14.exe section bounds for overflow-safe reflection validation:
 constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
-constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
 constexpr uintptr_t kRdataStart    = ru::frostbite::kRdataStart;
 constexpr uintptr_t kRdataEnd      = ru::frostbite::kRdataEnd;
-constexpr uintptr_t kDataStart     = 0x1419F1000ULL;
-constexpr uintptr_t kDataEnd       = 0x141DF9CA0ULL;
-constexpr uintptr_t kTypeInfoStart = 0x141F27000ULL;
-constexpr uintptr_t kTypeInfoEnd   = 0x1420279F8ULL;
-constexpr uintptr_t kFieldInfStart = 0x142028000ULL;
-constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 
 // Frostbite 3's GameTime variable-FPS limiter computes minFrameTime = 1.0f / MaxVariableFps while
 // requiring MaxVariableFps > MaxSimFps (30.0f) to keep sub-step VisualFrameInterpolation active.
 // Using 10000.0f (0.1 ms min frame time) for MaxFps = 0 gives zero limiter sleep at any real GPU
 // framerate while keeping variable-frame interpolation 100% active.
 constexpr float kUnlimitedMaxVariableFps = 10000.0f;
+constexpr float kBackgroundMaxVariableFps = 30.0f;
 
 // Verified fallback field offsets on WindowSettings (0x141F6B480, size 0x38),
 // DxDisplaySettings (0x141F8A060, size 0x88), GameRenderSettings (0x141F49760, size 0xD0),
 // WorldRenderSettings (0x141F9BBC0, size 0x2D0), VisualTerrainSettings (0x141F92350, size 0x188),
 // and TerrainStreamingSettings (0x141F90E30, size 0x48):
+constexpr size_t kFallbackOffMaxInactiveVariableFps         = 0x38ULL;
 constexpr size_t kFallbackOffDoubleNoTickWait               = 0x51ULL;
 constexpr size_t kFallbackOffClientPcDeadZoneCenter         = 0x84ULL;
 constexpr size_t kFallbackOffClientPcDeadZoneAxis           = 0x88ULL;
@@ -208,6 +221,7 @@ std::atomic<uint32_t> g_vtSlotWaitFrames{12u};
 struct SettingsReflectionCache {
     const fb::ClassInfo* ciGameTimeSettings   = nullptr;
     size_t offMaxVariableFps                  = 0; // +0x34 (Float32)
+    size_t offMaxInactiveVariableFps          = 0; // +0x38 (Float32)
     size_t offMaxSimFps                       = 0; // +0x2C (Float32)
     size_t offForceSimRate                    = 0; // +0x30 (Uint32)
     size_t offDoubleNoTickWait                = 0; // +0x51 (Boolean)
@@ -293,6 +307,10 @@ struct SettingsReflectionCache {
     const fb::ClassInfo* ciAudioSettings     = nullptr;
     size_t offAudioDataMgrMaxReadIssue       = kFallbackOffAudioDataMgrMaxReadIssue;
     size_t offAudioDataMgrMaxReadActive      = kFallbackOffAudioDataMgrMaxReadActive;
+
+    const fb::ClassInfo* ciMeshStreamingSettings = nullptr;
+    size_t offMsPoolSize                         = kFallbackOffMsPoolSize;
+    size_t offMsPoolHeadroomSize                 = kFallbackOffMsPoolHeadroomSize;
 };
 
 SettingsReflectionCache g_settingsMeta{};
@@ -330,11 +348,15 @@ int     g_lastLoggedShadowMode      = -1; // -1=none, 0=stock, 1=unleashed
 int     g_lastLoggedReflectionMode  = -1; // -1=none, 0=stock, 1=unleashed
 bool    g_loggedEnvmapShadowResFix  = false;
 int     g_lastLoggedAoMode          = -1; // -1=none, 0=stock, 1=hbaofull, 2=gtao
+std::atomic<bool> g_profileGetIntChecked{false};
+std::atomic<bool> g_profileGetIntVerified{false};
+int32_t  g_lastLoggedMeshPoolTier   = -1;
+uint32_t g_lastLoggedMeshPoolKiB    = 0u;
 float g_lastPushedJitterRatio    = 1.0f;
 bool  g_lastPushedFidelityFxBias = false;
 bool  g_hasPushedBiasMode        = false;
 
-constexpr size_t kCachedContainerSlotCount = 11u;
+constexpr size_t kCachedContainerSlotCount = 12u;
 std::atomic<uintptr_t> g_cachedSettingsMgr{0};
 std::atomic<uintptr_t> g_cachedContainerPtrs[kCachedContainerSlotCount]{};
 std::atomic<uintptr_t> g_cachedContainerVfts[kCachedContainerSlotCount]{};
@@ -493,7 +515,7 @@ double GetTargetDisplayRefreshRateDouble(HWND hwnd, bool forceRequery = false) {
     ReleaseSRWLockExclusive(&g_refreshRateCacheLock);
 
     if (changed) {
-        log::Info("EngineSettings: MaxFps=-1 -> detected active display refresh rate %.2f Hz.", queriedHz);
+        log::Info("EngineSettings: detected display refresh rate %.2f Hz (MaxFps=-1).", queriedHz);
     }
     return queriedHz;
 }
@@ -694,10 +716,12 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
     const auto* ciGpps      = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGlobalPostProcessSettings);
     const auto* ciVt     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoVisualTerrainSettings);
     const auto* ciTs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoTerrainStreamingSettings);
+    const auto* ciMs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoMeshStreamingSettings);
     const auto* ciAudio  = reinterpret_cast<const fb::ClassInfo*>(kClassInfoAudioSettings);
 
-    g_settingsMeta.offMaxVariableFps   = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxVariableFps", "Float32");
-    g_settingsMeta.offMaxSimFps        = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxSimFps", "Float32");
+    g_settingsMeta.offMaxVariableFps         = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxVariableFps", "Float32");
+    g_settingsMeta.offMaxInactiveVariableFps = FindVerifiedFloat32FieldOffset(*cache, ciTime, "GameTimeSettings", "MaxInactiveVariableFps", kFallbackOffMaxInactiveVariableFps);
+    g_settingsMeta.offMaxSimFps              = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxSimFps", "Float32");
     g_settingsMeta.offForceSimRate     = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "ForceSimRate", "Uint32");
     g_settingsMeta.offDoubleNoTickWait = FindVerifiedBoolFieldOffset(*cache, ciTime, "GameTimeSettings", "DoubleNoTickWait", kFallbackOffDoubleNoTickWait);
     if (g_settingsMeta.offMaxVariableFps != 0) {
@@ -807,6 +831,13 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
         g_settingsMeta.offTsColorAtlasYFactor           = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "ColorAtlasSampleCountYFactor", kFallbackOffTsColorAtlasYFactor);
     }
 
+    const char* msName = SafeGetClassInfoName(*cache, ciMs);
+    if (msName && std::strcmp(msName, "MeshStreamingSettings") == 0 && ciMs->getSize() >= 0x60) {
+        g_settingsMeta.ciMeshStreamingSettings = ciMs;
+        g_settingsMeta.offMsPoolSize           = FindVerifiedInt32FieldOffset(*cache, ciMs, "MeshStreamingSettings", "PoolSize", kFallbackOffMsPoolSize);
+        g_settingsMeta.offMsPoolHeadroomSize   = FindVerifiedInt32FieldOffset(*cache, ciMs, "MeshStreamingSettings", "PoolHeadroomSize", kFallbackOffMsPoolHeadroomSize);
+    }
+
     const char* audioName = SafeGetClassInfoName(*cache, ciAudio);
     if (audioName && std::strcmp(audioName, "AudioSettings") == 0 && ciAudio->getSize() >= 0x70) {
         g_settingsMeta.ciAudioSettings              = ciAudio;
@@ -835,7 +866,7 @@ void EnsureSettingsMetadataResolved() {
         }
 
         log::Debug(
-            "EngineSettings: reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX,DoubleNoTick=+0x%zX), "
+            "EngineSettings: reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxInactive=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX,DoubleNoTick=+0x%zX), "
             "Client=%p(VFI=+0x%zX,Vsync=+0x%zX), Ant=%p(Interp=+0x%zX,Force=+0x%zX), "
             "Window=%p(Borders=+0x%zX,FsAuto=+0x%zX), DxDisplay=%p(W=+0x%zX,H=+0x%zX,FsMode=+0x%zX,Fs=+0x%zX,VSync=+0x%zX), "
             "GameRender=%p(ResScale=+0x%zX,Fs=+0x%zX,ForceVSync=+0x%zX), WorldRender=%p(AA=+0x%zX,ResampleMode=+0x%zX,ResampleEn=+0x%zX), "
@@ -845,6 +876,7 @@ void EnsureSettingsMetadataResolved() {
             "Audio=%p(MaxIssue=+0x%zX,MaxActive=+0x%zX)",
             reinterpret_cast<const void*>(g_settingsMeta.ciGameTimeSettings),
             g_settingsMeta.offMaxVariableFps,
+            g_settingsMeta.offMaxInactiveVariableFps,
             g_settingsMeta.offMaxSimFps,
             g_settingsMeta.offForceSimRate,
             g_settingsMeta.offDoubleNoTickWait,
@@ -975,7 +1007,7 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
 
     if (changed || !g_loggedVisualTerrainClamp) {
         g_loggedVisualTerrainClamp = true;
-        log::Info(
+        log::Debug(
             "%s: enforced VisualTerrainSettings (SkipMipSpeed=%.0f, AtlasFactor=%ux%u, RenderJobs=%u/%u, ClodFrames=%u, StreamInstBuf=%u, CompressJobs=%u, SlotWait=%u, PatchSlots=%u)",
             sourceTag ? sourceTag : "SettingsManager",
             *reinterpret_cast<const float*>(bytes + g_settingsMeta.offVtTextureSkipMipSpeed),
@@ -1015,7 +1047,7 @@ void ClampTerrainStreamingSettingsLocked(uint8_t* bytes) {
 
     if (changed || !g_loggedTerrainStreamingClamp) {
         g_loggedTerrainStreamingClamp = true;
-        log::Info(
+        log::Debug(
             "EngineSettings: enforced TerrainStreamingSettings (ActiveFreeLoadJobs=%u, HeightAtlas=%ux%u, MaskAtlas=%ux%u, ColorAtlas=%ux%u)",
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsActiveFreeDataLoadJobCount),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsHeightfieldAtlasXFactor),
@@ -1025,6 +1057,79 @@ void ClampTerrainStreamingSettingsLocked(uint8_t* bytes) {
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsColorAtlasXFactor),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsColorAtlasYFactor));
     }
+}
+
+int32_t ReadGstRenderMeshQualityTier() noexcept {
+    if (!g_profileGetIntChecked.load(std::memory_order_acquire)) {
+        const bool verified =
+            ru::hooks::VerifyFunctionPdata(
+                kAddrProfileCategoryGetInt,
+                kAddrProfileCategoryGetIntEnd,
+                "ProfileOptions::getInt",
+                true) &&
+            ru::hooks::VerifyPrologueBytes(
+                kAddrProfileCategoryGetInt,
+                kPrologProfileCategoryGetInt,
+                sizeof(kPrologProfileCategoryGetInt),
+                "ProfileOptions::getInt");
+        g_profileGetIntVerified.store(verified, std::memory_order_release);
+        g_profileGetIntChecked.store(true, std::memory_order_release);
+    }
+    if (!g_profileGetIntVerified.load(std::memory_order_acquire)) {
+        return 3;
+    }
+
+    uintptr_t profileMgrAddr = 0;
+    if (!ru::seh::SafeReadPtr(kProfileOptionsMgrGlobalPtr, profileMgrAddr) ||
+        !ru::seh::IsPlausibleAlignedPtr(profileMgrAddr, 8u)) {
+        return 3;
+    }
+    const uintptr_t gstRenderAddr = profileMgrAddr + kOffProfileOptionsGstRender;
+    uintptr_t bucketsPtr = 0;
+    uint32_t bucketCount = 0;
+    if (!ru::seh::SafeReadPtr(gstRenderAddr + 0x38ULL, bucketsPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+        !ru::seh::SafeReadU32(gstRenderAddr + 0x40ULL, bucketCount) ||
+        bucketCount == 0u || bucketCount > 65536u) {
+        return 3;
+    }
+
+    using FnCatGetInt = int32_t(__fastcall*)(void* cat, const char* key, int32_t fallback);
+    const auto getInt = reinterpret_cast<FnCatGetInt>(kAddrProfileCategoryGetInt);
+    const int32_t tier = getInt(reinterpret_cast<void*>(gstRenderAddr), "MeshQuality", 3);
+    return std::clamp(tier, 0, 3);
+}
+
+void SyncLiveMeshStreamingManagerBudget(uint32_t desiredPoolKiB, uint32_t headroomKiB) noexcept {
+    uintptr_t msmAddr = 0ULL;
+    if (!ru::seh::SafeReadPtr(kGlobalMeshStreamingManagerPtr, msmAddr) ||
+        !ru::seh::IsPlausibleAlignedPtr(msmAddr, 8u)) {
+        return;
+    }
+    uintptr_t allocPtr = 0ULL;
+    if (!ru::seh::SafeReadPtr(msmAddr + kOffMsmStreamingPoolAllocator, allocPtr) ||
+        allocPtr == 0ULL) {
+        return;
+    }
+
+    const uint32_t poolBytes     = desiredPoolKiB << 10u;
+    const uint32_t headroomBytes = (headroomKiB << 10u) + poolBytes;
+    uint32_t curBudget   = 0u;
+    uint32_t curHeadroom = 0u;
+    if (ru::seh::SafeReadU32(msmAddr + kOffMsmPoolByteBudget0, curBudget) &&
+        ru::seh::SafeReadU32(msmAddr + kOffMsmPoolHeadroomBytes0, curHeadroom) &&
+        curBudget == poolBytes && curHeadroom == headroomBytes) {
+        return;
+    }
+
+    auto* cs = reinterpret_cast<CRITICAL_SECTION*>(msmAddr + kOffMsmLock);
+    EnterCriticalSection(cs);
+    if (ru::seh::SafeReadPtr(msmAddr + kOffMsmStreamingPoolAllocator, allocPtr) &&
+        allocPtr != 0ULL) {
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(msmAddr + kOffMsmPoolByteBudget0, poolBytes);
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(msmAddr + kOffMsmPoolHeadroomBytes0, headroomBytes);
+    }
+    LeaveCriticalSection(cs);
 }
 
 void ClampAudioSettingsLocked(uint8_t* bytes) {
@@ -1046,7 +1151,7 @@ void ClampAudioSettingsLocked(uint8_t* bytes) {
 
     if (changed || !g_loggedAudioSettingsClamp) {
         g_loggedAudioSettingsClamp = true;
-        log::Info(
+        log::Debug(
             "EngineSettings: enforced AudioSettings (DataManagerMaxReadIssue=%u, DataManagerMaxReadActive=%u)",
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offAudioDataMgrMaxReadIssue),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offAudioDataMgrMaxReadActive));
@@ -1092,13 +1197,13 @@ void ApplySettingsToContainer(
                                      ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offMaxVariableFps)
                                      : -1.0f;
             if (cfg.maxFps == 0) {
-                log::Info(
+                log::Debug(
                     "EngineSettings: live GameTimeSettings (MaxVariableFps=Unlimited[%.0f], MaxSimFps=%.1f, ForceSimRate=%u)",
                     curVar,
                     curSim,
                     curForce);
             } else {
-                log::Info(
+                log::Debug(
                     "EngineSettings: live GameTimeSettings (MaxVariableFps=%.2f, MaxSimFps=%.1f, ForceSimRate=%u)",
                     curVar,
                     curSim,
@@ -1132,6 +1237,18 @@ void ApplySettingsToContainer(
             }
         }
 
+        if (g_settingsMeta.offMaxInactiveVariableFps != 0) {
+            auto* maxInactivePtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offMaxInactiveVariableFps);
+            if (std::fabs(*maxInactivePtr - kBackgroundMaxVariableFps) > 0.05f) {
+                const float prev = *maxInactivePtr;
+                *maxInactivePtr = kBackgroundMaxVariableFps;
+                log::Debug(
+                    "EngineSettings: set GameTimeSettings.MaxInactiveVariableFps: %.1f -> %.1f",
+                    prev,
+                    kBackgroundMaxVariableFps);
+            }
+        }
+
         // Guard against external user.cfg / launch option >30 Hz physics overrides.
         if (g_settingsMeta.offMaxSimFps != 0) {
             auto* maxSimPtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offMaxSimFps);
@@ -1153,7 +1270,7 @@ void ApplySettingsToContainer(
             auto* dntPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDoubleNoTickWait);
             if (*dntPtr != 0u) {
                 *dntPtr = 0u;
-                log::Info("EngineSettings: set GameTimeSettings.DoubleNoTickWait=0");
+                log::Debug("EngineSettings: set GameTimeSettings.DoubleNoTickWait=0");
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -1179,7 +1296,7 @@ void ApplySettingsToContainer(
             const float curDzA = (g_settingsMeta.offPcGamepadDeadZoneAxis != 0)
                                      ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneAxis)
                                      : 0.15f;
-            log::Info(
+            log::Debug(
                 "EngineSettings: live ClientSettings (VisualFrameInterpolation=%u, VsyncEnable=%u, PCGamepadDeadZoneCenter=%.2f, PCGamepadDeadZoneAxis=%.2f)",
                 curVfi,
                 curVs,
@@ -1191,7 +1308,7 @@ void ApplySettingsToContainer(
             auto* vfiPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offVisualFrameInterp);
             if (*vfiPtr != 1) {
                 *vfiPtr = 1;
-                log::Info("EngineSettings: enabled ClientSettings.VisualFrameInterpolation=1");
+                log::Debug("EngineSettings: enabled ClientSettings.VisualFrameInterpolation=1");
             }
         }
         // ClientSettings.VsyncEnable (+0xC9) has zero runtime readers in NFS14.exe;
@@ -1213,7 +1330,7 @@ void ApplySettingsToContainer(
             }
         }
         if (deadzoneChanged) {
-            log::Info(
+            log::Debug(
                 "EngineSettings: set ClientSettings stick deadzone (Center=%.2f, Axis=%.3f, %d%%)",
                 wantDeadzoneCenter,
                 wantDeadzoneAxis,
@@ -1279,14 +1396,14 @@ void ApplySettingsToContainer(
             auto* ipPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offInterpolatePoses);
             if (*ipPtr != 0) {
                 *ipPtr = 0;
-                log::Info("EngineSettings: set AntSettings.InterpolatePoses=0");
+                log::Debug("EngineSettings: set AntSettings.InterpolatePoses=0");
             }
         }
         if (g_settingsMeta.offForcePoseUpdate != 0) {
             auto* fpPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offForcePoseUpdate);
             if (*fpPtr != 1) {
                 *fpPtr = 1;
-                log::Info("EngineSettings: set AntSettings.ForcePoseUpdate=1");
+                log::Debug("EngineSettings: set AntSettings.ForcePoseUpdate=1");
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -1301,14 +1418,14 @@ void ApplySettingsToContainer(
             auto* bordersPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offBordersEnable);
             if (*bordersPtr != wantBorders) {
                 *bordersPtr = wantBorders;
-                log::Info("EngineSettings: set WindowSettings.BordersEnable=%u", static_cast<unsigned>(wantBorders));
+                log::Debug("EngineSettings: set WindowSettings.BordersEnable=%u", static_cast<unsigned>(wantBorders));
             }
         }
         if (g_settingsMeta.offFullscreenAutoSize != 0) {
             auto* fsAutoPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offFullscreenAutoSize);
             if (*fsAutoPtr != wantFsAuto) {
                 *fsAutoPtr = wantFsAuto;
-                log::Info("EngineSettings: set WindowSettings.FullscreenAutoSize=%u", static_cast<unsigned>(wantFsAuto));
+                log::Debug("EngineSettings: set WindowSettings.FullscreenAutoSize=%u", static_cast<unsigned>(wantFsAuto));
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -1322,14 +1439,14 @@ void ApplySettingsToContainer(
                 auto* fsModePtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreenModeEnable);
                 if (*fsModePtr != 0) {
                     *fsModePtr = 0;
-                    log::Info("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=0");
+                    log::Debug("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=0");
                 }
             }
             if (g_settingsMeta.offDxFullscreen != 0) {
                 auto* fsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreen);
                 if (*fsPtr != 0) {
                     *fsPtr = 0;
-                    log::Info("EngineSettings: set DxDisplaySettings.Fullscreen=0");
+                    log::Debug("EngineSettings: set DxDisplaySettings.Fullscreen=0");
                 }
             }
         } else if (enforceFullscreenFlags) {
@@ -1337,14 +1454,14 @@ void ApplySettingsToContainer(
                 auto* fsModePtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreenModeEnable);
                 if (*fsModePtr != 1u) {
                     *fsModePtr = 1u;
-                    log::Info("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=1");
+                    log::Debug("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=1");
                 }
             }
             if (g_settingsMeta.offDxFullscreen != 0) {
                 auto* fsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreen);
                 if (*fsPtr != 1u) {
                     *fsPtr = 1u;
-                    log::Info("EngineSettings: set DxDisplaySettings.Fullscreen=1");
+                    log::Debug("EngineSettings: set DxDisplaySettings.Fullscreen=1");
                 }
             }
         }
@@ -1353,7 +1470,7 @@ void ApplySettingsToContainer(
             auto* vsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxVsyncEnable);
             if (*vsPtr != want) {
                 *vsPtr = want;
-                log::Info("EngineSettings: set DxDisplaySettings.VSyncEnable=%u", static_cast<unsigned>(want));
+                log::Debug("EngineSettings: set DxDisplaySettings.VSyncEnable=%u", static_cast<unsigned>(want));
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -1372,7 +1489,7 @@ void ApplySettingsToContainer(
             if (!std::isfinite(*scalePtr) || std::fabs(*scalePtr - desiredScale) > 0.001f) {
                 const float prevScale = *scalePtr;
                 *scalePtr = desiredScale;
-                log::Info("EngineSettings: set GameRenderSettings.ResolutionScale: %.2f -> %.2f%s",
+                log::Debug("EngineSettings: set GameRenderSettings.ResolutionScale: %.2f -> %.2f%s",
                           prevScale,
                           desiredScale,
                           isTempOverride ? " (temporary override)" : "");
@@ -1383,13 +1500,13 @@ void ApplySettingsToContainer(
                 auto* rfsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderFullscreen);
                 if (*rfsPtr != 0) {
                     *rfsPtr = 0;
-                    log::Info("EngineSettings: set GameRenderSettings.Fullscreen=0");
+                    log::Debug("EngineSettings: set GameRenderSettings.Fullscreen=0");
                 }
             } else if (enforceFullscreenFlags) {
                 auto* rfsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderFullscreen);
                 if (*rfsPtr != 1u) {
                     *rfsPtr = 1u;
-                    log::Info("EngineSettings: set GameRenderSettings.Fullscreen=1");
+                    log::Debug("EngineSettings: set GameRenderSettings.Fullscreen=1");
                 }
             }
         }
@@ -1397,7 +1514,7 @@ void ApplySettingsToContainer(
             auto* fvsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offForceVsyncEnable);
             if (*fvsPtr != 0) {
                 *fvsPtr = 0;
-                log::Info("EngineSettings: cleared GameRenderSettings.ForceVSyncEnable=0");
+                log::Debug("EngineSettings: cleared GameRenderSettings.ForceVSyncEnable=0");
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -1445,7 +1562,7 @@ void ApplySettingsToContainer(
                 const bool targetChanged = (desiredAa != g_lastLoggedAaTarget);
                 g_lastLoggedAaTarget = desiredAa;
                 if (targetChanged) {
-                    log::Info("EngineSettings: set WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
+                    log::Debug("EngineSettings: set WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
                 } else {
                     log::Debug("EngineSettings: re-applied WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
                 }
@@ -1511,7 +1628,7 @@ void ApplySettingsToContainer(
                 const bool modeChanged = (g_lastLoggedShadowMode != 1);
                 g_lastLoggedShadowMode = 1;
                 if (modeChanged) {
-                    log::Info(
+                    log::Debug(
                         "EngineSettings: configured WorldRenderSettings for Unleashed shadows "
                         "(Sun=%u D24S8, ViewDist=%.0fm, FirstSlice=%.2f, Spot=%u D24S8)",
                         kUnleashedSunShadowResolution,
@@ -1572,7 +1689,7 @@ void ApplySettingsToContainer(
                 const bool modeChanged = (g_lastLoggedShadowMode != 0);
                 g_lastLoggedShadowMode = 0;
                 if (modeChanged) {
-                    log::Info("EngineSettings: restored stock WorldRenderSettings shadow targets (D16, FirstSlice=0.25, Spot=512)");
+                    log::Debug("EngineSettings: restored stock WorldRenderSettings shadow targets (D16, FirstSlice=0.25, Spot=512)");
                 } else {
                     log::Debug("EngineSettings: re-applied stock shadow targets.");
                 }
@@ -1595,7 +1712,7 @@ void ApplySettingsToContainer(
             if (*qualPtr != wantQuality) {
                 const uint32_t prevQual = *qualPtr;
                 *qualPtr = wantQuality;
-                log::Info("EngineSettings: fixed WorldRenderSettings.ShadowmapQuality: %u -> %u (res=%u)",
+                log::Debug("EngineSettings: fixed WorldRenderSettings.ShadowmapQuality: %u -> %u (res=%u)",
                           prevQual, wantQuality, curRes);
             }
         }
@@ -1649,7 +1766,7 @@ void ApplySettingsToContainer(
                 const bool modeChanged = (g_lastLoggedReflectionMode != 1);
                 g_lastLoggedReflectionMode = 1;
                 if (modeChanged) {
-                    log::Info(
+                    log::Debug(
                         "EngineSettings: configured WorldRenderSettings for Unleashed reflections "
                         "(DynamicEnvmap=%u, EnvmapShadow=%u)",
                         kUnleashedDynamicEnvmapResolution,
@@ -1673,7 +1790,7 @@ void ApplySettingsToContainer(
                 const bool modeChanged = (g_lastLoggedReflectionMode != 0);
                 g_lastLoggedReflectionMode = 0;
                 if (modeChanged) {
-                    log::Info(
+                    log::Debug(
                         "EngineSettings: restored stock WorldRenderSettings reflection targets (DynamicEnvmap<=%u)",
                         kStockMaxDynamicEnvmapResolution);
                 } else {
@@ -1704,7 +1821,7 @@ void ApplySettingsToContainer(
                     envmapTargetsChanged = true;
                     if (!g_loggedEnvmapShadowResFix) {
                         g_loggedEnvmapShadowResFix = true;
-                        log::Info(
+                        log::Debug(
                             "EngineSettings: restored WorldRenderSettings.DynamicEnvmapShadowResolution: %u -> %u (Game.cfg High/Ultra parity)",
                             prevRes,
                             kRestoredDynamicEnvmapShadowResolution);
@@ -1790,7 +1907,7 @@ void ApplySettingsToContainer(
                     const bool modeChanged = (g_lastLoggedAoMode != 2);
                     g_lastLoggedAoMode = 2;
                     if (modeChanged) {
-                        log::Info("EngineSettings: configured GlobalPostProcessSettings for GTAO (DynamicAOEnable=1, Method=HBAO, HbaoHalfResEnable=0)");
+                        log::Debug("EngineSettings: configured GlobalPostProcessSettings for GTAO (DynamicAOEnable=1, Method=HBAO, HbaoHalfResEnable=0)");
                     } else {
                         log::Debug("EngineSettings: re-applied GlobalPostProcessSettings for GTAO.");
                     }
@@ -1805,7 +1922,7 @@ void ApplySettingsToContainer(
                         const bool modeChanged = (g_lastLoggedAoMode != 1);
                         g_lastLoggedAoMode = 1;
                         if (modeChanged) {
-                            log::Info("EngineSettings: set GlobalPostProcessSettings.HbaoHalfResEnable=0 (HBAO Full)");
+                            log::Debug("EngineSettings: set GlobalPostProcessSettings.HbaoHalfResEnable=0 (HBAO Full)");
                         } else {
                             log::Debug("EngineSettings: re-applied GlobalPostProcessSettings.HbaoHalfResEnable=0 (HBAO Full).");
                         }
@@ -1818,7 +1935,7 @@ void ApplySettingsToContainer(
                     const bool modeChanged = (g_lastLoggedAoMode != 0);
                     g_lastLoggedAoMode = 0;
                     if (modeChanged) {
-                        log::Info("EngineSettings: restored GlobalPostProcessSettings.HbaoHalfResEnable=1 (HBAO)");
+                        log::Debug("EngineSettings: restored GlobalPostProcessSettings.HbaoHalfResEnable=1 (HBAO)");
                     } else {
                         log::Debug("EngineSettings: re-applied GlobalPostProcessSettings.HbaoHalfResEnable=1 (HBAO).");
                     }
@@ -1843,6 +1960,37 @@ void ApplySettingsToContainer(
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         ClampTerrainStreamingSettingsLocked(bytes);
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        return;
+    }
+
+    if (typeInfo == g_settingsMeta.ciMeshStreamingSettings) {
+        int32_t tier = 3;
+        const uint32_t desiredPoolKiB = ResolveDesiredMeshStreamingPoolSizeKiB(&tier);
+        uint32_t headroomKiB = 0u;
+        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        if (g_settingsMeta.offMsPoolSize != 0) {
+            auto* poolPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offMsPoolSize);
+            const uint32_t curPoolKiB = *poolPtr;
+            if (curPoolKiB != desiredPoolKiB) {
+                *poolPtr = desiredPoolKiB;
+            }
+            if (g_lastLoggedMeshPoolTier != tier || g_lastLoggedMeshPoolKiB != desiredPoolKiB) {
+                g_lastLoggedMeshPoolTier = tier;
+                g_lastLoggedMeshPoolKiB  = desiredPoolKiB;
+                static constexpr const char* kTierNames[4] = {"Low", "Medium", "High", "Ultra"};
+                log::Debug(
+                    "EngineSettings: set MeshStreamingSettings.PoolSize: %u -> %u KiB (%u MiB, MeshQuality=%s)",
+                    curPoolKiB,
+                    desiredPoolKiB,
+                    desiredPoolKiB >> 10u,
+                    kTierNames[std::clamp(tier, 0, 3)]);
+            }
+        }
+        if (g_settingsMeta.offMsPoolHeadroomSize != 0) {
+            headroomKiB = *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offMsPoolHeadroomSize);
+        }
+        ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        SyncLiveMeshStreamingManagerBudget(desiredPoolKiB, headroomKiB);
         return;
     }
 
@@ -1953,11 +2101,13 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         g_settingsMeta.ciVisualTerrainSettings,
         g_settingsMeta.ciTerrainStreamingSettings,
         g_settingsMeta.ciAudioSettings,
+        g_settingsMeta.ciMeshStreamingSettings,
     };
 
-    uintptr_t syncedGameRenderAddr  = 0;
-    uintptr_t syncedWorldRenderAddr = 0;
-    uintptr_t syncedAudioAddr       = 0;
+    uintptr_t syncedGameRenderAddr    = 0;
+    uintptr_t syncedWorldRenderAddr   = 0;
+    uintptr_t syncedAudioAddr         = 0;
+    uintptr_t syncedMeshStreamingAddr = 0;
     bool restoredResample           = false;
     bool restoredShadow             = false;
     bool restoredReflection         = false;
@@ -1983,6 +2133,8 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
                 syncedWorldRenderAddr = contAddr;
             } else if (ci == g_settingsMeta.ciAudioSettings) {
                 syncedAudioAddr = contAddr;
+            } else if (ci == g_settingsMeta.ciMeshStreamingSettings) {
+                syncedMeshStreamingAddr = contAddr;
             }
         }
     }
@@ -2051,6 +2203,27 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
                     cfg,
                     g_settingsMeta.ciAudioSettings,
                     reinterpret_cast<void*>(globalAudio),
+                    forceDisplayRequery,
+                    enforceFullscreenFlags);
+            }
+        }
+    }
+
+    if (g_settingsMeta.ciMeshStreamingSettings != nullptr) {
+        uintptr_t globalMs = 0;
+        __try {
+            globalMs = *reinterpret_cast<const uintptr_t*>(kMeshStreamingSettingsGlobalPtr);
+        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
+            globalMs = 0;
+        }
+        if (globalMs != 0 && globalMs != syncedMeshStreamingAddr) {
+            uintptr_t msVft = 0;
+            if (ValidateSettingsContainerSeh(globalMs, g_settingsMeta.ciMeshStreamingSettings->getSize(), msVft) &&
+                mem::IsRangeWithin(msVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+                ApplySettingsToContainer(
+                    cfg,
+                    g_settingsMeta.ciMeshStreamingSettings,
+                    reinterpret_cast<void*>(globalMs),
                     forceDisplayRequery,
                     enforceFullscreenFlags);
             }
@@ -2232,8 +2405,15 @@ void InstallLuaOptionSetFlushHooks() {
                              void* detour,
                              ru::NoDestruct<SafetyHookInline>& outHook,
                              const char* label) -> bool {
-        return ru::hooks::InstallInlineHookVerified(
-            outHook, beginAddr, endAddr, expectedSig, sizeof(expectedSig), detour, label, true);
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeEngineSettingsCalls, 200);
+        if (!tx.AddInlineVerified(
+                outHook, beginAddr, endAddr, expectedSig, sizeof(expectedSig), detour, label, true)) {
+            tx.Rollback();
+            return false;
+        }
+        tx.Commit();
+        return true;
     };
 
     const bool okLuaFlush = tryHookChecked(
@@ -2260,7 +2440,7 @@ void InstallLuaOptionSetFlushHooks() {
         g_consoleFlushCommandsHook,
         "Console::flushQueuedCommands");
 
-    log::Info(
+    log::Debug(
         "EngineSettings: armed flush hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX).",
         okLuaFlush ? 1 : 0,
         static_cast<unsigned long long>(kAddrLuaOptionSetFlush),
@@ -2304,7 +2484,7 @@ void InstallEngineSettings() {
 
     // Metadata resolution and SettingsManager container sync run lazily on Present once
     // Frostbite's SettingsManager is live (no inline hook on SettingsManager::getContainer 0x14016FAC0).
-    log::Info("EngineSettings: armed deferred SettingsManager container sync.");
+    log::Debug("EngineSettings: armed deferred SettingsManager container sync.");
 }
 
 void RefreshEngineSettings(void* hwnd) {
@@ -2380,6 +2560,15 @@ void SetTemporaryResolutionScaleOverride(float scale) noexcept {
 
 float GetTemporaryResolutionScaleOverride() noexcept {
     return g_tempResolutionScaleOverride.load(std::memory_order_acquire);
+}
+
+uint32_t ResolveDesiredMeshStreamingPoolSizeKiB(int32_t* outMeshQualityTier) noexcept {
+    static constexpr uint32_t kMeshPoolMiBByTier[4] = { 200u, 250u, 300u, 350u };
+    const int32_t tier = ReadGstRenderMeshQualityTier();
+    if (outMeshQualityTier != nullptr) {
+        *outMeshQualityTier = tier;
+    }
+    return kMeshPoolMiBByTier[tier] * 1024u;
 }
 
 uint32_t GetTerrainVtSlotWaitFrames() noexcept {

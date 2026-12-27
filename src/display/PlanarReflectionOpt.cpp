@@ -6,6 +6,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -56,7 +57,7 @@ constexpr uintptr_t kAddrViewTargetsDtorEnd      = 0x1406BDFC9ULL;
 constexpr uintptr_t kAddrSetupViewChunk11Begin   = 0x1406D1CE5ULL;
 constexpr uintptr_t kAddrSetupViewChunk11End     = 0x1406D2108ULL;
 constexpr uintptr_t kAddrSetupViewPlanarPlaneMid = 0x1406D1E55ULL;
-constexpr uintptr_t kAddrRenderViewSetViewportOff = 0x1405AF660ULL;
+constexpr uintptr_t kAddrRenderViewSetViewportOff = ru::frostbite::render::kAddrRenderViewSetViewportOffset;
 
 constexpr uintptr_t kGlobalDx11RenderDevice      = ru::frostbite::kGlobalDx11RenderDevice;
 
@@ -98,19 +99,6 @@ constexpr uint8_t kSigViewTargetsDtor[16] = {
 constexpr uint8_t kSigSetupViewPlanarPlaneMid[14] = {
     0x66, 0x41, 0x0F, 0x7F, 0x86, 0x00, 0x2C, 0x00, 0x00, // movdqa [r14+0x2C00], xmm0
     0xE8, 0xBD, 0x7C, 0xA6, 0xFF,                         // call 0x140139B20
-};
-
-constexpr uint8_t kSigSetViewportOffset[37] = {
-    0xF3, 0x0F, 0x10, 0x02,                   // movss   xmm0, dword ptr [rdx]
-    0x0F, 0x2E, 0x41, 0x40,                   // ucomiss xmm0, dword ptr [rcx + 0x40]
-    0x75, 0x0B,                               // jne     +0x0B
-    0xF3, 0x0F, 0x10, 0x42, 0x04,             // movss   xmm0, dword ptr [rdx + 0x4]
-    0x0F, 0x2E, 0x41, 0x44,                   // ucomiss xmm0, dword ptr [rcx + 0x44]
-    0x74, 0x0E,                               // je      +0x0E
-    0x48, 0x8B, 0x02,                         // mov     rax, qword ptr [rdx]
-    0x83, 0x89, 0x90, 0x00, 0x00, 0x00, 0x09, // or      dword ptr [rcx + 0x90], 9
-    0x48, 0x89, 0x41, 0x40,                   // mov     qword ptr [rcx + 0x40], rax
-    0xF3, 0xC3,                               // repz ret
 };
 
 // Exact Frostbite 3 TextureCreateDesc layout verified at 0x1406CC51C..0x1406CC6E4.
@@ -575,7 +563,7 @@ void OnSetupViewPlanarPlaneMid(SafetyHookContext& ctx) noexcept {
          ru::display::GetJitterViewState(0u).mode != JitterMode::Off)) {
         if (ClearPlanarReflectionViewportOffsetSeh(viewPtr) &&
             !g_loggedFirstUnjitter.exchange(true, std::memory_order_relaxed)) {
-            log::Info("PlanarReflectionOpt: cleared subpixel jitter viewportOffset on planar reflection views.");
+            log::Debug("PlanarReflectionOpt: cleared subpixel jitter viewportOffset on planar reflection views.");
         }
     }
 
@@ -603,7 +591,7 @@ void OnSetupViewPlanarPlaneMid(SafetyHookContext& ctx) noexcept {
                 if (WriteViewPlanarPtrs(viewPtr, target)) {
                     slot.usingLow = wantLow;
                     if (wantLow && !g_loggedFirstLowRes.exchange(true, std::memory_order_relaxed)) {
-                        log::Info("PlanarReflectionOpt: engaged dry-inland 0.2x planar reflection scale (%ux%u vs stock %ux%u).",
+                        log::Debug("PlanarReflectionOpt: engaged dry-inland 0.2x planar reflection scale (%ux%u vs stock %ux%u).",
                                   slot.lowW, slot.lowH, slot.fullW, slot.fullH);
                     }
                 }
@@ -640,8 +628,8 @@ void InstallPlanarReflectionOpt() noexcept {
 
     const bool setViewportOk = ru::hooks::VerifyPrologueBytes(
         kAddrRenderViewSetViewportOff,
-        kSigSetViewportOffset,
-        sizeof(kSigSetViewportOffset),
+        ru::frostbite::render::kSigRenderViewSetViewportOffset,
+        sizeof(ru::frostbite::render::kSigRenderViewSetViewportOffset),
         "PlanarReflectionOpt::SetViewportOffset");
     g_canCallSetViewportOffset.store(setViewportOk, std::memory_order_release);
     if (!setViewportOk) {
@@ -679,7 +667,7 @@ void InstallPlanarReflectionOpt() noexcept {
 
     if (ok) {
         tx.Commit();
-        log::Info("PlanarReflectionOpt: armed weather/zone-aware 0.2x dry-inland / 0.4x wet-water-garage planar scaling.");
+        log::Debug("PlanarReflectionOpt: armed weather/zone-aware 0.2x dry-inland / 0.4x wet-water-garage planar scaling.");
     } else {
         tx.Rollback();
         g_installed.store(false, std::memory_order_release);

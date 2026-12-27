@@ -4,6 +4,8 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/EngineAddresses.h"
+#include "frostbite/EngineSettings.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -46,8 +48,6 @@ constexpr uintptr_t kAddrTsmUnregisterEnd    = 0x1405B0AFDULL;
 constexpr uintptr_t kAddrTsmUnregHandleSite  = 0x1405B0919ULL;
 constexpr uintptr_t kAddrTsmUnregSkip        = 0x1405B0AC2ULL;
 
-constexpr uintptr_t kAddrMutexLock           = 0x140162FC0ULL;
-constexpr uintptr_t kAddrMutexUnlock         = 0x140164890ULL;
 
 // Verified NFS14.exe v1.4.0.0 x64 MeshStreamingManager addresses:
 // - MeshStreamingManager::registerCompartmentMeshes : 0x1405D6CD0..0x1405D7081
@@ -140,7 +140,7 @@ constexpr size_t    kOffMsmSlotLodCount          = 0xBEULL;
 constexpr size_t    kOffMsmSlotLodByteSizeBase   = 0xC8ULL;
 constexpr size_t    kOffMsmSlotPendingLodBase    = 0x108ULL;
 
-constexpr uintptr_t kSafetyHookMidRspShift       = sizeof(uintptr_t);
+constexpr uintptr_t kSafetyHookMidRspShift       = ru::hooks::kSafetyHookMidRspShift;
 constexpr double    kDrivingDmaBytesPerSec       = 192.0 * 1024.0 * 1024.0;
 constexpr int64_t   kDrivingDmaBurstBytes        = 4LL * 1024LL * 1024LL;
 constexpr int64_t   kDrivingDmaDebtFloorBytes    = -4LL * 1024LL * 1024LL;
@@ -152,8 +152,6 @@ constexpr uint32_t  kDrivingMsmMaxSlotsPerFrame  = 12u;
 constexpr size_t    kOffTexUploadReqBytes        = 0x248ULL;
 constexpr size_t    kOffTexUploadReqOp           = 0x278ULL;
 
-constexpr uintptr_t kGlobalUiSystemPtr           = 0x141D09F10ULL;
-constexpr uintptr_t kGlobalStreamingGatePtr      = 0x141D08BC8ULL;
 constexpr size_t    kOffStreamingGateBegin       = 0x18ULL;
 constexpr size_t    kOffStreamingGateEnd         = 0x20ULL;
 constexpr size_t    kMaxStreamingGateEntries     = 64u;
@@ -185,6 +183,11 @@ constexpr uint8_t kExpectedUploadsBypass2[10] = {
 constexpr uint8_t kNop10[10] = {
     0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
 };
+
+constexpr uintptr_t kAddrMsmInitPoolBegin    = 0x1405DA3B0ULL;
+constexpr uintptr_t kAddrMsmInitPoolEnd      = 0x1405DA4E6ULL;
+constexpr size_t    kOffMsmSettingsPtr       = 0xC5378ULL;
+constexpr size_t    kOffMsmSettingsPoolSizeKiB = 0x14ULL;
 
 constexpr size_t   kOffMsmSlotsEnd           = 0x58ULL;
 constexpr size_t   kOffMsmSlotsCap           = 0x60ULL;
@@ -224,6 +227,7 @@ ru::NoDestruct<SafetyHookMid>    g_tsmUploadsPostCreateHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmUploadsPostUpdateHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmMipStepHook{};
 ru::NoDestruct<SafetyHookInline> g_tsmResizePoolHook{};
+ru::NoDestruct<SafetyHookInline> g_msmInitPoolHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmPollEntryHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmPollCommitHook{};
 ru::NoDestruct<SafetyHookInline> g_msmFlushHook{};
@@ -252,6 +256,7 @@ std::atomic<uint32_t> g_msmFlushCommittedBytes{0u};
 std::atomic<bool>     g_msmFlushBudgetExceeded{false};
 std::atomic<uint32_t> g_lastLoggedPoolMiB{0u};
 std::atomic<uint32_t> g_lastLoggedHeadroomMiB{0u};
+std::atomic<uint32_t> g_lastLoggedMsmPoolMiB{0u};
 std::atomic<bool>     g_loggedOnDemandPoolResize{false};
 std::atomic<uint32_t> g_tsmCollisionSkipCount{0u};
 std::atomic<uint32_t> g_tsmPendingSkipCount{0u};
@@ -544,7 +549,7 @@ bool __fastcall hkTsmResizeBackendPool(
         const uint32_t logHeadroomMiB = newHeadroomKiB >> 10u;
         if (g_lastLoggedPoolMiB.exchange(logPoolMiB, std::memory_order_relaxed) != logPoolMiB ||
             g_lastLoggedHeadroomMiB.exchange(logHeadroomMiB, std::memory_order_relaxed) != logHeadroomMiB) {
-            log::Info("StreamingPoolFix: resized texture pool 0 (vram=%llu MiB, pool=%u MiB, headroom=%u MiB).",
+            log::Debug("StreamingPoolFix: resized texture pool 0 (vram=%llu MiB, pool=%u MiB, headroom=%u MiB).",
                       static_cast<unsigned long long>(vramBytes >> 20u),
                       logPoolMiB,
                       logHeadroomMiB);
@@ -555,7 +560,7 @@ bool __fastcall hkTsmResizeBackendPool(
     if (poolIndex == 2 && self != nullptr &&
         poolSizeBytes > 0u && poolSizeBytes < kOnDemandPoolBytes) {
         if (!g_loggedOnDemandPoolResize.exchange(true, std::memory_order_relaxed)) {
-            log::Info("StreamingPoolFix: resized on-demand texture pool 2 (%u KiB -> %u KiB).",
+            log::Debug("StreamingPoolFix: resized on-demand texture pool 2 (%u KiB -> %u KiB).",
                       poolSizeBytes >> 10u,
                       kOnDemandPoolBytes >> 10u);
         }
@@ -563,6 +568,30 @@ bool __fastcall hkTsmResizeBackendPool(
     }
 
     return g_tsmResizePoolHook->call<bool>(self, backendDesc, poolIndex, poolSizeBytes, headroomKiB);
+}
+
+uint32_t __fastcall hkMsmInitPool(void* self, void* allocator, uint32_t poolSizeBytes) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    if (self != nullptr) {
+        int32_t tier = 3;
+        const uint32_t desiredPoolKiB = ResolveDesiredMeshStreamingPoolSizeKiB(&tier);
+        uintptr_t settings = 0ULL;
+        if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(self) + kOffMsmSettingsPtr, settings) &&
+            ru::seh::IsPlausibleUserPtr(settings)) {
+            (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(settings + kOffMsmSettingsPoolSizeKiB, desiredPoolKiB);
+        }
+        if (poolSizeBytes != 0u) {
+            poolSizeBytes = desiredPoolKiB << 10u;
+        }
+        const uint32_t poolMiB = desiredPoolKiB >> 10u;
+        if (g_lastLoggedMsmPoolMiB.exchange(poolMiB, std::memory_order_relaxed) != poolMiB) {
+            static constexpr const char* kTierNames[4] = {"Low", "Medium", "High", "Ultra"};
+            log::Debug("StreamingPoolFix: initialized mesh streaming pool (%u MiB, MeshQuality=%s).",
+                       poolMiB,
+                       kTierNames[std::clamp(tier, 0, 3)]);
+        }
+    }
+    return g_msmInitPoolHook->call<uint32_t>(self, allocator, poolSizeBytes);
 }
 
 bool IsEngineLoadingGateActive() noexcept {
@@ -1183,7 +1212,7 @@ void InstallStreamingPoolFix() {
 
     if (ok) {
         tx.Commit();
-        log::Info("StreamingPoolFix: armed (TSM 8192-slot guard/compaction + MSM 2048-slot/pendingStreamIn guards).");
+        log::Debug("StreamingPoolFix: armed (TSM 8192-slot guard/compaction + MSM 2048-slot/pendingStreamIn guards).");
     } else {
         tx.Rollback();
         log::Warn("StreamingPoolFix: verification or hook install failed; rolled back.");
@@ -1216,10 +1245,35 @@ void InstallStreamingPoolFix() {
                 "TSM::resizeBackendPool",
                 true)) {
             resizeTx.Commit();
-            log::Info("StreamingPoolFix: VRAM-aware texture pool 0 sizing armed.");
+            log::Debug("StreamingPoolFix: VRAM-aware texture pool 0 sizing armed.");
         } else {
             resizeTx.Rollback();
             log::Warn("StreamingPoolFix: resizeBackendPool verification failed; rolled back.");
+        }
+    }
+
+    // Apply MeshQuality-scaled MeshStreamingSettings.PoolSize (200/250/300/350 MiB) on pool init.
+    static constexpr uint8_t kSigMsmInitPool[16] = {
+        0x40, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC,
+        0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF,
+    };
+    if (ru::hooks::VerifyFunctionPdata(kAddrMsmInitPoolBegin, kAddrMsmInitPoolEnd, "MSM::initPool", true)) {
+        ru::hooks::HookTransaction msmInitTx;
+        msmInitTx.SetDrainCounter(&g_activePoolCalls, 200);
+        if (msmInitTx.AddInlineVerified(
+                g_msmInitPoolHook,
+                kAddrMsmInitPoolBegin,
+                kAddrMsmInitPoolEnd,
+                kSigMsmInitPool,
+                sizeof(kSigMsmInitPool),
+                reinterpret_cast<void*>(&hkMsmInitPool),
+                "MSM::initPool",
+                true)) {
+            msmInitTx.Commit();
+            log::Debug("StreamingPoolFix: MeshQuality-scaled mesh streaming pool sizing armed (200/250/300/350 MiB).");
+        } else {
+            msmInitTx.Rollback();
+            log::Warn("StreamingPoolFix: MSM::initPool verification failed; rolled back.");
         }
     }
 
@@ -1252,7 +1306,7 @@ void InstallStreamingPoolFix() {
 
         if (uploadOk) {
             uploadTx.Commit();
-            log::Info("StreamingPoolFix: DMA token-bucket + async backlog backpressure armed (load=unlimited, driving=192 MiB/s, burst=4 MiB, maxInFlight=%u, 1.0 ms).",
+            log::Debug("StreamingPoolFix: DMA token-bucket + async backlog backpressure armed (load=unlimited, driving=192 MiB/s, burst=4 MiB, maxInFlight=%u, 1.0 ms).",
                       kDrivingMaxAsyncInFlight);
         } else {
             uploadTx.Rollback();
@@ -1265,7 +1319,7 @@ void InstallStreamingPoolFix() {
         mipTx.SetDrainCounter(&g_activePoolCalls, 200);
         if (mipTx.AddMidVerified(g_tsmMipStepHook, kAddrTsmMipStepMid, kSigTsmMipStepMid, sizeof(kSigTsmMipStepMid), &OnTsmMipStepMid, "TSM::directMipJump")) {
             mipTx.Commit();
-            log::Info("StreamingPoolFix: direct-to-wanted mip stepping + 75%% opportunistic soft cap armed at 0x%llX.",
+            log::Debug("StreamingPoolFix: direct-to-wanted mip stepping + 75%% opportunistic soft cap armed at 0x%llX.",
                       static_cast<unsigned long long>(kAddrTsmMipStepMid));
         } else {
             mipTx.Rollback();
@@ -1289,7 +1343,7 @@ void InstallStreamingPoolFix() {
         if (msmTx.AddMidVerified(g_msmPollEntryHook, kAddrMsmPollEntryMid, kSigMsmPollEntry, sizeof(kSigMsmPollEntry), &OnMsmPollEntryMid, "MSM::pollEntry") &&
             msmTx.AddMidVerified(g_msmPollCommitHook, kAddrMsmPollCommitMid, kSigMsmPollCommit, sizeof(kSigMsmPollCommit), &OnMsmPollCommitGateMid, "MSM::pollCommitGate")) {
             msmTx.Commit();
-            log::Info("StreamingPoolFix: mesh LOD commit pacing armed (load=unlimited, driving=0.75 ms / 2 MiB, >=1 LOD).");
+            log::Debug("StreamingPoolFix: mesh LOD commit pacing armed (load=unlimited, driving=0.75 ms / 2 MiB, >=1 LOD).");
         } else {
             msmTx.Rollback();
             log::Warn("StreamingPoolFix: pollCompletedReads pacing verification failed; rolled back.");
@@ -1341,7 +1395,7 @@ void InstallStreamingPoolFix() {
                 &OnMsmFlushCommitGateMid,
                 "MSM::flushCommitGate")) {
             flushTx.Commit();
-            log::Info("StreamingPoolFix: render-thread mesh flush pacing armed (load=unlimited, driving=0.75 ms / 2 MiB / %u slots, >=1 slot).",
+            log::Debug("StreamingPoolFix: render-thread mesh flush pacing armed (load=unlimited, driving=0.75 ms / 2 MiB / %u slots, >=1 slot).",
                       kDrivingMsmMaxSlotsPerFrame);
         } else {
             flushTx.Rollback();
@@ -1401,7 +1455,7 @@ void InstallStreamingPoolFix() {
                 "UIScreenTexCache::evictTtl");
         if (uiOk) {
             uiStreamTx.Commit();
-            log::Info("StreamingPoolFix: UI on-demand texture streaming fixes armed (pool2->Shard1Q1, maxConcurrent=%u, cacheTtl=60s garage / 15s world, loadGuard=10s).",
+            log::Debug("StreamingPoolFix: UI on-demand texture streaming fixes armed (pool2->Shard1Q1, maxConcurrent=%u, cacheTtl=60s garage / 15s world, loadGuard=10s).",
                       kUiStreamMaxConcurrentLoads);
         } else {
             uiStreamTx.Rollback();

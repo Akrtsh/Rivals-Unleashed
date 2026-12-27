@@ -4,6 +4,5 @@
 namespace ru::audio {
 
 void InstallHeadphoneBinauralFix();
-void PollHeadphoneBinauralDiagnostics() noexcept;
 
 } // namespace ru::audio

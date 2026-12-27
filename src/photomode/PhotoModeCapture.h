@@ -38,7 +38,7 @@ struct CaptureRequest {
     void (*onComplete)(bool ok, const wchar_t* path, uint32_t w, uint32_t h) = nullptr;
 };
 
-// Installs the WorldRenderer::drawView pre-resample mid-hook (0x1406E2565) and starts the
+// Registers the Stage 28.5 pre-resample capture callback with RenderPipeline and starts the
 // background Windows WIC lossless PNG worker thread.
 void InstallPhotoModeCapture() noexcept;
 

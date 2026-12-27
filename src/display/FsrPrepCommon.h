@@ -71,7 +71,16 @@ cbuffer FsrPrepParams : register(b0)
 
 float3 SanitizeHdr(float3 c)
 {
-    return all(isfinite(c)) ? clamp(c, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
+#if USE_R11G11B10_OUT
+    const float kMaxHdr = 64000.0f;
+#else
+    const float kMaxHdr = 65504.0f;
+#endif
+    float3 safe = float3(
+        isfinite(c.x) ? c.x : 0.0f,
+        isfinite(c.y) ? c.y : 0.0f,
+        isfinite(c.z) ? c.z : 0.0f);
+    return clamp(safe, 0.0f, kMaxHdr);
 }
 
 #if !DEPTH_IS_RAW
@@ -89,7 +98,7 @@ float LinearToNdcDepth(float z)
 #if !SHARED_MV
 float2 SanitizeMv(float2 mv)
 {
-    return all(isfinite(mv)) ? mv : float2(0.0f, 0.0f);
+    return all(isfinite(mv)) ? clamp(mv, -8.0f, 8.0f) : float2(0.0f, 0.0f);
 }
 #endif
 

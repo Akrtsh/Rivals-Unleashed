@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "profiler/BootLoadProfiler.h"
 #include "profiler/BufferViewer.h"
 #include "profiler/EngineProbes.h"
 #include "profiler/GpuProfiler.h"
@@ -33,11 +34,6 @@
 
 namespace ru::profiler {
 namespace {
-
-constexpr uint8_t  kJitterModeOff           = 0u;
-constexpr uint8_t  kJitterModeSmaaT2x2Point = 1u;
-constexpr uint8_t  kJitterModeHalton23      = 2u;
-constexpr uint32_t kMvConsumerHaltonTest    = 1u << 2;
 
 HANDLE                               g_singleInstanceMutex = nullptr;
 ru::NoDestruct<std::filesystem::path> g_exeDir{};
@@ -82,11 +78,11 @@ bool ProvideUpscalerHudTelemetry(UpscalerHudTelemetry& out) noexcept {
 }
 
 const char* JitterModeDisplayName(uint8_t mode) noexcept {
-    switch (mode) {
-        case kJitterModeOff:           return "Off";
-        case kJitterModeSmaaT2x2Point: return "SMAA T2x";
-        case kJitterModeHalton23:      return "Halton(2,3)";
-        default:                       return "Unknown";
+    switch (static_cast<ru::RuProfilerJitterMode>(mode)) {
+        case ru::RuProfilerJitterMode::Off:           return "Off";
+        case ru::RuProfilerJitterMode::SmaaT2x2Point: return "SMAA T2x";
+        case ru::RuProfilerJitterMode::Halton23:      return "Halton(2,3)";
+        default:                                      return "Unknown";
     }
 }
 
@@ -98,8 +94,9 @@ void PublishJitterToast(bool haltonOn) noexcept {
     }
     char msg[160]{};
     if (haltonOn) {
-        const uint32_t phase  = (jvs.mode == kJitterModeHalton23) ? jvs.phaseIndex : 1u;
-        const uint32_t period = (jvs.mode == kJitterModeHalton23) ? jvs.period : 8u;
+        const bool isHalton   = (static_cast<ru::RuProfilerJitterMode>(jvs.mode) == ru::RuProfilerJitterMode::Halton23);
+        const uint32_t phase  = isHalton ? jvs.phaseIndex : 1u;
+        const uint32_t period = isHalton ? jvs.period : 8u;
         std::snprintf(msg, sizeof(msg), "Jitter: Halton(2,3) ON (phase %u/%u)", phase, period);
     } else {
         std::snprintf(msg, sizeof(msg), "Jitter: Auto (%s, phase %u/%u)",
@@ -120,17 +117,17 @@ ru::RuProfilerWndProcResult ProfilerWndProcObserver(void*, uint32_t msg, uintptr
                 if (const auto* api = GetActiveProfilerHostApi()) {
                     if (enable) {
                         if (api->setJitterModeOverride != nullptr) {
-                            api->setJitterModeOverride(kJitterModeHalton23);
+                            api->setJitterModeOverride(static_cast<uint8_t>(ru::RuProfilerJitterMode::Halton23));
                         }
                         if (api->setMvConsumerActive != nullptr) {
-                            api->setMvConsumerActive(kMvConsumerHaltonTest, true);
+                            api->setMvConsumerActive(static_cast<uint32_t>(ru::RuProfilerMvConsumer::HaltonTest), true);
                         }
                     } else {
                         if (api->clearJitterModeOverride != nullptr) {
                             api->clearJitterModeOverride();
                         }
                         if (api->setMvConsumerActive != nullptr) {
-                            api->setMvConsumerActive(kMvConsumerHaltonTest, false);
+                            api->setMvConsumerActive(static_cast<uint32_t>(ru::RuProfilerMvConsumer::HaltonTest), false);
                         }
                     }
                 }
@@ -148,6 +145,7 @@ ru::RuProfilerWndProcResult ProfilerWndProcObserver(void*, uint32_t msg, uintptr
             return out;
         }
         if (wParam == VK_F9) {
+            LogBootLoadSummary("F9");
             RequestCsvDump();
             const MvGpuTimings mv = GetMvGpuTimings();
             if (mv.valid) {
@@ -203,6 +201,8 @@ void OnPresentSwapChain(void* swapChain, bool beforePresent) noexcept {
         return;
     }
     if (beforePresent) {
+        MarkBootLoadFirstPresent();
+        RecordBootLoadPresent();
         if (g_refreshJitterToast.exchange(false, std::memory_order_acq_rel)) {
             PublishJitterToast(g_haltonTestActive.load(std::memory_order_acquire));
         }
@@ -217,6 +217,8 @@ void OnPresentSwapChain(void* swapChain, bool beforePresent) noexcept {
 }
 
 void OnSubsystemPreInit() noexcept {
+    // Pre-warm the global allocator before worker threads run (mitigates /Zc:threadSafeInit-).
+    (void)safetyhook::Allocator::global();
     tracy::StartupProfiler();
     RegisterHookProfilerCallbacks();
 }
@@ -225,6 +227,7 @@ void OnSubsystemPostInit() noexcept {
     InitProfilerCore(*g_exeDir / L"profiler_captures", false);
     InstallEngineProbes();
     InstallGpuPassProbes();
+    InstallBootLoadProbes();
     if (const auto* api = GetActiveProfilerHostApi()) {
         if (api->setMvGpuPassHook != nullptr) {
             api->setMvGpuPassHook(&OnMvGpuPass);
@@ -243,7 +246,7 @@ void OnSubsystemPostInit() noexcept {
             api->registerWndProcObserver(&ProfilerWndProcObserver);
         }
     }
-    ru::log::Info("Profiler: standalone RivalsProfiler.asi attached (F7 buffer viewer, Ctrl+F7 Halton jitter, F8 overlay, F9 CSV dump).");
+    ru::log::Info("Profiler: RivalsProfiler.asi attached (F7 buffer viewer, Ctrl+F7 jitter, F8 overlay, F9 CSV dump).");
     ru::log::Flush();
 }
 
@@ -251,6 +254,7 @@ void OnModdedCleanExit() noexcept {
     if (g_cleanExited.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    LogBootLoadSummary("CleanExit");
     SetUpscalerHudTelemetryProvider(nullptr);
     if (const auto* api = GetActiveProfilerHostApi()) {
         if (api->setEnvmapGpuPassHook != nullptr) {
@@ -267,13 +271,15 @@ void OnModdedCleanExit() noexcept {
                 api->clearJitterModeOverride();
             }
             if (api->setMvConsumerActive != nullptr) {
-                api->setMvConsumerActive(kMvConsumerHaltonTest, false);
+                api->setMvConsumerActive(static_cast<uint32_t>(ru::RuProfilerMvConsumer::HaltonTest), false);
             }
         }
     }
     ShutdownBufferViewer();
     ShutdownHudOverlay();
     ShutdownGpuProfiler();
+    ru::seh::DumpFaultSummary();
+    ru::log::Flush();
 }
 
 // ============================================================================
@@ -284,7 +290,7 @@ constexpr uintptr_t kIatMsvcrGetMainArgs  = 0x1413AA670ULL;
 constexpr uintptr_t kIatMsvcrInitTerm     = 0x1413AA6B0ULL;
 constexpr uintptr_t kIatKernelGetCmdLineA = 0x1413AA1F8ULL;
 constexpr uintptr_t kRdataStart           = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd             = 0x1419F0000ULL;
+constexpr uintptr_t kRdataEnd             = 0x1419F1000ULL;
 constexpr uintptr_t kGlobalPrimaryHwnd    = 0x1419F6108ULL;
 
 using FnGetMainArgs     = int(__cdecl*)(int*, char***, char***, int, void*);
@@ -313,8 +319,10 @@ void DoVanillaCleanExit() noexcept {
     if (g_cleanExited.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    LogBootLoadSummary("CleanExit");
     ShutdownHudOverlay();
     ShutdownGpuProfiler();
+    ru::seh::DumpFaultSummary();
     ru::log::Flush();
 }
 
@@ -327,6 +335,7 @@ LRESULT CALLBACK VanillaProfilerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
         if (wParam == VK_F9) {
+            LogBootLoadSummary("F9");
             RequestCsvDump();
             return 0;
         }
@@ -421,6 +430,8 @@ HRESULT WINAPI Hooked_VanillaPresent(IDXGISwapChain* sc, UINT syncInterval, UINT
                              !g_cleanExited.load(std::memory_order_acquire) &&
                              IsPrimarySwapChain(sc);
     if (isPrimary) {
+        MarkBootLoadFirstPresent();
+        RecordBootLoadPresent();
         EnsureWndProcHook(sc);
         OnGpuFrameEnd(sc);
         RenderHudOverlay(sc);
@@ -522,16 +533,17 @@ BOOL CALLBACK VanillaInitOnceCallback(PINIT_ONCE, PVOID param, PVOID*) noexcept 
     const auto* src = static_cast<const char*>(param);
     RestoreIatHooks();
     (void)safetyhook::Allocator::global();
-    ru::log::Info("RivalsProfiler: unpack barrier passed via %s (vanilla mode).", src ? src : "unknown");
+    ru::log::Debug("Profiler: unpack barrier passed via %s (vanilla mode).", src ? src : "unknown");
     tracy::StartupProfiler();
     InitProfilerCore(*g_exeDir / L"profiler_captures", true);
     InstallEngineProbes();
     InstallGpuPassProbes();
+    InstallBootLoadProbes();
     if (!InstallDummySwapChainPresentHook()) {
-        ru::log::Warn("RivalsProfiler: failed to hook DXGI Present via dummy swapchain.");
+        ru::log::Warn("Profiler: failed to hook DXGI Present via dummy swapchain.");
     }
     g_vanillaReady.store(true, std::memory_order_release);
-    ru::log::Info("RivalsProfiler: vanilla profiler ready (F8 overlay, F9 CSV dump).");
+    ru::log::Info("Profiler: ready in standalone mode (F8 overlay, F9 CSV dump).");
     ru::log::Flush();
     return TRUE;
 }
@@ -670,6 +682,25 @@ DWORD WINAPI ProfilerBootstrapThread(LPVOID) {
     // If RivalsUnleashed.asi is loaded or present on disk, let it own the unpack barrier
     // and attach via RuProfilerAttachHost without touching NFS14.exe IAT slots.
     if (IsModHostPresent()) {
+        constexpr int kAttachWaitMs = 5000;
+        constexpr int kAttachPollMs = 100;
+        for (int elapsedMs = 0; elapsedMs < kAttachWaitMs; elapsedMs += kAttachPollMs) {
+            if (g_modeClaimed.load(std::memory_order_acquire) || GetActiveProfilerHostApi() != nullptr) {
+                return 0;
+            }
+            Sleep(kAttachPollMs);
+        }
+        if (!g_modeClaimed.load(std::memory_order_acquire) && GetActiveProfilerHostApi() == nullptr) {
+            char msg[224]{};
+            std::snprintf(
+                msg,
+                sizeof(msg),
+                "RivalsProfiler.asi: RivalsUnleashed.asi detected, but host attach did not complete within %d ms "
+                "(possible ProfilerBridge ABI v%u mismatch or host load failure).\n",
+                kAttachWaitMs,
+                ru::kProfilerBridgeAbiVersion);
+            OutputDebugStringA(msg);
+        }
         return 0;
     }
 
@@ -677,8 +708,9 @@ DWORD WINAPI ProfilerBootstrapThread(LPVOID) {
         return 0;
     }
 
-    ru::log::Init(*g_exeDir / L"RivalsProfiler.log", ru::log::LogLevel::Info);
-    ru::log::Info("RivalsProfiler: attached standalone (PID=%lu, vanilla mode).", GetCurrentProcessId());
+    const std::filesystem::path logDir = !g_dllDir->empty() ? *g_dllDir : *g_exeDir;
+    ru::log::Init(logDir / L"RivalsProfiler.log", ru::log::LogLevel::Info);
+    ru::log::Debug("Profiler: attached standalone (PID=%lu, vanilla mode).", GetCurrentProcessId());
 
     TryArmIatHooks();
     ULONGLONG unpackTick = 0;
@@ -769,6 +801,7 @@ extern "C" __declspec(dllexport) bool __cdecl RuProfilerAttachHost(
 
     ru::profiler::SetActiveProfilerHostApi(api);
     ru::log::SetExternalSink(api->logMessage, api->logFlush);
+    ru::log::SetExternalCrashSink(api->logCrashLine);
     if (exeDir != nullptr && exeDir[0] != L'\0') {
         *ru::profiler::g_exeDir = exeDir;
     }

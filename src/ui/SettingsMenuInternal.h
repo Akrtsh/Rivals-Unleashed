@@ -4,6 +4,7 @@
 #include "core/Config.h"
 #include "core/SehMemory.h"
 #include "frostbite/EbxBuilder.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 
@@ -30,8 +31,8 @@ constexpr uintptr_t kAddrLocMgrGetStringVt17        = 0x140666E50ULL; // .pdata 
 constexpr uintptr_t kAddrProfileOptionsSaveSettings = 0x1402A7730ULL; // .pdata 0x1402A7730..0x1402A77D7
 constexpr uintptr_t kAddrProfileOptionsMgrGlobal    = ru::frostbite::kGlobalProfileOptionsManager; // ProfileOptionsManager*
 
-constexpr uintptr_t kAddrNotifyPropertyChanged      = 0x140150CB0ULL;
-constexpr uintptr_t kAddrEntityFireEvent            = 0x140240550ULL;
+constexpr uintptr_t kAddrNotifyPropertyChanged      = ru::frostbite::kAddrCacheDataCallListeners;
+constexpr uintptr_t kAddrEntityFireEvent            = ru::frostbite::kAddrEntityFireEvent;
 constexpr uintptr_t kAddrCategoryGetBoolDefault     = 0x1402A1400ULL;
 constexpr uintptr_t kAddrCategoryFindOptionData     = 0x1402A1420ULL;
 constexpr uintptr_t kAddrCategoryGetEnumIndexDefault = 0x1402A1760ULL;
@@ -202,7 +203,6 @@ public:
     ScopedBlueprintCs& operator=(const ScopedBlueprintCs&) = delete;
 };
 
-void LogOnceOrDebug(std::atomic<bool>& flag, const char* fmt, ...) noexcept;
 void* CloneWidgetRef(const void* templateWidgetRef, const char* instanceName, void* overrideBp = nullptr) noexcept;
 void EnsureBlueprintPatchedOnce(uintptr_t bpAddr);
 void PatchAmbientOcclusionTiers(void* aoOptionEnumAsset) noexcept;

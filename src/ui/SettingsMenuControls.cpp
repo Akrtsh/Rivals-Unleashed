@@ -343,7 +343,7 @@ void __fastcall Hooked_KeyboardApplyCapturedKeyBinding(void* self) {
                 cfg.photoModeKeyboardKey = static_cast<int>(capturedDik);
                 Config::Update(cfg);
                 Config::Save();
-                log::Info("SettingsMenuMod: Rebound Photo Mode keyboard shortcut to DIK 0x%02X.",
+                log::Info("SettingsMenuMod: rebound Photo Mode key to 0x%02X.",
                           capturedDik);
             }
             RefreshKeyboardButtonListSeh(self, static_cast<uint32_t>(origCount + 1), selectedIndex);
@@ -365,7 +365,7 @@ void __fastcall Hooked_CustomInputProxyOnEvent(void* self, const void* eventInfo
                 cfg.photoModeKeyboardKey = shipped.photoModeKeyboardKey;
                 Config::Update(cfg);
                 Config::Save();
-                log::Info("SettingsMenuMod: Reset Photo Mode keyboard shortcut to default DIK 0x%02X.",
+                log::Info("SettingsMenuMod: reset Photo Mode key to default (0x%02X).",
                           static_cast<unsigned int>(cfg.photoModeKeyboardKey));
             }
         } else if (eventId == kEventIdCustomInputSave) {

@@ -1133,7 +1133,7 @@ void InstallVfxPacingFixes() {
         }
     }
 
-    log::Info(
+    log::Debug(
         "RendererParticleFix: VFX & DeferredMember pacing fixes installed (lightWrap=%d, lightFlicker=%d, destrCreate=%d, destrDestroy=%d, memberCapGuards=%d).",
         lightWrapOk ? 1 : 0, lightRandOk ? 1 : 0, destrCreateOk ? 1 : 0, destrDestroyOk ? 1 : 0, memberLoopGuardOk ? 1 : 0);
 }
@@ -1163,7 +1163,7 @@ void InstallRendererParticleFix() {
                 "GenericEntityRenderer::collectDrawLists",
                 true)) {
             txCollect.Commit();
-            log::Info("RendererParticleFix: installed GenericEntityRenderer::collectDrawLists dynamic staging fix.");
+            log::Debug("RendererParticleFix: installed GenericEntityRenderer::collectDrawLists dynamic staging fix.");
         }
     } else {
         log::Warn("RendererParticleFix: LinearAllocator::alloc signature mismatch; collectDrawLists fix skipped.");
@@ -1236,7 +1236,7 @@ void InstallRendererParticleFix() {
     }
 
     if (turbOk) {
-        log::Info("RendererParticleFix: installed PtTurbulance per-thread noise isolation (Ribbon/QuadPoint/Mesh + PerlinNoise3D::sample).");
+        log::Debug("RendererParticleFix: installed PtTurbulance per-thread noise isolation (Ribbon/QuadPoint/Mesh + PerlinNoise3D::sample).");
     } else {
         const bool setupDrained = hooks::DrainActiveCalls(g_activeTurbSetupCalls, 250);
         bool perlinDrained = true;
@@ -1284,7 +1284,7 @@ void InstallRendererParticleFix() {
     const bool okSmGrp = installMidGuard(
         g_staticModelGroupMeshGuardHook, kAddrSmGroupMeshDeref, kAddrSmGroupDestroyBegin, kAddrSmGroupDestroyEnd,
         kSigSmGroupMeshDeref, sizeof(kSigSmGroupMeshDeref), &OnSmGroupMeshDerefGuardMid, "ClientStaticModelGroupMember::destroyRenderInstances(NullGuard)");
-    log::Info("RendererParticleFix: unspawn NULL guards installed (light=%d, flare=%d, smGroup=%d).",
+    log::Debug("RendererParticleFix: unspawn NULL guards installed (light=%d, flare=%d, smGroup=%d).",
               okLight ? 1 : 0, okFlare ? 1 : 0, okSmGrp ? 1 : 0);
 
     // Guard ShaderParamsComponentCreator::create 16-slot overflow and EffectManager empty pool.
@@ -1294,7 +1294,7 @@ void InstallRendererParticleFix() {
     const bool okEffectPool = installMidGuard(
         g_effectPoolSlotGuardHook, kAddrEffectPoolSite, kAddrEffectPoolBegin, kAddrEffectPoolEnd,
         kSigEffectPool, sizeof(kSigEffectPool), &OnEffectPoolSlotGuardMid, "EffectManager::getOrCreatePoolSlot(EmptyGuard)");
-    log::Info("RendererParticleFix: pool guards installed (shaderParams=%d, effectPool=%d).",
+    log::Debug("RendererParticleFix: pool guards installed (shaderParams=%d, effectPool=%d).",
               okShaderParams ? 1 : 0, okEffectPool ? 1 : 0);
 
     // Sync MeshModel transform on ClientDynamicModelEntity::onTransformChanged and
@@ -1330,7 +1330,7 @@ void InstallRendererParticleFix() {
     const bool staticScaleOk = installMidGuard(
         g_staticModelScaleFlagHook, kAddrStaticModelScaleSite, kAddrStaticModelCtorBegin, kAddrStaticModelCtorEnd,
         kSigStaticModelScale, sizeof(kSigStaticModelScale), &OnStaticModelScaleFlagMid, "ClientStaticModelEntity::ctor(AbsScale)");
-    log::Info("RendererParticleFix: model transform/scale fixes installed (dynModelSync=%d, staticScaleAbs=%d).",
+    log::Debug("RendererParticleFix: model transform/scale fixes installed (dynModelSync=%d, staticScaleAbs=%d).",
               dynModelOk ? 1 : 0, staticScaleOk ? 1 : 0);
 
     // Replace O(N^2) DecalManager::flushDeferredDestroys erase loop with O(N + D log D) compaction.
@@ -1353,7 +1353,7 @@ void InstallRendererParticleFix() {
             decalFlushOk = true;
         }
     }
-    log::Info("RendererParticleFix: DecalManager::flushDeferredDestroys linear compaction installed=%d.",
+    log::Debug("RendererParticleFix: DecalManager::flushDeferredDestroys linear compaction installed=%d.",
               decalFlushOk ? 1 : 0);
 }
 

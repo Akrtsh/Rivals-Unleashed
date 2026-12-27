@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 
@@ -50,15 +51,15 @@ constexpr uintptr_t kVtableHeliSub30 = 0x141555460ULL; // +0x30 adjustor sub-vta
 constexpr uintptr_t kVtableHeliSub48 = 0x141555480ULL; // +0x48 adjustor sub-vtable
 
 // Expected shared base methods
-constexpr uintptr_t kFnReturnFalse                    = 0x14030A0B0ULL;
-constexpr uintptr_t kFnReturnTrue                     = 0x140759840ULL;
+constexpr uintptr_t kFnReturnFalse                    = ru::frostbite::kAddrStubReturnFalse;
+constexpr uintptr_t kFnReturnTrue                     = ru::frostbite::kAddrStubReturnTrue;
 constexpr uintptr_t kFnEntityBase21                   = 0x14021DF50ULL;
 constexpr uintptr_t kFnSpatialGetTransform            = 0x14044DB10ULL; // slot[23]: void getTransform(LinearTransform& out) (67B leaf)
 constexpr uintptr_t kFnSpatialSetTransform            = 0x1403B15C0ULL; // slot[24]: void setTransform(const LinearTransform&) -> notifyPhysics=1
 constexpr uintptr_t kFnProjOnTransformChanged         = 0x14077F430ULL; // slot[25]: void onTransformChanged(const LinearTransform&, bool)
 constexpr uintptr_t kFnCompSetTransformImpl           = 0x1403B4880ULL; // void setTransformImpl(self, const LinearTransform&, bool notifyPhysics)
 constexpr uintptr_t kFnCompSetTransformImplEnd        = 0x1403B4937ULL;
-constexpr uintptr_t kFnPropNotify                     = 0x140150CB0ULL; // void PropNotify(void* propHandle, bool notifyFlag)
+constexpr uintptr_t kFnPropNotify                     = ru::frostbite::kAddrCacheDataCallListeners; // void PropNotify(void* propHandle, bool notifyFlag)
 constexpr uintptr_t kFnPropNotifyEnd                  = 0x140150E4CULL;
 
 // ClientVehicleWeaponProjectileEntity virtual methods & secondary MI dtor adjustor thunks
@@ -1581,7 +1582,7 @@ void InstallHelicopterInterpolation() {
             "ClientAttackHeliEntity::pidAlphaClamp");
     }
 
-    ru::log::Info(
+    ru::log::Debug(
         "HelicopterInterpolation: enabled physics-isolated frame interpolation on "
         "ClientVehicleWeaponProjectileEntity (0x%llX) + ClientAttackHeliEntity (0x%llX) + "
         "ClientVehicleHeliProjectileReplicationComponent::vt[42] (0x%llX) [pidHitchClamp=%d].",

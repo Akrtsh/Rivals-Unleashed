@@ -85,9 +85,37 @@ std::atomic<uint32_t>            g_activeVegCalls{0};
 std::atomic<bool>                g_vegInstalled{false};
 ru::seh::FaultSite               g_vegFault{"VegetationFix::MemoryAccess"};
 
-float ComputeLodDissolveFactorSeh(uintptr_t meshData, float distance) noexcept {
+uintptr_t ResolveMeshSettingsSafe() noexcept {
+    uintptr_t meshSettings = 0u;
+    if (ru::seh::SafeReadPtr(kGlobalMeshSettingsPtr, meshSettings) &&
+        ru::seh::IsPlausibleUserPtr(meshSettings)) {
+        return meshSettings;
+    }
+    uintptr_t settingsMgr = 0u;
+    uintptr_t bucketsPtr  = 0u;
+    uint32_t  bucketCount = 0u;
+    // Validate SettingsManager header before calling getContainer outside SEH (acquires +0x40 CS).
+    if (!ru::seh::SafeReadPtr(kGlobalSettingsManagerPtr, settingsMgr) ||
+        !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
+        !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+        !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
+        bucketCount == 0u || bucketCount > 65536u) {
+        return 0u;
+    }
+    using GetContainerFn = uintptr_t(__fastcall*)(uintptr_t, uintptr_t);
+    meshSettings = reinterpret_cast<GetContainerFn>(kAddrSettingsGetContainer)(
+        settingsMgr, kAddrMeshSettingsTypeInfo);
+    if (!ru::seh::IsPlausibleUserPtr(meshSettings)) {
+        return 0u;
+    }
+    (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(kGlobalMeshSettingsPtr, meshSettings);
+    return meshSettings;
+}
+
+float ComputeLodDissolveFactorSeh(uintptr_t meshData, uintptr_t meshSettings, float distance) noexcept {
     __try {
-        if (!ru::seh::IsPlausibleUserPtr(meshData)) {
+        if (!ru::seh::IsPlausibleUserPtr(meshData) || !ru::seh::IsPlausibleUserPtr(meshSettings)) {
             return 0.0f;
         }
         const uintptr_t lodTable = *reinterpret_cast<const uintptr_t*>(meshData + 0x20ULL);
@@ -98,22 +126,6 @@ float ComputeLodDissolveFactorSeh(uintptr_t meshData, float distance) noexcept {
         const uint32_t activeLod = *reinterpret_cast<const uint8_t*>(meshData + 0x34ULL);
         if (lodCount == activeLod || lodCount == 1u) {
             return 0.0f;
-        }
-
-        auto* meshSettingsSlot = reinterpret_cast<uintptr_t*>(kGlobalMeshSettingsPtr);
-        uintptr_t meshSettings = *meshSettingsSlot;
-        if (meshSettings == 0) {
-            const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kGlobalSettingsManagerPtr);
-            if (!ru::seh::IsPlausibleUserPtr(settingsMgr)) {
-                return 0.0f;
-            }
-            using GetContainerFn = uintptr_t(__fastcall*)(uintptr_t, uintptr_t);
-            meshSettings = reinterpret_cast<GetContainerFn>(kAddrSettingsGetContainer)(
-                settingsMgr, kAddrMeshSettingsTypeInfo);
-            *meshSettingsSlot = meshSettings;
-            if (!ru::seh::IsPlausibleUserPtr(meshSettings)) {
-                return 0.0f;
-            }
         }
 
         const float distSq = distance * distance;
@@ -151,7 +163,11 @@ float ComputeLodDissolveFactorSeh(uintptr_t meshData, float distance) noexcept {
 
 float __fastcall Hooked_ComputeLodDissolveFactor(uintptr_t /*self*/, uintptr_t meshData, float distance) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVegCalls);
-    return ComputeLodDissolveFactorSeh(meshData, distance);
+    const uintptr_t meshSettings = ResolveMeshSettingsSafe();
+    if (meshSettings == 0u) {
+        return 0.0f;
+    }
+    return ComputeLodDissolveFactorSeh(meshData, meshSettings, distance);
 }
 
 void OnVegClUpdateLoopCondMid(SafetyHookContext& ctx) {
@@ -256,47 +272,21 @@ void InstallVegetationFix() {
                 kSigVegSimBudget,
                 sizeof(kSigVegSimBudget),
                 &OnVegClSimBudgetMid,
-                "VegetationSystem::clientUpdateJobWorker sim budget")) {
+                "VegetationSystem::clientUpdateJobWorker sim budget") &&
+            tx.AddBytePatchVerified(
+                kAddrVegClUpdateEntryJae,
+                kOrigVegEntryJae,
+                kPatchVegEntryNop,
+                sizeof(kOrigVegEntryJae),
+                "vegClUpdate entry jae -> nop") &&
+            tx.AddBytePatchVerified(
+                kAddrVegClUpdateBackEdge,
+                kOrigVegBackEdge,
+                kPatchVegBackEdge,
+                sizeof(kOrigVegBackEdge),
+                "vegClUpdate back-edge -> jmp")) {
             tx.Commit();
-            if (ru::mem::PatchBytesVerified(
-                    kAddrVegClUpdateEntryJae,
-                    kOrigVegEntryJae,
-                    kPatchVegEntryNop,
-                    sizeof(kOrigVegEntryJae),
-                    "vegClUpdate entry jae -> nop")) {
-                if (ru::mem::PatchBytesVerified(
-                        kAddrVegClUpdateBackEdge,
-                        kOrigVegBackEdge,
-                        kPatchVegBackEdge,
-                        sizeof(kOrigVegBackEdge),
-                        "vegClUpdate back-edge -> jmp")) {
-                    simLeakOk = true;
-                } else {
-                    (void)ru::mem::PatchBytesVerified(
-                        kAddrVegClUpdateEntryJae,
-                        kPatchVegEntryNop,
-                        kOrigVegEntryJae,
-                        sizeof(kOrigVegEntryJae),
-                        "vegClUpdate entry nop -> restore jae");
-                    (void)g_vegClSimBudgetHook->disable();
-                    (void)g_vegClEffectBudgetHook->disable();
-                    (void)g_vegClUpdateLoopHook->disable();
-                    if (ru::hooks::DrainActiveCalls(g_activeVegCalls, 200)) {
-                        g_vegClSimBudgetHook->reset();
-                        g_vegClEffectBudgetHook->reset();
-                        g_vegClUpdateLoopHook->reset();
-                    }
-                }
-            } else {
-                (void)g_vegClSimBudgetHook->disable();
-                (void)g_vegClEffectBudgetHook->disable();
-                (void)g_vegClUpdateLoopHook->disable();
-                if (ru::hooks::DrainActiveCalls(g_activeVegCalls, 200)) {
-                    g_vegClSimBudgetHook->reset();
-                    g_vegClEffectBudgetHook->reset();
-                    g_vegClUpdateLoopHook->reset();
-                }
-            }
+            simLeakOk = true;
         } else {
             tx.Rollback();
         }
@@ -319,7 +309,7 @@ void InstallVegetationFix() {
         }
     }
 
-    ru::log::Info(
+    ru::log::Debug(
         "VegetationFix: installed (dissolve=%d, simLeak=%d, breakPart=%d).",
         dissolveOk ? 1 : 0, simLeakOk ? 1 : 0, breakPartOk ? 1 : 0);
 }

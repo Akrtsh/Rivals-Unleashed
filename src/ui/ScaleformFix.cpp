@@ -336,7 +336,7 @@ void OnBeginGradientLoopMid(SafetyHookContext& ctx) {
     }
 
     // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-    constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+    constexpr uintptr_t kSafetyHookMidRspShift = ru::hooks::kSafetyHookMidRspShift;
     const uintptr_t     origRsp                = ctx.rsp + kSafetyHookMidRspShift;
 
     uintptr_t alphasObj = 0u;
@@ -860,7 +860,7 @@ void __fastcall Hooked_ScaleformSetTextureConfig(void* self, const ScaleformFont
             (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(vecCacheAddr, 1024u);
         }
 
-        ru::log::Info(
+        ru::log::Debug(
             "ScaleformFix: Upgraded Scaleform glyph cache 1024x2048x1 (slotH=92, upd=%ux%u) -> 2048x2048x3 (slotH=184, upd=512x512, vecCache=1024).",
             cfg->texUpdWidth,
             cfg->texUpdHeight);
@@ -893,7 +893,7 @@ void InstallScaleformFix() {
         if (tx.AddMidVerified(g_beginGradAllocHook, kAddrBeginGradAllocSite, kSigBeginGradAlloc, sizeof(kSigBeginGradAlloc), &OnBeginGradientAllocMid, "Scaleform::BeginGradientFillImpl(AllocCap)") &&
             tx.AddMidVerified(g_beginGradLoopHook, kAddrBeginGradLoopSite, kSigBeginGradLoop, sizeof(kSigBeginGradLoop), &OnBeginGradientLoopMid, "Scaleform::BeginGradientFillImpl(SafeLoop)")) {
             tx.Commit();
-            log::Info("ScaleformFix: installed BeginGradientFillImpl stop-count overflow and sparse-array NULL guards.");
+            log::Debug("ScaleformFix: installed BeginGradientFillImpl stop-count overflow and sparse-array NULL guards.");
         }
     }
 
@@ -903,7 +903,7 @@ void InstallScaleformFix() {
         tx.SetDrainCounter(&g_activeScaleformCalls, 200);
         if (tx.AddMidVerified(g_declDictHook, kAddrDeclDictLoopSite, kSigDeclDictLoop, sizeof(kSigDeclDictLoop), &OnProcessDeclDictLoopMid, "Scaleform::ProcessDeclDict(NulBounds)")) {
             tx.Commit();
-            log::Info("ScaleformFix: installed GASActionBuffer::ProcessDeclDict pre-CreateString NUL/bounds guard.");
+            log::Debug("ScaleformFix: installed GASActionBuffer::ProcessDeclDict pre-CreateString NUL/bounds guard.");
         }
     }
 
@@ -929,7 +929,7 @@ void InstallScaleformFix() {
                 &OnUiRenderAdvanceMid,
                 "UISystemRender::renderScreens(AdvancePace)")) {
             tx.Commit();
-            log::Info("ScaleformFix: installed context-aware 60 Hz driving HUD GFxMovieRoot::Advance pacing (menus stay native FPS).");
+            log::Debug("ScaleformFix: installed context-aware 60 Hz driving HUD GFxMovieRoot::Advance pacing (menus stay native FPS).");
         }
     }
 
@@ -960,7 +960,7 @@ void InstallScaleformFix() {
             threatLocOk = true;
         }
     }
-    log::Info("ScaleformFix: RaceUI layout fixes installed (drawFillBoxVert=%d, threatLocatorHeight=%d).", fillBoxOk ? 1 : 0, threatLocOk ? 1 : 0);
+    log::Debug("ScaleformFix: RaceUI layout fixes installed (drawFillBoxVert=%d, threatLocatorHeight=%d).", fillBoxOk ? 1 : 0, threatLocOk ? 1 : 0);
 
     // 5. BitmapSequence OOB crash & TruncatableTextField infinite loop
     bool bitmapSeqOk = false;
@@ -996,7 +996,7 @@ void InstallScaleformFix() {
             truncTextOk = true;
         }
     }
-    log::Info("ScaleformFix: BitmapSequence/TruncatableTextField guards installed (bitmapSeq=%d, truncText=%d).", bitmapSeqOk ? 1 : 0, truncTextOk ? 1 : 0);
+    log::Debug("ScaleformFix: BitmapSequence/TruncatableTextField guards installed (bitmapSeq=%d, truncText=%d).", bitmapSeqOk ? 1 : 0, truncTextOk ? 1 : 0);
 
     // 6. UISystem::onViewportResize & setSafeArea SmartRef UAF
     bool resizeOk = false;
@@ -1038,7 +1038,7 @@ void InstallScaleformFix() {
             safeAreaOk = true;
         }
     }
-    log::Info("ScaleformFix: viewport/safe-area SmartRef guards installed (onViewportResize=%d, setSafeArea=%d).", resizeOk ? 1 : 0, safeAreaOk ? 1 : 0);
+    log::Debug("ScaleformFix: viewport/safe-area SmartRef guards installed (onViewportResize=%d, setSafeArea=%d).", resizeOk ? 1 : 0, safeAreaOk ? 1 : 0);
 
     // 7. UIRenderBackend state dirty bits, RT batch flush/guards & depth underflow
     bool uiBlendOk = false;
@@ -1123,7 +1123,7 @@ void InstallScaleformFix() {
             ringUploadOk = true;
         }
     }
-    log::Info("ScaleformFix: UIRenderBackend fixes installed (blendBits=%d, stencilBit=%d, setRt=%d, popRt=%d, endDepth=%d, ringUpload=%d).",
+    log::Debug("ScaleformFix: UIRenderBackend fixes installed (blendBits=%d, stencilBit=%d, setRt=%d, popRt=%d, endDepth=%d, ringUpload=%d).",
               uiBlendOk ? 1 : 0, uiStencilOk ? 1 : 0, setRtOk ? 1 : 0, popRtOk ? 1 : 0,
               endDepthOk ? 1 : 0, ringUploadOk ? 1 : 0);
 
@@ -1175,7 +1175,7 @@ void InstallScaleformFix() {
             }
             tx.Commit();
             g_scaleformGlyphCacheHooked = true;
-            ru::log::Info(
+            ru::log::Debug(
                 "ScaleformFix: Installed Scaleform 4K glyph cache upgrade (SetTextureConfig=1, MaxRasterScale125=%d).",
                 patchedRasterScale ? 1 : 0);
         } else {

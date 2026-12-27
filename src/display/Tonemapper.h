@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include "core/Config.h"
-
 namespace ru::display {
 
 enum class TonemapperOverride : int {
@@ -14,9 +12,6 @@ enum class TonemapperOverride : int {
 
 // Installs the PostProcessSystem::drawTonemap hook (0x1405CE8B0) for optional AgX / GT7 tonemapping.
 void InstallTonemapper() noexcept;
-
-// Updates the live global tonemapper selection (Default / AgX / GT7) immediately without restart.
-void SetTonemapperMode(TonemapperMode mode) noexcept;
 
 // Temporary override driven by Photo Mode while active (cleared to None on Photo Mode exit).
 void SetPhotoModeTonemapperOverride(TonemapperOverride overrideMode) noexcept;

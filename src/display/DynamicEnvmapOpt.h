@@ -17,7 +17,4 @@ void SetEnvmapGpuPassHook(EnvmapGpuPassHook hook) noexcept;
 // plus stationary-only DynamicEnvmapShadow skipping.
 void InstallDynamicEnvmapOpt() noexcept;
 
-// Forces an immediate full 6-face refresh on the next frame (e.g., on resolution change).
-void InvalidateDynamicEnvmapCache() noexcept;
-
 } // namespace ru::display

@@ -540,33 +540,6 @@ bool TryParsePhotoModeKeyboardKey(std::string_view raw, int& outKey) {
     return true;
 }
 
-void ParseBlazeRedirector(std::string_view raw, char (&out)[256]) noexcept {
-    std::memset(out, 0, sizeof(out));
-    const std::string v = Unquote(raw);
-    if (v.empty() || v.size() > 253u) {
-        return;
-    }
-    // Accept only bare DNS hostnames or IPv4 literals (no port/scheme/path/whitespace).
-    if (v.front() == '.' || v.front() == '-' || v.back() == '-' || v.back() == '.') {
-        return;
-    }
-    char prev = '\0';
-    for (char ch : v) {
-        const unsigned char u = static_cast<unsigned char>(ch);
-        const bool ok =
-            (u >= 'a' && u <= 'z') ||
-            (u >= 'A' && u <= 'Z') ||
-            (u >= '0' && u <= '9') ||
-            u == '.' || u == '-';
-        if (!ok || (ch == '.' && prev == '.')) {
-            return;
-        }
-        prev = ch;
-    }
-    std::memcpy(out, v.data(), v.size());
-    out[v.size()] = '\0';
-}
-
 std::string FormatHexByteValue(int value) {
     static constexpr char kHex[] = "0123456789ABCDEF";
     const unsigned int u = static_cast<unsigned int>(value) & 0xFFu;
@@ -680,10 +653,6 @@ Config SanitizeConfig(Config cfg) noexcept {
     }
 
     cfg.photoModeCaptureScale = std::clamp(cfg.photoModeCaptureScale, 0, 2);
-    cfg.blazeRedirector[sizeof(cfg.blazeRedirector) - 1u] = '\0';
-    char sanitizedRedirector[256]{};
-    ParseBlazeRedirector(cfg.blazeRedirector, sanitizedRedirector);
-    std::memcpy(cfg.blazeRedirector, sanitizedRedirector, sizeof(cfg.blazeRedirector));
     return cfg;
 }
 
@@ -765,8 +734,14 @@ const char* FormatReflexModeValue(ReflexMode mode) noexcept {
 }
 
 std::filesystem::path ResolveDefaultIniPath() {
+    HMODULE selfMod = nullptr;
+    (void)GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&ResolveDefaultIniPath),
+        &selfMod);
+
     wchar_t buf[MAX_PATH * 4]{};
-    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    const DWORD len = GetModuleFileNameW(selfMod, buf, static_cast<DWORD>(std::size(buf)));
     if (len == 0 || len >= std::size(buf)) {
         return std::filesystem::path(L"RivalsUnleashed.ini");
     }
@@ -892,12 +867,12 @@ void Config::FlushLoadDiagnostics() noexcept {
             snap.maxFps);
     } else if (report.outcome == IniLoadOutcome::NotFound) {
         log::Info(
-            "RivalsUnleashed.ini not found; using built-in defaults (LogLevel=%s, MaxFps=%d).",
+            "Config: RivalsUnleashed.ini not found; using defaults (LogLevel=%s, MaxFps=%d).",
             log::FormatLogLevel(snap.logLevel),
             snap.maxFps);
     } else {
         log::Info(
-            "Loaded configuration from %s (LogLevel=%s).",
+            "Config: loaded %s (LogLevel=%s).",
             pathStr,
             log::FormatLogLevel(snap.logLevel));
     }
@@ -1232,14 +1207,6 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 }
                 continue;
             }
-            if (key == "blazeredirector") {
-                ParseBlazeRedirector(val, loaded.blazeRedirector);
-                const std::string unquoted = Unquote(val);
-                if (!unquoted.empty() && loaded.blazeRedirector[0] == '\0') {
-                    RecordLoadWarning(report, lineNum, "BlazeRedirector", unquoted, "expected bare hostname or IPv4 without scheme or port");
-                }
-                continue;
-            }
             if (key == "skipintro") {
                 bool b = loaded.skipIntro;
                 if (TryParseBool(val, b)) {
@@ -1409,7 +1376,6 @@ bool Config::Save() {
     const std::string valImpulseTriggers         = FormatBoolValue(snap.enableImpulseTriggers);
     const std::string valStickDeadzone           = std::to_string(snap.stickDeadzone);
     const std::string valSkipServerShutdownPopups = FormatBoolValue(snap.skipServerShutdownPopups);
-    const std::string valBlazeRedirector          = snap.blazeRedirector;
     const std::string valSkipIntro               = FormatBoolValue(snap.skipIntro);
     const std::string valSinglePlayerPause       = FormatBoolValue(snap.singlePlayerPause);
     const std::string valEnableDiscordRP         = FormatBoolValue(snap.enableDiscordRichPresence);
@@ -1506,7 +1472,6 @@ bool Config::Save() {
     bool updatedImpulseTriggers          = false;
     bool updatedStickDeadzone            = false;
     bool updatedSkipServerShutdownPopups = false;
-    bool updatedBlazeRedirector          = false;
     bool updatedSkipIntro                = false;
     bool updatedSinglePlayerPause      = false;
     bool updatedEnableDiscordRP        = false;
@@ -1596,9 +1561,6 @@ bool Config::Save() {
                     line = ReplaceKeyLineValue(
                         line, "SkipServerShutdownPopups", valSkipServerShutdownPopups);
                     updatedSkipServerShutdownPopups = true;
-                } else if ((section == "gameplay" || section.empty()) && key == "blazeredirector") {
-                    line = ReplaceKeyLineValue(line, "BlazeRedirector", valBlazeRedirector);
-                    updatedBlazeRedirector = true;
                 } else if ((section == "gameplay" || section.empty()) && key == "skipintro") {
                     line = ReplaceKeyLineValue(line, "SkipIntro", valSkipIntro);
                     updatedSkipIntro = true;
@@ -1766,9 +1728,6 @@ bool Config::Save() {
             "gameplay",
             "SkipServerShutdownPopups = " + valSkipServerShutdownPopups +
                 " ; When true, skips dead official EA Blaze sign-in at boot unless gosredirector.ea.com resolves to an active custom server");
-    }
-    if (!updatedBlazeRedirector && !valBlazeRedirector.empty()) {
-        insertUnderSection("Gameplay", "gameplay", "BlazeRedirector = " + valBlazeRedirector);
     }
     if (!updatedSkipIntro) {
         insertUnderSection("Gameplay", "gameplay", "SkipIntro = " + valSkipIntro);

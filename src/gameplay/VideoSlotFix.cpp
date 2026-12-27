@@ -3,7 +3,6 @@
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
-#include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "frostbite/Singletons.h"
@@ -401,7 +400,7 @@ void __fastcall Hooked_MovieSubsystemDtor(void* self) {
         }
     }
     if (drained > 0u) {
-        log::Info("VideoSlotFix: synchronously drained %u pending MovieAsyncUnloader(s) before MovieSubsystem teardown.",
+        log::Debug("VideoSlotFix: synchronously drained %u pending MovieAsyncUnloader(s) before MovieSubsystem teardown.",
                   drained);
     }
 
@@ -577,7 +576,7 @@ void InstallVideoSlotFix() {
             movieCadenceFixed = true;
         }
     }
-    log::Info("VideoSlotFix: Installed video lifetime and cadence hooks (VideoSlotUafFix=%d, VideoStopLockFix=%d, MovieShutdownFix=%d, MovieCadenceFix=%d).",
+    log::Debug("VideoSlotFix: Installed video lifetime and cadence hooks (VideoSlotUafFix=%d, VideoStopLockFix=%d, MovieShutdownFix=%d, MovieCadenceFix=%d).",
               videoSlotRaceFixed ? 1 : 0,
               videoStopLockSkipped ? 1 : 0,
               movieShutdownFixed ? 1 : 0,

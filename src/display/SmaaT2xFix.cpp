@@ -3,10 +3,12 @@
 #include "display/D3d11Helpers.h"
 #include "display/MotionVectors.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -66,22 +68,22 @@ constexpr uintptr_t kOffWrsReadOnlyDepthEnable    = 0x0115ULL;  // bool ReadOnly
 
 constexpr uintptr_t kOffViewDepthTexReadOnly      = 0x00E8ULL;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable != 0)
 constexpr uintptr_t kOffViewDepthTexFallback      = 0x0508ULL;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable == 0)
-constexpr uintptr_t kOffViewIndex                 = 0x0560ULL;  // uint32_t viewIndex (0..1)
+constexpr uintptr_t kOffViewIndex                 = ru::frostbite::render::kOffViewIndex;  // uint32_t viewIndex (0..1)
 constexpr uintptr_t kOffViewCurrRenderView        = 0x05D0ULL;  // RenderView currView (jittered)
 constexpr uintptr_t kOffViewPrevRenderView        = 0x0EF0ULL;  // RenderView prevView (un-jittered)
 constexpr uintptr_t kOffViewIsCameraCut           = 0x1810ULL;  // uint8_t isCameraCut (WorldViewParams + 0x12A0)
-constexpr uintptr_t kOffViewInternalWidth         = 0x329B0ULL; // uint32_t scaled internal width
-constexpr uintptr_t kOffViewInternalHeight        = 0x329B4ULL; // uint32_t scaled internal height
+constexpr uintptr_t kOffViewInternalWidth         = ru::frostbite::render::kOffViewInternalWidth; // uint32_t scaled internal width
+constexpr uintptr_t kOffViewInternalHeight        = ru::frostbite::render::kOffViewInternalHeight; // uint32_t scaled internal height
 
 constexpr uintptr_t kOffRenderViewTransform       = 0x0000ULL;  // float[4][4] right/up/forward/trans (rows)
-constexpr uintptr_t kOffRenderViewJitterOffset    = 0x0040ULL;  // float2 (jx, jy) in screen fraction
+constexpr uintptr_t kOffRenderViewJitterOffset    = ru::frostbite::render::kOffRenderViewViewportOff;  // float2 (jx, jy) in screen fraction
 constexpr uintptr_t kOffRenderViewProjType        = 0x0060ULL;  // uint32_t projectionType (0 = perspective, non-zero = ortho)
 constexpr uintptr_t kOffRenderViewDirtyFlags      = 0x0090ULL;  // uint32_t dirty bitmask (bit 0 = matrices dirty)
 constexpr uintptr_t kOffRenderViewProjMatrix      = 0x02D0ULL;  // float[4][4] row-vector projection matrix
 
 constexpr uintptr_t kOffPpDrawCtxRcpFrame         = 0x0010ULL;  // float4 rcpFrame
 constexpr uintptr_t kOffPpDrawCtxRenderContext    = 0x0030ULL;  // Dx11RenderContext*
-constexpr uintptr_t kOffDx11CtxD3D11Context       = 0x0018ULL;  // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11CtxD3D11Context       = ru::frostbite::render::kOffDx11CtxD3dContext;  // ID3D11DeviceContext*
 constexpr uintptr_t kOffDx11CtxCachedPS           = 0x1D00ULL;  // cached Dx11PixelShader*
 
 // Exact Frostbite 3 Dx11SamplerDesc layout matched at 0x1405CB3EF..0x1405CB426 & 0x1405CB6B4..0x1405CB6EB
@@ -487,6 +489,7 @@ ru::NoDestruct<SafetyHookInline> g_drawSmaaEdgeHook{};
 ru::NoDestruct<SafetyHookInline> g_drawSmaaHook{};
 bool g_canCallUpdateMatrices = false;
 std::atomic<bool> g_installed{false};
+std::atomic<bool> g_shuttingDown{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<bool> g_loggedFirstEdgeDraw{false};
 std::atomic<bool> g_loggedFirstCustomDraw{false};
@@ -598,9 +601,10 @@ bool ComputeReprojectionMatrixFromViewsSeh(
     // For RH DX11 reversed Z [1,0]: proj[3][2] = near*far/(far-near) > 0.
     outFrame.reversedZ    = (currProj[3][2] > 0.0);
 
-    const MotionVectorViewResources mvRes = GetMotionVectorViewResources(viewIndex);
+    MotionVectorViewResources mvRes = GetMotionVectorViewResources(viewIndex);
     const bool mvReady = mvRes.valid && mvRes.mvSrv != nullptr &&
                          mvRes.width == width && mvRes.height == height;
+    ReleaseMotionVectorViewResources(mvRes);
 
     bool isCut = (nativeCut != 0) || isOrtho;
     if (mvReady && !isCut) {
@@ -735,6 +739,9 @@ bool ComputeReprojectionMatrixFromViewsSeh(
 
 void OnCaptureSmaaT2xViewMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
     PendingT2xFrame frame{};
     if (!ComputeReprojectionMatrixFromViewsSeh(ctx.rsi, ctx.r15, frame)) {
         AcquireSRWLockExclusive(&g_frameLock);
@@ -888,7 +895,7 @@ bool ReadPpDrawCtxSeh(
 
 bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noexcept {
     outDeviceChanged = false;
-    if (!device) {
+    if (!device || g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
     if (g_cachedDevice == device &&
@@ -946,7 +953,7 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
         return false;
     }
 
-    log::Info("SmaaT2xFix: compiled optimized GatherAlpha lazy-pred SMAA edge + branchless T2x resolve shaders.");
+    log::Debug("SmaaT2xFix: compiled SMAA edge detection and temporal resolve shaders.");
     return true;
 }
 
@@ -1046,7 +1053,7 @@ bool ExecuteCustomEdgeDetectionSeh(
 
         ok = true;
         if (!g_loggedFirstEdgeDraw.exchange(true, std::memory_order_relaxed)) {
-            log::Info("SmaaT2xFix: optimized GatherAlpha lazy-pred SMAA edge detection active (pred=%d).",
+            log::Debug("SmaaT2xFix: SMAA edge detection active (depthPred=%d).",
                       depthTex != nullptr ? 1 : 0);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1072,7 +1079,8 @@ void __fastcall Hooked_DrawSmaaEdgeDetection(
     uint8_t useStencil) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
-    if (ExecuteCustomEdgeDetectionSeh(ppDrawCtx, srcTex, depthTex, useStencil)) {
+    if (!g_shuttingDown.load(std::memory_order_acquire) &&
+        ExecuteCustomEdgeDetectionSeh(ppDrawCtx, srcTex, depthTex, useStencil)) {
         return;
     }
 
@@ -1100,30 +1108,23 @@ bool ExecuteCustomTemporalReprojectionSeh(
         return false;
     }
 
-    const MotionVectorViewResources mvRes = GetMotionVectorViewResources(frame.viewIndex);
+    MotionVectorViewResources mvRes = GetMotionVectorViewResources(frame.viewIndex);
     const bool mvAvailable =
         mvRes.valid &&
         mvRes.mvSrv != nullptr &&
         mvRes.width == frame.width &&
         mvRes.height == frame.height;
+    const bool mvHistoryReset = mvRes.historyReset;
 
     ID3D11ShaderResourceView* mvSrvLocal       = nullptr;
     ID3D11ShaderResourceView* reactiveSrvLocal = nullptr;
     if (mvAvailable) {
-        __try {
-            mvSrvLocal = mvRes.mvSrv;
-            if (mvSrvLocal) {
-                mvSrvLocal->AddRef();
-            }
-            if (mvRes.reactiveSrv) {
-                reactiveSrvLocal = mvRes.reactiveSrv;
-                reactiveSrvLocal->AddRef();
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            SafeRelease(mvSrvLocal);
-            SafeRelease(reactiveSrvLocal);
-        }
+        mvSrvLocal        = mvRes.mvSrv;
+        mvRes.mvSrv       = nullptr;
+        reactiveSrvLocal  = mvRes.reactiveSrv;
+        mvRes.reactiveSrv = nullptr;
     }
+    ReleaseMotionVectorViewResources(mvRes);
     const bool useMvPath = (mvSrvLocal != nullptr);
 
     ID3D11Device* d3dDev = nullptr;
@@ -1144,7 +1145,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
     const bool ready = EnsureD3DResourcesLocked(d3dDev, deviceChanged);
     if (ready) {
         effectiveCut = (frame.isCameraCut || deviceChanged ||
-                        (useMvPath ? mvRes.historyReset : !frame.hasReprojMatrix));
+                        (useMvPath ? mvHistoryReset : !frame.hasReprojMatrix));
         if (useMvPath) {
             if (effectiveCut) {
                 psLocal = g_cutPS;
@@ -1308,13 +1309,9 @@ bool ExecuteCustomTemporalReprojectionSeh(
 
             ok = true;
             if (!g_loggedFirstCustomDraw.exchange(true, std::memory_order_relaxed)) {
-                log::Info("SmaaT2xFix: active on %ux%u (mv=%d, reactive=%d, reversedZ=%d, static=%d, cut=%d).",
+                log::Info("SmaaT2xFix: active (%ux%u, motionVectors=%s).",
                           frame.width, frame.height,
-                          useMvPath ? 1 : 0,
-                          (useMvPath && reactiveSrvLocal != nullptr) ? 1 : 0,
-                          frame.reversedZ ? 1 : 0,
-                          useStaticFastPath ? 1 : 0,
-                          effectiveCut ? 1 : 0);
+                          useMvPath ? "on" : "off");
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1379,6 +1376,12 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
     void* prevTex,
     void* velTex) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        if (*g_drawSmaaHook) {
+            g_drawSmaaHook->call<void>(ppDrawCtx, currTex, prevTex, velTex);
+        }
+        return;
+    }
 
     PendingT2xFrame frame{};
     AcquireSRWLockExclusive(&g_frameLock);
@@ -1516,6 +1519,20 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
     }
 }
 
+void ShutdownSmaaT2xFix() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        log::Warn("SmaaT2xFix: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
+        return;
+    }
+    AcquireSRWLockExclusive(&g_d3dLock);
+    ReleaseD3DResourcesLocked();
+    g_shaderCompileFailed = false;
+    ReleaseSRWLockExclusive(&g_d3dLock);
+}
+
 } // namespace
 
 void InstallSmaaT2xFix() {
@@ -1600,6 +1617,7 @@ void InstallSmaaT2xFix() {
         "RenderView::updateMatrices",
         false);
 
+    g_shuttingDown.store(false, std::memory_order_release);
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 100);
     if (!tx.AddMid(
@@ -1628,6 +1646,7 @@ void InstallSmaaT2xFix() {
                   static_cast<unsigned long long>(kAddrDrawSmaaEdgeDetection));
     }
     tx.Commit();
+    ru::events::RegisterOnCleanExit(&ShutdownSmaaT2xFix);
 
     const bool smaaHighPrio = (Config::Get().antiAliasing == AntiAliasingMode::SmaaT2x);
     PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
@@ -1653,7 +1672,7 @@ void InstallSmaaT2xFix() {
     PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
                               "SmaaT2xReprojection.hlsl", "main_cut", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
 
-    log::Info("SmaaT2xFix: armed view-capture @ 0x%llX, edge @ 0x%llX (active=%d), and temporal reprojection @ 0x%llX.",
+    log::Debug("SmaaT2xFix: armed view-capture @ 0x%llX, edge @ 0x%llX (active=%d), and temporal reprojection @ 0x%llX.",
               static_cast<unsigned long long>(kAddrWorldRendererSmaaT2xHook),
               static_cast<unsigned long long>(kAddrDrawSmaaEdgeDetection),
               (*g_drawSmaaEdgeHook) ? 1 : 0,

@@ -17,6 +17,7 @@
 #pragma warning(pop)
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -69,13 +70,6 @@ constexpr uintptr_t kAddrVisualTerrainUpdEnd      = 0x140628FA7ULL;
 constexpr uintptr_t kAddrVisualTerrainVelEmaSite  = 0x1406288EDULL;
 constexpr uintptr_t kAddrVisualTerrainExtrapSite  = 0x140628965ULL;
 
-// HbaoSystem::drawHbaoTemporalComposite (0x1405C63E0..0x1405C676A, runs at client render FPS):
-// HbaoTemporalFilterMaxNumFrames (default 8 -> 267 ms @ 30 FPS) shrinks to 133/67/33 ms at 60/120/240 FPS
-// when stock HBAO or HbaoFull is active. CurrentN is L8 (0..255), so scaling up to 64 keeps 267 ms parity.
-constexpr uintptr_t kAddrHbaoTempCompStart        = 0x1405C63E0ULL;
-constexpr uintptr_t kAddrHbaoTempCompEnd          = 0x1405C676AULL;
-constexpr uintptr_t kAddrHbaoTempMaxFramesSite    = 0x1405C66AAULL;
-
 constexpr float     kIndirOriginSentinel        = -1.0e9f;
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
@@ -87,18 +81,111 @@ ru::NoDestruct<SafetyHookMid> g_terrainIndirInitHook{};
 ru::NoDestruct<SafetyHookMid> g_terrainIndirOriginCmpHook{};
 ru::NoDestruct<SafetyHookMid> g_visualTerrainVelEmaHook{};
 ru::NoDestruct<SafetyHookMid> g_visualTerrainExtrapHook{};
-ru::NoDestruct<SafetyHookMid> g_hbaoTempMaxFramesHook{};
 ru::NoDestruct<SafetyHookMid> g_terrainCommitEntryHook{};
 ru::NoDestruct<SafetyHookMid> g_terrainCommitGateHook{};
 std::atomic<uint32_t>         g_activeTerrainCalls{0};
 std::atomic<uint32_t>         g_indirNanHealCount{0};
 std::atomic<int64_t>          g_terrainCommitBudgetTicks{0};
-thread_local int64_t          tl_terrainCommitDeadlineQpc = 0;
-thread_local uint32_t         tl_terrainCommitCount = 0u;
-thread_local bool             tl_terrainCommitExceeded = false;
-std::atomic<int64_t>          g_hbaoLastQpc{0};
-std::atomic<uint32_t>         g_hbaoEmaDtBits{0x3D088889u}; // 1/30f
-double                        g_hbaoInvQpcFreq = 0.0;
+// Zero-.tls per-TID state for terrain commit pacing across TerrainStreamingTree::updateInternal.
+constexpr size_t kMaxTerrainCommitTlsSlots = 64u;
+
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure was padded due to alignment specifier
+struct alignas(64) TerrainCommitTlsSlot {
+    std::atomic<DWORD>    tid{0u};
+    std::atomic<int64_t>  deadlineQpc{0};
+    std::atomic<uint32_t> count{0u};
+    std::atomic<uint8_t>  exceeded{0u};
+};
+#pragma warning(pop)
+
+static_assert(std::atomic<DWORD>::is_always_lock_free);
+static_assert(std::atomic<int64_t>::is_always_lock_free);
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static_assert(std::atomic<uint8_t>::is_always_lock_free);
+static_assert(std::is_trivially_destructible_v<TerrainCommitTlsSlot>);
+
+TerrainCommitTlsSlot  g_terrainCommitTlsSlots[kMaxTerrainCommitTlsSlots]{};
+std::atomic<uint32_t> g_terrainCommitTlsActiveCount{0u};
+std::atomic<int64_t>  g_terrainCommitStaleTicks{0};
+
+TerrainCommitTlsSlot* FindTerrainCommitTlsSlot() noexcept {
+    if (g_terrainCommitTlsActiveCount.load(std::memory_order_acquire) == 0u) {
+        return nullptr;
+    }
+    const DWORD tid = GetCurrentThreadId();
+    if (tid == 0u) {
+        return nullptr;
+    }
+    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxTerrainCommitTlsSlots - 1u);
+    for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
+        auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
+        if (slot.tid.load(std::memory_order_acquire) == tid) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+TerrainCommitTlsSlot* AcquireTerrainCommitTlsSlot(int64_t nowQpc) noexcept {
+    const DWORD tid = GetCurrentThreadId();
+    if (tid == 0u) {
+        return nullptr;
+    }
+    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxTerrainCommitTlsSlots - 1u);
+    if (g_terrainCommitTlsActiveCount.load(std::memory_order_acquire) != 0u) {
+        for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
+            auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
+            if (slot.tid.load(std::memory_order_acquire) == tid) {
+                return &slot;
+            }
+        }
+    }
+    g_terrainCommitTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
+    for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
+        auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
+        DWORD expected = 0u;
+        if (slot.tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            slot.deadlineQpc.store(0, std::memory_order_relaxed);
+            slot.count.store(0u, std::memory_order_relaxed);
+            slot.exceeded.store(0u, std::memory_order_relaxed);
+            return &slot;
+        }
+    }
+    g_terrainCommitTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
+
+    // TerrainStreamingTree::updateInternal has no exit hook, so recycle slots whose deadline expired >10 s ago.
+    const int64_t staleTicks = g_terrainCommitStaleTicks.load(std::memory_order_acquire);
+    if (staleTicks > 0 && nowQpc > 0) {
+        for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
+            auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
+            DWORD owner = slot.tid.load(std::memory_order_acquire);
+            const int64_t dl = slot.deadlineQpc.load(std::memory_order_acquire);
+            if (owner != 0u && dl > 0 && nowQpc > dl && (nowQpc - dl) > staleTicks &&
+                slot.tid.compare_exchange_strong(owner, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                slot.deadlineQpc.store(0, std::memory_order_relaxed);
+                slot.count.store(0u, std::memory_order_relaxed);
+                slot.exceeded.store(0u, std::memory_order_relaxed);
+                return &slot;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void ReleaseTerrainCommitTlsSlot() noexcept {
+    TerrainCommitTlsSlot* const slot = FindTerrainCommitTlsSlot();
+    if (slot == nullptr) {
+        return;
+    }
+    DWORD expected = GetCurrentThreadId();
+    slot->deadlineQpc.store(0, std::memory_order_relaxed);
+    slot->count.store(0u, std::memory_order_relaxed);
+    slot->exceeded.store(0u, std::memory_order_relaxed);
+    if (slot->tid.compare_exchange_strong(expected, 0u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        g_terrainCommitTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+}
 
 ru::seh::FaultSite g_vtReadSourceFault{"TerrainVtFix::ReadSourceSettings"};
 ru::seh::FaultSite g_vtIndirInitFault{"TerrainVtFix::SanitizeIndirInit"};
@@ -230,7 +317,7 @@ void OnTerrainIndirInitComplete(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
     const uint32_t count = SanitizeTerrainIndirCascadesSeh(ctx.rsi);
     if (count > 0u) {
-        log::Info("TerrainVtFix: initialized %u TerrainIndirectionTexture cascades (zeroed CPU mip buffers + finite origin sentinels).",
+        log::Debug("TerrainVtFix: initialized %u TerrainIndirectionTexture cascades (zeroed CPU mip buffers + finite origin sentinels).",
                   count);
     }
 }
@@ -303,41 +390,6 @@ void OnVisualTerrainExtrapDivMid(SafetyHookContext& ctx) {
     }
 }
 
-void OnHbaoTemporalMaxFramesMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
-    const uint32_t baseFrames = static_cast<uint32_t>(ctx.rax);
-    if (baseFrames == 0u || baseFrames >= 64u || g_hbaoInvQpcFreq <= 0.0) {
-        return;
-    }
-
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    const int64_t prev = g_hbaoLastQpc.exchange(now.QuadPart, std::memory_order_relaxed);
-    uint32_t emaBits = g_hbaoEmaDtBits.load(std::memory_order_relaxed);
-    float emaDt = 1.0f / 30.0f;
-    std::memcpy(&emaDt, &emaBits, sizeof(emaDt));
-    if (!std::isfinite(emaDt) || emaDt <= 0.0f) {
-        emaDt = 1.0f / 30.0f;
-    }
-
-    if (prev > 0 && now.QuadPart > prev) {
-        const float dt = static_cast<float>(static_cast<double>(now.QuadPart - prev) * g_hbaoInvQpcFreq);
-        // Ignore sub-millisecond secondary views and long pause/load stalls.
-        if (dt >= 0.001f && dt <= 0.25f) {
-            emaDt = emaDt * 0.9f + dt * 0.1f;
-            uint32_t nextBits = 0u;
-            std::memcpy(&nextBits, &emaDt, sizeof(nextBits));
-            g_hbaoEmaDtBits.store(nextBits, std::memory_order_relaxed);
-        }
-    }
-
-    if (emaDt < (1.0f / 30.0f) - 0.001f) {
-        const float ratio = (std::clamp)((1.0f / 30.0f) / emaDt, 1.0f, 8.0f);
-        const uint32_t scaled = static_cast<uint32_t>(std::lround(static_cast<float>(baseFrames) * ratio));
-        ctx.rax = static_cast<uintptr_t>((std::clamp)(scaled, baseFrames, 64u));
-    }
-}
-
 bool ShouldPaceTerrainCommits() noexcept {
     return !ru::state::IsLoadingBurstWindowActive() &&
            ru::state::IsUiContextStateReady() &&
@@ -349,17 +401,19 @@ bool ShouldPaceTerrainCommits() noexcept {
 
 void OnTerrainCommitEntryMid(SafetyHookContext&) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
-    tl_terrainCommitCount = 0u;
-    tl_terrainCommitExceeded = false;
     const int64_t budgetTicks = g_terrainCommitBudgetTicks.load(std::memory_order_relaxed);
     if (ShouldPaceTerrainCommits() && budgetTicks > 0) {
         LARGE_INTEGER now{};
         if (QueryPerformanceCounter(&now)) {
-            tl_terrainCommitDeadlineQpc = now.QuadPart + budgetTicks;
+            if (TerrainCommitTlsSlot* const slot = AcquireTerrainCommitTlsSlot(now.QuadPart); slot != nullptr) {
+                slot->count.store(0u, std::memory_order_relaxed);
+                slot->exceeded.store(0u, std::memory_order_relaxed);
+                slot->deadlineQpc.store(now.QuadPart + budgetTicks, std::memory_order_release);
+            }
             return;
         }
     }
-    tl_terrainCommitDeadlineQpc = 0;
+    ReleaseTerrainCommitTlsSlot();
 }
 
 void OnTerrainCommitGateMid(SafetyHookContext& ctx) noexcept {
@@ -367,19 +421,25 @@ void OnTerrainCommitGateMid(SafetyHookContext& ctx) noexcept {
     if (!ShouldPaceTerrainCommits()) {
         return;
     }
-    if (tl_terrainCommitExceeded) {
+    TerrainCommitTlsSlot* const slot = FindTerrainCommitTlsSlot();
+    if (slot == nullptr) {
+        return;
+    }
+    if (slot->exceeded.load(std::memory_order_relaxed) != 0u) {
         ctx.rip = kAddrTerrainCommitDeferTarget;
         return;
     }
-    if (tl_terrainCommitCount >= 1u && tl_terrainCommitDeadlineQpc > 0) {
+    const uint32_t count = slot->count.load(std::memory_order_relaxed);
+    const int64_t deadlineQpc = slot->deadlineQpc.load(std::memory_order_relaxed);
+    if (count >= 1u && deadlineQpc > 0) {
         LARGE_INTEGER now{};
-        if (QueryPerformanceCounter(&now) && now.QuadPart >= tl_terrainCommitDeadlineQpc) {
-            tl_terrainCommitExceeded = true;
+        if (QueryPerformanceCounter(&now) && now.QuadPart >= deadlineQpc) {
+            slot->exceeded.store(1u, std::memory_order_relaxed);
             ctx.rip = kAddrTerrainCommitDeferTarget;
             return;
         }
     }
-    ++tl_terrainCommitCount;
+    slot->count.store(count + 1u, std::memory_order_relaxed);
 }
 
 } // namespace
@@ -416,16 +476,12 @@ void InstallTerrainVtFix() {
     static constexpr uint8_t kExpectedVtExtrapDivBytes[6] = {
         0xF3, 0x0F, 0x11, 0x44, 0x24, 0x60,             // movss dword ptr [rsp + 0x60], xmm0
     };
-    static constexpr uint8_t kExpectedHbaoTempFramesBytes[8] = {
-        0xF3, 0x0F, 0x11, 0x45, 0x84,                   // movss dword ptr [rbp - 0x7c], xmm0
-        0x89, 0x45, 0x88,                               // mov dword ptr [rbp - 0x78], eax
-    };
 
     LARGE_INTEGER freq{};
     if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-        g_hbaoInvQpcFreq = 1.0 / static_cast<double>(freq.QuadPart);
         // 0.5 ms per-tree terrain tile commit budget during live driving (>= 1 tile guaranteed).
         g_terrainCommitBudgetTicks.store(freq.QuadPart / 2000LL, std::memory_order_release);
+        g_terrainCommitStaleTicks.store(freq.QuadPart * 10LL, std::memory_order_release);
     }
 
     ru::hooks::HookTransaction tx;
@@ -491,7 +547,7 @@ void InstallTerrainVtFix() {
         log::Warn("TerrainVtFix: verification or mid-hook install failed; rolled back all terrain hooks.");
     }
 
-    // Install independent high-FPS render pacing fixes (VisualTerrain velocity EMA/extrapolation & HBAO temporal window).
+    // Install independent high-FPS render pacing fixes (VisualTerrain velocity EMA and extrapolation).
     bool okVtVel = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrVisualTerrainVelEmaSite, kAddrVisualTerrainUpdStart, kAddrVisualTerrainUpdEnd, "VisualTerrain::update(velEma)", true) &&
@@ -517,23 +573,6 @@ void InstallTerrainVtFix() {
             okVtVel = true;
         } else {
             txVel.Rollback();
-        }
-    }
-
-    bool okHbaoTemp = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrHbaoTempMaxFramesSite, kAddrHbaoTempCompStart, kAddrHbaoTempCompEnd, "HbaoSystem::drawHbaoTemporalComposite", true)) {
-        ru::hooks::HookTransaction txHbao;
-        txHbao.SetDrainCounter(&g_activeTerrainCalls, 200);
-        if (txHbao.AddMidVerified(
-                g_hbaoTempMaxFramesHook,
-                kAddrHbaoTempMaxFramesSite,
-                kExpectedHbaoTempFramesBytes,
-                sizeof(kExpectedHbaoTempFramesBytes),
-                &OnHbaoTemporalMaxFramesMid,
-                "HbaoSystem::drawHbaoTemporalComposite")) {
-            txHbao.Commit();
-            okHbaoTemp = true;
         }
     }
 
@@ -574,8 +613,8 @@ void InstallTerrainVtFix() {
         }
     }
 
-    log::Info(
-        "TerrainVtFix: hooks armed (Retire1=%d @ 0x%llX, Retire2=%d @ 0x%llX, StreamRetire=%d @ 0x%llX, ApplySettings=%d @ 0x%llX, IndirInit=%d @ 0x%llX, IndirNanGuard=%d @ 0x%llX, VelEma/Extrap=%d, HbaoTemporal=%d, CommitPacing=%d, initialWaitFrames=%u).",
+    log::Debug(
+        "TerrainVtFix: hooks armed (Retire1=%d @ 0x%llX, Retire2=%d @ 0x%llX, StreamRetire=%d @ 0x%llX, ApplySettings=%d @ 0x%llX, IndirInit=%d @ 0x%llX, IndirNanGuard=%d @ 0x%llX, VelEma/Extrap=%d, CommitPacing=%d, initialWaitFrames=%u).",
         static_cast<bool>(*g_terrainVtRetire1Hook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrTerrainVtRetire1Hook),
         static_cast<bool>(*g_terrainVtRetire2Hook) ? 1 : 0,
@@ -589,7 +628,6 @@ void InstallTerrainVtFix() {
         static_cast<bool>(*g_terrainIndirOriginCmpHook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrIndirJobOriginCmp),
         okVtVel ? 1 : 0,
-        okHbaoTemp ? 1 : 0,
         okTerrainCommit ? 1 : 0,
         ru::frostbite::GetTerrainVtSlotWaitFrames());
 }

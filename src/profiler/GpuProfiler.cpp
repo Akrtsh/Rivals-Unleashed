@@ -2,6 +2,7 @@
 #include "profiler/GpuProfiler.h"
 #include "profiler/ProfilerCommon.h"
 #include "profiler/ProfilerCore.h"
+#include "profiler/ProfilerHostClient.h"
 
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -290,7 +291,7 @@ bool EnsureGpuContext(void* swapChainPtr) noexcept {
         }
     }
     g_gpuOwnerTid.store(tid, std::memory_order_release);
-    ru::log::Info("Profiler: initialized D3D11 GPU profiler on thread %u.", tid);
+    ru::log::Debug("Profiler: initialized D3D11 GPU profiler on thread %u.", tid);
     return true;
 }
 
@@ -693,19 +694,26 @@ void InstallGpuPassProbes() noexcept {
         { 12, 0x1406DB0C0ULL, 0x1406DB0C5ULL, kLightBegin, kLightEnd, &OnBegin_Pass_SpotLights,    &OnEnd_Pass_SpotLights,    "GPU:SpotLights" },
         { 13, 0x1406DB17FULL, 0x1406DB184ULL, kLightBegin, kLightEnd, &OnBegin_Pass_OutdoorLight,  &OnEnd_Pass_OutdoorLight,  "GPU:OutdoorLight" },
         { 14, 0x1406E0E33ULL, 0x1406E0E38ULL, kRootBegin,  kRootEnd,  &OnBegin_Pass_Sky,           &OnEnd_Pass_Sky,           "GPU:Sky" },
-        { 15, 0x1405C4041ULL, 0x1405C4776ULL, kPostBegin,    kPostEnd,    &OnBegin_Pass_Bloom,      &OnEnd_Pass_Bloom,      "GPU:Bloom" },
+        { 15, 0x1405C4041ULL, 0x1405C4799ULL, kPostBegin,    kPostEnd,    &OnBegin_Pass_Bloom,      &OnEnd_Pass_Bloom,      "GPU:Bloom" },
         { 16, 0x1406D9503ULL, 0x1406D953CULL, kEnvLoopBegin, kEnvLoopEnd, &OnBegin_Pass_DynEnvGeom, &OnEnd_Pass_DynEnvGeom, "GPU:DynEnvGeom" },
         { 17, 0x1406D95F7ULL, 0x1406D95FCULL, kEnvLoopBegin, kEnvLoopEnd, &OnBegin_Pass_DynEnvSky,  &OnEnd_Pass_DynEnvSky,  "GPU:DynEnvSky" },
         { 18, 0x1406D96A3ULL, 0x1406D96A8ULL, kEnvMipsBegin, kEnvMipsEnd, &OnBegin_Pass_DynEnvMips, &OnEnd_Pass_DynEnvMips, "GPU:DynEnvMips" },
     };
+    const bool hostAttached = (GetActiveProfilerHostApi() != nullptr);
     for (const MidSpec& sp : specs) {
+        // DynamicEnvmapOpt redirects ctx.rip directly to 0x1406D95FC (DynEnvSky end) and
+        // 0x1406D96A8 (DynEnvMips end). Skip both pairs when attached to the mod host to
+        // avoid mid-hook collisions; DynEnvMips compute dispatch is timed via OnEnvmapGpuPass.
+        if (hostAttached && (sp.idx == 17u || sp.idx == 18u)) {
+            continue;
+        }
         if (InstallChainedMidHook(g_midPairs[sp.idx].begin, sp.beg, sp.funcBegin, sp.funcEnd, sp.fnBeg, sp.name, true) &&
             InstallChainedMidHook(g_midPairs[sp.idx].end,   sp.end, sp.funcBegin, sp.funcEnd, sp.fnEnd, sp.name, true)) {
             ++ok;
         }
     }
 
-    ru::log::Info("Profiler: installed %d GPU pass probe(s).", ok);
+    ru::log::Debug("Profiler: installed %d GPU pass probe(s).", ok);
 }
 
 void OnGpuFrameBegin(void* swapChainPtr) noexcept {

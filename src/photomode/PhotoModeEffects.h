@@ -71,12 +71,6 @@ float GetFStopValue(int fStopIndex) noexcept;
 // Clamps fStopIndex to [0, kFStopCount - 1] and returns human-readable aperture label ("f/1.4" .. "f/22").
 const char* GetFStopLabel(int fStopIndex) noexcept;
 
-// Clamps shutterSpeedIndex to [0, kShutterSpeedCount - 1] and returns blur velocity scale.
-float GetShutterSpeedBlurScale(int shutterSpeedIndex) noexcept;
-
-// Clamps shutterSpeedIndex to [0, kShutterSpeedCount - 1] and returns max-blur clamp scale.
-float GetShutterSpeedMaxBlurScale(int shutterSpeedIndex) noexcept;
-
 // Clamps shutterSpeedIndex to [0, kShutterSpeedCount - 1] and returns EXIF shutter denominator (0 for Off).
 uint32_t GetShutterSpeedDenominator(int shutterSpeedIndex) noexcept;
 

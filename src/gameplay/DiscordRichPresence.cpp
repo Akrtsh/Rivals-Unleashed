@@ -139,6 +139,7 @@ SRWLOCK                                  g_toggleLock       = SRWLOCK_INIT;
 
 std::atomic<bool>     g_installed{false};
 std::atomic<bool>     g_enabled{false};
+std::atomic<bool>     g_shuttingDown{false};
 std::atomic<bool>     g_formatStringVerified{false};
 std::atomic<bool>     g_fallbackLocVerified{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
@@ -567,6 +568,50 @@ bool VerifyLocLookupWithHookTolerance() noexcept {
     return false;
 }
 
+void ShutdownDiscordRichPresence() noexcept {
+    AcquireSRWLockExclusive(&g_toggleLock);
+    g_shuttingDown.store(true, std::memory_order_release);
+    g_enabled.store(false, std::memory_order_release);
+    g_ipcClient->Stop();
+    ReleaseSRWLockExclusive(&g_toggleLock);
+}
+
+void SetDiscordRichPresenceEnabled(bool enabled) noexcept {
+    AcquireSRWLockExclusive(&g_toggleLock);
+
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_toggleLock);
+        return;
+    }
+
+    if (!g_installed.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_toggleLock);
+        if (enabled) {
+            ru::log::Warn("DiscordRichPresence: cannot enable live because hooks are not installed.");
+        }
+        return;
+    }
+
+    if (enabled == g_enabled.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_toggleLock);
+        return;
+    }
+
+    if (enabled) {
+        if (StartIpcWithCachedStatusLocked()) {
+            ru::log::Info("DiscordRichPresence: enabled live (client_id=%s).", g_clientId->c_str());
+        } else {
+            ru::log::Warn("DiscordRichPresence: failed to start Discord IPC worker on live enable.");
+        }
+    } else {
+        g_enabled.store(false, std::memory_order_release);
+        g_ipcClient->Stop();
+        ru::log::Info("DiscordRichPresence: disabled live (activity cleared, IPC stopped).");
+    }
+
+    ReleaseSRWLockExclusive(&g_toggleLock);
+}
+
 } // namespace
 
 void InstallDiscordRichPresence(bool enabled, const char* clientIdOverride) noexcept {
@@ -649,6 +694,7 @@ void InstallDiscordRichPresence(bool enabled, const char* clientIdOverride) noex
 
     tx.Commit();
     g_installed.store(true, std::memory_order_release);
+    ru::events::RegisterOnCleanExit(&ShutdownDiscordRichPresence);
     ru::events::RegisterOnConfigChanged([](const ru::Config& cfg) {
         if (cfg.enableDiscordRichPresence != g_enabled.load(std::memory_order_acquire)) {
             SetDiscordRichPresenceEnabled(cfg.enableDiscordRichPresence);
@@ -661,7 +707,7 @@ void InstallDiscordRichPresence(bool enabled, const char* clientIdOverride) noex
         ReleaseSRWLockExclusive(&g_toggleLock);
 
         if (started) {
-            ru::log::Info(
+            ru::log::Debug(
                 "DiscordRichPresence: active (client_id=%s, formatVerified=%d, fallbackLocVerified=%d).",
                 g_clientId->c_str(),
                 formatOk ? 1 : 0,
@@ -671,42 +717,11 @@ void InstallDiscordRichPresence(bool enabled, const char* clientIdOverride) noex
         }
     } else {
         g_enabled.store(false, std::memory_order_release);
-        ru::log::Info(
+        ru::log::Debug(
             "DiscordRichPresence: hooks installed (currently disabled via config; formatVerified=%d, fallbackLocVerified=%d).",
             formatOk ? 1 : 0,
             locOk ? 1 : 0);
     }
-}
-
-void SetDiscordRichPresenceEnabled(bool enabled) noexcept {
-    AcquireSRWLockExclusive(&g_toggleLock);
-
-    if (!g_installed.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_toggleLock);
-        if (enabled) {
-            ru::log::Warn("DiscordRichPresence: cannot enable live because hooks are not installed.");
-        }
-        return;
-    }
-
-    if (enabled == g_enabled.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_toggleLock);
-        return;
-    }
-
-    if (enabled) {
-        if (StartIpcWithCachedStatusLocked()) {
-            ru::log::Info("DiscordRichPresence: enabled live (client_id=%s).", g_clientId->c_str());
-        } else {
-            ru::log::Warn("DiscordRichPresence: failed to start Discord IPC worker on live enable.");
-        }
-    } else {
-        g_enabled.store(false, std::memory_order_release);
-        g_ipcClient->Stop();
-        ru::log::Info("DiscordRichPresence: disabled live (activity cleared, IPC stopped).");
-    }
-
-    ReleaseSRWLockExclusive(&g_toggleLock);
 }
 
 } // namespace ru::gameplay

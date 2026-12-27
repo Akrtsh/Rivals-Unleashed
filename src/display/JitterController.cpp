@@ -10,6 +10,7 @@
 #include "core/SehMemory.h"
 #include "display/TemporalAa.h"
 #include "frostbite/EngineSettings.h"
+#include "frostbite/RendererLayout.h"
 
 #include <windows.h>
 
@@ -44,17 +45,17 @@ constexpr uintptr_t kAddrSetupViewsChunkBegin      = 0x1406F69DCULL;
 constexpr uintptr_t kAddrSetupViewsChunkEnd        = 0x1406F6DF8ULL;
 constexpr uintptr_t kAddrSetupViewsJitterHook      = 0x1406F6AC1ULL;
 constexpr uintptr_t kAddrSetupViewsJitterDone      = 0x1406F6B94ULL;
-constexpr uintptr_t kAddrRenderViewSetViewportOff  = 0x1405AF660ULL;
+constexpr uintptr_t kAddrRenderViewSetViewportOff  = ru::frostbite::render::kAddrRenderViewSetViewportOffset;
 constexpr uintptr_t kAddrGlobalDxShaderSystem      = 0x141D35818ULL;
 
 constexpr size_t kOffWorldRendererFrameCount       = 0x200ULL;
 constexpr size_t kOffWrsAaMode                     = 0x244ULL;
-constexpr size_t kOffViewIndex                     = 0x560ULL;
+constexpr size_t kOffViewIndex                     = ru::frostbite::render::kOffViewIndex;
 constexpr size_t kOffViewCurrRenderView            = 0x5D0ULL;
 constexpr size_t kOffViewCullRenderView            = 0xA60ULL;
-constexpr size_t kOffViewInternalWidth             = 0x329B0ULL;
-constexpr size_t kOffViewInternalHeight            = 0x329B4ULL;
-constexpr size_t kOffRenderViewViewportOffset      = 0x40ULL;
+constexpr size_t kOffViewInternalWidth             = ru::frostbite::render::kOffViewInternalWidth;
+constexpr size_t kOffViewInternalHeight            = ru::frostbite::render::kOffViewInternalHeight;
+constexpr size_t kOffRenderViewViewportOffset      = ru::frostbite::render::kOffRenderViewViewportOff;
 
 constexpr size_t kOffShaderSystemSettings          = 0xA8ULL;
 constexpr size_t kOffSettingsMipmapBias            = 0x34ULL;
@@ -76,6 +77,7 @@ std::atomic<bool>             g_loggedFirstJitter{false};
 std::atomic<bool>             g_overrideActive{false};
 std::atomic<uint8_t>          g_overrideMode{static_cast<uint8_t>(JitterMode::Off)};
 std::atomic<uint32_t>         g_haltonPeriod{kMinHaltonPeriod};
+std::atomic<uint32_t>         g_upscalerJitterPeriodOverride{0u};
 std::atomic<float>            g_appliedMipmapBias{0.0f};
 
 SRWLOCK         g_stateLock = SRWLOCK_INIT;
@@ -130,6 +132,18 @@ void ComputeFrameJitter(
         outPeriod     = 1u;
         break;
     }
+}
+
+JitterMode GetEffectiveJitterMode(uint32_t worldRendererAaMode) noexcept {
+    if (g_overrideActive.load(std::memory_order_acquire)) {
+        return static_cast<JitterMode>(g_overrideMode.load(std::memory_order_acquire));
+    }
+
+    const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
+    if (IsFidelityFxTemporalUpscaler(aa.effectiveAa) && !aa.photoModeSsaa) {
+        return JitterMode::Halton23;
+    }
+    return (worldRendererAaMode == kAaModeSmaaT2x) ? JitterMode::SmaaT2x2Point : JitterMode::Off;
 }
 
 bool ApplySetupViewsJitterSeh(
@@ -244,7 +258,7 @@ void OnSetupViewsJitterCheck(SafetyHookContext& ctx) {
 
         if (state.mode != JitterMode::Off &&
             !g_loggedFirstJitter.exchange(true, std::memory_order_acq_rel)) {
-            log::Info(
+            log::Debug(
                 "JitterController: applied jitter (mode=%u, view=%u, %ux%u, px=(%.3f, %.3f), period=%u).",
                 static_cast<unsigned>(state.mode),
                 viewIndex,
@@ -287,19 +301,6 @@ void InstallJitterController() {
         return;
     }
 
-    static constexpr uint8_t kSigSetViewportOffset[37] = {
-        0xF3, 0x0F, 0x10, 0x02,                   // movss   xmm0, dword ptr [rdx]
-        0x0F, 0x2E, 0x41, 0x40,                   // ucomiss xmm0, dword ptr [rcx + 0x40]
-        0x75, 0x0B,                               // jne     +0x0B
-        0xF3, 0x0F, 0x10, 0x42, 0x04,             // movss   xmm0, dword ptr [rdx + 0x4]
-        0x0F, 0x2E, 0x41, 0x44,                   // ucomiss xmm0, dword ptr [rcx + 0x44]
-        0x74, 0x0E,                               // je      +0x0E
-        0x48, 0x8B, 0x02,                         // mov     rax, qword ptr [rdx]
-        0x83, 0x89, 0x90, 0x00, 0x00, 0x00, 0x09, // or      dword ptr [rcx + 0x90], 9
-        0x48, 0x89, 0x41, 0x40,                   // mov     qword ptr [rcx + 0x40], rax
-        0xF3, 0xC3,                               // repz ret
-    };
-
     static constexpr uint8_t kSigSetupViewsJitterCheck[20] = {
         0x83, 0xB8, 0x44, 0x02, 0x00, 0x00, 0x05, // cmp dword ptr [rax + 0x244], 5
         0x0F, 0x85, 0xC6, 0x00, 0x00, 0x00,       // jne 0x1406F6B94
@@ -314,8 +315,8 @@ void InstallJitterController() {
             true) ||
         !ru::hooks::VerifyPrologueBytes(
             kAddrRenderViewSetViewportOff,
-            kSigSetViewportOffset,
-            sizeof(kSigSetViewportOffset),
+            ru::frostbite::render::kSigRenderViewSetViewportOffset,
+            sizeof(ru::frostbite::render::kSigRenderViewSetViewportOffset),
             "JitterController::SetViewportOffset")) {
         g_installed.store(false, std::memory_order_release);
         return;
@@ -346,7 +347,7 @@ void InstallJitterController() {
         }
     });
 
-    log::Info(
+    log::Debug(
         "JitterController: armed setupViews jitter mid-hook @ 0x%llX.",
         static_cast<unsigned long long>(kAddrSetupViewsJitterHook));
 }
@@ -371,30 +372,23 @@ void ClearJitterModeOverride() noexcept {
     g_overrideActive.store(false, std::memory_order_release);
 }
 
-JitterMode GetEffectiveJitterMode(uint32_t worldRendererAaMode) noexcept {
-    if (g_overrideActive.load(std::memory_order_acquire)) {
-        return static_cast<JitterMode>(g_overrideMode.load(std::memory_order_acquire));
-    }
-
-    const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
-    if (IsFidelityFxTemporalUpscaler(aa.effectiveAa) && !aa.photoModeSsaa) {
-        return JitterMode::Halton23;
-    }
-    return (worldRendererAaMode == kAaModeSmaaT2x) ? JitterMode::SmaaT2x2Point : JitterMode::Off;
-}
-
 void SetUpscaleRatioForJitter(float ratio, MipBiasMode biasMode, uint32_t explicitPeriod) noexcept {
     const double ratioD = (std::isfinite(ratio) && ratio > 1.0f) ? static_cast<double>(ratio) : 1.0;
+    const uint32_t overridePeriod = g_upscalerJitterPeriodOverride.load(std::memory_order_acquire);
+    bool updateHaltonPeriod = true;
     uint32_t period = kMinHaltonPeriod;
     if (explicitPeriod > 0u) {
         period = (std::clamp)(explicitPeriod, 1u, kMaxHaltonPeriod);
-    } else if (biasMode == MipBiasMode::FidelityFx) {
-        const double rawPeriod = std::floor(8.0 * ratioD * ratioD + 1e-6);
-        period = (rawPeriod >= static_cast<double>(kMaxHaltonPeriod))
-            ? kMaxHaltonPeriod
-            : (std::clamp)(static_cast<uint32_t>(rawPeriod), kMinHaltonPeriod, kMaxHaltonPeriod);
+    } else if (biasMode == MipBiasMode::FidelityFx && overridePeriod > 0u) {
+        // Keep the upscaler-owned Halton period; only refresh MipmapBias.
+        updateHaltonPeriod = false;
     } else {
-        const double rawPeriod = std::ceil(8.0 * ratioD * ratioD);
+        if (biasMode != MipBiasMode::FidelityFx && overridePeriod > 0u) {
+            g_upscalerJitterPeriodOverride.store(0u, std::memory_order_release);
+        }
+        const double rawPeriod = (biasMode == MipBiasMode::FidelityFx)
+            ? std::floor(8.0 * ratioD * ratioD + 1e-6)
+            : std::ceil(8.0 * ratioD * ratioD);
         period = (rawPeriod >= static_cast<double>(kMaxHaltonPeriod))
             ? kMaxHaltonPeriod
             : (std::clamp)(static_cast<uint32_t>(rawPeriod), kMinHaltonPeriod, kMaxHaltonPeriod);
@@ -414,12 +408,28 @@ void SetUpscaleRatioForJitter(float ratio, MipBiasMode biasMode, uint32_t explic
     }
     const float mipBias = static_cast<float>(biasD);
 
-    g_haltonPeriod.store(period, std::memory_order_release);
+    if (updateHaltonPeriod) {
+        g_haltonPeriod.store(period, std::memory_order_release);
+    }
     g_appliedMipmapBias.store(mipBias, std::memory_order_release);
 
     if (mem::IsMainExecutableRivalsX64()) {
         WriteLiveShaderSystemMipmapBiasSeh(mipBias);
     }
+}
+
+void SetUpscalerJitterPeriodOverride(uint32_t period) noexcept {
+    if (period == 0u) {
+        ClearUpscalerJitterPeriodOverride();
+        return;
+    }
+    const uint32_t clamped = (std::clamp)(period, 1u, kMaxHaltonPeriod);
+    g_upscalerJitterPeriodOverride.store(clamped, std::memory_order_release);
+    g_haltonPeriod.store(clamped, std::memory_order_release);
+}
+
+void ClearUpscalerJitterPeriodOverride() noexcept {
+    g_upscalerJitterPeriodOverride.store(0u, std::memory_order_release);
 }
 
 uint32_t GetConfiguredHaltonPeriod() noexcept {

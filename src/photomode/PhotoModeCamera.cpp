@@ -233,8 +233,8 @@ bool TryResolvePhysicsRayCaster(void*& outRayCaster, FnPhysicsRayQuery& outQuery
         return false;
     }
     if (!g_loggedRayCasterActive.exchange(true, std::memory_order_relaxed)) {
-        ru::log::Info(
-            "PhotoModeCamera: Native Havok IPhysicsRayCaster collision active (0x%llX).",
+        ru::log::Debug(
+            "PhotoModeCamera: Havok raycast collision active (0x%llX).",
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(outRayCaster)));
     }
     return true;

@@ -22,12 +22,27 @@ namespace {
 
 using ru::mem::SafeRelease;
 
-constexpr uint32_t kMvConsumerProfilerViewer = 1u << 1;
-constexpr uint8_t  kAaFsr3                   = 6u;
-constexpr uint8_t  kAaFsr4                   = 7u;
+enum class BufferViewMode : int {
+    Off                  = 0,
+    MvHsvDirMag          = 1, // HSV hue=direction, value=magnitude
+    MvDynamicVsCam       = 2, // Dynamic-only vs camera MVs (enables DynamicTagTex)
+    ReactiveMask         = 3, // R8_UNORM heat + threshold overlay
+    MotionBlurTiles      = 4, // Per-tile motion blur tier overlay (T0/T1/T2 + 4/6/8p)
+    AmbientOcclusion     = 5, // Screen-space GTAO denoised AO (R8_UNORM)
+    LinearDepth          = 6, // R32F normalized/log linear depth (view+0x518)
+    Gb0NormalsSmoothness = 7, // GB0 normals/smoothness (view+0x150)
+    Gb1Albedo            = 8, // GB1 albedo (view+0x158)
+    Gb2MatIdAo           = 9, // GB2 material ID / baked AO (view+0x160)
+    Gb3GiEmissive        = 10, // GB3 GI / emissive (view+0x168)
+    UpscaledOutput       = 11, // Display-res upscaled output (FSR 1 / FSR 3 / FSR 4)
+    UpscalerDiff         = 12, // Upscaled output vs input difference heat map
+    FsrDebugView         = 13, // Native FSR 3.x / FSR 4.x internal debug visualization
+    Count                = 14,
+};
 
 bool IsFidelityFxTemporalUpscalerMode(uint8_t mode) noexcept {
-    return mode == kAaFsr3 || mode == kAaFsr4;
+    const auto aa = static_cast<ru::RuProfilerAaMode>(mode);
+    return aa == ru::RuProfilerAaMode::Fsr3 || aa == ru::RuProfilerAaMode::Fsr4;
 }
 
 constexpr char kBufferViewerHlsl[] = R"(
@@ -326,6 +341,31 @@ struct alignas(16) BufferViewerCB {
 static_assert(sizeof(BufferViewerCB) == 32u);
 
 std::atomic<int>          g_mode{static_cast<int>(BufferViewMode::Off)};
+
+BufferViewMode GetBufferViewMode() noexcept {
+    return static_cast<BufferViewMode>(g_mode.load(std::memory_order_acquire));
+}
+
+const char* GetBufferViewModeName(BufferViewMode mode) noexcept {
+    switch (mode) {
+        case BufferViewMode::Off:                  return "Off";
+        case BufferViewMode::MvHsvDirMag:          return "MV HSV Dir+Mag";
+        case BufferViewMode::MvDynamicVsCam:       return "Dynamic vs Cam MVs";
+        case BufferViewMode::ReactiveMask:         return "Reactive Mask (R8)";
+        case BufferViewMode::MotionBlurTiles:      return "MB Tiles (T0/T1/T2)";
+        case BufferViewMode::AmbientOcclusion:     return "Ambient Occlusion";
+        case BufferViewMode::LinearDepth:          return "Linear Depth (R32F)";
+        case BufferViewMode::Gb0NormalsSmoothness: return "GB0 Normals/Smooth";
+        case BufferViewMode::Gb1Albedo:            return "GB1 Albedo";
+        case BufferViewMode::Gb2MatIdAo:           return "GB2 MatID/Baked AO";
+        case BufferViewMode::Gb3GiEmissive:        return "GB3 GI/Emissive";
+        case BufferViewMode::UpscaledOutput:       return "Upscaled Output";
+        case BufferViewMode::UpscalerDiff:         return "Upscaler Diff (6x)";
+        case BufferViewMode::FsrDebugView:         return "FSR Debug View";
+        default:                                   return "Unknown";
+    }
+}
+
 std::atomic<bool>         g_shuttingDown{false};
 std::atomic<uint32_t>     g_activeCalls{0u};
 SRWLOCK                   g_viewerLock = SRWLOCK_INIT;
@@ -797,23 +837,27 @@ void ApplyConsumerFlagsForMode(BufferViewMode mode) noexcept {
             api->setFsrDebugViewActive(needFsrDebugView);
         }
         if (api->setMvConsumerActive != nullptr) {
-            api->setMvConsumerActive(kMvConsumerProfilerViewer, needMvConsumer);
+            api->setMvConsumerActive(static_cast<uint32_t>(ru::RuProfilerMvConsumer::ProfilerViewer), needMvConsumer);
         }
     }
 }
 
 const char* AaNameForBanner(uint8_t mode, const ru::RuProfilerHostApi* api) noexcept {
-    switch (mode) {
-        case 0u: return "OFF";
-        case 1u: return "FXAA-L";
-        case 2u: return "FXAA-M";
-        case 3u: return "FXAA";
-        case 4u: return "SMAA";
-        case 5u: return "SMAA T2x";
-        case kAaFsr3:
-            return (api != nullptr && api->getFsrDisplayName != nullptr) ? api->getFsrDisplayName(kAaFsr3) : "FSR 3";
-        case kAaFsr4:
-            return (api != nullptr && api->getFsrDisplayName != nullptr) ? api->getFsrDisplayName(kAaFsr4) : "FSR 4";
+    switch (static_cast<ru::RuProfilerAaMode>(mode)) {
+        case ru::RuProfilerAaMode::None:       return "OFF";
+        case ru::RuProfilerAaMode::FxaaLow:    return "FXAA-L";
+        case ru::RuProfilerAaMode::FxaaMedium: return "FXAA-M";
+        case ru::RuProfilerAaMode::Fxaa:       return "FXAA";
+        case ru::RuProfilerAaMode::Smaa:       return "SMAA";
+        case ru::RuProfilerAaMode::SmaaT2x:    return "SMAA T2x";
+        case ru::RuProfilerAaMode::Fsr3:
+            return (api != nullptr && api->getFsrDisplayName != nullptr)
+                ? api->getFsrDisplayName(static_cast<uint8_t>(ru::RuProfilerAaMode::Fsr3))
+                : "FSR 3";
+        case ru::RuProfilerAaMode::Fsr4:
+            return (api != nullptr && api->getFsrDisplayName != nullptr)
+                ? api->getFsrDisplayName(static_cast<uint8_t>(ru::RuProfilerAaMode::Fsr4))
+                : "FSR 4";
         default: return "Unknown";
     }
 }
@@ -859,6 +903,28 @@ struct UpscalerDebugSrvsGuard {
     ~UpscalerDebugSrvsGuard() noexcept {
         if (valid && api != nullptr && api->releaseUpscalerDebugSrvs != nullptr) {
             api->releaseUpscalerDebugSrvs(&srvs);
+        }
+    }
+};
+
+struct MvResourcesGuard {
+    const ru::RuProfilerHostApi* api = nullptr;
+    ru::RuProfilerMvResources    res{};
+
+    ~MvResourcesGuard() noexcept {
+        if (api != nullptr && api->releaseMotionVectorViewResources != nullptr) {
+            api->releaseMotionVectorViewResources(&res);
+        }
+    }
+};
+
+struct DebugBuffersGuard {
+    const ru::RuProfilerHostApi* api = nullptr;
+    ru::RuProfilerDebugBuffers   srvs{};
+
+    ~DebugBuffersGuard() noexcept {
+        if (api != nullptr && api->releaseViewDebugSrvs != nullptr) {
+            api->releaseViewDebugSrvs(&srvs);
         }
     }
 };
@@ -919,30 +985,6 @@ void StepBufferViewMode(int delta) noexcept {
     UpdateHudBannerForMode(mode, false);
     if (mode == BufferViewMode::Off) {
         ShowHudToast("Buffer Viewer: Off", 1.5);
-    }
-}
-
-BufferViewMode GetBufferViewMode() noexcept {
-    return static_cast<BufferViewMode>(g_mode.load(std::memory_order_acquire));
-}
-
-const char* GetBufferViewModeName(BufferViewMode mode) noexcept {
-    switch (mode) {
-        case BufferViewMode::Off:                  return "Off";
-        case BufferViewMode::MvHsvDirMag:          return "MV HSV Dir+Mag";
-        case BufferViewMode::MvDynamicVsCam:       return "Dynamic vs Cam MVs";
-        case BufferViewMode::ReactiveMask:         return "Reactive Mask (R8)";
-        case BufferViewMode::MotionBlurTiles:      return "MB Tiles (T0/T1/T2)";
-        case BufferViewMode::AmbientOcclusion:     return "Ambient Occlusion";
-        case BufferViewMode::LinearDepth:          return "Linear Depth (R32F)";
-        case BufferViewMode::Gb0NormalsSmoothness: return "GB0 Normals/Smooth";
-        case BufferViewMode::Gb1Albedo:            return "GB1 Albedo";
-        case BufferViewMode::Gb2MatIdAo:           return "GB2 MatID/Baked AO";
-        case BufferViewMode::Gb3GiEmissive:        return "GB3 GI/Emissive";
-        case BufferViewMode::UpscaledOutput:       return "Upscaled Output";
-        case BufferViewMode::UpscalerDiff:         return "Upscaler Diff (6x)";
-        case BufferViewMode::FsrDebugView:         return "FSR Debug View";
-        default:                                   return "Unknown";
     }
 }
 
@@ -1129,6 +1171,8 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
     uint32_t subMode = 0u;
     uint32_t hasSrv1 = 0u;
     UpscalerDebugSrvsGuard upDbg{ api };
+    MvResourcesGuard       mvResGuard{ api };
+    DebugBuffersGuard      dbgResGuard{ api };
     if ((mode == BufferViewMode::ReactiveMask ||
          mode == BufferViewMode::UpscaledOutput ||
          mode == BufferViewMode::UpscalerDiff) &&
@@ -1137,7 +1181,7 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
     }
 
     if (modeIdx >= 1 && modeIdx <= 3) {
-        ru::RuProfilerMvResources res{};
+        ru::RuProfilerMvResources& res = mvResGuard.res;
         if (api->getMotionVectorViewResources != nullptr) {
             api->getMotionVectorViewResources(0u, &res);
         }
@@ -1272,7 +1316,7 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
     } else {
         constexpr int kGb0Idx = static_cast<int>(BufferViewMode::Gb0NormalsSmoothness);
         constexpr int kGb3Idx = static_cast<int>(BufferViewMode::Gb3GiEmissive);
-        ru::RuProfilerDebugBuffers dbg{};
+        ru::RuProfilerDebugBuffers& dbg = dbgResGuard.srvs;
         if (api->getViewDebugSrvs != nullptr) {
             api->getViewDebugSrvs(0u, &dbg);
         }
@@ -1468,7 +1512,7 @@ void ShutdownBufferViewer() noexcept {
             api->setFsrDebugViewActive(false);
         }
         if (api->setMvConsumerActive != nullptr) {
-            api->setMvConsumerActive(kMvConsumerProfilerViewer, false);
+            api->setMvConsumerActive(static_cast<uint32_t>(ru::RuProfilerMvConsumer::ProfilerViewer), false);
         }
     }
     g_mode.store(static_cast<int>(BufferViewMode::Off), std::memory_order_release);

@@ -13,6 +13,7 @@
 #include "audio/EaAudioCoreFix.h"
 #include "audio/GinsuAudioFix.h"
 #include "audio/HeadphoneBinauralFix.h"
+#include "audio/SoundDataManagerFix.h"
 #include "display/AntiLag2.h"
 #include "display/ArOverlayFix.h"
 #include "display/AutoExposureFix.h"
@@ -21,8 +22,10 @@
 #include "display/DisplayHub.h"
 #include "display/DynamicEnvmapOpt.h"
 #include "display/Dx11RhiOpt.h"
+#include "display/HbaoTemporalFix.h"
 #include "display/HudScalingFix.h"
 #include "display/JitterController.h"
+#include "display/LowLatencyCommon.h"
 #include "display/MotionBlur.h"
 #include "display/MotionVectors.h"
 #include "display/OcclusionScaleFix.h"
@@ -37,16 +40,20 @@
 #include "display/Tonemapper.h"
 #include "display/UnleashedShadows.h"
 #include "display/Upscaler.h"
+#include "display/VehicleRenderFix.h"
+#include "display/WorldRenderPatches.h"
 #include "display/Gtao.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Bootstrap.h"
 #include "frostbite/CasBundleCacheFix.h"
 #include "frostbite/Lz4FastDecoder.h"
+#include "frostbite/EngineLoadingOpt.h"
 #include "frostbite/EnginePatches.h"
 #include "frostbite/EngineSettings.h"
 #include "frostbite/EnlightenFix.h"
 #include "frostbite/HavokPhysicsFix.h"
 #include "frostbite/JobSystemOpt.h"
+#include "frostbite/MainStateObserver.h"
 #include "frostbite/PathfindingFix.h"
 #include "frostbite/RendererParticleFix.h"
 #include "frostbite/ShaderSystemFix.h"
@@ -63,6 +70,7 @@
 #include "gameplay/SaveIntegrityFix.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "input/ImpulseTriggerFix.h"
+#include "input/MenuInputFix.h"
 #include "input/RawInputFix.h"
 #include "interpolation/CameraInterpolation.h"
 #include "interpolation/DriverAndAeroInterpolation.h"
@@ -131,9 +139,11 @@ constexpr SubsystemDesc kSubsystems[] = {
     // Phase 0: Diagnostics
     { InitPhase::Diagnostics,       "HangDebugger",               [](const Config&) { diag::InstallHangDebugger(); } },
     // Phase 1: Engine core and Frostbite systems
+    { InitPhase::Engine,            "MainStateObserver",          [](const Config&) { frostbite::InstallMainStateObserver(); } },
     { InitPhase::Engine,            "JobSystemOpt",               [](const Config&) { frostbite::InstallJobSystemOpt(); } },
     { InitPhase::Engine,            "PathfindingFix",             [](const Config&) { frostbite::InstallPathfindingFix(); } },
     { InitPhase::Engine,            "EngineSettings",             [](const Config&) { frostbite::InstallEngineSettings(); } },
+    { InitPhase::Engine,            "EngineLoadingOpt",           [](const Config&) { frostbite::InstallEngineLoadingOpt(); } },
     { InitPhase::Engine,            "EnginePatches",              [](const Config&) { frostbite::InstallEnginePatches(); } },
     { InitPhase::Engine,            "TerrainVtFix",               [](const Config&) { frostbite::InstallTerrainVtFix(); } },
     { InitPhase::Engine,            "VegetationFix",              [](const Config&) { frostbite::InstallVegetationFix(); } },
@@ -151,6 +161,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::GameplayAndAudio,  "EmpTargetingFix",            [](const Config&) { gameplay::InstallEmpTargetingFix(); } },
     { InitPhase::GameplayAndAudio,  "EventSpawnerFix",            [](const Config&) { gameplay::InstallEventSpawnerFix(); } },
     { InitPhase::GameplayAndAudio,  "BlueprintPatcher",           [](const Config&) { frostbite::InstallBlueprintPatcher(); } },
+    { InitPhase::GameplayAndAudio,  "SoundDataManagerFix",        [](const Config&) { audio::InstallSoundDataManagerFix(); } },
     { InitPhase::GameplayAndAudio,  "SettingsMenuMod",            [](const Config&) { ui::InstallSettingsMenuMod(); } },
     { InitPhase::GameplayAndAudio,  "IntroSkipFix",               [](const Config& cfg) { gameplay::InstallIntroSkipFix(cfg.skipIntro, true); } },
     { InitPhase::GameplayAndAudio,  "VideoSlotFix",               [](const Config&) { gameplay::InstallVideoSlotFix(); } },
@@ -169,6 +180,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::Interpolation,     "GinsuAudioFix",              [](const Config&) { audio::InstallGinsuAudioFix(); } },
     // Phase 4: RHI and WorldRenderer pass pipeline (TemporalAa precedes Upscaler)
     { InitPhase::RenderPipeline,    "Dx11RhiOpt",                 [](const Config&) { display::InstallDx11RhiOpt(); } },
+    { InitPhase::RenderPipeline,    "WorldRenderPatches",         [](const Config&) { display::InstallWorldRenderPatches(); } },
     { InitPhase::RenderPipeline,    "ArOverlayFix",               [](const Config&) { display::InstallArOverlayFix(); } },
     { InitPhase::RenderPipeline,    "JitterController",           [](const Config&) { display::InstallJitterController(); } },
     { InitPhase::RenderPipeline,    "MotionVectors",              [](const Config&) { display::InstallMotionVectors(); } },
@@ -189,10 +201,14 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::RenderPipeline,    "ShadowCascadeCache",         [](const Config&) { display::InstallShadowCascadeCache(); } },
     { InitPhase::RenderPipeline,    "DynamicEnvmapOpt",           [](const Config&) { display::InstallDynamicEnvmapOpt(); } },
     { InitPhase::RenderPipeline,    "Gtao",                       [](const Config&) { display::InstallGtao(); } },
-    // Phase 5: Windowing, swapchain hub (also initializes Reflex/Anti-Lag 2 on device creation), input, HUD
+    { InitPhase::RenderPipeline,    "HbaoTemporalFix",            [](const Config&) { display::InstallHbaoTemporalFix(); } },
+    { InitPhase::RenderPipeline,    "VehicleRenderFix",           [](const Config&) { display::InstallVehicleRenderFix(); } },
+    { InitPhase::RenderPipeline,    "HudScalingFix",              [](const Config&) { display::InstallHudScalingFix(); } },
+    // Phase 5: Windowing, swapchain hub (also initializes Reflex/Anti-Lag 2 on device creation), input
     { InitPhase::WindowAndLatency,  "DisplayHub",                 [](const Config&) { display::InstallDisplayHub(); } },
     { InitPhase::WindowAndLatency,  "RawInputFix",                [](const Config&) { input::InstallRawInputFix(); } },
-    { InitPhase::WindowAndLatency,  "HudScalingFix",              [](const Config&) { display::InstallHudScalingFix(); } },
+    { InitPhase::WindowAndLatency,  "MenuInputFix",               [](const Config&) { input::InstallMenuInputFix(); } },
+    { InitPhase::WindowAndLatency,  "LowLatencyCommon",           [](const Config&) { display::InstallLowLatencyCommon(); } },
     { InitPhase::WindowAndLatency,  "AntiLag2",                   [](const Config&) { display::InstallAntiLag2(); } },
     // Phase 6: Photo Mode composition layers
     { InitPhase::OverlaysAndUi,     "PhotoModeEffects",           [](const Config&) { photomode::InstallPhotoModeEffects(); } },
@@ -223,7 +239,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, MasterVol=%d, Speakers=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, AO=%d, Tonemapper=%d, Lighting=%d, Reflections=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, PhotoMode=%d, PhotoKey=0x%02X, PhotoRes=%d, PhotoCrop=%d, PhotoSens=%.2f, LogLevel=%s, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, MasterVol=%d, Speakers=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, AO=%d, Tonemapper=%d, Lighting=%d, Reflections=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, SkipIntro=%d, SPPause=%d, DiscordRP=%d, PhotoMode=%d, PhotoKey=0x%02X, PhotoRes=%d, PhotoCrop=%d, PhotoSens=%.2f, LogLevel=%s, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync ? 1 : 0,
@@ -243,7 +259,6 @@ void InitializeAllSubsystems() {
         cfg.muteControllerRumbleOnKeyboard ? 1 : 0,
         cfg.stickDeadzone,
         cfg.skipServerShutdownPopups ? 1 : 0,
-        cfg.blazeRedirector[0] != '\0' ? cfg.blazeRedirector : "auto",
         cfg.skipIntro ? 1 : 0,
         cfg.singlePlayerPause ? 1 : 0,
         cfg.enableDiscordRichPresence ? 1 : 0,
@@ -264,7 +279,7 @@ void InitializeAllSubsystems() {
     }
     ru::events::DispatchSubsystemPostInit();
 
-    log::Info("All enabled Rivals-Unleashed subsystems initialized.");
+    log::Info("Rivals-Unleashed: all subsystems initialized.");
     log::Flush();
 }
 
@@ -305,29 +320,21 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
     const std::filesystem::path dllDir = GetModuleDirectory(hinstDLL);
     *g_exeDir = exeDir;
 
-    std::filesystem::path iniPath;
-    bool iniFound = false;
-    if (!dllDir.empty()) {
-        iniPath = dllDir / L"RivalsUnleashed.ini";
-        iniFound = Config::Load(iniPath);
-    }
-    if (!iniFound && !exeDir.empty() && exeDir != dllDir) {
-        iniPath = exeDir / L"RivalsUnleashed.ini";
-        iniFound = Config::Load(iniPath);
-    }
     const std::filesystem::path defaultDir = !dllDir.empty() ? dllDir : exeDir;
-    if (!iniFound && !defaultDir.empty()) {
-        Config::SetIniPath(defaultDir / L"RivalsUnleashed.ini");
+    if (!defaultDir.empty()) {
+        const std::filesystem::path iniPath = defaultDir / L"RivalsUnleashed.ini";
+        Config::SetIniPath(iniPath);
+        (void)Config::Load(iniPath);
     }
 
     const Config& cfg = Config::Get();
     log::Init(defaultDir / L"RivalsUnleashed.log", cfg.logLevel);
-    log::Info("Rivals-Unleashed v" RU_VERSION_STRING " attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
+    log::Info("Rivals-Unleashed v" RU_VERSION_STRING " loaded via %s (PID=%lu).", GetBuildTargetName(), GetCurrentProcessId());
     Config::FlushLoadDiagnostics();
 
     ru::events::RegisterOnCleanExit([]() {
         ru::seh::DumpFaultSummary();
-        log::Info("Rivals-Unleashed: game window closing; flushing log.");
+        log::Info("Rivals-Unleashed: shutting down; flushing log.");
         log::Flush();
     });
 

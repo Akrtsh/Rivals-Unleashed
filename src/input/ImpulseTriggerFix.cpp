@@ -1084,9 +1084,9 @@ DWORD WINAPI WgiVibrationWorkerProc(LPVOID /*param*/) {
             initialProbeDone = true;
             if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, GetMonotonicTimeMs())) {
                 pad->Release();
-                ru::log::Info("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
+                ru::log::Debug("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
             } else {
-                ru::log::Info("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
+                ru::log::Debug("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
             }
         }
     } else if (g_wgiReady.load(std::memory_order_acquire)) {
@@ -1107,9 +1107,9 @@ DWORD WINAPI WgiVibrationWorkerProc(LPVOID /*param*/) {
                     initialProbeDone = true;
                     if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, nowMs)) {
                         pad->Release();
-                        ru::log::Info("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
+                        ru::log::Debug("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
                     } else {
-                        ru::log::Info("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
+                        ru::log::Debug("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
                     }
                 }
             }
@@ -1320,10 +1320,8 @@ bool TryApplyWgiVibration(
 
     if (logFirstActive) {
         ru::log::Info(
-            "ImpulseTriggerFix: WGI 4-motor vibration active on controller slot %u (LT=%.2f, RT=%.2f).",
-            userIndex,
-            lt,
-            rt);
+            "ImpulseTriggerFix: active on controller slot %u.",
+            userIndex);
     }
 
     return true;
@@ -1373,7 +1371,7 @@ void ZeroAllWgiMotorsAndHandBackToXInput() noexcept {
 // Hook Callbacks
 // ============================================================================
 
-void __fastcall hkVehicleContinuousRumble(
+float __fastcall hkVehicleContinuousRumble(
     void* vehicleEntity,
     float forwardSpeed,
     float surfaceLow,
@@ -1381,8 +1379,9 @@ void __fastcall hkVehicleContinuousRumble(
     float longitudinalSlip,
     float lateralSlip) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    float ret = 0.0f;
     if (*g_vehicleContinuousRumbleHook) {
-        g_vehicleContinuousRumbleHook->call<void>(
+        ret = g_vehicleContinuousRumbleHook->call<float>(
             vehicleEntity,
             forwardSpeed,
             surfaceLow,
@@ -1392,18 +1391,18 @@ void __fastcall hkVehicleContinuousRumble(
     }
 
     if (!g_enabled.load(std::memory_order_acquire) || ru::state::IsSimulationPaused()) {
-        return;
+        return ret;
     }
 
     RawVehicleComponentProps props{};
     if (!ReadVehicleComponentPropsSeh(vehicleEntity, &props) || !props.valid) {
-        return;
+        return ret;
     }
 
     RawNativeTransmissionState trans{};
     ReadNativeTransmissionStateSeh(props.compPtr, &trans);
     if (trans.valid && !g_loggedNativeTrans.exchange(true, std::memory_order_acq_rel)) {
-        ru::log::Info("ImpulseTriggerFix: native RaceVehicleTransmissionController FSM attached.");
+        ru::log::Debug("ImpulseTriggerFix: transmission controller attached.");
     }
 
     const float sFL       = fb::SanitizeFinite(props.slipFL);
@@ -1466,6 +1465,7 @@ void __fastcall hkVehicleContinuousRumble(
 
     g_latestTelemetryTick = nowMs;
     ReleaseSRWLockExclusive(&g_telemetryLock);
+    return ret;
 }
 
 void ClearTelemetryForSimulationPauseOnce() noexcept {
@@ -1750,6 +1750,27 @@ void ShutdownImpulseTriggerFix() noexcept {
     }
 }
 
+void SetImpulseTriggersEnabled(bool enabled) {
+    const bool prev = g_enabled.exchange(enabled, std::memory_order_acq_rel);
+
+    if (enabled) {
+        if (!g_installed.load(std::memory_order_acquire) && ru::mem::IsExecutableUnpacked()) {
+            InstallImpulseTriggerFix(true);
+            return;
+        }
+        (void)EnsureWgiWorkerStarted();
+        WakeWgiWorker();
+        if (!prev) {
+            ru::log::Info("ImpulseTriggerFix: enabled.");
+        }
+    } else {
+        if (prev) {
+            ZeroAllWgiMotorsAndHandBackToXInput();
+            ru::log::Info("ImpulseTriggerFix: disabled (restored XInput rumble).");
+        }
+    }
+}
+
 } // namespace
 
 void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
@@ -1807,15 +1828,19 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
             "ProfileOptionsCategory::getFloat");
     g_profileGetFloatVerified.store(profileGetFloatOk, std::memory_order_release);
 
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 100);
+
     void* origXInputPtr = nullptr;
     if (ru::mem::IsMemoryReadable(kAddrXInputSetStateIatSlot, sizeof(void*))) {
         origXInputPtr = *reinterpret_cast<void* const*>(kAddrXInputSetStateIatSlot);
         g_origXInputSetState.store(reinterpret_cast<PfnXInputSetState>(origXInputPtr), std::memory_order_release);
     }
-    const bool patchedIat = ru::mem::PatchVtableSlot(
+    const bool patchedIat = tx.AddVtablePatch(
         kAddrXInputSetStateIatSlot,
         reinterpret_cast<void*>(&hkXInputSetState),
-        &origXInputPtr);
+        &origXInputPtr,
+        "XInputSetState(IAT)");
     if (patchedIat && origXInputPtr != nullptr) {
         g_origXInputSetState.store(reinterpret_cast<PfnXInputSetState>(origXInputPtr), std::memory_order_release);
     } else if (!patchedIat) {
@@ -1827,8 +1852,6 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
                       static_cast<unsigned long long>(kAddrXInputSetStateIatSlot));
     }
 
-    ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activeHookCalls, 100);
     if (!tx.AddInline(
             g_vehicleContinuousRumbleHook,
             kAddrVehicleContinuousRumble,
@@ -1841,15 +1864,7 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
             "XInputPad::updateRumble")) {
         g_enabled.store(false, std::memory_order_release);
         tx.Rollback();
-        if (g_iatPatched.exchange(false, std::memory_order_acq_rel)) {
-            if (const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire)) {
-                (void)ru::mem::PatchVtableSlot(
-                    kAddrXInputSetStateIatSlot,
-                    reinterpret_cast<void*>(origSetState),
-                    nullptr);
-            }
-        }
-        (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 100);
+        g_iatPatched.store(false, std::memory_order_release);
         g_origXInputSetState.store(nullptr, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
         ru::log::Error("ImpulseTriggerFix: aborted hook installation due to inline hook failure.");
@@ -1868,53 +1883,34 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
         }
     }
 
+    ru::hooks::HookTransaction patchTx;
     if (VerifyPdataBounds(kAddrPadRumbleAddStart, kAddrPadRumbleAddEnd, false, "PadRumble::addRumble") &&
-        ru::mem::PatchBytesVerified(
+        patchTx.AddBytePatchVerified(
             kAddrPadRumbleFloorLoad,
             kSigPadRumbleFloorLoad,
             kNopPadRumbleFloorLoad,
             sizeof(kSigPadRumbleFloorLoad),
             "PadRumble::addRumble(floor=0.0f)")) {
-        ru::log::Info("ImpulseTriggerFix: patched PadRumble::addRumble at 0x%llX to remove 10%% cross-motor floor.",
+        patchTx.Commit();
+        ru::log::Debug("ImpulseTriggerFix: patched PadRumble::addRumble at 0x%llX to remove 10%% cross-motor floor.",
                       static_cast<unsigned long long>(kAddrPadRumbleFloorLoad));
     } else {
         ru::log::Warn("ImpulseTriggerFix: skipped PadRumble::addRumble floor patch due to .pdata/signature mismatch.");
     }
 
     if (!enableImpulseTriggers) {
-        ru::log::Info("ImpulseTriggerFix: hooks armed in standby (EnableImpulseTriggers=false; ready for live toggle).");
+        ru::log::Debug("ImpulseTriggerFix: hooks armed in standby (EnableImpulseTriggers=false; ready for live toggle).");
         return;
     }
 
     (void)EnsureWgiWorkerStarted();
 
-    ru::log::Info(
+    ru::log::Debug(
         "ImpulseTriggerFix: installed Windows.Gaming.Input 4-motor Impulse Trigger support "
         "(slipScale=%.3f, shiftAmp=%.3f, shiftMs=%llu, async WinRT init queued).",
         kTriggerRumbleFromLongSlipScale,
         kTriggerRumbleOnGearShift,
         static_cast<unsigned long long>(kGearShiftPulseDurationMs));
-}
-
-void SetImpulseTriggersEnabled(bool enabled) {
-    const bool prev = g_enabled.exchange(enabled, std::memory_order_acq_rel);
-
-    if (enabled) {
-        if (!g_installed.load(std::memory_order_acquire) && ru::mem::IsExecutableUnpacked()) {
-            InstallImpulseTriggerFix(true);
-            return;
-        }
-        (void)EnsureWgiWorkerStarted();
-        WakeWgiWorker();
-        if (!prev) {
-            ru::log::Info("ImpulseTriggerFix: enabled at runtime.");
-        }
-    } else {
-        if (prev) {
-            ZeroAllWgiMotorsAndHandBackToXInput();
-            ru::log::Info("ImpulseTriggerFix: disabled at runtime; zeroed WGI 4-motor vibration and handed back to XInput.");
-        }
-    }
 }
 
 } // namespace ru::input

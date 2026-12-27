@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "profiler/ProfilerCore.h"
+#include "profiler/BootLoadProfiler.h"
 #include "profiler/HookProfiler.h"
 #include "profiler/ProfilerHostClient.h"
 
@@ -372,8 +373,10 @@ void ExecuteDumpPayload(const DumpPayload& payload) noexcept {
                 rep << '\n';
             }
 
+            rep << '\n';
+            AppendBootLoadReport(rep);
             const size_t hookCount = hooks.size();
-            rep << "\nRegistered RU hooks (" << hookCount << "):\n";
+            rep << "Registered RU hooks (" << hookCount << "):\n";
             for (size_t i = 0; i < hookCount; ++i) {
                 const char* k = (hooks[i].kind == 0) ? "inline" : ((hooks[i].kind == 1) ? "mid" : "vtable");
                 rep << "  [" << k << "] 0x" << std::hex << hooks[i].target << std::dec
@@ -472,6 +475,10 @@ void EmitTracyPlots(const FrameSample& s) noexcept {
     }
 }
 
+bool IsOverlayEnabled() noexcept {
+    return g_overlayEnabled.load(std::memory_order_relaxed);
+}
+
 } // namespace
 
 void InitProfilerCore(const std::filesystem::path& outputDir, bool isVanillaMode) noexcept {
@@ -490,6 +497,7 @@ void AddSubsystemTicks(SubsystemId id, int64_t ticks) noexcept {
     if (idx < static_cast<size_t>(SubsystemId::Count)) {
         g_accum.ticks[idx].fetch_add(ticks, std::memory_order_relaxed);
     }
+    RecordBootLoadSubsystemTicks(id, ticks);
 }
 
 void SetHavokCounts(uint32_t wakeupQueue, uint32_t primaryIslands, uint32_t effectIslands, uint32_t toiQueue) noexcept {
@@ -510,6 +518,7 @@ void AddLockWaitTicks(int64_t ticks) noexcept {
     }
     g_accum.lockWaitCount.fetch_add(1u, std::memory_order_relaxed);
     g_accum.lockWaitTicks.fetch_add(ticks, std::memory_order_relaxed);
+    RecordBootLoadSubsystemTicks(SubsystemId::LockWait, ticks);
 }
 
 void SetMemoryStats(double vramUsedMb, double vramBudgetMb, double workingSetMb) noexcept {
@@ -748,10 +757,6 @@ void EndPresentFrame(void*) noexcept {
     if (g_dumpRequested.exchange(false, std::memory_order_acq_rel)) {
         WriteDumpFiles();
     }
-}
-
-bool IsOverlayEnabled() noexcept {
-    return g_overlayEnabled.load(std::memory_order_relaxed);
 }
 
 void ToggleOverlayEnabled() noexcept {

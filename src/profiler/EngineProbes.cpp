@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "profiler/EngineProbes.h"
+#include "profiler/BootLoadProfiler.h"
 #include "profiler/ProfilerCommon.h"
 #include "profiler/ProfilerCore.h"
 #include "profiler/ProfilerHostClient.h"
@@ -118,6 +119,7 @@ bool Hooked_MainUpdate(void* self) {
         tracy::SetThreadName("Main");
     }
     const int64_t t0 = QueryQpcNow();
+    RecordBootLoadMainTick();
     bool r = true;
     {
         PROF_ZONE("Main::update");
@@ -212,13 +214,15 @@ void Hooked_RenderDispatchJob() {
     g_hRenderDispatchJob->call<void>();
 }
 
-void Hooked_DxBeginFrame(void* self, uint32_t frameParam) {
+bool Hooked_DxBeginFrame(void* self) {
     const int64_t t0 = QueryQpcNow();
+    bool ret = true;
     {
         PROF_ZONE("Dx11RenderDevice::beginFrameAndWaitGpuFence");
-        g_hDxBeginFrame->call<void>(self, frameParam);
+        ret = g_hDxBeginFrame->call<bool>(self);
     }
     AddLockWaitTicks(QueryQpcNow() - t0);
+    return ret;
 }
 
 void Hooked_DxPresentScreens(void* self, uint64_t a2) {
@@ -511,6 +515,7 @@ uint64_t Hooked_ClientUpdateInput(void* self, float dt, uint64_t lowLatency) {
 
 uint64_t Hooked_ClientStepSimTicks(void* self, void* a2, void* a3, uint64_t a4, uint64_t a5) {
     PROF_ZONE("Client::stepSimulationTicks");
+    RecordBootLoadSimStep();
     return g_hClientStepSimTicks->call<uint64_t>(self, a2, a3, a4, a5);
 }
 
@@ -670,7 +675,7 @@ void InstallEngineProbes() noexcept {
         ru::events::SetAntiLagWaitWrapCallback(&WrapAntiLagWait);
     }
 
-    ru::log::Info("Profiler: installed %d engine probe hook(s).", ok);
+    ru::log::Debug("Profiler: installed %d engine probe hook(s).", ok);
 }
 
 } // namespace ru::profiler

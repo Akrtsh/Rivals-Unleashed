@@ -3,7 +3,6 @@
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
-#include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 
@@ -17,11 +16,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <type_traits>
 
 namespace ru::frostbite {
 namespace {
 
-constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+constexpr uintptr_t kSafetyHookMidRspShift = ru::hooks::kSafetyHookMidRspShift;
 
 // Static fb::CoreSettings block (.data):
 //   +0x00 (0x141A7A170): int32 ProcessorCount        = -1
@@ -143,9 +143,79 @@ std::atomic<bool>                g_installed{false};
 std::atomic<uint32_t>            g_configuredWorkerCount{5u};
 std::atomic<uint32_t>            g_hwCpuCount{6u};
 
-thread_local uint8_t             tl_pushedJobAffinityMask = 0u;
-std::atomic<uint32_t>            g_inSelectiveWakeCount{0u};
-std::atomic<uint32_t>            g_missedWakeFlag{0u};
+// Zero-.tls per-TID state for pushed job affinity mask across nested pushes.
+constexpr size_t kMaxJobAffinityTlsSlots = 64u;
+
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure was padded due to alignment specifier
+struct alignas(64) JobAffinityTlsSlot {
+    std::atomic<DWORD> tid{0u};
+    uint32_t           depth = 0u;
+    uint8_t            mask  = 0u;
+};
+#pragma warning(pop)
+
+static_assert(std::atomic<DWORD>::is_always_lock_free);
+static_assert(std::is_trivially_destructible_v<JobAffinityTlsSlot>);
+
+JobAffinityTlsSlot    g_jobAffinityTlsSlots[kMaxJobAffinityTlsSlots]{};
+std::atomic<uint32_t> g_jobAffinityTlsActiveCount{0u};
+
+JobAffinityTlsSlot* FindJobAffinityTlsSlot() noexcept {
+    if (g_jobAffinityTlsActiveCount.load(std::memory_order_acquire) == 0u) {
+        return nullptr;
+    }
+    const DWORD tid = GetCurrentThreadId();
+    if (tid == 0u) {
+        return nullptr;
+    }
+    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxJobAffinityTlsSlots - 1u);
+    for (size_t probe = 0u; probe < kMaxJobAffinityTlsSlots; ++probe) {
+        auto& slot = g_jobAffinityTlsSlots[(start + probe) & (kMaxJobAffinityTlsSlots - 1u)];
+        if (slot.tid.load(std::memory_order_acquire) == tid) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+JobAffinityTlsSlot* AcquireJobAffinityTlsSlot() noexcept {
+    const DWORD tid = GetCurrentThreadId();
+    if (tid == 0u) {
+        return nullptr;
+    }
+    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxJobAffinityTlsSlots - 1u);
+    if (g_jobAffinityTlsActiveCount.load(std::memory_order_acquire) != 0u) {
+        for (size_t probe = 0u; probe < kMaxJobAffinityTlsSlots; ++probe) {
+            auto& slot = g_jobAffinityTlsSlots[(start + probe) & (kMaxJobAffinityTlsSlots - 1u)];
+            if (slot.tid.load(std::memory_order_acquire) == tid) {
+                return &slot;
+            }
+        }
+    }
+    g_jobAffinityTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
+    for (size_t probe = 0u; probe < kMaxJobAffinityTlsSlots; ++probe) {
+        auto& slot = g_jobAffinityTlsSlots[(start + probe) & (kMaxJobAffinityTlsSlots - 1u)];
+        DWORD expected = 0u;
+        if (slot.tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            slot.depth = 0u;
+            slot.mask  = 0u;
+            return &slot;
+        }
+    }
+    g_jobAffinityTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
+    return nullptr;
+}
+
+void ReleaseJobAffinityTlsSlot(JobAffinityTlsSlot* slot) noexcept {
+    slot->depth = 0u;
+    slot->mask  = 0u;
+    slot->tid.store(0u, std::memory_order_release);
+    g_jobAffinityTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
+}
+
+std::atomic<uint64_t>            g_selectiveWakeEpoch{0ULL}; // even = idle, odd = one thread holds detached waiters
+std::atomic<uint32_t>            g_missedNeededMask{0u};     // bits 0..5 worker masks, bit 7 (0x80) = wake-all
 
 int32_t __fastcall Hooked_PriorityJobQueuePush(void* queueSelf, void* jobInstance) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
@@ -153,10 +223,24 @@ int32_t __fastcall Hooked_PriorityJobQueuePush(void* queueSelf, void* jobInstanc
     if (jobInstance != nullptr) {
         (void)ru::seh::SafeReadU8(reinterpret_cast<uintptr_t>(jobInstance) + 0x83ULL, jobMask);
     }
-    const uint8_t prevMask = tl_pushedJobAffinityMask;
-    tl_pushedJobAffinityMask = jobMask;
+    JobAffinityTlsSlot* slot = FindJobAffinityTlsSlot();
+    if (slot == nullptr && jobMask != 0u) {
+        slot = AcquireJobAffinityTlsSlot();
+    }
+    uint8_t prevMask = 0u;
+    if (slot != nullptr) {
+        prevMask = slot->mask;
+        slot->mask = jobMask;
+        ++slot->depth;
+    }
     const int32_t res = g_priorityQueuePushHook->call<int32_t>(queueSelf, jobInstance);
-    tl_pushedJobAffinityMask = prevMask;
+    if (slot != nullptr) {
+        --slot->depth;
+        slot->mask = prevMask;
+        if (slot->depth == 0u) {
+            ReleaseJobAffinityTlsSlot(slot);
+        }
+    }
     return res;
 }
 
@@ -180,30 +264,60 @@ uint8_t __fastcall Hooked_PriorityJobQueueWakeWaiters(void* queueSelf) noexcept 
         return 0u;
     }
 
-    uint64_t head = static_cast<uint64_t>(*listHeadPtr);
+    const JobAffinityTlsSlot* const slot = FindJobAffinityTlsSlot();
+    const uint8_t  neededMask = (slot != nullptr) ? slot->mask : 0u;
+    const uint32_t myMask     = (neededMask == 0u || avail >= 16) ? 0x80u : static_cast<uint32_t>(neededMask);
+
+    const uint64_t epoch0 = g_selectiveWakeEpoch.load(std::memory_order_seq_cst);
+    const uint64_t head   = static_cast<uint64_t>(*listHeadPtr);
     if ((head & kPtrMask) == 0ULL) {
-        if (g_inSelectiveWakeCount.load(std::memory_order_seq_cst) == 0u) {
+        const uint64_t epoch1 = g_selectiveWakeEpoch.load(std::memory_order_seq_cst);
+        if ((epoch0 & 1ULL) == 0ULL && epoch0 == epoch1) {
             return 0u;
         }
-        g_missedWakeFlag.store(1u, std::memory_order_seq_cst);
-        head = static_cast<uint64_t>(*listHeadPtr);
-        if ((head & kPtrMask) == 0ULL) {
-            return 0u;
+        g_missedNeededMask.fetch_or(myMask, std::memory_order_seq_cst);
+        if ((g_selectiveWakeEpoch.load(std::memory_order_seq_cst) & 1ULL) == 0ULL &&
+            (static_cast<uint64_t>(*listHeadPtr) & kPtrMask) != 0ULL) {
+            return g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
         }
+        return 0u;
     }
 
-    const uint8_t neededMask = tl_pushedJobAffinityMask;
-    if (neededMask == 0u || avail >= 16) {
+    if (myMask == 0x80u) {
+        if ((g_selectiveWakeEpoch.load(std::memory_order_seq_cst) & 1ULL) != 0ULL) {
+            g_missedNeededMask.fetch_or(0x80u, std::memory_order_seq_cst);
+        }
         return g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
     }
 
-    g_inSelectiveWakeCount.fetch_add(1u, std::memory_order_seq_cst);
+    uint64_t curEpoch = g_selectiveWakeEpoch.load(std::memory_order_seq_cst);
+    if ((curEpoch & 1ULL) != 0ULL ||
+        !g_selectiveWakeEpoch.compare_exchange_strong(
+            curEpoch, curEpoch + 1ULL, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+        g_missedNeededMask.fetch_or(myMask, std::memory_order_seq_cst);
+        if ((g_selectiveWakeEpoch.load(std::memory_order_seq_cst) & 1ULL) == 0ULL &&
+            (static_cast<uint64_t>(*listHeadPtr) & kPtrMask) != 0ULL) {
+            return g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
+        }
+        return 0u;
+    }
+
+    auto releaseEpochAndDrainMissed = [&]() noexcept {
+        if (g_missedNeededMask.exchange(0u, std::memory_order_seq_cst) != 0u) {
+            (void)g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
+        }
+        g_selectiveWakeEpoch.fetch_add(1ULL, std::memory_order_seq_cst);
+        if (g_missedNeededMask.load(std::memory_order_seq_cst) != 0u) {
+            // Leave g_missedNeededMask set because another thread may already hold an odd epoch.
+            (void)g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
+        }
+    };
 
     uint64_t detached = 0ULL;
     for (;;) {
         const long long oldVal = *listHeadPtr;
         if ((static_cast<uint64_t>(oldVal) & kPtrMask) == 0ULL) {
-            g_inSelectiveWakeCount.fetch_sub(1u, std::memory_order_seq_cst);
+            releaseEpochAndDrainMissed();
             return 0u;
         }
         const long long newVal = static_cast<long long>((static_cast<uint64_t>(oldVal) & kTagMask) + kTagInc);
@@ -283,11 +397,7 @@ uint8_t __fastcall Hooked_PriorityJobQueueWakeWaiters(void* queueSelf) noexcept 
         wakeListFn(reinterpret_cast<void*>(overflowTail), queueSelf);
     }
 
-    const bool hadMissed = (keepCount > 0u) && (g_missedWakeFlag.exchange(0u, std::memory_order_seq_cst) != 0u);
-    g_inSelectiveWakeCount.fetch_sub(1u, std::memory_order_seq_cst);
-    if (hadMissed) {
-        (void)g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
-    }
+    releaseEpochAndDrainMissed();
 
     return (toWakeCount > 0u || overflowTail != 0u) ? 1u : 0u;
 }
@@ -534,7 +644,7 @@ void InstallJobSystemOpt() noexcept {
         }
     }
 
-    ru::log::Info(
+    ru::log::Debug(
         "JobSystemOpt: MaxProcessorCount 6 -> %d (hwCpus=%d, targetWorkers=%u), JobThreadPriority -1 -> 0%s, waitBackoff=%d, mutexBackoff=%d, resetSkip=%d, selectiveWake=%d",
         targetMaxProc,
         hwCpus,

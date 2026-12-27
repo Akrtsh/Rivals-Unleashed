@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
@@ -31,17 +32,8 @@ ru::seh::FaultSite g_memFault{"BlueprintPatcher::MemoryAccess"};
 
 // NFS14.exe v1.4.0.0 x64 section virtual address bounds (ImageBase = 0x140000000).
 constexpr uintptr_t kExeBase       = 0x140000000ULL;
-constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
-constexpr uintptr_t kCodeStart     = 0x140001000ULL;
-constexpr uintptr_t kCodeEnd       = 0x1413A961CULL; // End of .text + ctr
 constexpr uintptr_t kRdataStart    = ru::frostbite::kRdataStart;
 constexpr uintptr_t kRdataEnd      = ru::frostbite::kRdataEnd;
-constexpr uintptr_t kDataStart     = 0x1419F1000ULL;
-constexpr uintptr_t kDataEnd       = 0x141DF9CA0ULL;
-constexpr uintptr_t kTypeInfoStart = 0x141F27000ULL;
-constexpr uintptr_t kTypeInfoEnd   = 0x1420279F8ULL;
-constexpr uintptr_t kFieldInfStart = 0x142028000ULL;
-constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 
 // Verified Frostbite 3 EntityFactory / ReferenceObject / FullEntityBus entry points in NFS14.exe
 // (.pdata / .xdata / .rdata verified). Hooking pre-FullEntityBus entry points guarantees that
@@ -249,6 +241,7 @@ ru::NoDestruct<SafetyHookMid> g_streamedLogicRefObjCreateHook{};
 ru::NoDestruct<SafetyHookMid> g_streamedWorldPartRefObjCreateHook{};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_hooksInstalled{false};
+std::atomic<uint32_t> g_activeBlueprintHookCalls{0u};
 SRWLOCK g_installHooksLock = SRWLOCK_INIT;
 
 constexpr size_t kMaxPreInstantiateCallbacks = 8;
@@ -702,8 +695,8 @@ void EnsureCatalogReady() {
         return;
     }
 
-    log::Info(
-        "BlueprintPatcher catalog: %zu ITypedObject vtables (%zu DataBusData, %zu PrefabBp, %zu RefObj), "
+    log::Debug(
+        "BlueprintPatcher: catalog %zu ITypedObject vtables (%zu DataBusData, %zu PrefabBp, %zu RefObj), "
         "PropertyConnections=+0x%zX (stride=0x%zX), RefObj::Blueprint=+0x%zX, PrefabBp::Objects=+0x%zX",
         g_vtableToClassInfo->size(),
         g_dataBusVtables->size(),
@@ -1220,7 +1213,7 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
                 logFirst = g_loggedRewiredAssets->emplace("ui/easeoutanimation:stopwatch_postframe").second;
                 ReleaseSRWLockExclusive(&g_stateLock);
                 if (logFirst) {
-                    log::Info("BlueprintPatcher: moved %zu StopWatchEntityData in '%s' to UpdatePass_PostFrame.",
+                    log::Debug("BlueprintPatcher: moved %zu StopWatchEntityData in '%s' to UpdatePass_PostFrame.",
                               stopWatchPatched, assetName);
                 }
             }
@@ -1250,7 +1243,7 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
     ReleaseSRWLockExclusive(&g_stateLock);
 
     if (patchedCount > 0 && firstTimeLogged) {
-        log::Info("BlueprintPatcher: rewired %zu PropertyConnection(s) in '%s'", patchedCount, assetName);
+        log::Debug("BlueprintPatcher: rewired %zu PropertyConnection(s) in '%s'", patchedCount, assetName);
     }
 
     if (!shouldTraverseChildren) {
@@ -1416,6 +1409,7 @@ void TryInspectEntityFactoryParams(uintptr_t paramsAddr) {
 }
 
 void OnEntityBusCreate(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1427,6 +1421,7 @@ void OnEntityBusCreate(SafetyHookContext& ctx) {
 }
 
 void OnFullEntityBusCreateHelper(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1439,6 +1434,7 @@ void OnFullEntityBusCreateHelper(SafetyHookContext& ctx) {
 }
 
 void OnFullEntityBusCtor(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1451,7 +1447,7 @@ void OnFullEntityBusCtor(SafetyHookContext& ctx) {
     // `push qword ptr [rip+0x15f]` (pushing trampoline RIP) BEFORE `push rsp` (0x54), and restores
     // via `pop rsp; ret`, so `entryRsp == ctx.rsp + 0x08` ([ctx.rsp + 0x30] & [ctx.rsp + 0x38]).
     if (ctx.rsp != 0 && ctx.rsp <= 0x00007FFFFFFEFFFFULL - 0x40ULL) {
-        const uintptr_t entryRsp = ctx.rsp + sizeof(uintptr_t);
+        const uintptr_t entryRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
         uintptr_t stackCreator = 0;
         uintptr_t stackDataBus = 0;
         (void)SafeReadPtrSeh(entryRsp + 0x28, stackCreator);
@@ -1461,6 +1457,7 @@ void OnFullEntityBusCtor(SafetyHookContext& ctx) {
 }
 
 void OnReferenceObjectCreate(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1488,6 +1485,7 @@ bool TryInstallMidHook(
         return false;
     }
     ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeBlueprintHookCalls, 200);
     if (!tx.AddMidVerified(outHook, targetAddr, expectedProlog, expectedPrologLen, callback, label)) {
         return false;
     }
@@ -1571,7 +1569,7 @@ void EnsurePreEntityBusHooksInstalled() {
     ReleaseSRWLockExclusive(&g_installHooksLock);
 
     if (anyHookInstalled) {
-        log::Info("BlueprintPatcher: active (pre-FullEntityBus + ReferenceObject zero-syscall hooks).");
+        log::Debug("BlueprintPatcher: active (pre-FullEntityBus + ReferenceObject hooks).");
     } else {
         log::Error("BlueprintPatcher: all pre-EntityBus hooks failed to install; leaving hooksInstalled=false.");
     }
@@ -1594,6 +1592,10 @@ void RegisterPreInstantiateCallback(PreInstantiateBlueprintCallback callback) {
     }
     if (count >= kMaxPreInstantiateCallbacks) {
         ReleaseSRWLockExclusive(&g_callbackRegLock);
+        log::Warn(
+            "BlueprintPatcher: pre-instantiate callback registry full (%zu/%zu); dropping callback.",
+            count,
+            kMaxPreInstantiateCallbacks);
         return;
     }
     g_preInstantiateCallbacks[count].store(callback, std::memory_order_release);

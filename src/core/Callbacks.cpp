@@ -51,6 +51,7 @@ struct CallbackList {
 };
 
 constexpr size_t kMaxPresentCallbacks          = 16u;
+constexpr size_t kMaxClientUpdateCallbacks     = 8u;
 constexpr size_t kMaxPresentSwapChainCallbacks = 8u;
 constexpr size_t kMaxPeriodicCallbacks         = 16u;
 constexpr size_t kMaxWorldRenderCallbacks      = 16u;
@@ -58,10 +59,11 @@ constexpr size_t kMaxPostProcessCallbacks      = 16u;
 constexpr size_t kMaxConfigChangedCallbacks    = 24u;
 constexpr size_t kMaxPreTransparentCallbacks   = 8u;
 constexpr size_t kMaxWndProcObservers          = 8u;
-constexpr size_t kMaxCleanExitCallbacks        = 32u;
+constexpr size_t kMaxCleanExitCallbacks        = 64u;
 constexpr size_t kMaxLifecycleCallbacks        = 8u;
 
 CallbackList<VoidCallback, kMaxPresentCallbacks>                           g_presentCallbacks{"PresentFrame"};
+CallbackList<ClientUpdateCallback, kMaxClientUpdateCallbacks>              g_clientUpdateCallbacks{"ClientUpdate"};
 CallbackList<PresentSwapChainCallback, kMaxPresentSwapChainCallbacks>      g_presentSwapChainCallbacks{"PresentSwapChain"};
 CallbackList<VoidCallback, kMaxPeriodicCallbacks>                          g_periodicCallbacks{"PeriodicTick"};
 CallbackList<WorldRenderSyncCallback, kMaxWorldRenderCallbacks>            g_worldRenderCallbacks{"WorldRenderSettingsSync"};
@@ -76,6 +78,7 @@ CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_sub
 std::atomic<MidHookWrapCallback>                                           g_midHookWrapCallback{nullptr};
 std::atomic<HookRecordCallback>                                            g_hookRecordCallback{nullptr};
 std::atomic<ScopedRegionWrapCallback>                                      g_antiLagWaitWrapCallback{nullptr};
+std::atomic<ApplyWindowAndVSyncCallback>                                   g_applyWindowAndVSyncCallback{nullptr};
 std::atomic<bool>                                                          g_cleanExitDispatched{false};
 
 } // namespace
@@ -86,6 +89,14 @@ void RegisterOnPresentFrame(VoidCallback fn) noexcept {
 
 void DispatchPresentFrame() noexcept {
     g_presentCallbacks.ForEach([](VoidCallback fn) { fn(); });
+}
+
+void RegisterOnClientUpdate(ClientUpdateCallback fn) noexcept {
+    g_clientUpdateCallbacks.Register(fn);
+}
+
+void DispatchClientUpdate(void* client) noexcept {
+    g_clientUpdateCallbacks.ForEach([client](ClientUpdateCallback fn) { fn(client); });
 }
 
 void RegisterPresentSwapChainObserver(PresentSwapChainCallback fn) noexcept {
@@ -137,6 +148,17 @@ void InvokeAntiLagWait(void (*fn)(void*), void* ctx) noexcept {
         wrap(fn, ctx);
     } else {
         fn(ctx);
+    }
+}
+
+void SetApplyWindowAndVSyncCallback(ApplyWindowAndVSyncCallback fn) noexcept {
+    g_applyWindowAndVSyncCallback.store(fn, std::memory_order_release);
+}
+
+void InvokeApplyWindowAndVSync(uint32_t targetWidth, uint32_t targetHeight) noexcept {
+    const ApplyWindowAndVSyncCallback fn = g_applyWindowAndVSyncCallback.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        fn(targetWidth, targetHeight);
     }
 }
 

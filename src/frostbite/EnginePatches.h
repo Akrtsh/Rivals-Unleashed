@@ -8,7 +8,6 @@ namespace ru::frostbite {
 // - fb::isWindowVisible background throttle for unfocused windows
 // - EnginePeer::sendPackets multi-peer dt pacing fix
 // - ClientSessionStatsEntity Pass-1 (30 Hz PostSim) registration fix
-// - WorldRenderer ReadOnlyDepthEnable=1 and DecalVolume read-only DSV fix
 void InstallEnginePatches();
 
 } // namespace ru::frostbite

@@ -13,6 +13,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -107,7 +108,7 @@ constexpr uint8_t kSigDrawShadowsPostAccum[16]      = {
 constexpr uintptr_t kAddrSetupSunShadowSlicesBeg    = 0x1406C3550ULL;
 constexpr uintptr_t kAddrSetupSunShadowSlicesEnd    = 0x1406C4047ULL;
 constexpr uintptr_t kAddrSetupSunShadowSlicesMid    = 0x1406C3640ULL;
-constexpr uintptr_t kAddrRenderViewSetViewportOff   = 0x1405AF660ULL;
+constexpr uintptr_t kAddrRenderViewSetViewportOff   = ru::frostbite::render::kAddrRenderViewSetViewportOffset;
 constexpr uintptr_t kOffStackShadowSrcRenderView    = 0x0B30ULL;
 
 constexpr uint8_t kSigSetupSunShadowSlicesMid[15] = {
@@ -115,18 +116,6 @@ constexpr uint8_t kSigSetupSunShadowSlicesMid[15] = {
     0x0F, 0x2F, 0xF1,                               // comiss xmm6, xmm1
     0x73, 0x03,                                     // jae +3
     0x0F, 0x28,                                     // movaps xmm1, xmm6
-};
-constexpr uint8_t kSigSetViewportOffset[37] = {
-    0xF3, 0x0F, 0x10, 0x02,                   // movss   xmm0, dword ptr [rdx]
-    0x0F, 0x2E, 0x41, 0x40,                   // ucomiss xmm0, dword ptr [rcx + 0x40]
-    0x75, 0x0B,                               // jne     +0x0B
-    0xF3, 0x0F, 0x10, 0x42, 0x04,             // movss   xmm0, dword ptr [rdx + 0x4]
-    0x0F, 0x2E, 0x41, 0x44,                   // ucomiss xmm0, dword ptr [rcx + 0x44]
-    0x74, 0x0E,                               // je      +0x0E
-    0x48, 0x8B, 0x02,                         // mov     rax, qword ptr [rdx]
-    0x83, 0x89, 0x90, 0x00, 0x00, 0x00, 0x09, // or      dword ptr [rcx + 0x90], 9
-    0x48, 0x89, 0x41, 0x40,                   // mov     qword ptr [rcx + 0x40], rax
-    0xF3, 0xC3,                               // repz ret
 };
 
 // Verified Frostbite struct offsets:
@@ -145,13 +134,13 @@ constexpr uintptr_t kOffViewShadowTex               = 0x0290ULL; // Dx11Texture*
 constexpr uintptr_t kOffViewTransShadowTex          = 0x02C0ULL; // Dx11Texture* shared trans shadowmap
 constexpr uintptr_t kOffViewShadowRts               = 0x0350ULL; // Dx11RenderTarget* shared depth shadow RTS
 constexpr uintptr_t kOffViewTransShadowRts          = 0x0380ULL; // Dx11RenderTarget* shared trans shadow RTS
-constexpr uintptr_t kOffViewIndex                   = 0x0560ULL; // uint32 viewIndex (0 = primary view)
+constexpr uintptr_t kOffViewIndex                   = ru::frostbite::render::kOffViewIndex; // uint32 viewIndex (0 = primary view)
 constexpr uintptr_t kOffViewMainCamPos              = 0x0600ULL; // float3 (view+0x570 WorldView + 0x60 RenderView + 0x30 trans)
 constexpr uintptr_t kOffViewIsCameraCut             = 0x1810ULL; // uint8  isCameraCut
 constexpr uintptr_t kOffViewShadowSliceCount        = 0x21370ULL; // uint32
 constexpr uintptr_t kOffViewSunDir                  = 0x313F0ULL; // float3 unit sun direction (0x31430 is sun color)
-constexpr uintptr_t kOffViewInternalWidth           = 0x329B0ULL; // uint32 internalWidth
-constexpr uintptr_t kOffViewInternalHeight          = 0x329B4ULL; // uint32 internalHeight
+constexpr uintptr_t kOffViewInternalWidth           = ru::frostbite::render::kOffViewInternalWidth; // uint32 internalWidth
+constexpr uintptr_t kOffViewInternalHeight          = ru::frostbite::render::kOffViewInternalHeight; // uint32 internalHeight
 
 constexpr uintptr_t kOffLightRendererViewBase       = 0x02D0ULL; // LightViewInfo* at +0x2D0 + viewIdx * 0xD0
 constexpr uintptr_t kOffLightRendererViewStride     = 0x00D0ULL;
@@ -165,28 +154,27 @@ constexpr uintptr_t kOffShadowSliceBoxWidth         = 0x0568ULL; // float ortho 
 
 constexpr uintptr_t kOffDrawListsOutdoorShadow      = 0x0108ULL; // void* drawLists[0x108 + slice*8]
 
-constexpr uintptr_t kOffDx11CtxD3dContext           = 0x0018ULL; // ID3D11DeviceContext* (verified at 0x1405F64B9)
+constexpr uintptr_t kOffDx11CtxD3dContext           = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext* (verified at 0x1405F64B9)
 constexpr uintptr_t kOffDx11CtxPsTexCache           = 0x08E0ULL; // Dx11Texture* psTexCache[128] (0x400 B at 0x1405ED21B)
 constexpr uint32_t  kDx11CtxPsTexCacheSlots         = 32u;
 
 // Verified Dx11RenderTarget layout in Dx11RenderContext::setRenderTarget (0x1405F6640) and clear (0x1405E71F0):
 // r10 = rts or rts + 0x10 (depending on subtype check), with NumRtvs at r10+0x20, RTV[0] at r10+0x28, DSV at r10+0x68.
 constexpr uintptr_t kOffDx11RtNumRtvs               = 0x0020ULL;
-constexpr uintptr_t kOffDx11RtRtv0                  = 0x0028ULL;
-constexpr uintptr_t kOffDx11RtDsv                   = 0x0068ULL;
+constexpr uintptr_t kOffDx11RtRtv0                  = ru::frostbite::render::kOffDx11RtRtv0;
+constexpr uintptr_t kOffDx11RtDsv                   = ru::frostbite::render::kOffDx11RtDsv;
 constexpr uintptr_t kDx11RtSubtypeShift             = 0x0010ULL;
 
-constexpr uintptr_t kOffDx11TexD3dResource          = 0x0098ULL; // ID3D11Texture2D*
-constexpr uintptr_t kOffDx11TexSrvLinear            = 0x00A8ULL; // ID3D11ShaderResourceView*
-constexpr uintptr_t kOffDx11TexSrvPrimary           = 0x00B0ULL; // ID3D11ShaderResourceView* (read by Dx11RenderContext::setTexture)
+constexpr uintptr_t kOffDx11TexD3dResource          = ru::frostbite::render::kOffDx11TextureD3dRes; // ID3D11Texture2D*
+constexpr uintptr_t kOffDx11TexSrvLinear            = ru::frostbite::render::kOffDx11TextureSrvLinear; // ID3D11ShaderResourceView*
+constexpr uintptr_t kOffDx11TexSrvPrimary           = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView* (read by Dx11RenderContext::setTexture)
 
 constexpr uint32_t kMaxSlices                       = 4u;
 constexpr uint32_t kMinCachedSlice                  = 2u; // Only cache far cascades C2 & C3 (C0/C1 always render every frame)
 constexpr uint32_t kMinShadowDim                    = 128u;
 constexpr uint32_t kMaxShadowDim                    = 8192u;
 constexpr uint32_t kBuildRingSize                   = 16u;
-// SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-constexpr uintptr_t kSafetyHookMidRspShift          = sizeof(uintptr_t);
+using ru::hooks::kSafetyHookMidRspShift;
 
 // ============================================================================
 // Persistent Cache & Active-Call State
@@ -543,7 +531,8 @@ void OnBuildDrawPassesCsmMid(SafetyHookContext& ctx) {
     const TemporalAaKind taaKind = ru::display::GetActiveTemporalAaKind();
     const bool temporalAccum = ru::display::IsTemporalAccumulationActive();
     const int resScaleCfg = Config::Get().resolutionScale;
-    const MotionVectorViewResources mvRes = ru::display::GetMotionVectorViewResources(0u);
+    const ScopedMotionVectorViewResources mvGuard{ ru::display::GetMotionVectorViewResources(0u) };
+    const MotionVectorViewResources& mvRes = mvGuard.res;
 
     AcquireSRWLockExclusive(&g_cacheLock);
     if (g_forceInvalidate.exchange(false, std::memory_order_acq_rel) ||
@@ -1023,7 +1012,7 @@ bool RecordZeroCopyMetadataSeh(uint32_t slice) noexcept {
     ReleaseSRWLockExclusive(&g_cacheLock);
 
     if (ok && !g_loggedActive.exchange(true, std::memory_order_acq_rel)) {
-        log::Info(
+        log::Debug(
             "ShadowCascadeCache: active zero-copy direct-render caching (C2/C3, res=%ux%u, fmt=%u, slices=%u, trans=%d).",
             logW,
             logH,
@@ -1207,7 +1196,7 @@ bool SnapshotRefreshedSliceSeh(uint32_t slice, uintptr_t viewAddr, uintptr_t ren
     SafeRelease(dev);
 
     if (ok && !g_loggedActive.exchange(true, std::memory_order_acq_rel)) {
-        log::Info(
+        log::Debug(
             "ShadowCascadeCache: active far-cascade caching (copy fallback, C2/C3, res=%ux%u, fmt=%u, slices=%u, trans=%d).",
             depthTd.Width,
             depthTd.Height,
@@ -1869,11 +1858,11 @@ void __fastcall Hooked_DrawOutdoorShadowmaps(
     }
 }
 
-} // namespace
-
 void InvalidateShadowCascadeCache() noexcept {
     g_forceInvalidate.store(true, std::memory_order_release);
 }
+
+} // namespace
 
 void InstallShadowCascadeCache() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
@@ -1886,6 +1875,10 @@ void InstallShadowCascadeCache() noexcept {
     });
     ru::events::RegisterOnCleanExit([]() {
         g_shuttingDown.store(true, std::memory_order_release);
+        if (!ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
+            log::Warn("ShadowCascadeCache: active hook calls did not drain within 200 ms; skipping resource release.");
+            return;
+        }
         AcquireSRWLockExclusive(&g_cacheLock);
         ReleaseAllD3dResourcesLocked();
         ReleaseSRWLockExclusive(&g_cacheLock);
@@ -1983,8 +1976,8 @@ void InstallShadowCascadeCache() noexcept {
             true) &&
         ru::hooks::VerifyPrologueBytes(
             kAddrRenderViewSetViewportOff,
-            kSigSetViewportOffset,
-            sizeof(kSigSetViewportOffset),
+            ru::frostbite::render::kSigRenderViewSetViewportOffset,
+            sizeof(ru::frostbite::render::kSigRenderViewSetViewportOffset),
             "ShadowCascadeCache::SetViewportOffset")) {
         g_canCallSetViewportOffset.store(true, std::memory_order_release);
         ru::hooks::HookTransaction unjitTx;
@@ -1997,7 +1990,7 @@ void InstallShadowCascadeCache() noexcept {
                 &OnSetupSunShadowSlicesMid,
                 "WorldRenderer::setupSunShadowSlices unjitter")) {
             unjitTx.Commit();
-            log::Info("ShadowCascadeCache: armed unjittered sun-cascade frustum hook @ 0x%llX.",
+            log::Debug("ShadowCascadeCache: armed unjittered sun-cascade frustum hook @ 0x%llX.",
                       static_cast<unsigned long long>(kAddrSetupSunShadowSlicesMid));
         } else {
             unjitTx.Rollback();
@@ -2006,7 +1999,7 @@ void InstallShadowCascadeCache() noexcept {
         }
     }
 
-    log::Info("ShadowCascadeCache: armed Sun CSM far-cascade (C2/C3) caching hooks (Default + Unleashed).");
+    log::Debug("ShadowCascadeCache: armed Sun CSM far-cascade (C2/C3) caching hooks (Default + Unleashed).");
 }
 
 } // namespace ru::display

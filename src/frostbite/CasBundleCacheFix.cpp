@@ -6,6 +6,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
 
@@ -87,8 +88,6 @@ constexpr uintptr_t kExpectedNativeFileSkip     = 0x140166DB0ULL;
 constexpr uintptr_t kExpectedNativeFileSetPos   = 0x140166CB0ULL;
 constexpr uintptr_t kExpectedNativeFileGetPos   = 0x1401637D0ULL;
 
-constexpr uintptr_t kAddrMutexLock              = 0x140162FC0ULL;
-constexpr uintptr_t kAddrMutexUnlock            = 0x140164890ULL;
 
 constexpr size_t   kOffStreamAccessMode         = 0x08ULL;
 constexpr size_t   kOffCacheMutex               = 0x10ULL;
@@ -250,9 +249,79 @@ ru::NoDestruct<std::unordered_map<HANDLE, const MappedFileView*>>              g
 uint64_t                                                                       g_totalMappedBytes = 0ULL;
 uint32_t                                                                       g_mappedFileCount  = 0u;
 
-thread_local uint32_t tl_inSubStreamCtorDepth = 0u;
-thread_local void*    tl_suppressedNativeObj  = nullptr;
-thread_local int64_t  tl_suppressedNativePos  = 0;
+// Zero-.tls per-TID state for hkSubStreamCtor1/2 and hkNativeFileSetPos.
+constexpr size_t kMaxSubStreamTlsSlots = 64u;
+
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure was padded due to alignment specifier
+struct alignas(64) SubStreamTlsSlot {
+    std::atomic<DWORD> tid{0u};
+    uint32_t           inSubStreamCtorDepth = 0u;
+    void*              suppressedNativeObj  = nullptr;
+    int64_t            suppressedNativePos  = 0;
+};
+#pragma warning(pop)
+
+static_assert(std::atomic<DWORD>::is_always_lock_free);
+static_assert(std::is_trivially_destructible_v<SubStreamTlsSlot>);
+
+SubStreamTlsSlot      g_subStreamTlsSlots[kMaxSubStreamTlsSlots]{};
+std::atomic<uint32_t> g_subStreamTlsActiveCount{0u};
+
+SubStreamTlsSlot* FindSubStreamTlsSlot() noexcept {
+    if (g_subStreamTlsActiveCount.load(std::memory_order_acquire) == 0u) {
+        return nullptr;
+    }
+    const DWORD tid = GetCurrentThreadId();
+    if (tid == 0u) {
+        return nullptr;
+    }
+    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxSubStreamTlsSlots - 1u);
+    for (size_t probe = 0u; probe < kMaxSubStreamTlsSlots; ++probe) {
+        auto& slot = g_subStreamTlsSlots[(start + probe) & (kMaxSubStreamTlsSlots - 1u)];
+        if (slot.tid.load(std::memory_order_acquire) == tid) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+SubStreamTlsSlot* AcquireSubStreamTlsSlot() noexcept {
+    const DWORD tid = GetCurrentThreadId();
+    if (tid == 0u) {
+        return nullptr;
+    }
+    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxSubStreamTlsSlots - 1u);
+    if (g_subStreamTlsActiveCount.load(std::memory_order_acquire) != 0u) {
+        for (size_t probe = 0u; probe < kMaxSubStreamTlsSlots; ++probe) {
+            auto& slot = g_subStreamTlsSlots[(start + probe) & (kMaxSubStreamTlsSlots - 1u)];
+            if (slot.tid.load(std::memory_order_acquire) == tid) {
+                return &slot;
+            }
+        }
+    }
+    g_subStreamTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
+    for (size_t probe = 0u; probe < kMaxSubStreamTlsSlots; ++probe) {
+        auto& slot = g_subStreamTlsSlots[(start + probe) & (kMaxSubStreamTlsSlots - 1u)];
+        DWORD expected = 0u;
+        if (slot.tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            slot.inSubStreamCtorDepth = 0u;
+            slot.suppressedNativeObj  = nullptr;
+            slot.suppressedNativePos  = 0;
+            return &slot;
+        }
+    }
+    g_subStreamTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
+    return nullptr;
+}
+
+void ReleaseSubStreamTlsSlot(SubStreamTlsSlot* slot) noexcept {
+    slot->inSubStreamCtorDepth = 0u;
+    slot->suppressedNativeObj  = nullptr;
+    slot->suppressedNativePos  = 0;
+    slot->tid.store(0u, std::memory_order_release);
+    g_subStreamTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
+}
 
 uint64_t ClampAddSigned(uint64_t cur, int64_t delta, uint64_t maxVal) noexcept {
     if (delta >= 0) {
@@ -352,7 +421,7 @@ const MappedFileView* GetOrCreateMappedView(HANDLE hFile) noexcept {
     if (!inserted) {
         UnmapViewOfFile(viewBase);
     } else if (mappedCount <= 16u) {
-        log::Info("CasBundleCacheFix: mapped read-only archive view #%u (%.1f MiB).",
+        log::Debug("CasBundleCacheFix: mapped read-only archive view #%u (%.1f MiB).",
                   mappedCount,
                   static_cast<double>(fileSize) / (1024.0 * 1024.0));
     }
@@ -740,7 +809,7 @@ void* __fastcall hkCasBundleBufferDtor(void* buf, uint32_t flags) {
         if (deferDelete) {
             const uint32_t n = g_deferredEvictCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (n <= 4u) {
-                log::Info("CasBundleCacheFix: deferred eviction of pinned CasBundleBuffer %p (#%u).", buf, n);
+                log::Debug("CasBundleCacheFix: deferred eviction of pinned CasBundleBuffer %p (#%u).", buf, n);
             }
             return buf;
         }
@@ -853,27 +922,43 @@ int64_t __fastcall hkNativeFileSetPos(void* self, int64_t pos);
 
 void* __fastcall hkSubStreamCtor1(void* self, void* inner, uint64_t offset, uint64_t size) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCasCalls);
-    void* const   prevSuppressedObj = tl_suppressedNativeObj;
-    const int64_t prevSuppressedPos = tl_suppressedNativePos;
-    tl_suppressedNativeObj          = nullptr;
-    tl_suppressedNativePos          = 0;
-    ++tl_inSubStreamCtorDepth;
+    SubStreamTlsSlot* const slot = AcquireSubStreamTlsSlot();
+    void*   prevSuppressedObj = nullptr;
+    int64_t prevSuppressedPos = 0;
+    if (slot != nullptr) {
+        prevSuppressedObj         = slot->suppressedNativeObj;
+        prevSuppressedPos         = slot->suppressedNativePos;
+        slot->suppressedNativeObj = nullptr;
+        slot->suppressedNativePos = 0;
+        ++slot->inSubStreamCtorDepth;
+    }
 
     void* const ret = g_subStreamCtor1Hook->call<void*>(self, inner, offset, size);
 
-    --tl_inSubStreamCtorDepth;
-    void* const   suppressedObj = tl_suppressedNativeObj;
-    const int64_t suppressedPos = tl_suppressedNativePos;
-    tl_suppressedNativeObj      = prevSuppressedObj;
-    tl_suppressedNativePos      = prevSuppressedPos;
+    void*    suppressedObj  = nullptr;
+    int64_t  suppressedPos  = 0;
+    uint32_t remainingDepth = 0u;
+    if (slot != nullptr) {
+        --slot->inSubStreamCtorDepth;
+        remainingDepth            = slot->inSubStreamCtorDepth;
+        suppressedObj             = slot->suppressedNativeObj;
+        suppressedPos             = slot->suppressedNativePos;
+        slot->suppressedNativeObj = prevSuppressedObj;
+        slot->suppressedNativePos = prevSuppressedPos;
+        if (slot->inSubStreamCtorDepth == 0u &&
+            slot->suppressedNativeObj == nullptr &&
+            slot->suppressedNativePos == 0) {
+            ReleaseSubStreamTlsSlot(slot);
+        }
+    }
 
     const bool tracked = (ret != nullptr) ? RegisterOrEraseFileSubStream(ret) : false;
     if (!tracked && suppressedObj != nullptr) {
-        if (tl_inSubStreamCtorDepth == 0u) {
+        if (remainingDepth == 0u) {
             (void)hkNativeFileSetPos(suppressedObj, suppressedPos);
-        } else {
-            tl_suppressedNativeObj = suppressedObj;
-            tl_suppressedNativePos = suppressedPos;
+        } else if (slot != nullptr) {
+            slot->suppressedNativeObj = suppressedObj;
+            slot->suppressedNativePos = suppressedPos;
         }
     }
     return ret;
@@ -881,27 +966,43 @@ void* __fastcall hkSubStreamCtor1(void* self, void* inner, uint64_t offset, uint
 
 void* __fastcall hkSubStreamCtor2(void* self, void* inner, uint64_t offset, uint64_t size, uint8_t ownsInner) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCasCalls);
-    void* const   prevSuppressedObj = tl_suppressedNativeObj;
-    const int64_t prevSuppressedPos = tl_suppressedNativePos;
-    tl_suppressedNativeObj          = nullptr;
-    tl_suppressedNativePos          = 0;
-    ++tl_inSubStreamCtorDepth;
+    SubStreamTlsSlot* const slot = AcquireSubStreamTlsSlot();
+    void*   prevSuppressedObj = nullptr;
+    int64_t prevSuppressedPos = 0;
+    if (slot != nullptr) {
+        prevSuppressedObj         = slot->suppressedNativeObj;
+        prevSuppressedPos         = slot->suppressedNativePos;
+        slot->suppressedNativeObj = nullptr;
+        slot->suppressedNativePos = 0;
+        ++slot->inSubStreamCtorDepth;
+    }
 
     void* const ret = g_subStreamCtor2Hook->call<void*>(self, inner, offset, size, ownsInner);
 
-    --tl_inSubStreamCtorDepth;
-    void* const   suppressedObj = tl_suppressedNativeObj;
-    const int64_t suppressedPos = tl_suppressedNativePos;
-    tl_suppressedNativeObj      = prevSuppressedObj;
-    tl_suppressedNativePos      = prevSuppressedPos;
+    void*    suppressedObj  = nullptr;
+    int64_t  suppressedPos  = 0;
+    uint32_t remainingDepth = 0u;
+    if (slot != nullptr) {
+        --slot->inSubStreamCtorDepth;
+        remainingDepth            = slot->inSubStreamCtorDepth;
+        suppressedObj             = slot->suppressedNativeObj;
+        suppressedPos             = slot->suppressedNativePos;
+        slot->suppressedNativeObj = prevSuppressedObj;
+        slot->suppressedNativePos = prevSuppressedPos;
+        if (slot->inSubStreamCtorDepth == 0u &&
+            slot->suppressedNativeObj == nullptr &&
+            slot->suppressedNativePos == 0) {
+            ReleaseSubStreamTlsSlot(slot);
+        }
+    }
 
     const bool tracked = (ret != nullptr) ? RegisterOrEraseFileSubStream(ret) : false;
     if (!tracked && suppressedObj != nullptr) {
-        if (tl_inSubStreamCtorDepth == 0u) {
+        if (remainingDepth == 0u) {
             (void)hkNativeFileSetPos(suppressedObj, suppressedPos);
-        } else {
-            tl_suppressedNativeObj = suppressedObj;
-            tl_suppressedNativePos = suppressedPos;
+        } else if (slot != nullptr) {
+            slot->suppressedNativeObj = suppressedObj;
+            slot->suppressedNativePos = suppressedPos;
         }
     }
     return ret;
@@ -1342,9 +1443,9 @@ int64_t __fastcall hkNativeFileSetPos(void* self, int64_t pos) {
     int64_t rem   = 0;
     int64_t size  = 0;
     if (IsReadOnlySeekableNativeFile(self, hFile, rem, size) && pos >= 0 && pos <= size) {
-        if (tl_inSubStreamCtorDepth > 0u) {
-            tl_suppressedNativeObj = self;
-            tl_suppressedNativePos = pos;
+        if (SubStreamTlsSlot* const slot = FindSubStreamTlsSlot(); slot != nullptr && slot->inSubStreamCtorDepth > 0u) {
+            slot->suppressedNativeObj = self;
+            slot->suppressedNativePos = pos;
             return size - pos;
         }
         *reinterpret_cast<int64_t*>(reinterpret_cast<uint8_t*>(self) + kOffNativeFileRem) = size - pos;
@@ -1533,7 +1634,7 @@ void InstallCasBundleCacheFix() {
         if (origNatGetPos != nullptr) {
             g_origNativeFileGetPos.store(reinterpret_cast<FnNativeFileGetPos>(origNatGetPos), std::memory_order_release);
         }
-        log::Info("CasBundleCacheFix: armed (refcounted CAS eviction deferral + isolated SubStream/NativeFile offset I/O + mapped read-only archive views%s).",
+        log::Debug("CasBundleCacheFix: armed (refcounted CAS eviction deferral + isolated SubStream/NativeFile offset I/O + mapped read-only archive views%s).",
                   g_prefetchVirtualMemory.load(std::memory_order_acquire) != nullptr ? " + PrefetchVirtualMemory" : "");
     } else {
         tx.Rollback();

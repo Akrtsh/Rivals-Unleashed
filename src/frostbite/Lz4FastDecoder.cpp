@@ -96,9 +96,8 @@ DWORD WINAPI CasDecompressWorkerProc(LPVOID param) {
     for (;;) {
         uint64_t curEpoch = g_workEpoch.load(std::memory_order_acquire);
         for (int spin = 0; spin < 200 && curEpoch == seenEpoch; ++spin) {
-            if (g_poolStop.load(std::memory_order_relaxed)) {
-                VirtualFree(scratch, 0u, MEM_RELEASE);
-                return 0u;
+            if (g_poolStop.load(std::memory_order_acquire)) {
+                break;
             }
             _mm_pause();
             curEpoch = g_workEpoch.load(std::memory_order_acquire);
@@ -110,13 +109,16 @@ DWORD WINAPI CasDecompressWorkerProc(LPVOID param) {
                    !g_poolStop.load(std::memory_order_relaxed)) {
                 SleepConditionVariableSRW(&g_workCv, &g_workLock, INFINITE, 0u);
             }
-            curEpoch = g_workEpoch.load(std::memory_order_relaxed);
+            curEpoch = g_workEpoch.load(std::memory_order_acquire);
             ReleaseSRWLockExclusive(&g_workLock);
         }
 
-        if (g_poolStop.load(std::memory_order_relaxed)) {
-            VirtualFree(scratch, 0u, MEM_RELEASE);
-            return 0u;
+        if (curEpoch == seenEpoch) {
+            if (g_poolStop.load(std::memory_order_acquire)) {
+                VirtualFree(scratch, 0u, MEM_RELEASE);
+                return 0u;
+            }
+            continue;
         }
 
         seenEpoch = curEpoch;
@@ -132,6 +134,9 @@ DWORD WINAPI CasDecompressWorkerProc(LPVOID param) {
 }
 
 BOOL CALLBACK InitPoolOnce(PINIT_ONCE, PVOID, PVOID*) {
+    if (g_poolStop.load(std::memory_order_acquire)) {
+        return TRUE;
+    }
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     const uint32_t logicalCores = (si.dwNumberOfProcessors > 0u) ? si.dwNumberOfProcessors : 1u;
@@ -148,6 +153,7 @@ BOOL CALLBACK InitPoolOnce(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
+    HANDLE workerThreads[kMaxHelperWorkers]{};
     uint32_t started = 0u;
     for (uint32_t i = 0u; i < desired; ++i) {
         auto* const workerScratch = static_cast<uint8_t*>(
@@ -164,7 +170,7 @@ BOOL CALLBACK InitPoolOnce(PINIT_ONCE, PVOID, PVOID*) {
             break;
         }
         SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
-        g_workerThreads[started++] = h;
+        workerThreads[started++] = h;
     }
 
     if (started == 0u) {
@@ -172,9 +178,29 @@ BOOL CALLBACK InitPoolOnce(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
+    AcquireSRWLockExclusive(&g_workLock);
+    if (g_poolStop.load(std::memory_order_relaxed)) {
+        ReleaseSRWLockExclusive(&g_workLock);
+        WakeAllConditionVariable(&g_workCv);
+        const DWORD waitRes = WaitForMultipleObjects(started, workerThreads, TRUE, 2000u);
+        for (uint32_t i = 0u; i < started; ++i) {
+            CloseHandle(workerThreads[i]);
+            // Each worker frees its own scratch buffer on g_poolStop exit.
+            if (waitRes == WAIT_OBJECT_0) {
+                g_workerParams[i].scratch = nullptr;
+            }
+        }
+        VirtualFree(callerBuf, 0u, MEM_RELEASE);
+        return TRUE;
+    }
+
+    for (uint32_t i = 0u; i < started; ++i) {
+        g_workerThreads[i] = workerThreads[i];
+    }
     g_callerScratch = callerBuf;
     g_workerCount   = started;
-    log::Info("Lz4FastDecoder: started %u CAS decompress worker thread(s) (%u-way parallel runSync).",
+    ReleaseSRWLockExclusive(&g_workLock);
+    log::Debug("Lz4FastDecoder: started %u CAS decompress worker thread(s) (%u-way parallel runSync).",
               started, started + 1u);
     return TRUE;
 }
@@ -206,12 +232,12 @@ int32_t __fastcall Hooked_Lz4DecompressSafeSse2(
 }
 
 void ShutdownLz4FastDecoder() noexcept {
-    g_poolStop.store(true, std::memory_order_release);
     AcquireSRWLockExclusive(&g_workLock);
+    g_poolStop.store(true, std::memory_order_release);
+    const uint32_t count = g_workerCount;
     ReleaseSRWLockExclusive(&g_workLock);
     WakeAllConditionVariable(&g_workCv);
 
-    const uint32_t count = g_workerCount;
     if (count > 0u) {
         (void)WaitForMultipleObjects(count, g_workerThreads, TRUE, 2000u);
         for (uint32_t i = 0u; i < count; ++i) {
@@ -222,7 +248,15 @@ void ShutdownLz4FastDecoder() noexcept {
         }
     }
 
-    if (!g_poolBusy.test_and_set(std::memory_order_acquire)) {
+    bool busyAcquired = false;
+    for (int i = 0; i < 500; ++i) {
+        if (!g_poolBusy.test_and_set(std::memory_order_acquire)) {
+            busyAcquired = true;
+            break;
+        }
+        Sleep(1);
+    }
+    if (busyAcquired) {
         if (g_callerScratch != nullptr) {
             VirtualFree(g_callerScratch, 0u, MEM_RELEASE);
             g_callerScratch = nullptr;
@@ -256,12 +290,19 @@ void __fastcall Hooked_CasRunSync(void* jobCtx) {
         return;
     }
 
+    AcquireSRWLockExclusive(&g_workLock);
+    if (g_poolStop.load(std::memory_order_acquire) || g_workerCount == 0u || g_callerScratch == nullptr) {
+        ReleaseSRWLockExclusive(&g_workLock);
+        g_poolBusy.clear(std::memory_order_release);
+        g_runSyncHook->call<void>(jobCtx);
+        return;
+    }
+
     const uint32_t targetWorkers = std::min(g_workerCount, blockCount - 1u);
     g_activeJobCtx.store(jobCtx, std::memory_order_relaxed);
     g_targetWorkers.store(targetWorkers, std::memory_order_relaxed);
     g_doneWorkers.store(0u, std::memory_order_relaxed);
 
-    AcquireSRWLockExclusive(&g_workLock);
     g_workEpoch.fetch_add(1ULL, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_workLock);
     WakeAllConditionVariable(&g_workCv);
@@ -310,7 +351,7 @@ void InstallLz4FastDecoder() {
                 true)) {
             tx.Commit();
             lz4Ok = true;
-            log::Info("Lz4FastDecoder: armed %s LZ4 block decompressor at 0x%llX.",
+            log::Debug("Lz4FastDecoder: armed %s LZ4 block decompressor at 0x%llX.",
                       useSsse3 ? "MASM SSSE3" : "SSE2",
                       static_cast<unsigned long long>(kAddrLz4DecompressSafe));
         } else {
@@ -353,7 +394,7 @@ void InstallLz4FastDecoder() {
             true)) {
         txRun.Commit();
         ru::events::RegisterOnCleanExit(&ShutdownLz4FastDecoder);
-        log::Info("Lz4FastDecoder: armed parallel CasDecompressJob::runSync hook at 0x%llX (minBlocks=%u).",
+        log::Debug("Lz4FastDecoder: armed parallel CasDecompressJob::runSync hook at 0x%llX (minBlocks=%u).",
                   static_cast<unsigned long long>(kAddrCasJobRunSync),
                   kMinParallelBlocks);
     } else {

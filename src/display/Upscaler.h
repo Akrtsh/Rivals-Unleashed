@@ -38,7 +38,6 @@ struct UpscalerDebugSrvs {
 };
 
 void InitUpscaler() noexcept;
-void ShutdownUpscaler() noexcept;
 
 // SDK-free D3D11 Spatial FSR 1 (12-tap directional EASU + optional 5-tap RCAS) for Stage 29 when SMAA T2x < 100%.
 bool DispatchFsr1Spatial(

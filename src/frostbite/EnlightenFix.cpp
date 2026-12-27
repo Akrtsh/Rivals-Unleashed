@@ -371,7 +371,7 @@ void PatchEnlightenAtlasInitialData(SafetyHookContext& ctx, uint32_t bytesPerPix
 
     const uint32_t count = g_initializedTexCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (count == 1u) {
-        log::Info("EnlightenFix: initialized first streaming EnlightenDatabase GPU atlas (%ux%u, bpp=%u, fill=0x%02X).",
+        log::Debug("EnlightenFix: initialized first streaming EnlightenDatabase GPU atlas (%ux%u, bpp=%u, fill=0x%02X).",
                   width, height, bytesPerPixel, static_cast<unsigned>(fillBuf.fillByte));
     }
 }
@@ -1431,7 +1431,7 @@ void InstallEnlightenFix() {
 
     if (okLuma) {
         tx.Commit();
-        log::Info("EnlightenFix: hooks armed in EnlightenDatabase::ctor (Env=0x%llX, Chroma=0x%llX, Luma=0x%llX).",
+        log::Debug("EnlightenFix: hooks armed in EnlightenDatabase::ctor (Env=0x%llX, Chroma=0x%llX, Luma=0x%llX).",
                   static_cast<unsigned long long>(kAddrCreateEnvTexHook),
                   static_cast<unsigned long long>(kAddrCreateChromaTexHook),
                   static_cast<unsigned long long>(kAddrCreateLumaTexHook));
@@ -1497,7 +1497,7 @@ void InstallEnlightenFix() {
 
         if (visOk) {
             visTx.Commit();
-            log::Info("EnlightenFix: 4-slot async spotlight visibility staging ring armed (copy=0x%llX, read=0x%llX).",
+            log::Debug("EnlightenFix: 4-slot async spotlight visibility staging ring armed (copy=0x%llX, read=0x%llX).",
                       static_cast<unsigned long long>(kAddrVisCopyMidSite),
                       static_cast<unsigned long long>(kAddrVisGetOrUpdateBegin));
         } else {
@@ -1574,7 +1574,7 @@ void InstallEnlightenFix() {
 
         if (radOk) {
             radTx.Commit();
-            log::Info("EnlightenFix: non-blocking EnlightenRuntime::update radiosity defer armed (maxDefers=%u..%u (100ms), waitSite=0x%llX).",
+            log::Debug("EnlightenFix: non-blocking EnlightenRuntime::update radiosity defer armed (maxDefers=%u..%u (100ms), waitSite=0x%llX).",
                       kMinDefersPerRadiosityJob,
                       kMaxDefersPerRadiosityJobCap,
                       static_cast<unsigned long long>(kAddrRadiosityWaitSite));
@@ -1608,7 +1608,7 @@ void InstallEnlightenFix() {
             cpuidOk = true;
         }
     }
-    log::Info("EnlightenFix: DetectCpuSimdFlags cache installed=%d.", cpuidOk ? 1 : 0);
+    log::Debug("EnlightenFix: DetectCpuSimdFlags cache installed=%d.", cpuidOk ? 1 : 0);
 
     // Scope radiosity material override updates to newly added entities and replace powf(x, 0.5) with sqrt.
     static constexpr uint8_t kSigAddDynEnlighten[16] = {
@@ -1667,7 +1667,7 @@ void InstallEnlightenFix() {
 
         if (syncOk) {
             syncTx.Commit();
-            log::Info("EnlightenFix: scoped syncRadiosityModifiers and sqrt material override armed.");
+            log::Debug("EnlightenFix: scoped syncRadiosityModifiers and sqrt material override armed.");
         } else {
             syncTx.Rollback();
             log::Warn("EnlightenFix: syncRadiosityModifiers verification failed; rolled back.");

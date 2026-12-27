@@ -23,6 +23,25 @@
 namespace ru {
 namespace {
 
+static_assert(static_cast<uint8_t>(RuProfilerAaMode::None)       == static_cast<uint8_t>(AntiAliasingMode::None));
+static_assert(static_cast<uint8_t>(RuProfilerAaMode::FxaaLow)    == static_cast<uint8_t>(AntiAliasingMode::FxaaLow));
+static_assert(static_cast<uint8_t>(RuProfilerAaMode::FxaaMedium) == static_cast<uint8_t>(AntiAliasingMode::FxaaMedium));
+static_assert(static_cast<uint8_t>(RuProfilerAaMode::Fxaa)       == static_cast<uint8_t>(AntiAliasingMode::Fxaa));
+static_assert(static_cast<uint8_t>(RuProfilerAaMode::Smaa)       == static_cast<uint8_t>(AntiAliasingMode::Smaa));
+static_assert(static_cast<uint8_t>(RuProfilerAaMode::SmaaT2x)    == static_cast<uint8_t>(AntiAliasingMode::SmaaT2x));
+static_assert(static_cast<uint8_t>(RuProfilerAaMode::Fsr3)       == static_cast<uint8_t>(AntiAliasingMode::Fsr3));
+static_assert(static_cast<uint8_t>(RuProfilerAaMode::Fsr4)       == static_cast<uint8_t>(AntiAliasingMode::Fsr4));
+
+static_assert(static_cast<uint8_t>(RuProfilerJitterMode::Off)           == static_cast<uint8_t>(display::JitterMode::Off));
+static_assert(static_cast<uint8_t>(RuProfilerJitterMode::SmaaT2x2Point) == static_cast<uint8_t>(display::JitterMode::SmaaT2x2Point));
+static_assert(static_cast<uint8_t>(RuProfilerJitterMode::Halton23)      == static_cast<uint8_t>(display::JitterMode::Halton23));
+
+static_assert(static_cast<uint32_t>(RuProfilerMvConsumer::SmaaT2x)        == static_cast<uint32_t>(display::MvConsumer::SmaaT2x));
+static_assert(static_cast<uint32_t>(RuProfilerMvConsumer::ProfilerViewer) == static_cast<uint32_t>(display::MvConsumer::ProfilerViewer));
+static_assert(static_cast<uint32_t>(RuProfilerMvConsumer::HaltonTest)     == static_cast<uint32_t>(display::MvConsumer::HaltonTest));
+static_assert(static_cast<uint32_t>(RuProfilerMvConsumer::MotionBlurV2)   == static_cast<uint32_t>(display::MvConsumer::MotionBlurV2));
+static_assert(static_cast<uint32_t>(RuProfilerMvConsumer::Upscaler)       == static_cast<uint32_t>(display::MvConsumer::Upscaler));
+
 std::atomic<RuProfilerWndProcObserver> g_wndProcBridgeTarget{nullptr};
 std::atomic<RuProfilerStageBTagHook>   g_stageBTagBridgeTarget{nullptr};
 
@@ -97,6 +116,10 @@ void HostLogFlush() noexcept {
     log::Flush();
 }
 
+void HostLogCrashLine(const char* text) noexcept {
+    log::WriteCrashLine(text);
+}
+
 void HostSetMvGpuPassHook(RuProfilerGpuPassHook hook) noexcept {
     display::SetMvGpuPassHook(hook);
 }
@@ -117,6 +140,9 @@ display::StageBTagDebugTargets StageBTagBridgeThunk(
         return out;
     }
     const RuProfilerStageBTagTargets r = fn(d3dDevice, width, height);
+    if (r.structSize < sizeof(RuProfilerStageBTagTargets)) {
+        return out;
+    }
     out.tagRtv   = static_cast<ID3D11RenderTargetView*>(r.tagRtv);
     out.psOpaque = static_cast<ID3D11PixelShader*>(r.psOpaque);
     out.psShell  = static_cast<ID3D11PixelShader*>(r.psShell);
@@ -154,7 +180,7 @@ void HostClearJitterModeOverride() noexcept {
 }
 
 void HostGetJitterViewState(uint32_t viewIndex, RuProfilerJitterViewState* out) noexcept {
-    if (!out) {
+    if (!out || out->structSize < sizeof(RuProfilerJitterViewState)) {
         return;
     }
     const display::JitterViewState src = display::GetJitterViewState(viewIndex);
@@ -176,10 +202,10 @@ void HostGetLastRenderedJitterPx(float* outJx, float* outJy) noexcept {
 }
 
 void HostGetMotionVectorViewResources(uint32_t viewIndex, RuProfilerMvResources* out) noexcept {
-    if (!out) {
+    if (!out || out->structSize < sizeof(RuProfilerMvResources)) {
         return;
     }
-    const display::MotionVectorViewResources src = display::GetMotionVectorViewResources(viewIndex);
+    display::MotionVectorViewResources src = display::GetMotionVectorViewResources(viewIndex);
     out->mvSrv               = src.mvSrv;
     out->motionBlurMvSrv     = src.motionBlurMvSrv;
     out->linearDepthSrv      = src.linearDepthSrv;
@@ -191,10 +217,29 @@ void HostGetMotionVectorViewResources(uint32_t viewIndex, RuProfilerMvResources*
     out->pausedMbActive      = src.pausedMbActive;
     out->pausedMbCameraMoved = src.pausedMbCameraMoved;
     out->valid               = src.valid;
+    // Release fields not transferred across RuProfilerMvResources.
+    src.mvSrv           = nullptr;
+    src.motionBlurMvSrv = nullptr;
+    src.linearDepthSrv  = nullptr;
+    src.reactiveSrv     = nullptr;
+    display::ReleaseMotionVectorViewResources(src);
+}
+
+void HostReleaseMotionVectorViewResources(RuProfilerMvResources* res) noexcept {
+    if (!res || res->structSize < sizeof(RuProfilerMvResources)) {
+        return;
+    }
+    display::MotionVectorViewResources tmp{};
+    tmp.mvSrv           = static_cast<ID3D11ShaderResourceView*>(res->mvSrv);
+    tmp.motionBlurMvSrv = static_cast<ID3D11ShaderResourceView*>(res->motionBlurMvSrv);
+    tmp.linearDepthSrv  = static_cast<ID3D11ShaderResourceView*>(res->linearDepthSrv);
+    tmp.reactiveSrv     = static_cast<ID3D11ShaderResourceView*>(res->reactiveSrv);
+    display::ReleaseMotionVectorViewResources(tmp);
+    *res = RuProfilerMvResources{};
 }
 
 void HostGetViewDebugSrvs(uint32_t viewIndex, RuProfilerDebugBuffers* out) noexcept {
-    if (!out) {
+    if (!out || out->structSize < sizeof(RuProfilerDebugBuffers)) {
         return;
     }
     const display::DebugBufferSrvs src = display::GetViewDebugSrvs(viewIndex);
@@ -208,8 +253,22 @@ void HostGetViewDebugSrvs(uint32_t viewIndex, RuProfilerDebugBuffers* out) noexc
     out->valid  = src.valid;
 }
 
+void HostReleaseViewDebugSrvs(RuProfilerDebugBuffers* srvs) noexcept {
+    if (!srvs || srvs->structSize < sizeof(RuProfilerDebugBuffers)) {
+        return;
+    }
+    display::DebugBufferSrvs tmp{};
+    tmp.linearDepthSrv = static_cast<ID3D11ShaderResourceView*>(srvs->linearDepthSrv);
+    tmp.rawDepthSrv    = static_cast<ID3D11ShaderResourceView*>(srvs->rawDepthSrv);
+    for (int i = 0; i < 4; ++i) {
+        tmp.gbufferSrvs[i] = static_cast<ID3D11ShaderResourceView*>(srvs->gbufferSrvs[i]);
+    }
+    display::ReleaseViewDebugSrvs(tmp);
+    *srvs = RuProfilerDebugBuffers{};
+}
+
 void HostGetGtaoDebugSrv(RuProfilerGtaoDebug* out) noexcept {
-    if (!out) {
+    if (!out || out->structSize < sizeof(RuProfilerGtaoDebug)) {
         return;
     }
     const display::GtaoDebugSrv src = display::GetGtaoDebugSrv();
@@ -220,7 +279,7 @@ void HostGetGtaoDebugSrv(RuProfilerGtaoDebug* out) noexcept {
 }
 
 void HostGetMotionBlurTileSnapshot(uint32_t viewIndex, RuProfilerMbTileSnapshot* out) noexcept {
-    if (!out) {
+    if (!out || out->structSize < sizeof(RuProfilerMbTileSnapshot)) {
         return;
     }
     const display::MotionBlurTileSnapshot src = display::GetMotionBlurTileSnapshot(viewIndex);
@@ -259,7 +318,7 @@ bool HostGetUpscaledDisplayLdrInfo(
 }
 
 bool HostGetUpscalerDebugSrvs(RuProfilerUpscalerDebugSrvs* out) noexcept {
-    if (!out) {
+    if (!out || out->structSize < sizeof(RuProfilerUpscalerDebugSrvs)) {
         return false;
     }
     display::UpscalerDebugSrvs src{};
@@ -274,7 +333,7 @@ bool HostGetUpscalerDebugSrvs(RuProfilerUpscalerDebugSrvs* out) noexcept {
 }
 
 void HostReleaseUpscalerDebugSrvs(RuProfilerUpscalerDebugSrvs* srvs) noexcept {
-    if (!srvs) {
+    if (!srvs || srvs->structSize < sizeof(RuProfilerUpscalerDebugSrvs)) {
         return;
     }
     display::UpscalerDebugSrvs tmp{};
@@ -289,7 +348,7 @@ void HostReleaseUpscalerDebugSrvs(RuProfilerUpscalerDebugSrvs* srvs) noexcept {
 }
 
 void HostGetUpscalerTelemetry(RuProfilerUpscalerTelemetry* out) noexcept {
-    if (!out) {
+    if (!out || out->structSize < sizeof(RuProfilerUpscalerTelemetry)) {
         return;
     }
     *out = RuProfilerUpscalerTelemetry{};
@@ -359,6 +418,7 @@ constexpr RuProfilerHostApi kHostApi = {
     &HostIsGameWindowForeground,
     &HostLogMessage,
     &HostLogFlush,
+    &HostLogCrashLine,
     &HostSetMvGpuPassHook,
     &HostSetTemporalGpuPassHook,
     &HostSetStageBTagDebugHook,
@@ -380,6 +440,8 @@ constexpr RuProfilerHostApi kHostApi = {
     &HostGetUpscalerTelemetry,
     &HostGetFsrDisplayName,
     &HostSetEnvmapGpuPassHook,
+    &HostReleaseMotionVectorViewResources,
+    &HostReleaseViewDebugSrvs,
 };
 
 } // namespace

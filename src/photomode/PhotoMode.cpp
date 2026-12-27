@@ -11,6 +11,7 @@
 #include "core/RuntimeState.h"
 #include "display/DiaphragmDof.h"
 #include "display/MotionVectors.h"
+#include "frostbite/MainStateObserver.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "input/RawInputFix.h"
 #include "interpolation/CameraInterpolation.h"
@@ -81,12 +82,7 @@ constexpr size_t    kOffPopupListKeyboard       = 0x1C0ULL;
 constexpr size_t    kOffPopupListQrCode         = 0x1E8ULL;
 
 // AllDrive world-entry intro widget (ClientUIEnterWorldServerListWidgetEntity in win32/levels/hp2/uienterworldserverlist)
-// and flow LetterBoxUpdater (ClientLetterBoxEntity singleton)
 constexpr uint32_t  kConceptMenu                 = 81u; // InputConceptIdentifiers::ConceptMenu
-constexpr uintptr_t kGlobalLetterBoxUpdater      = 0x141D8B898ULL;
-constexpr uintptr_t kVtableLetterBoxUpdater      = 0x141539290ULL;
-constexpr size_t    kOffLetterBoxCurHeight       = 0x88ULL;
-constexpr size_t    kOffLetterBoxTargetHeight    = 0x8CULL;
 
 constexpr uintptr_t kVtableEnterWorldCreator     = 0x14157B4C0ULL;
 constexpr uintptr_t kExpectedEnterWorldCreator0  = 0x1403CFB90ULL;
@@ -445,7 +441,6 @@ struct SessionSafetySnapshot {
     bool drivingMenuOpen          = false;
     bool inGarage                 = false;
     bool enterWorldIntroActive    = false;
-    bool cinematicLetterBoxActive = false;
     bool allDriveDrivingOk        = true;
 };
 
@@ -509,20 +504,6 @@ bool IsEnterWorldVtableSeh(uintptr_t entityAddr) noexcept {
     }
 }
 
-bool IsCinematicLetterBoxActiveSeh() noexcept {
-    __try {
-        const uintptr_t lb = *reinterpret_cast<const uintptr_t*>(kGlobalLetterBoxUpdater);
-        if (!ru::seh::IsPlausibleUserPtr(lb) || *reinterpret_cast<const uintptr_t*>(lb) != kVtableLetterBoxUpdater) {
-            return false;
-        }
-        const float cur    = *reinterpret_cast<const float*>(lb + kOffLetterBoxCurHeight);
-        const float target = *reinterpret_cast<const float*>(lb + kOffLetterBoxTargetHeight);
-        return (std::isfinite(cur) && cur > 0.001f) || (std::isfinite(target) && target > 0.001f);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool ReadMenuRootStateSeh(bool& outInGarage, bool& outDrivingMenuOpen) noexcept {
     outInGarage        = false;
     outDrivingMenuOpen = false;
@@ -549,8 +530,7 @@ bool ReadMenuRootStateSeh(bool& outInGarage, bool& outDrivingMenuOpen) noexcept 
 
 bool ShouldSuppressMenuConceptInIntro() noexcept {
     const bool introEntityAlive = g_enterWorldIntroActive.load(std::memory_order_acquire);
-    const bool letterBoxActive  = IsCinematicLetterBoxActiveSeh();
-    if (!introEntityAlive && !letterBoxActive) {
+    if (!introEntityAlive) {
         return false;
     }
 
@@ -581,7 +561,7 @@ bool ShouldSuppressMenuConceptInIntro() noexcept {
         return false;
     }
 
-    return introEntityAlive || letterBoxActive;
+    return introEntityAlive;
 }
 
 bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
@@ -615,12 +595,9 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
             if (g_enterWorldIntroActive.load(std::memory_order_acquire)) {
                 ClearEnterWorldEntities();
             }
-            out.enterWorldIntroActive    = false;
-            out.cinematicLetterBoxActive = false;
+            out.enterWorldIntroActive = false;
         } else {
             out.enterWorldIntroActive = g_enterWorldIntroActive.load(std::memory_order_acquire);
-            out.cinematicLetterBoxActive =
-                (!out.inGarage && !out.drivingMenuOpen) && IsCinematicLetterBoxActiveSeh();
         }
 
         // Default true when OnlineManager / AllDriveSM is null so offline/early states never false-fail.
@@ -694,10 +671,10 @@ bool CanEnterPhotoMode() noexcept {
     }
     if (!snap.inGame || !snap.serverReady || !snap.hasPlayerCar ||
         snap.inGarage || snap.drivingMenuOpen ||
-        snap.enterWorldIntroActive || snap.cinematicLetterBoxActive ||
+        snap.enterWorldIntroActive ||
         !snap.allDriveDrivingOk || !IsPhotoModeUiReady() ||
         ru::interp::IsActiveCameraTimelineCutscene() || IsModalPopupActiveSeh() ||
-        ru::gameplay::IsScreenFadeActive()) {
+        ru::frostbite::IsScreenFadeActive()) {
         return false;
     }
     return true;
@@ -710,7 +687,7 @@ bool IsSessionStillSafeWhileActive() noexcept {
     }
     return snap.inGame && snap.serverReady && snap.hasPlayerCar &&
            !snap.inGarage && !snap.drivingMenuOpen &&
-           !snap.enterWorldIntroActive && !snap.cinematicLetterBoxActive &&
+           !snap.enterWorldIntroActive &&
            snap.allDriveDrivingOk &&
            !ru::interp::IsActiveCameraTimelineCutscene() && !IsModalPopupActiveSeh();
 }
@@ -1856,14 +1833,10 @@ void EnterPhotoModeLocked(
     }
 
     ru::log::Info(
-        "PhotoMode: Entered (soloPauseEligible=%d, cop=%d, aero=%d, airbrake=%d, initialFov=%.1f, prime=%.0fmm, tod=%.2fh).",
-        pauseEligible ? 1 : 0,
-        g_isPlayerCop ? 1 : 0,
-        g_playerAeroCaps.hasActiveAero ? 1 : 0,
-        g_playerAeroCaps.hasAirbrake ? 1 : 0,
+        "PhotoMode: entered (pause=%s, fov=%.1f, lens=%.0fmm).",
+        pauseEligible ? "on" : "off",
         initialFovDeg,
-        g_camera->GetFocalLengthMm(),
-        g_initialTodHours);
+        g_camera->GetFocalLengthMm());
 }
 
 // Caller MUST hold g_lifecycleLock exclusively.
@@ -1872,9 +1845,10 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
         return;
     }
 
-    // 1. Transition Inactive & arm ReleaseLatch immediately so exit keys/buttons never bleed into gameplay
+    // 1. Transition local state Inactive and arm ReleaseLatch immediately so exit keys/buttons never bleed into gameplay.
+    // Keep ru::state::IsPhotoModeActive() true until world/effects snapshots are restored so render hooks
+    // do not observe half-restored state.
     g_state.store(static_cast<uint8_t>(State::Inactive), std::memory_order_release);
-    ru::state::SetPhotoModeActive(false);
     g_uiHiddenByUser.store(false, std::memory_order_release);
     g_padActiveTriggerDown    = false;
     g_padActiveTriggerHandled = false;
@@ -1892,20 +1866,15 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
 
     ArmReleaseLatch();
 
-    // 2. Cancel any in-flight multi-frame shutter capture cleanly before restoring world/UI
+    // 2. Cancel any in-flight multi-frame shutter capture cleanly before restoring world/UI.
     CancelCapture();
 
-    // 3. Release mouse capture & mark CinebotCamera discontinuity + restore RenderView near plane
+    // 3. Release mouse capture, mark CinebotCamera discontinuity, and restore RenderView near plane.
     ru::input::SetMouseInputSuppressed(false);
     ru::interp::NotifyPhotoModeCameraExit();
 
-    // 4. Release simulation pause & restore Slow-Mo time scale cleanly
-    g_simPausedInPhotoMode.store(false, std::memory_order_release);
-    g_slowMoScale.store(1.0f, std::memory_order_release);
-    ru::gameplay::SetPhotoModeTimeScale(1.0f);
-    ru::gameplay::SetPhotoModePauseRequested(false);
-
-    // 5. Restore UI, World, and Effects bit-identically in reverse order under g_lifecycleLock
+    // 4. Restore UI, World, and Effects in reverse order under g_lifecycleLock before releasing pause
+    // so the resumed simulation cannot tick before ToD/Weather/Lights/Aero/GPPS snapshots are restored.
     PhotoModeUiViewModel inactiveVm{};
     inactiveVm.active = false;
     const bool allowExitAudio =
@@ -1916,7 +1885,14 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
     OnPhotoModeExitWorld();
     OnPhotoModeExitEffects();
 
-    ru::log::Info("PhotoMode: Exited (%s).", reason ? reason : "user");
+    // 5. Publish global inactive state and release simulation pause and Slow-Mo time scale.
+    ru::state::SetPhotoModeActive(false);
+    g_simPausedInPhotoMode.store(false, std::memory_order_release);
+    g_slowMoScale.store(1.0f, std::memory_order_release);
+    ru::gameplay::SetPhotoModeTimeScale(1.0f);
+    ru::gameplay::SetPhotoModePauseRequested(false);
+
+    ru::log::Info("PhotoMode: exited (%s).", reason ? reason : "user");
 }
 
 
@@ -2917,7 +2893,7 @@ void InstallPhotoMode() noexcept {
     ru::interp::SetPhotoModeCameraCallback(&OnCameraPostFrameUpdate);
 
     const Config cfg = ru::Config::Get();
-    ru::log::Info(
+    ru::log::Debug(
         "PhotoMode: Installed core controller (Enabled=%d, KB=0x%02X, Pad=L3, CaptureScale=%d, CropToGuide=%d).",
         cfg.enablePhotoMode ? 1 : 0,
         static_cast<unsigned int>(GetConfiguredKeyboardToggleDik()),

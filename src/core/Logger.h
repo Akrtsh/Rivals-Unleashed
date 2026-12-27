@@ -16,11 +16,13 @@ enum class LogLevel : int {
 
 using ExternalLogFn   = void (*)(uint8_t level, const char* message) noexcept;
 using ExternalFlushFn = void (*)() noexcept;
+using ExternalCrashFn = void (*)(const char* text) noexcept;
 
 const char* FormatLogLevel(LogLevel level) noexcept;
 
 void Init(const std::filesystem::path& logPath, LogLevel level);
 void SetExternalSink(ExternalLogFn sink, ExternalFlushFn flush) noexcept;
+void SetExternalCrashSink(ExternalCrashFn crashSink) noexcept;
 void WriteMessage(LogLevel level, const char* message) noexcept;
 void Flush() noexcept;
 

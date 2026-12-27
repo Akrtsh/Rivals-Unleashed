@@ -7,6 +7,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
 
@@ -48,8 +49,8 @@ constexpr uintptr_t kAddrBindSamplersHook          = 0x1405FECA9ULL;
 constexpr uintptr_t kAddrBeginFrame                = 0x1405FF490ULL;
 constexpr uintptr_t kAddrBeginFrameEnd             = 0x1405FF526ULL;
 constexpr uintptr_t kAddrRebuildSamplers           = 0x14060B200ULL;
-constexpr uintptr_t kAddrMutexLock                 = 0x140162FC0ULL;
-constexpr uintptr_t kAddrMutexUnlock               = 0x140164890ULL;
+constexpr uintptr_t kAddrMutexLock                 = ru::frostbite::kAddrMutexLock;
+constexpr uintptr_t kAddrMutexUnlock               = ru::frostbite::kAddrMutexUnlock;
 
 constexpr size_t kOffShaderSysDbsBegin             = 0x018ULL;
 constexpr size_t kOffShaderSysDbsEnd               = 0x020ULL;
@@ -77,7 +78,6 @@ constexpr uint32_t kMaxShaderDatabases             = 256u;
 constexpr float    kMinMipLodBias                  = -16.0f;
 constexpr float    kMaxMipLodBias                  = 15.99f; // 0x417FD70A in 0x1405FED18
 
-using FnBeginFrame      = uint64_t(__fastcall*)(void* self);
 using FnRebuildSamplers = void(__fastcall*)(void* db);
 using FnMutexOp         = void(__fastcall*)(void* mutex);
 
@@ -328,7 +328,7 @@ void SyncPrebakedSamplers(uintptr_t selfAddr, float appliedBias) noexcept {
         ReleaseSRWLockExclusive(&g_samplerSyncLock);
 
         if (rebuiltCount > 0u && !g_loggedFirstRebuild.exchange(true, std::memory_order_acq_rel)) {
-            log::Info(
+            log::Debug(
                 "SamplerBiasFix: rebuilt pre-baked samplers once per change (bias=%.3f, dbs=%zu/%zu).",
                 static_cast<double>(appliedBias),
                 rebuiltCount,
@@ -449,7 +449,7 @@ void OnBindSamplersRebuildDesc(SafetyHookContext& ctx) {
 
     if ((res.maxAnisotropy != res.rawTier || std::fabs(res.newMipBias - res.oldMipBias) > 1e-4f) &&
         !g_loggedFirstFix.exchange(true, std::memory_order_acq_rel)) {
-        log::Info(
+        log::Debug(
             "SamplerBiasFix: translated per-view sampler rebuild (rawTier=%u -> MaxAnisotropy=%u, MipLODBias=%.3f -> %.3f).",
             res.rawTier,
             res.maxAnisotropy,
@@ -525,7 +525,7 @@ void InstallSamplerBiasFix() {
     }
     tx.Commit();
 
-    log::Info(
+    log::Debug(
         "SamplerBiasFix: armed beginFrame sampler sync @ 0x%llX and rebuild desc mid-hook @ 0x%llX.",
         static_cast<unsigned long long>(kAddrBeginFrame),
         static_cast<unsigned long long>(kAddrBindSamplersHook));

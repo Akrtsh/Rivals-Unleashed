@@ -13,6 +13,9 @@
 
 namespace ru::hooks {
 
+// SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
+inline constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+
 // Verifies RtlLookupFunctionEntry(.pdata) bounds for `fnStart`.
 // When `exactEnd` is false, checks actualEnd >= expectedEnd; when true, checks actualEnd == expectedEnd.
 bool VerifyFunctionPdata(

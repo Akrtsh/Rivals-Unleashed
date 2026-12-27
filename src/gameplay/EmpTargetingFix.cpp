@@ -344,7 +344,7 @@ void __fastcall Hooked_ClientLockOn_PostPhysicsUpdateSync(void* self) {
         if (ru::seh::WriteFieldSafeNoProtect<int32_t>(selfAddr + 0x2C4ULL, 0)) {
             auto fireEvent = reinterpret_cast<ClientLockOnFireEventFn>(kAddrClientLockOnFireEvent);
             fireEvent(self, kEventHashLockCleared);
-            ru::log::Info("EmpTargetingFix: cleared stale ClientLockOnComponent lock (prevState=%d).", lockState);
+            ru::log::Debug("EmpTargetingFix: cleared stale ClientLockOnComponent lock (prevState=%d).", lockState);
         }
     }
 }
@@ -400,7 +400,7 @@ void InstallEmpTargetingFix() {
 
     if (!helpersOk) {
         g_installed.store(false, std::memory_order_release);
-        ru::log::Error("EmpTargetingFix: helper signature verification failed; skipping.");
+        ru::log::Warn("EmpTargetingFix: helper signature verification failed; skipping.");
         return;
     }
 
@@ -417,7 +417,7 @@ void InstallEmpTargetingFix() {
 
     if (!midBoundsOk) {
         g_installed.store(false, std::memory_order_release);
-        ru::log::Error("EmpTargetingFix: mid-hook .pdata/bytes verification failed; skipping.");
+        ru::log::Warn("EmpTargetingFix: mid-hook .pdata/bytes verification failed; skipping.");
         return;
     }
 
@@ -482,7 +482,7 @@ void InstallEmpTargetingFix() {
     }
 
     tx.Commit();
-    ru::log::Info("EmpTargetingFix: installed (ClientTargeting, ServerTargeting dtor, ServerLockOn::clearLock, ClientLockOn watchdog).");
+    ru::log::Debug("EmpTargetingFix: installed (ClientTargeting, ServerTargeting dtor, ServerLockOn::clearLock, ClientLockOn watchdog).");
 }
 
 } // namespace ru::gameplay

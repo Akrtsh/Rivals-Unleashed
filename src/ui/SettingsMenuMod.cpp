@@ -2,6 +2,7 @@
 #include "ui/SettingsMenuMod.h"
 #include "ui/SettingsMenuInternal.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "frostbite/EngineSettings.h"
 #include "core/HookTransaction.h"
@@ -10,7 +11,6 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "display/DisplayHub.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 
@@ -1365,7 +1365,7 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
         if (state.windowMode == WindowMode::Fullscreen) {
             (void)TryReadSelectedResolutionDimensionsSeh(targetW, targetH);
         }
-        display::ApplyWindowAndVSyncConfig(targetW, targetH);
+        ru::events::InvokeApplyWindowAndVSync(targetW, targetH);
     } else {
         frostbite::RequestImmediateSettingsSync();
     }
@@ -1487,7 +1487,7 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         static constexpr const char* kSpeakerLabels[4] = {
             "Stereo", "Headphones", "5.1 Surround", "7.1 Surround",
         };
-        log::Info("SettingsMenuMod: Audio Speakers changed -> %s.", kSpeakerLabels[nextIdx]);
+        log::Info("SettingsMenuMod: speakers changed to %s.", kSpeakerLabels[nextIdx]);
         log::Flush();
         ApplyAudioSpeakersLiveSeh(cfg.speakers);
         return;
@@ -2997,7 +2997,7 @@ void InstallSettingsMenuMod() {
     frostbite::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
     frostbite::InstallBlueprintPatcher();
 
-    log::Info("SettingsMenuMod: active (%zu/26 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
+    log::Debug("SettingsMenuMod: active (%zu/26 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
 }
 
 } // namespace ru::ui

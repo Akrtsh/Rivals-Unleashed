@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ru::state {
@@ -30,11 +31,12 @@ float GetSmoothedFrameDelta() noexcept;
 bool IsLoadingBurstWindowActive() noexcept;
 void SetLoadingBurstWindowActive(bool active) noexcept;
 
-bool IsMode0LoadingActive() noexcept;
 void SetMode0LoadingActive(bool active) noexcept;
 
 bool IsOpaqueLoadingOverlayActive() noexcept;
 void SetOpaqueLoadingOverlayActive(bool active) noexcept;
+
+bool IsLoadingVisualCapActive() noexcept;
 
 bool IsUiContextStateReady() noexcept;
 void SetUiContextStateReady(bool ready) noexcept;
@@ -68,6 +70,12 @@ void SetFsr3Supported(bool supported) noexcept;
 
 bool IsFsr4Supported() noexcept;
 void SetFsr4Supported(bool supported) noexcept;
+
+void SetFsr3DisplayName(const char* name) noexcept;
+void CopyFsr3DisplayName(char* out, size_t cap) noexcept;
+
+void SetFsr4DisplayName(const char* name) noexcept;
+void CopyFsr4DisplayName(char* out, size_t cap) noexcept;
 
 uint32_t GetDxAsyncInFlightCount() noexcept;
 void IncrementDxAsyncInFlightCount() noexcept;

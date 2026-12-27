@@ -13,6 +13,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SideTable.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
 #include "interpolation/VehicleInterpolation.h"
 
@@ -20,9 +21,9 @@ namespace ru::interp {
 
 namespace {
 
-constexpr uintptr_t kFnReturnFalse = 0x14030A0B0ULL;
-constexpr uintptr_t kFnReturnTrue  = 0x140759840ULL;
-constexpr uintptr_t kFnNoopStub    = 0x140169F90ULL;
+constexpr uintptr_t kFnReturnFalse = ru::frostbite::kAddrStubReturnFalse;
+constexpr uintptr_t kFnReturnTrue  = ru::frostbite::kAddrStubReturnTrue;
+constexpr uintptr_t kFnNoopStub    = ru::frostbite::kAddrStubNoop;
 
 constexpr uintptr_t kAddrDriverSlotReqFI          = 0x14154E4B8ULL;
 constexpr uintptr_t kAddrDriverSlotOnFI           = 0x14154E540ULL;
@@ -190,7 +191,7 @@ void ApplyAnimatedDriverPatches() {
     tx.Commit();
     g_animatedDriverPatched.store(true, std::memory_order_release);
 
-    ru::log::Info(
+    ru::log::Debug(
         "DriverAndAeroInterpolation: applied ClientAnimatedDriverComponent PreAnimation/PostAnimation & deferred-spawn fixes.");
 }
 
@@ -519,7 +520,7 @@ void ApplyActiveAeroPatches() {
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotReqFI) != kFnReturnFalse ||
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotPostPhys) != kExpectedAnimPostPhys ||
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotOnFI) != kFnNoopStub) {
-        ru::log::Error("DriverAndAeroInterpolation: ClientAnimationComponent vtable @ 0x14154E620 failed verification; skipping active aero patch.");
+        ru::log::Warn("DriverAndAeroInterpolation: ClientAnimationComponent vtable @ 0x14154E620 failed verification; skipping active aero patch.");
         return;
     }
 
@@ -552,7 +553,7 @@ void ApplyActiveAeroPatches() {
     g_origAnimDtor.store(reinterpret_cast<AnimDeletingDtorFn>(origDtor), std::memory_order_release);
 
     g_activeAeroPatched.store(true, std::memory_order_release);
-    ru::log::Info("DriverAndAeroInterpolation: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");
+    ru::log::Debug("DriverAndAeroInterpolation: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");
 }
 
 // ============================================================================
@@ -644,7 +645,7 @@ void ApplyLoosePartWindFlutterFix() {
 
     tx.Commit();
     g_loosePartPatched.store(true, std::memory_order_release);
-    ru::log::Info("DriverAndAeroInterpolation: scaled LoosePartConstraintState::stepHingePendulum wind flutter by dt*30Hz.");
+    ru::log::Debug("DriverAndAeroInterpolation: scaled LoosePartConstraintState::stepHingePendulum wind flutter by dt*30Hz.");
 }
 
 } // namespace

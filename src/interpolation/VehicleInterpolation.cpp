@@ -22,6 +22,7 @@
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
 
 namespace ru::interp {
@@ -48,8 +49,8 @@ constexpr uintptr_t kAddrRepSlotWorldTransform       = 0x14153FFD8ULL; // vt[3]
 constexpr uintptr_t kExpectedRepWorldTransform       = 0x14082A110ULL;
 constexpr uintptr_t kAddrRepSlotPostPhysReq          = 0x14153FFE8ULL; // vt[5]
 constexpr uintptr_t kAddrRepSlotFrameInterpReq       = 0x14153FFF0ULL; // vt[6]
-constexpr uintptr_t kExpectedReturnFalse             = 0x14030A0B0ULL;
-constexpr uintptr_t kPatchedReturnTrue               = 0x140759840ULL;
+constexpr uintptr_t kExpectedReturnFalse             = ru::frostbite::kAddrStubReturnFalse;
+constexpr uintptr_t kPatchedReturnTrue               = ru::frostbite::kAddrStubReturnTrue;
 constexpr uintptr_t kVtableVehicleReplicationAdapter = 0x1415421E0ULL;
 
 // Component::ownerTransformChanged (0x140258270): 17-byte leaf tail-call to owner->vfunc_26().
@@ -1536,7 +1537,7 @@ void InstallSlowMoPhysicsFixes() {
         g_physicsFixesInstalled.store(false, std::memory_order_release);
     }
 
-    ru::log::Info(
+    ru::log::Debug(
         "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, damperClamp=%d, forceField=%d, forceFieldCoM=%d, projAttach=%d, physModTf=%d, physModDiv=%d, contactDecay=%d, shoveScale=%d, wpnFfDt=%d, debrisFfDt=%d, hardKf=%d, wheelSpin=%d, nosDt=%d, simpleUpdaters=%u/%zu).",
         suspOk ? 1 : 0, suspDamperClampOk ? 1 : 0, forceFieldOk ? 1 : 0, forceFieldVehPosOk ? 1 : 0, projAttachSyncOk ? 1 : 0,
         physModImpulseTfOk ? 1 : 0, physModImpulseDivOk ? 1 : 0, contactDecayOk ? 1 : 0, shoveApplyOk ? 1 : 0,
@@ -1677,33 +1678,33 @@ void InstallVehicleInterpolation() {
         g_qpcMinFrameInterval = freq.QuadPart / 4000;
     }
 
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeVehicleHookCalls, 200);
+
     // 1. Expand fb::ClientRaceVehicleComponent allocation size 0x13D0 -> 0x1530.
     constexpr uint8_t kExpectedSize[2] = {0xD0, 0x13};
     constexpr uint8_t kExpandedSize[2] = {0x30, 0x15};
 
-    const bool typeInfoExpanded = ru::mem::PatchBytesVerified(
-        0x141FA9D82,
-        kExpectedSize,
-        kExpandedSize,
-        sizeof(kExpandedSize),
-        "ClientRaceVehicleComponent::TypeInfo::totalSize");
-    const bool creatorAllocExpanded = typeInfoExpanded && ru::mem::PatchBytesVerified(
-        0x14081CD5A,
-        kExpectedSize,
-        kExpandedSize,
-        sizeof(kExpandedSize),
-        "ClientRaceVehicleComponent::creatorAllocSize");
-    if (!typeInfoExpanded || !creatorAllocExpanded) {
-        if (typeInfoExpanded) {
-            ru::mem::PatchBytes(0x141FA9D82, kExpectedSize, sizeof(kExpectedSize));
-        }
+    if (!tx.AddBytePatchVerified(
+            0x141FA9D82ULL,
+            kExpectedSize,
+            kExpandedSize,
+            sizeof(kExpandedSize),
+            "ClientRaceVehicleComponent::TypeInfo::totalSize") ||
+        !tx.AddBytePatchVerified(
+            0x14081CD5AULL,
+            kExpectedSize,
+            kExpandedSize,
+            sizeof(kExpandedSize),
+            "ClientRaceVehicleComponent::creatorAllocSize")) {
+        tx.Rollback();
         ru::log::Error("VehicleInterpolation: aborting hook setup because size expansion failed verification.");
         return;
     }
 
     // 2 & 3. Verify primary/MI vtable slots first, then atomically install ctor /
     //        onPostPhysicsUpdateSync / onFrameInterpolationUpdate hooks AND primary/MI
-    //        onDeinit + deleting-dtor vtable patches in a single HookTransaction so any
+    //        onDeinit + deleting-dtor vtable patches in the same HookTransaction so any
     //        failure rolls back cleanly (including the allocation-size expansion) instead
     //        of leaking g_vehicleExtra SideTable entries.
     //    slot[7] @ 0x1415404D8 = 0x140820280 (onDeinit)          -> reset hasValidHistory = false
@@ -1726,8 +1727,7 @@ void InstallVehicleInterpolation() {
         *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotDtor) != kExpectedVehicleDtor ||
         *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub70) != kExpectedVehicleSub70 ||
         *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub2F0) != kExpectedVehicleSub2F0) {
-        ru::mem::PatchBytes(0x14081CD5A, kExpectedSize, sizeof(kExpectedSize));
-        ru::mem::PatchBytes(0x141FA9D82, kExpectedSize, sizeof(kExpectedSize));
+        tx.Rollback();
         ru::log::Error("VehicleInterpolation: ClientRaceVehicleComponent primary/MI vtable slots did not match expected values; rolled back.");
         return;
     }
@@ -1737,8 +1737,6 @@ void InstallVehicleInterpolation() {
     g_origOnDeinit.store(reinterpret_cast<OnDeinitFn>(origDeinit), std::memory_order_release);
     g_origDeletingDtor.store(reinterpret_cast<DeletingDtorFn>(origDtor), std::memory_order_release);
 
-    ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activeVehicleHookCalls, 200);
     if (!tx.AddInlineVerified(
             g_ctorHook,
             0x1408184B0ULL,
@@ -1773,8 +1771,6 @@ void InstallVehicleInterpolation() {
         tx.Rollback();
         g_origOnDeinit.store(nullptr, std::memory_order_release);
         g_origDeletingDtor.store(nullptr, std::memory_order_release);
-        ru::mem::PatchBytes(0x14081CD5A, kExpectedSize, sizeof(kExpectedSize));
-        ru::mem::PatchBytes(0x141FA9D82, kExpectedSize, sizeof(kExpectedSize));
         ru::log::Error("VehicleInterpolation: one or more ClientRaceVehicleComponent hooks/vtable patches failed; rolled back.");
         return;
     }
@@ -1789,12 +1785,23 @@ void InstallVehicleInterpolation() {
     //    Cop/AllDrive AI vehicles run through our hooked ClientRaceVehicleComponent::ctor/postPhysics/frameInterp.
     const uintptr_t kExpectedPredWorldTransform = 0x14082A0E0ULL;
     const uintptr_t kPatchedPredWorldTransform  = 0x1402EC1B0ULL;
-    ru::mem::PatchVtableSlotVerified(
-        0x141542188ULL,
-        kExpectedPredWorldTransform,
-        reinterpret_cast<void*>(kPatchedPredWorldTransform),
-        nullptr,
-        "ClientRaceVehicleComponentPrediction::worldTransform");
+    bool predPatched = false;
+    {
+        ru::hooks::HookTransaction predTx;
+        predTx.SetDrainCounter(&g_activeVehicleHookCalls, 200);
+        if (!predTx.AddVtablePatchVerified(
+                0x141542188ULL,
+                kExpectedPredWorldTransform,
+                reinterpret_cast<void*>(kPatchedPredWorldTransform),
+                nullptr,
+                "ClientRaceVehicleComponentPrediction::worldTransform")) {
+            predTx.Rollback();
+            ru::log::Warn("VehicleInterpolation: ClientRaceVehicleComponentPrediction::worldTransform vtable patch failed.");
+        } else {
+            predTx.Commit();
+            predPatched = true;
+        }
+    }
 
     // 5. Patch ClientRaceVehicleComponentReplication (0x14153FFC0) for non-local AI/MP/Traffic chassis
     //    interpolation: vt[3] (worldTransform), vt[5] (postPhysicsUpdateRequired), and vt[6]
@@ -1854,8 +1861,9 @@ void InstallVehicleInterpolation() {
     }
 
     g_vehicleInterpActive.store(true, std::memory_order_release);
-    ru::log::Info(
-        "VehicleInterpolation: applied prediction/replication (%s) worldTransform + chassis/body(+0x7D0)/RPM interpolation.",
+    ru::log::Debug(
+        "VehicleInterpolation: applied prediction (%s)/replication (%s) worldTransform + chassis/body(+0x7D0)/RPM interpolation.",
+        predPatched ? "OK" : "SKIPPED",
         repPatched ? "OK" : "SKIPPED");
 
     // 6. Slow-mo & sub-dt physics fixes (active under Photo Mode slow-mo TimeScale down to 0.05

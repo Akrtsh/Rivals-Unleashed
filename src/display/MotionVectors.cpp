@@ -719,6 +719,9 @@ bool CameraMatchesFrozenSnapshot(
 
 void OnStage15_5DrawRootViewMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
     const uintptr_t wrAddr      = static_cast<uintptr_t>(ctx.r15);
     const uintptr_t viewAddr    = static_cast<uintptr_t>(ctx.rsi);
     const uintptr_t renderCtx   = static_cast<uintptr_t>(ctx.r14);
@@ -1463,6 +1466,7 @@ using namespace ru::display::mv_detail;
 // ---------------------------------------------------------------------------
 
 void OnPreMainTransparent(void* worldRenderer, void* view, void* renderCtx, void* drawViewOutput) noexcept {
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (!IsReactiveMaskNeeded() || worldRenderer == nullptr || view == nullptr || renderCtx == nullptr) {
         return;
     }
@@ -1525,6 +1529,10 @@ void SetMvConsumerActive(MvConsumer consumer, bool active) noexcept {
 
 void OnCleanExitMotionVectors() noexcept {
     g_shuttingDown.store(true, std::memory_order_release);
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        log::Warn("MotionVectors: active hook calls did not drain within 200 ms; skipping resource release.");
+        return;
+    }
     ReleaseInactiveResources();
 }
 
@@ -1549,7 +1557,9 @@ void NotifyDofPassthrough(uint32_t viewIndex, bool passthrough) noexcept {
     ReleaseSRWLockExclusive(&g_gpuLock);
 }
 
+// Caller must release every non-null returned SRV via ReleaseMotionVectorViewResources.
 MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex) noexcept {
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     MotionVectorViewResources out{};
     if (viewIndex >= kMaxViews || !IsMotionVectorsActive()) {
         return out;
@@ -1567,6 +1577,13 @@ MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex) noexc
             out.stage24ExpectedHdrSrv = v.stage24DeferredHdrSrv;
             out.stage24HalfRes        = v.stage24DeferredHalfRes;
         }
+        if (out.mvSrv != nullptr) out.mvSrv->AddRef();
+        if (out.motionBlurMvSrv != nullptr) out.motionBlurMvSrv->AddRef();
+        if (out.linearDepthSrv != nullptr) out.linearDepthSrv->AddRef();
+        if (out.rawDepthSrv != nullptr) out.rawDepthSrv->AddRef();
+        if (out.reactiveSrv != nullptr) out.reactiveSrv->AddRef();
+        if (out.stage24PreTmSrv != nullptr) out.stage24PreTmSrv->AddRef();
+        if (out.stage24ExpectedHdrSrv != nullptr) out.stage24ExpectedHdrSrv->AddRef();
         out.width               = v.width;
         out.height              = v.height;
         out.historyReset        = v.historyReset;
@@ -1579,7 +1596,20 @@ MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex) noexc
     return out;
 }
 
+void ReleaseMotionVectorViewResources(MotionVectorViewResources& res) noexcept {
+    SafeRelease(res.mvSrv);
+    SafeRelease(res.motionBlurMvSrv);
+    SafeRelease(res.linearDepthSrv);
+    SafeRelease(res.rawDepthSrv);
+    SafeRelease(res.reactiveSrv);
+    SafeRelease(res.stage24PreTmSrv);
+    SafeRelease(res.stage24ExpectedHdrSrv);
+    res = MotionVectorViewResources{};
+}
+
+// Caller must release every non-null returned SRV via ReleaseViewDebugSrvs.
 DebugBufferSrvs GetViewDebugSrvs(uint32_t viewIndex) noexcept {
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     DebugBufferSrvs out{};
     if (viewIndex >= kMaxViews || !IsMotionVectorsActive() ||
         !g_debugSrvsCaptureActive.load(std::memory_order_acquire)) {
@@ -1587,8 +1617,17 @@ DebugBufferSrvs GetViewDebugSrvs(uint32_t viewIndex) noexcept {
     }
     AcquireSRWLockShared(&g_gpuLock);
     out = g_viewPool->views[viewIndex].debugSrvs;
+    if (out.linearDepthSrv != nullptr) out.linearDepthSrv->AddRef();
+    if (out.rawDepthSrv != nullptr) out.rawDepthSrv->AddRef();
+    for (ID3D11ShaderResourceView* srv : out.gbufferSrvs) {
+        if (srv != nullptr) srv->AddRef();
+    }
     ReleaseSRWLockShared(&g_gpuLock);
     return out;
+}
+
+void ReleaseViewDebugSrvs(DebugBufferSrvs& srvs) noexcept {
+    ReleaseDebugSrvs(srvs);
 }
 
 void SetMvGpuPassHook(MvGpuPassHook hook) noexcept {
@@ -1653,7 +1692,7 @@ void InstallMotionVectors() {
 
     tx.Commit();
     ru::events::RegisterOnCleanExit(&OnCleanExitMotionVectors);
-    log::Info("MotionVectors: Stage A, Stage B, and reactive mask hooks installed.");
+    log::Debug("MotionVectors: Stage A, Stage B, and reactive mask hooks installed.");
 }
 
 } // namespace ru::display

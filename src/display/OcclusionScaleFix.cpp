@@ -116,7 +116,7 @@ void ApplyScaledViewport(
 
     if ((std::fabs(fScaledW - unscaledW) > 0.5f || std::fabs(fScaledH - unscaledH) > 0.5f) &&
         !loggedOnce.exchange(true, std::memory_order_acq_rel)) {
-        log::Info(
+        log::Debug(
             "OcclusionScaleFix: %s expected viewport %.0fx%.0f -> %ux%u (scaled).",
             passName,
             static_cast<double>(unscaledW),
@@ -294,8 +294,8 @@ void InstallOcclusionScaleFix() {
         g_installed.store(false, std::memory_order_release);
     }
 
-    log::Info(
-        "OcclusionScaleFix installed (LensFlare=%d @ 0x%llX, OcclusionMgr=%d @ 0x%llX, IdleTimer=%d @ 0x%llX).",
+    log::Debug(
+        "OcclusionScaleFix: installed (LensFlare=%d @ 0x%llX, OcclusionMgr=%d @ 0x%llX, IdleTimer=%d @ 0x%llX).",
         lensFlareInstalled ? 1 : 0,
         static_cast<unsigned long long>(kAddrRenderOccludersHook),
         skyVisInstalled ? 1 : 0,
