@@ -1611,24 +1611,32 @@ void __fastcall Hooked_ContactTrailManager_AddTrailPoint(
         return;
     }
 
-    auto mgrState = g_contactTrailMgrStates->GetOrCreateShared(mgr);
-    if (!mgrState) {
-        callOrig(pt, isLocalPlayer);
-        return;
-    }
+    void* const ribbon = nativeSlot->ribbon;
+    ContactTrailSlotInterp st{};
+    g_contactTrailMgrStates->WithOrCreateMut(mgr, [&](ContactTrailManagerState& mgrState) {
+        ContactTrailSlotInterp& slot = mgrState.slots[slotIdx];
+        if (slot.handle != handle || slot.ribbon != ribbon) {
+            slot = ContactTrailSlotInterp{};
+            slot.handle = handle;
+            slot.ribbon = ribbon;
+        }
+        st = slot;
+    });
 
-    ContactTrailSlotInterp& st = mgrState->slots[slotIdx];
-    if (st.handle != handle || st.ribbon != nativeSlot->ribbon) {
-        st = ContactTrailSlotInterp{};
-        st.handle = handle;
-        st.ribbon = nativeSlot->ribbon;
-    } else {
-        PopTempTrailHead(st, nativeSlot->ribbon);
-    }
+    PopTempTrailHead(st, ribbon);
+
+    auto storeSlotState = [&]() {
+        (void)g_contactTrailMgrStates->WithFoundMut(mgr, [&](ContactTrailManagerState& mgrState) {
+            ContactTrailSlotInterp& slot = mgrState.slots[slotIdx];
+            if (slot.handle == handle && slot.ribbon == ribbon) {
+                slot = st;
+            }
+        });
+    };
 
     uintptr_t ptsBegin = 0, vertsBegin = 0;
     size_t ptCount = 0, vertCount = 0;
-    const bool hasRibbonCounts = TryGetRibbonCounts(nativeSlot->ribbon, ptsBegin, ptCount, vertsBegin, vertCount);
+    const bool hasRibbonCounts = TryGetRibbonCounts(ribbon, ptsBegin, ptCount, vertsBegin, vertCount);
 
     // First point on a fresh ribbon produces 0 quads (invisible) and anchors the start of the
     // first interpolated segment (including material-transition bridge pushes).
@@ -1640,6 +1648,7 @@ void __fastcall Hooked_ContactTrailManager_AddTrailPoint(
         st.hasPending                = false;
         st.pushedThisTick            = false;
         st.hasSeenPostFrameAfterPush = false;
+        storeSlotState();
         return;
     }
 
@@ -1661,6 +1670,7 @@ void __fastcall Hooked_ContactTrailManager_AddTrailPoint(
         st.hasPending                = false;
         st.pushedThisTick            = false;
         st.hasSeenPostFrameAfterPush = false;
+        storeSlotState();
         return;
     }
 
@@ -1673,13 +1683,25 @@ void __fastcall Hooked_ContactTrailManager_AddTrailPoint(
     st.pushedThisTick            = true;
     st.hasSeenPostFrameAfterPush = false;
     st.lastInterpT               = 0.0f;
+    storeSlotState();
 }
 
 void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noexcept {
-    auto mgrState = g_contactTrailMgrStates->FindShared(mgr);
-    if (!mgrState) {
+    constexpr size_t kActiveWords = (kContactTrailMaxSlots + 63u) / 64u;
+    uint64_t activeMask[kActiveWords]{};
+    bool hasAnyActive = false;
+    const bool foundMgr = g_contactTrailMgrStates->WithFoundConst(mgr, [&](const ContactTrailManagerState& mgrState) {
+        for (size_t i = 0; i < kContactTrailMaxSlots; ++i) {
+            if (mgrState.slots[i].hasPending || mgrState.slots[i].tempHeadActive) {
+                activeMask[i >> 6] |= (uint64_t{1} << (i & 63u));
+                hasAnyActive = true;
+            }
+        }
+    });
+    if (!foundMgr || !hasAnyActive) {
         return;
     }
+
     const auto mgrAddr = reinterpret_cast<uintptr_t>(mgr);
     uintptr_t slotsBegin = 0;
     uintptr_t slotsEnd   = 0;
@@ -1696,20 +1718,44 @@ void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noe
     const float t = fb::clamp(interpFactor, 0.0f, 1.0f);
 
     for (size_t i = 0; i < slotCount; ++i) {
-        ContactTrailSlotInterp& st = mgrState->slots[i];
-        if (!st.hasPending && !st.tempHeadActive) {
+        if ((activeMask[i >> 6] & (uint64_t{1} << (i & 63u))) == 0u) {
             continue;
         }
         ContactTrailNativeSlot& ns = nativeSlots[i];
-        if (ns.handle != st.handle || ns.ribbon != st.ribbon ||
-            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(ns.ribbon))) {
-            // Native updater aged out, culled, or recycled this slot; discard stale state safely.
-            st = ContactTrailSlotInterp{};
+        const int32_t nativeHandle = ns.handle;
+        void* const nativeRibbon   = ns.ribbon;
+        const bool nativeRibbonValid = ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(nativeRibbon));
+
+        ContactTrailSlotInterp st{};
+        bool active = false;
+        const bool stillFound = g_contactTrailMgrStates->WithFoundMut(mgr, [&](ContactTrailManagerState& mgrState) {
+            ContactTrailSlotInterp& slot = mgrState.slots[i];
+            if (!slot.hasPending && !slot.tempHeadActive) {
+                return;
+            }
+            if (nativeHandle != slot.handle || nativeRibbon != slot.ribbon || !nativeRibbonValid) {
+                // Native updater aged out, culled, or recycled this slot; discard stale state safely.
+                slot = ContactTrailSlotInterp{};
+                return;
+            }
+            st = slot;
+            active = true;
+        });
+        if (!stillFound) {
+            return;
+        }
+        if (!active) {
             continue;
         }
 
         if (!st.hasPending) {
-            PopTempTrailHead(st, ns.ribbon);
+            PopTempTrailHead(st, nativeRibbon);
+            (void)g_contactTrailMgrStates->WithFoundMut(mgr, [&](ContactTrailManagerState& mgrState) {
+                ContactTrailSlotInterp& slot = mgrState.slots[i];
+                if (slot.handle == st.handle && slot.ribbon == st.ribbon) {
+                    slot.tempHeadActive = st.tempHeadActive;
+                }
+            });
             continue;
         }
 
@@ -1718,7 +1764,7 @@ void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noe
         const bool wrappedTick = !st.pushedThisTick && st.hasSeenPostFrameAfterPush &&
             (t < st.lastInterpT - 1e-3f || ns.age >= 0.040f || dt >= 0.030f);
         if (wrappedTick) {
-            PopTempTrailHead(st, ns.ribbon);
+            PopTempTrailHead(st, nativeRibbon);
             if (*g_contactTrailAddPointHook) {
                 const float savedAge = ns.age;
                 const ContactTrailPoint commitPt = st.currPt;
@@ -1729,6 +1775,12 @@ void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noe
             st.prevPt                    = st.currPt;
             st.hasPending                = false;
             st.hasSeenPostFrameAfterPush = false;
+            (void)g_contactTrailMgrStates->WithFoundMut(mgr, [&](ContactTrailManagerState& mgrState) {
+                ContactTrailSlotInterp& slot = mgrState.slots[i];
+                if (slot.handle == st.handle && slot.ribbon == st.ribbon) {
+                    slot = st;
+                }
+            });
             continue;
         }
 
@@ -1736,21 +1788,22 @@ void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noe
         st.hasSeenPostFrameAfterPush = true;
         st.lastInterpT               = t;
 
-        PopTempTrailHead(st, ns.ribbon);
-        if (t <= 1e-4f) {
-            continue;
+        PopTempTrailHead(st, nativeRibbon);
+        if (t > 1e-4f) {
+            const ContactTrailPoint interpPt = LerpContactTrailPoint(st.prevPt, st.currPt, t);
+            // Avoid degenerate zero-length segment (DecalRibbonEntity::pushPoint normalizes delta x up).
+            constexpr float kMinHeadDistSq = 1e-4f;
+            if (IsContactTrailPointFinite(interpPt) &&
+                st.prevPt.transform.trans.distanceSq(interpPt.transform.trans) > kMinHeadDistSq) {
+                PushTempTrailHead(st, nativeRibbon, interpPt);
+            }
         }
-
-        const ContactTrailPoint interpPt = LerpContactTrailPoint(st.prevPt, st.currPt, t);
-        if (!IsContactTrailPointFinite(interpPt)) {
-            continue;
-        }
-        // Avoid degenerate zero-length segment (DecalRibbonEntity::pushPoint normalizes delta x up).
-        constexpr float kMinHeadDistSq = 1e-4f;
-        if (st.prevPt.transform.trans.distanceSq(interpPt.transform.trans) <= kMinHeadDistSq) {
-            continue;
-        }
-        PushTempTrailHead(st, ns.ribbon, interpPt);
+        (void)g_contactTrailMgrStates->WithFoundMut(mgr, [&](ContactTrailManagerState& mgrState) {
+            ContactTrailSlotInterp& slot = mgrState.slots[i];
+            if (slot.handle == st.handle && slot.ribbon == st.ribbon) {
+                slot = st;
+            }
+        });
     }
 }
 

@@ -809,31 +809,46 @@ void __fastcall Hooked_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* 
             if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
                 continue;
             }
-            auto st = g_wheelAudioStates->GetOrCreateShared(entity);
+            fb::Vec3 rawPos[4]{};
+            fb::Quat rawRot[4]{};
+            uint32_t rawTagW[4]{};
+            bool hasWheel[4]{};
             for (size_t w = 0; w < 4; ++w) {
                 fb::LinearTransform rawT{};
                 if (!TryReadWheelOverrideTransform(entity, kOffVehAudioWheelOverrides[w], rawT)) {
                     continue;
                 }
-                const fb::Vec3 pos = rawT.trans;
-                const fb::Quat rot(rawT);
-                const uint32_t tagW = rawT.trans.simdValue.m128_u32[3];
-                if (!st->valid[w] || pos.distanceSq(st->currPos[w]) > kWheelTeleportDistSqThreshold) {
-                    st->prevPos[w] = pos;
-                    st->currPos[w] = pos;
-                    st->prevRot[w] = rot;
-                    st->currRot[w] = rot;
-                    st->valid[w] = true;
-                } else {
-                    st->prevPos[w] = st->currPos[w];
-                    st->currPos[w] = pos;
-                    st->prevRot[w] = st->currRot[w];
-                    st->currRot[w] = rot;
-                }
-                st->tagW[w] = tagW;
+                rawPos[w] = rawT.trans;
+                rawRot[w] = fb::Quat(rawT);
+                rawTagW[w] = rawT.trans.simdValue.m128_u32[3];
+                hasWheel[w] = true;
             }
+
+            WheelAudioInterpState snapshot{};
+            g_wheelAudioStates->WithOrCreateMut(entity, [&](WheelAudioInterpState& st) {
+                for (size_t w = 0; w < 4; ++w) {
+                    if (!hasWheel[w]) {
+                        continue;
+                    }
+                    if (!st.valid[w] || rawPos[w].distanceSq(st.currPos[w]) > kWheelTeleportDistSqThreshold) {
+                        st.prevPos[w] = rawPos[w];
+                        st.currPos[w] = rawPos[w];
+                        st.prevRot[w] = rawRot[w];
+                        st.currRot[w] = rawRot[w];
+                        st.valid[w] = true;
+                    } else {
+                        st.prevPos[w] = st.currPos[w];
+                        st.currPos[w] = rawPos[w];
+                        st.prevRot[w] = st.currRot[w];
+                        st.currRot[w] = rawRot[w];
+                    }
+                    st.tagW[w] = rawTagW[w];
+                }
+                snapshot = st;
+            });
+
             if (t < 1.0f - 1e-4f) {
-                PublishInterpolatedWheelTransforms(entity, *st, t);
+                PublishInterpolatedWheelTransforms(entity, snapshot, t);
             }
         }
         return;
@@ -854,8 +869,12 @@ void __fastcall Hooked_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* 
             if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
                 continue;
             }
-            if (auto st = g_wheelAudioStates->FindShared(entity)) {
-                PublishInterpolatedWheelTransforms(entity, *st, t);
+            WheelAudioInterpState snapshot{};
+            const bool found = g_wheelAudioStates->WithFoundConst(entity, [&](const WheelAudioInterpState& st) {
+                snapshot = st;
+            });
+            if (found) {
+                PublishInterpolatedWheelTransforms(entity, snapshot, t);
             }
         }
     }

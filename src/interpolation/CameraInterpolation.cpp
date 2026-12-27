@@ -868,13 +868,21 @@ void WriteCameraDofFocusDistanceSeh(CinebotCameraNative* self, float focusDist) 
     }
 }
 
-void RestorePhotoModeCameraProps(CinebotCameraNative* self, CinebotInterpState& st) noexcept {
+struct PhotoModeExitRestore {
+    bool triggered = false;
+    bool restoreProps = false;
+    float nearPlaneOverride = 0.0f;
+    float dofFocusDistance = 0.0f;
+};
+
+void CapturePhotoModePropsRestore(CinebotInterpState& st, PhotoModeExitRestore& outRestore) noexcept {
     if (!st.hasSavedPhotoModeProps) {
         return;
     }
-    self->setNearPlaneOverride(st.savedPhotoModeNearPlaneOverride);
-    WriteCameraDofFocusDistanceSeh(self, st.savedPhotoModeDofFocusDistance);
-    st.hasSavedPhotoModeProps = false;
+    outRestore.restoreProps      = true;
+    outRestore.nearPlaneOverride = st.savedPhotoModeNearPlaneOverride;
+    outRestore.dofFocusDistance  = st.savedPhotoModeDofFocusDistance;
+    st.hasSavedPhotoModeProps    = false;
 }
 
 void __fastcall Hooked_ClientCameraView_PostFrameUpdate(
@@ -917,14 +925,29 @@ void __fastcall Hooked_ClientCameraView_PostFrameUpdate(
     }
 }
 
-void SyncPhotoModeExitDiscontinuity(CinebotCameraNative* self, CinebotInterpState& st) noexcept {
-    const uint64_t exitGen = g_photoModeExitGen.load(std::memory_order_acquire);
-    if (st.seenPhotoModeExitGen == exitGen) {
+void CapturePhotoModeExitDiscontinuity(
+    CinebotInterpState& st,
+    uint64_t exitGen,
+    bool forceRestoreProps,
+    PhotoModeExitRestore& outRestore) noexcept {
+    if (st.seenPhotoModeExitGen != exitGen) {
+        st.seenPhotoModeExitGen = exitGen;
+        MarkCameraDiscontinuity(st);
+        outRestore.triggered = true;
+        CapturePhotoModePropsRestore(st, outRestore);
+    } else if (forceRestoreProps) {
+        CapturePhotoModePropsRestore(st, outRestore);
+    }
+}
+
+void ApplyPhotoModeExitRestore(CinebotCameraNative* self, const PhotoModeExitRestore& restore) noexcept {
+    if (restore.restoreProps) {
+        self->setNearPlaneOverride(restore.nearPlaneOverride);
+        WriteCameraDofFocusDistanceSeh(self, restore.dofFocusDistance);
+    }
+    if (!restore.triggered) {
         return;
     }
-    st.seenPhotoModeExitGen = exitGen;
-    MarkCameraDiscontinuity(st);
-    RestorePhotoModeCameraProps(self, st);
     fb::LinearTransform restoreT(fb::LinearTransform::Identity);
     float restoreFov = 0.0f;
     bool hasRestore  = false;
@@ -947,74 +970,95 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
     if (!self) {
         return;
     }
-    auto stPtr = g_cameraStates->FindShared(self);
-    if (!stPtr) {
-        g_cameraStates->WithOrCreateMut(self, [](CinebotInterpState&) {});
-        stPtr = g_cameraStates->FindShared(self);
-        if (!stPtr) {
-            return;
-        }
-    }
-    CinebotInterpState& st = *stPtr;
-
-    // Sync any Photo Mode exit discontinuity immediately so returning to gameplay never
-    // interpolates from the Photo Mode pose or leaves a 1-frame stale Photo Mode frame.
-    SyncPhotoModeExitDiscontinuity(self, st);
 
     // ClientCameraView::postFrameUpdate (0x1402C8710) sets info.isDebugUpdate == true for background
     // (inactive) cameras in ClientCameraView+0xE0 (e.g. CinebotCamera while a Timeline CameraTrackBase
     // cutscene holds activeCameraPtr +0x130). Never hijack Photo Mode or overwrite live gameplay pose
     // telemetry from a background camera.
     const bool isBackgroundCamera = info.isDebugUpdate;
+    const PhotoModeCameraCallback pmCb =
+        isBackgroundCamera ? nullptr : g_photoModeCallback.load(std::memory_order_acquire);
+    const uint64_t exitGen = g_photoModeExitGen.load(std::memory_order_acquire);
+
+    // Sync any Photo Mode exit discontinuity immediately so returning to gameplay never
+    // interpolates from the Photo Mode pose or leaves a 1-frame stale Photo Mode frame.
+    // When Photo Mode is inactive, fold prop restore and state snapshot into this single lock.
+    PhotoModeExitRestore exitRestore{};
+    CinebotInterpState snap{};
+    g_cameraStates->WithOrCreateMut(self, [&](CinebotInterpState& st) {
+        CapturePhotoModeExitDiscontinuity(st, exitGen, pmCb == nullptr, exitRestore);
+        if (pmCb == nullptr) {
+            snap = st;
+        }
+    });
+    ApplyPhotoModeExitRestore(self, exitRestore);
 
     // Photo Mode camera override runs every render frame EVEN WHILE frostbite::IsSimulationPaused() is true.
-    if (!isBackgroundCamera) {
-        if (const PhotoModeCameraCallback pmCb = g_photoModeCallback.load(std::memory_order_acquire)) {
-            fb::LinearTransform lastT = self->getTransform();
-            float lastFov             = self->getFov();
-            AcquireSRWLockShared(&g_gameplayPoseLock);
-            if (g_hasGameplayPose) {
-                lastT   = g_lastGameplayTransform;
-                lastFov = g_lastGameplayFovDeg;
-            }
-            ReleaseSRWLockShared(&g_gameplayPoseLock);
+    if (pmCb != nullptr) {
+        fb::LinearTransform lastT = self->getTransform();
+        float lastFov             = self->getFov();
+        AcquireSRWLockShared(&g_gameplayPoseLock);
+        if (g_hasGameplayPose) {
+            lastT   = g_lastGameplayTransform;
+            lastFov = g_lastGameplayFovDeg;
+        }
+        ReleaseSRWLockShared(&g_gameplayPoseLock);
 
-            const float renderDt = ComputePhotoModeRenderDeltaSec();
-            PhotoModeCameraOverride overridePose{};
-            if (pmCb(lastT, lastFov, renderDt, overridePose)) {
-                if (!st.hasSavedPhotoModeProps) {
-                    float origNear = 0.0f;
-                    float origDof  = 0.0f;
-                    (void)ReadCameraFloatFieldSeh(self, kOffCinebotNearPlaneOverride, origNear);
-                    (void)ReadCameraFloatFieldSeh(self, kOffCameraDofFocusDistance, origDof);
-                    st.savedPhotoModeNearPlaneOverride = origNear;
-                    st.savedPhotoModeDofFocusDistance  = origDof;
-                    st.hasSavedPhotoModeProps          = true;
-                }
-                if (overridePose.transform.trans.lengthSq() > 1e-6f &&
-                    fb::IsFiniteLinearTransform(overridePose.transform)) {
-                    self->setTransform(overridePose.transform);
-                }
-                if (std::isfinite(overridePose.fovDegrees) &&
-                    overridePose.fovDegrees > 0.05f && overridePose.fovDegrees < 179.0f) {
-                    self->setFov(overridePose.fovDegrees);
-                }
-                if (std::isfinite(overridePose.dofFocusDistance) && overridePose.dofFocusDistance > 0.0f) {
-                    WriteCameraDofFocusDistanceSeh(self, overridePose.dofFocusDistance);
-                }
-                if (std::isfinite(overridePose.nearPlane) && overridePose.nearPlane > 0.0f) {
-                    self->setNearPlaneOverride(overridePose.nearPlane);
-                    g_activePhotoModeNearPlane.store(overridePose.nearPlane, std::memory_order_release);
-                } else {
-                    g_activePhotoModeNearPlane.store(0.0f, std::memory_order_release);
-                }
+        const float renderDt = ComputePhotoModeRenderDeltaSec();
+        PhotoModeCameraOverride overridePose{};
+        if (pmCb(lastT, lastFov, renderDt, overridePose)) {
+            bool needSaveProps = false;
+            const bool found = g_cameraStates->WithFoundConst(self, [&needSaveProps](const CinebotInterpState& st) {
+                needSaveProps = !st.hasSavedPhotoModeProps;
+            });
+            if (!found) {
                 return;
             }
+            if (needSaveProps) {
+                float origNear = 0.0f;
+                float origDof  = 0.0f;
+                (void)ReadCameraFloatFieldSeh(self, kOffCinebotNearPlaneOverride, origNear);
+                (void)ReadCameraFloatFieldSeh(self, kOffCameraDofFocusDistance, origDof);
+                (void)g_cameraStates->WithFoundMut(self, [origNear, origDof](CinebotInterpState& st) {
+                    if (!st.hasSavedPhotoModeProps) {
+                        st.savedPhotoModeNearPlaneOverride = origNear;
+                        st.savedPhotoModeDofFocusDistance  = origDof;
+                        st.hasSavedPhotoModeProps          = true;
+                    }
+                });
+            }
+            if (overridePose.transform.trans.lengthSq() > 1e-6f &&
+                fb::IsFiniteLinearTransform(overridePose.transform)) {
+                self->setTransform(overridePose.transform);
+            }
+            if (std::isfinite(overridePose.fovDegrees) &&
+                overridePose.fovDegrees > 0.05f && overridePose.fovDegrees < 179.0f) {
+                self->setFov(overridePose.fovDegrees);
+            }
+            if (std::isfinite(overridePose.dofFocusDistance) && overridePose.dofFocusDistance > 0.0f) {
+                WriteCameraDofFocusDistanceSeh(self, overridePose.dofFocusDistance);
+            }
+            if (std::isfinite(overridePose.nearPlane) && overridePose.nearPlane > 0.0f) {
+                self->setNearPlaneOverride(overridePose.nearPlane);
+                g_activePhotoModeNearPlane.store(overridePose.nearPlane, std::memory_order_release);
+            } else {
+                g_activePhotoModeNearPlane.store(0.0f, std::memory_order_release);
+            }
+            return;
         }
+
+        const uint64_t postPmExitGen = g_photoModeExitGen.load(std::memory_order_acquire);
+        PhotoModeExitRestore postPmRestore{};
+        const bool found = g_cameraStates->WithFoundMut(self, [&](CinebotInterpState& st) {
+            CapturePhotoModeExitDiscontinuity(st, postPmExitGen, /*forceRestoreProps=*/true, postPmRestore);
+            snap = st;
+        });
+        if (!found) {
+            return;
+        }
+        ApplyPhotoModeExitRestore(self, postPmRestore);
     }
 
-    RestorePhotoModeCameraProps(self, st);
-    SyncPhotoModeExitDiscontinuity(self, st);
     if (!isBackgroundCamera) {
         g_activePhotoModeNearPlane.store(0.0f, std::memory_order_release);
         g_pmLastFrameQpc.store(0, std::memory_order_relaxed);
@@ -1024,14 +1068,14 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
     float    pubFocusDist         = -1.0f;
     bool     hasPubFocus          = false;
     bool     hasPubShotState      = false;
-    bool     pubIsExternalDriving = st.currentIsExternalDriving;
-    if (st.useFrameInterpolation) {
+    bool     pubIsExternalDriving = snap.currentIsExternalDriving;
+    if (snap.useFrameInterpolation) {
         // While simulation is paused, Client::calcInterpolationFactor hardcodes
         // interpolationFactor = 1.0f while Pass 3 (VehicleInterpolation) stays frozen
         // at t_pre_pause. Keep m_transform and m_fov frozen at t_pre_pause so the
         // camera never jumps forward onto the vehicle rear decklid.
         if (ru::state::IsSimulationPaused()) {
-            if (!st.hasValidShot && *g_postFrameUpdateHook) {
+            if (!snap.hasValidShot && *g_postFrameUpdateHook) {
                 g_postFrameUpdateHook->call<void, CinebotCameraNative*, const fb::CameraUpdateInfo&>(self, info);
             }
             return;
@@ -1039,17 +1083,20 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
 
         // If activated or reset after PostSimUpdate already ran on this frame, step once so
         // m_transform never remains at world origin (0, 0, 0) before the next 30 Hz sim tick.
-        if (!st.hasValidShot && *g_postFrameUpdateHook) {
+        if (!snap.hasValidShot && *g_postFrameUpdateHook) {
             g_postFrameUpdateHook->call<void, CinebotCameraNative*, const fb::CameraUpdateInfo&>(self, info);
+            if (!g_cameraStates->WithFoundConst(self, [&snap](const CinebotInterpState& st) { snap = st; })) {
+                return;
+            }
         }
 
-        if (st.hasValidShot) {
+        if (snap.hasValidShot) {
             const float rawFactor = std::isfinite(info.interpolationFactor) ? info.interpolationFactor : 1.0f;
             const float t = fb::clamp(rawFactor, 0.0f, 1.0f);
-            const fb::Vec3 interpPos = fb::LerpVec3(st.prevPosition, st.currentPosition, t);
-            const fb::Quat interpRot = fb::slerp(st.prevOrientation, st.currentOrientation, t);
+            const fb::Vec3 interpPos = fb::LerpVec3(snap.prevPosition, snap.currentPosition, t);
+            const fb::Quat interpRot = fb::slerp(snap.prevOrientation, snap.currentOrientation, t);
             const fb::LinearTransform interpTransform(interpRot, interpPos);
-            const float interpFov = fb::lerp(st.prevFov, st.currentFov, t);
+            const float interpFov = fb::lerp(snap.prevFov, snap.currentFov, t);
             if (fb::IsFiniteLinearTransform(interpTransform)) {
                 self->setTransform(interpTransform);
             }
@@ -1058,11 +1105,11 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
             }
             if (!isBackgroundCamera) {
                 hasPubShotState      = true;
-                pubIsExternalDriving = st.currentIsExternalDriving;
-                if (st.currentHasFocusPos && fb::IsFiniteVec3(st.currentFocusPos)) {
-                    pubFocusWorld = (st.prevHasFocusPos && fb::IsFiniteVec3(st.prevFocusPos))
-                        ? fb::LerpVec3(st.prevFocusPos, st.currentFocusPos, t)
-                        : st.currentFocusPos;
+                pubIsExternalDriving = snap.currentIsExternalDriving;
+                if (snap.currentHasFocusPos && fb::IsFiniteVec3(snap.currentFocusPos)) {
+                    pubFocusWorld = (snap.prevHasFocusPos && fb::IsFiniteVec3(snap.prevFocusPos))
+                        ? fb::LerpVec3(snap.prevFocusPos, snap.currentFocusPos, t)
+                        : snap.currentFocusPos;
                     const float distSq = fb::DistanceSqVec3(pubFocusWorld, interpPos);
                     if (std::isfinite(distSq) && distSq > 1e-4f) {
                         pubFocusDist = std::sqrt(distSq);
@@ -1071,10 +1118,10 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
                 }
                 if (hasPubFocus) {
                     g_lastCinebotTargetDist.store(pubFocusDist, std::memory_order_release);
-                } else if (std::isfinite(st.currentTargetDist) && st.currentTargetDist > 0.0f) {
-                    const float pubTargetDist = (std::isfinite(st.prevTargetDist) && st.prevTargetDist > 0.0f)
-                        ? fb::lerp(st.prevTargetDist, st.currentTargetDist, t)
-                        : st.currentTargetDist;
+                } else if (std::isfinite(snap.currentTargetDist) && snap.currentTargetDist > 0.0f) {
+                    const float pubTargetDist = (std::isfinite(snap.prevTargetDist) && snap.prevTargetDist > 0.0f)
+                        ? fb::lerp(snap.prevTargetDist, snap.currentTargetDist, t)
+                        : snap.currentTargetDist;
                     if (std::isfinite(pubTargetDist) && pubTargetDist > 0.0f) {
                         g_lastCinebotTargetDist.store(pubTargetDist, std::memory_order_release);
                     }
@@ -1086,20 +1133,24 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
     } else {
         if (*g_postFrameUpdateHook) {
             g_postFrameUpdateHook->call<void, CinebotCameraNative*, const fb::CameraUpdateInfo&>(self, info);
+            if (!isBackgroundCamera &&
+                !g_cameraStates->WithFoundConst(self, [&snap](const CinebotInterpState& st) { snap = st; })) {
+                return;
+            }
         }
         if (!isBackgroundCamera) {
-            hasPubShotState      = st.hasValidShot;
-            pubIsExternalDriving = st.currentIsExternalDriving;
-            if (st.currentHasFocusPos && fb::IsFiniteVec3(st.currentFocusPos)) {
-                pubFocusWorld = st.currentFocusPos;
-                const float distSq = fb::DistanceSqVec3(pubFocusWorld, st.currentPosition);
+            hasPubShotState      = snap.hasValidShot;
+            pubIsExternalDriving = snap.currentIsExternalDriving;
+            if (snap.currentHasFocusPos && fb::IsFiniteVec3(snap.currentFocusPos)) {
+                pubFocusWorld = snap.currentFocusPos;
+                const float distSq = fb::DistanceSqVec3(pubFocusWorld, snap.currentPosition);
                 if (std::isfinite(distSq) && distSq > 1e-4f) {
                     pubFocusDist = std::sqrt(distSq);
                     hasPubFocus  = true;
                     g_lastCinebotTargetDist.store(pubFocusDist, std::memory_order_release);
                 }
-            } else if (std::isfinite(st.currentTargetDist) && st.currentTargetDist > 0.0f) {
-                g_lastCinebotTargetDist.store(st.currentTargetDist, std::memory_order_release);
+            } else if (std::isfinite(snap.currentTargetDist) && snap.currentTargetDist > 0.0f) {
+                g_lastCinebotTargetDist.store(snap.currentTargetDist, std::memory_order_release);
             } else if (hasPubShotState) {
                 g_lastCinebotTargetDist.store(-1.0f, std::memory_order_release);
             }
@@ -1143,23 +1194,7 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
         return;
     }
 
-    auto stPtr = g_cameraStates->FindShared(self);
-    if (!stPtr) {
-        g_cameraStates->WithOrCreateMut(self, [](CinebotInterpState&) {});
-        stPtr = g_cameraStates->FindShared(self);
-        if (!stPtr) {
-            return;
-        }
-    }
-    CinebotInterpState& st = *stPtr;
-
     const uint64_t exitGen = g_photoModeExitGen.load(std::memory_order_acquire);
-    if (st.seenPhotoModeExitGen != exitGen) {
-        // Mark discontinuity & drop any saved override flag before CommitShot writes shot.nearPlane;
-        // leave st.seenPhotoModeExitGen for PostFrameUpdate so exit pose sync always runs there.
-        MarkCameraDiscontinuity(st);
-        st.hasSavedPhotoModeProps = false;
-    }
 
     fb::LinearTransform transform = self->getTransform();
     shot.calcTransform(transform);
@@ -1177,6 +1212,14 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
                             std::isfinite(newRot.vec.z) && std::isfinite(newRot.vec.w) &&
                             std::isfinite(shot.fov);
     if (!finitePose) {
+        (void)g_cameraStates->WithFoundMut(self, [exitGen](CinebotInterpState& st) {
+            if (st.seenPhotoModeExitGen != exitGen) {
+                // Mark discontinuity & drop any saved override flag before returning on invalid pose;
+                // leave st.seenPhotoModeExitGen for PostFrameUpdate so exit pose sync always runs there.
+                MarkCameraDiscontinuity(st);
+                st.hasSavedPhotoModeProps = false;
+            }
+        });
         return;
     }
 
@@ -1185,26 +1228,6 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
     const void* curTrans = nullptr;
     bool isTransitioning = false;
     const bool hasCutInfo = ReadCinebotCutInfoSeh(self, curTrans, isTransitioning);
-    const bool isZeroTickCut =
-        hasCutInfo && (curTrans != nullptr) && (curTrans != st.prevTransition) && !isTransitioning;
-    st.prevTransition = curTrans;
-
-    // Snap history on initial shot, explicit camera cut / reset / activate, 0-tick cut, >20 m jump,
-    // or >120 deg single-tick orientation snap (e.g. Look Back press/release in
-    // ExternalDrivingControllerEntity::updateLookBack @ 0x140113760, where Look Left/Right pans
-    // smoothly at <= 9.0 rad/s while Look Back snaps yaw ~180 deg in 1 sim tick without cameraCut).
-    constexpr float kTeleportThresholdSq = 400.0f;
-    constexpr float kOrientationSnapDotThreshold = 0.5f;
-    const bool isHardCut =
-        !st.hasValidShot ||
-        st.cameraCut ||
-        isZeroTickCut ||
-        (fb::DistanceSqVec3(newT.trans, st.currentPosition) > kTeleportThresholdSq);
-    const bool isOrientationSnap =
-        st.hasValidShot &&
-        !isHardCut &&
-        (std::fabs(fb::dot(st.currentOrientation, newRot)) < kOrientationSnapDotThreshold);
-    const bool isDiscontinuous = isHardCut || isOrientationSnap;
 
     // Every Cinebot composer (FixedTarget, ScreenSpace, Locator, WorldSpace, Targeting) and
     // ExternalDrivingControllerEntity writes shot.target (+0x10). CinebotCameraShot::reset
@@ -1222,90 +1245,123 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
         : 0.0f;
     const bool shotHasSafeTarget = shot.safeTargetValid && fb::IsFiniteVec3(shot.safeTarget);
 
-    // On a pure orientation snap (Look Back press/release) attached to a moving vehicle, freezing
-    // prevPosition = newT.trans parks the camera at CamPos[N] (t = 1.0) for an entire 33.3 ms sim
-    // tick while VehicleInterpolation moves the car from CarPos[N-1] to CarPos[N] (2.8-3.7 m at
-    // 300-400 km/h), making the camera visibly slide backward relative to the car. Shift prevPosition
-    // backward by the vehicle anchor's 1-tick displacement (shot.safeTarget - prevSafeTarget) while
-    // keeping orientation snapped so the flipped camera moves in lockstep with the car.
-    const bool preserveTargetVelocity =
-        isOrientationSnap &&
-        shotHasSafeTarget &&
-        st.hasSafeTarget &&
-        (fb::DistanceSqVec3(shot.safeTarget, st.currentSafeTarget) <= kTeleportThresholdSq);
-
     fb::LinearTransform immediateTransform = newT;
-    if (preserveTargetVelocity) {
-        const fb::Vec3 targetDelta(
-            shot.safeTarget.x - st.currentSafeTarget.x,
-            shot.safeTarget.y - st.currentSafeTarget.y,
-            shot.safeTarget.z - st.currentSafeTarget.z);
-        const fb::Vec3 shiftedPrevPos(
-            newT.trans.x - targetDelta.x,
-            newT.trans.y - targetDelta.y,
-            newT.trans.z - targetDelta.z);
-        const fb::Vec3 shiftedPrevFocus = shotHasFocusPos
-            ? fb::Vec3(
-                  shotFocusPos.x - targetDelta.x,
-                  shotFocusPos.y - targetDelta.y,
-                  shotFocusPos.z - targetDelta.z)
-            : shotFocusPos;
-
-        st.prevPosition = shiftedPrevPos;
-        st.currentPosition = newT.trans;
-        st.prevFocusPos = shiftedPrevFocus;
-        st.currentFocusPos = shotFocusPos;
-        st.prevHasFocusPos = shotHasFocusPos;
-        st.currentHasFocusPos = shotHasFocusPos;
-        st.currentSafeTarget = shot.safeTarget;
-        st.hasSafeTarget = true;
-        st.currentIsExternalDriving = shot.safeTargetValid;
-        st.prevOrientation = newRot;
-        st.currentOrientation = newRot;
-        st.prevFov = shot.fov;
-        st.currentFov = shot.fov;
-        st.prevTargetDist = shotTargetDist;
-        st.currentTargetDist = shotTargetDist;
-        st.cameraCut = false;
-        st.hasValidShot = true;
-        if (st.useFrameInterpolation) {
-            immediateTransform.trans = shiftedPrevPos;
+    bool applyImmediate = true;
+    g_cameraStates->WithOrCreateMut(self, [&](CinebotInterpState& st) {
+        if (st.seenPhotoModeExitGen != exitGen) {
+            // Mark discontinuity & drop any saved override flag before CommitShot writes shot.nearPlane;
+            // leave st.seenPhotoModeExitGen for PostFrameUpdate so exit pose sync always runs there.
+            MarkCameraDiscontinuity(st);
+            st.hasSavedPhotoModeProps = false;
         }
-    } else if (isDiscontinuous) {
-        st.prevPosition = newT.trans;
-        st.currentPosition = newT.trans;
-        st.prevFocusPos = shotFocusPos;
-        st.currentFocusPos = shotFocusPos;
-        st.prevHasFocusPos = shotHasFocusPos;
-        st.currentHasFocusPos = shotHasFocusPos;
-        st.currentSafeTarget = shotHasSafeTarget ? shot.safeTarget : fb::Vec3{};
-        st.hasSafeTarget = shotHasSafeTarget;
-        st.currentIsExternalDriving = shot.safeTargetValid;
-        st.prevOrientation = newRot;
-        st.currentOrientation = newRot;
-        st.prevFov = shot.fov;
-        st.currentFov = shot.fov;
-        st.prevTargetDist = shotTargetDist;
-        st.currentTargetDist = shotTargetDist;
-        st.cameraCut = false;
-        st.hasValidShot = true;
-    } else {
-        st.prevPosition = st.currentPosition;
-        st.currentPosition = newT.trans;
-        st.prevFocusPos = st.currentFocusPos;
-        st.currentFocusPos = shotFocusPos;
-        st.prevHasFocusPos = st.currentHasFocusPos;
-        st.currentHasFocusPos = shotHasFocusPos;
-        st.currentSafeTarget = shotHasSafeTarget ? shot.safeTarget : fb::Vec3{};
-        st.hasSafeTarget = shotHasSafeTarget;
-        st.currentIsExternalDriving = shot.safeTargetValid;
-        st.prevOrientation = st.currentOrientation;
-        st.currentOrientation = newRot;
-        st.prevFov = st.currentFov;
-        st.currentFov = shot.fov;
-        st.prevTargetDist = st.currentTargetDist;
-        st.currentTargetDist = shotTargetDist;
-    }
+
+        const bool isZeroTickCut =
+            hasCutInfo && (curTrans != nullptr) && (curTrans != st.prevTransition) && !isTransitioning;
+        st.prevTransition = curTrans;
+
+        // Snap history on initial shot, explicit camera cut / reset / activate, 0-tick cut, >20 m jump,
+        // or >120 deg single-tick orientation snap (e.g. Look Back press/release in
+        // ExternalDrivingControllerEntity::updateLookBack @ 0x140113760, where Look Left/Right pans
+        // smoothly at <= 9.0 rad/s while Look Back snaps yaw ~180 deg in 1 sim tick without cameraCut).
+        constexpr float kTeleportThresholdSq = 400.0f;
+        constexpr float kOrientationSnapDotThreshold = 0.5f;
+        const bool isHardCut =
+            !st.hasValidShot ||
+            st.cameraCut ||
+            isZeroTickCut ||
+            (fb::DistanceSqVec3(newT.trans, st.currentPosition) > kTeleportThresholdSq);
+        const bool isOrientationSnap =
+            st.hasValidShot &&
+            !isHardCut &&
+            (std::fabs(fb::dot(st.currentOrientation, newRot)) < kOrientationSnapDotThreshold);
+        const bool isDiscontinuous = isHardCut || isOrientationSnap;
+
+        // On a pure orientation snap (Look Back press/release) attached to a moving vehicle, freezing
+        // prevPosition = newT.trans parks the camera at CamPos[N] (t = 1.0) for an entire 33.3 ms sim
+        // tick while VehicleInterpolation moves the car from CarPos[N-1] to CarPos[N] (2.8-3.7 m at
+        // 300-400 km/h), making the camera visibly slide backward relative to the car. Shift prevPosition
+        // backward by the vehicle anchor's 1-tick displacement (shot.safeTarget - prevSafeTarget) while
+        // keeping orientation snapped so the flipped camera moves in lockstep with the car.
+        const bool preserveTargetVelocity =
+            isOrientationSnap &&
+            shotHasSafeTarget &&
+            st.hasSafeTarget &&
+            (fb::DistanceSqVec3(shot.safeTarget, st.currentSafeTarget) <= kTeleportThresholdSq);
+
+        if (preserveTargetVelocity) {
+            const fb::Vec3 targetDelta(
+                shot.safeTarget.x - st.currentSafeTarget.x,
+                shot.safeTarget.y - st.currentSafeTarget.y,
+                shot.safeTarget.z - st.currentSafeTarget.z);
+            const fb::Vec3 shiftedPrevPos(
+                newT.trans.x - targetDelta.x,
+                newT.trans.y - targetDelta.y,
+                newT.trans.z - targetDelta.z);
+            const fb::Vec3 shiftedPrevFocus = shotHasFocusPos
+                ? fb::Vec3(
+                      shotFocusPos.x - targetDelta.x,
+                      shotFocusPos.y - targetDelta.y,
+                      shotFocusPos.z - targetDelta.z)
+                : shotFocusPos;
+
+            st.prevPosition = shiftedPrevPos;
+            st.currentPosition = newT.trans;
+            st.prevFocusPos = shiftedPrevFocus;
+            st.currentFocusPos = shotFocusPos;
+            st.prevHasFocusPos = shotHasFocusPos;
+            st.currentHasFocusPos = shotHasFocusPos;
+            st.currentSafeTarget = shot.safeTarget;
+            st.hasSafeTarget = true;
+            st.currentIsExternalDriving = shot.safeTargetValid;
+            st.prevOrientation = newRot;
+            st.currentOrientation = newRot;
+            st.prevFov = shot.fov;
+            st.currentFov = shot.fov;
+            st.prevTargetDist = shotTargetDist;
+            st.currentTargetDist = shotTargetDist;
+            st.cameraCut = false;
+            st.hasValidShot = true;
+            if (st.useFrameInterpolation) {
+                immediateTransform.trans = shiftedPrevPos;
+            }
+        } else if (isDiscontinuous) {
+            st.prevPosition = newT.trans;
+            st.currentPosition = newT.trans;
+            st.prevFocusPos = shotFocusPos;
+            st.currentFocusPos = shotFocusPos;
+            st.prevHasFocusPos = shotHasFocusPos;
+            st.currentHasFocusPos = shotHasFocusPos;
+            st.currentSafeTarget = shotHasSafeTarget ? shot.safeTarget : fb::Vec3{};
+            st.hasSafeTarget = shotHasSafeTarget;
+            st.currentIsExternalDriving = shot.safeTargetValid;
+            st.prevOrientation = newRot;
+            st.currentOrientation = newRot;
+            st.prevFov = shot.fov;
+            st.currentFov = shot.fov;
+            st.prevTargetDist = shotTargetDist;
+            st.currentTargetDist = shotTargetDist;
+            st.cameraCut = false;
+            st.hasValidShot = true;
+        } else {
+            st.prevPosition = st.currentPosition;
+            st.currentPosition = newT.trans;
+            st.prevFocusPos = st.currentFocusPos;
+            st.currentFocusPos = shotFocusPos;
+            st.prevHasFocusPos = st.currentHasFocusPos;
+            st.currentHasFocusPos = shotHasFocusPos;
+            st.currentSafeTarget = shotHasSafeTarget ? shot.safeTarget : fb::Vec3{};
+            st.hasSafeTarget = shotHasSafeTarget;
+            st.currentIsExternalDriving = shot.safeTargetValid;
+            st.prevOrientation = st.currentOrientation;
+            st.currentOrientation = newRot;
+            st.prevFov = st.currentFov;
+            st.currentFov = shot.fov;
+            st.prevTargetDist = st.currentTargetDist;
+            st.currentTargetDist = shotTargetDist;
+        }
+
+        applyImmediate = (!st.useFrameInterpolation || isDiscontinuous);
+    });
 
     // Only commit immediateTransform & shot.fov immediately onto the native camera when frame
     // interpolation is inactive or on a discontinuous cut / activation / reset (e.g. after
@@ -1315,7 +1371,7 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
     // ClientUIScreenEffectEntity::update, ClientUIVehicleDisplayEntity, and UISystem projection)
     // runs ahead of ClientCameraViewManager::postFrameUpdate (0x140281C46), causing 30 Hz
     // m_cameraAngularVelocityZ / car-attached HUD sawtooth vibration during drifts.
-    if (!st.useFrameInterpolation || isDiscontinuous) {
+    if (applyImmediate) {
         self->setTransform(immediateTransform);
         self->setFov(shot.fov);
     }
@@ -1966,19 +2022,30 @@ bool TryEvaluateInterpolatedCameraTransform(
         ru::state::IsSimulationPaused()) {
         return false;
     }
-    const auto stPtr = g_cameraStates->FindShared(
-        const_cast<CinebotCameraNative*>(reinterpret_cast<const CinebotCameraNative*>(cameraPtr)));
-    if (!stPtr) {
-        return false;
-    }
-    const CinebotInterpState& st = *stPtr;
-    if (!st.useFrameInterpolation || !st.hasValidShot) {
+    bool hasInterp = false;
+    fb::Vec3 prevPos{};
+    fb::Vec3 currPos{};
+    fb::Quat prevRot{};
+    fb::Quat currRot{};
+    (void)g_cameraStates->WithFoundConst(
+        reinterpret_cast<const CinebotCameraNative*>(cameraPtr),
+        [&](const CinebotInterpState& st) {
+            if (!st.useFrameInterpolation || !st.hasValidShot) {
+                return;
+            }
+            prevPos   = st.prevPosition;
+            currPos   = st.currentPosition;
+            prevRot   = st.prevOrientation;
+            currRot   = st.currentOrientation;
+            hasInterp = true;
+        });
+    if (!hasInterp) {
         return false;
     }
     const float rawFactor = std::isfinite(interpolationFactor) ? interpolationFactor : 1.0f;
     const float t = fb::clamp(rawFactor, 0.0f, 1.0f);
-    const fb::Vec3 interpPos = fb::LerpVec3(st.prevPosition, st.currentPosition, t);
-    const fb::Quat interpRot = fb::slerp(st.prevOrientation, st.currentOrientation, t);
+    const fb::Vec3 interpPos = fb::LerpVec3(prevPos, currPos, t);
+    const fb::Quat interpRot = fb::slerp(prevRot, currRot, t);
     const fb::LinearTransform interpTransform(interpRot, interpPos);
     if (!fb::IsFiniteLinearTransform(interpTransform)) {
         return false;
