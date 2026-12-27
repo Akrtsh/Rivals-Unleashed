@@ -1663,24 +1663,19 @@ void InstallUiAndWorldInterpolation() {
         constexpr uint8_t kPat2[2] = {0x00, 0x14};
         constexpr uint8_t kPat3[2] = {0x10, 0x14};
         constexpr uint8_t kPat4[2] = {0x20, 0x14};
-        const bool ok1 = ru::mem::PatchBytesVerified(
-            0x140914CAFULL, kExp1, kPat1, sizeof(kPat1), "ClientUIVehicleDisplayEntity::update(+0x13F0)");
-        const bool ok2 = ok1 && ru::mem::PatchBytesVerified(
-            0x140914CB7ULL, kExp2, kPat2, sizeof(kPat2), "ClientUIVehicleDisplayEntity::update(+0x1400)");
-        const bool ok3 = ok2 && ru::mem::PatchBytesVerified(
-            0x140914CBFULL, kExp3, kPat3, sizeof(kPat3), "ClientUIVehicleDisplayEntity::update(+0x1410)");
-        const bool ok4 = ok3 && ru::mem::PatchBytesVerified(
-            0x140914CC6ULL, kExp4, kPat4, sizeof(kPat4), "ClientUIVehicleDisplayEntity::update(+0x1420)");
-        if (!ok4) {
-            if (ok3) {
-                ru::mem::PatchBytes(0x140914CBFULL, kExp3, sizeof(kExp3));
-            }
-            if (ok2) {
-                ru::mem::PatchBytes(0x140914CB7ULL, kExp2, sizeof(kExp2));
-            }
-            if (ok1) {
-                ru::mem::PatchBytes(0x140914CAFULL, kExp1, sizeof(kExp1));
-            }
+        ru::hooks::HookTransaction uiVehTx;
+        uiVehTx.SetDrainCounter(&g_activeUiWorldCalls, 200);
+        if (uiVehTx.AddBytePatchVerified(
+                0x140914CAFULL, kExp1, kPat1, sizeof(kPat1), "ClientUIVehicleDisplayEntity::update(+0x13F0)") &&
+            uiVehTx.AddBytePatchVerified(
+                0x140914CB7ULL, kExp2, kPat2, sizeof(kPat2), "ClientUIVehicleDisplayEntity::update(+0x1400)") &&
+            uiVehTx.AddBytePatchVerified(
+                0x140914CBFULL, kExp3, kPat3, sizeof(kPat3), "ClientUIVehicleDisplayEntity::update(+0x1410)") &&
+            uiVehTx.AddBytePatchVerified(
+                0x140914CC6ULL, kExp4, kPat4, sizeof(kPat4), "ClientUIVehicleDisplayEntity::update(+0x1420)")) {
+            uiVehTx.Commit();
+        } else {
+            uiVehTx.Rollback();
         }
     }
 

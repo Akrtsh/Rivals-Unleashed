@@ -227,6 +227,7 @@ bool TryInstallVerifiedMidHook(
         return false;
     }
     ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeVehicleFxCalls, 200);
     if (!tx.AddMid(outHook, targetAddr, callback, label)) {
         return false;
     }
@@ -325,16 +326,24 @@ void ApplyWheelNfsPatches() {
     }
 
     // 3. NOP redundant uninterpolated contact call at 0x1405794EC (8 bytes) and lerp contact position at 0x1405794F8.
-    if (ru::mem::PatchBytesVerified(
-            0x1405794ECULL,
-            kExpectedContactCall,
-            kNop8,
-            sizeof(kNop8),
-            "WheelNFS::getFrameInterpolationState(nopContactCall)")) {
-        if (!TryInstallVerifiedMidHook(
+    if (ru::mem::IsMemoryReadable(0x1405794F8ULL, 16) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            0x1405794F8ULL,
+            0x1405790F0ULL,
+            0x140579562ULL,
+            "WheelNFS::getFrameInterpolationState(contactPos)",
+            true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeVehicleFxCalls, 200);
+        if (tx.AddBytePatchVerified(
+                0x1405794ECULL,
+                kExpectedContactCall,
+                kNop8,
+                sizeof(kNop8),
+                "WheelNFS::getFrameInterpolationState(nopContactCall)") &&
+            tx.AddMid(
+                g_wheelContactPosMidHook,
                 0x1405794F8ULL,
-                0x1405790F0ULL,
-                0x140579562ULL,
                 [](SafetyHookContext& ctx) {
                     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
                     if (ctx.rdi == 0 || ctx.rbx == 0) {
@@ -345,10 +354,16 @@ void ApplyWheelNfsPatches() {
                     const fb::Vec currContactPos = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rbx + 0x60));
                     _mm_storeu_ps(ctx.xmm0.f32, fb::VecLerp(prevContactPos, currContactPos, factor));
                 },
-                g_wheelContactPosMidHook,
                 "WheelNFS::getFrameInterpolationState(contactPos)")) {
-            ru::mem::PatchBytes(0x1405794ECULL, kExpectedContactCall, sizeof(kExpectedContactCall));
+            tx.Commit();
+        } else {
+            tx.Rollback();
         }
+    } else {
+        ru::log::Warn(
+            "WheelAndFxInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
+            "WheelNFS::getFrameInterpolationState(contactPos)",
+            static_cast<unsigned long long>(0x1405794F8ULL));
     }
 
     // 4. Fix RaceVehicle::updateWheelVisuals (0x14058BF2A) shared FL/FR smoothing state and dt scaling.

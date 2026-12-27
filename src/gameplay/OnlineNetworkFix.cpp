@@ -1034,6 +1034,7 @@ VOID CALLBACK DetectCustomRedirectorWorkCallback(
 }
 
 void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventView* ev) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
     if (self != nullptr && ev != nullptr && ev->eventId == kEventIdBootSignIn && Config::Get().skipServerShutdownPopups) {
         if (g_redirectorProbeStarted.load(std::memory_order_acquire) &&
             !g_redirectorProbeCompleted.load(std::memory_order_acquire)) {
@@ -1347,13 +1348,17 @@ void InstallOnlineNetworkFix() {
         *reinterpret_cast<const FnEntityEvent*>(kVtableSlotClientPresenceEvent),
         std::memory_order_release);
     void* orig = nullptr;
-    if (mem::PatchVtableSlot(
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeOnlineSecCalls, 200);
+    if (tx.AddVtablePatch(
             kVtableSlotClientPresenceEvent,
             reinterpret_cast<void*>(&Hooked_ClientPresenceEntityEvent),
-            &orig)) {
+            &orig,
+            "ClientPresenceEntity::event")) {
         if (orig) {
             g_origClientPresenceEvent.store(reinterpret_cast<FnEntityEvent>(orig), std::memory_order_release);
         }
+        tx.Commit();
 
         // Launch non-blocking redirector detection on the Windows threadpool (outside DllMain /
         // LdrpLoaderLock) so custom Blaze redirectors (local or remote) keep boot sign-in active.
@@ -1372,6 +1377,7 @@ void InstallOnlineNetworkFix() {
             "OnlineNetworkFix: installed ClientPresenceEntity::event startup popup bypass at vtable slot 0x%llX.",
             static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
     } else {
+        tx.Rollback();
         g_origClientPresenceEvent.store(nullptr, std::memory_order_release);
         log::Error(
             "OnlineNetworkFix: failed to patch ClientPresenceEntity vtable slot 0x%llX.",

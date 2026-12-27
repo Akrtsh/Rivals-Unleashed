@@ -207,6 +207,7 @@ add_library(ru_audio STATIC
     src/audio/GinsuAudioFix.cpp
     src/audio/HeadphoneBinauralDsp.cpp
     src/audio/HeadphoneBinauralFix.cpp
+    src/audio/SoundDataManagerFix.cpp
 )
 ru_configure_static_lib(ru_audio)
 target_link_libraries(ru_audio PUBLIC ru_core ru_frostbite)

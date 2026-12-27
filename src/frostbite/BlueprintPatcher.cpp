@@ -241,6 +241,7 @@ ru::NoDestruct<SafetyHookMid> g_streamedLogicRefObjCreateHook{};
 ru::NoDestruct<SafetyHookMid> g_streamedWorldPartRefObjCreateHook{};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_hooksInstalled{false};
+std::atomic<uint32_t> g_activeBlueprintHookCalls{0u};
 SRWLOCK g_installHooksLock = SRWLOCK_INIT;
 
 constexpr size_t kMaxPreInstantiateCallbacks = 8;
@@ -1408,6 +1409,7 @@ void TryInspectEntityFactoryParams(uintptr_t paramsAddr) {
 }
 
 void OnEntityBusCreate(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1419,6 +1421,7 @@ void OnEntityBusCreate(SafetyHookContext& ctx) {
 }
 
 void OnFullEntityBusCreateHelper(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1431,6 +1434,7 @@ void OnFullEntityBusCreateHelper(SafetyHookContext& ctx) {
 }
 
 void OnFullEntityBusCtor(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1453,6 +1457,7 @@ void OnFullEntityBusCtor(SafetyHookContext& ctx) {
 }
 
 void OnReferenceObjectCreate(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1480,6 +1485,7 @@ bool TryInstallMidHook(
         return false;
     }
     ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeBlueprintHookCalls, 200);
     if (!tx.AddMidVerified(outHook, targetAddr, expectedProlog, expectedPrologLen, callback, label)) {
         return false;
     }
@@ -1586,6 +1592,10 @@ void RegisterPreInstantiateCallback(PreInstantiateBlueprintCallback callback) {
     }
     if (count >= kMaxPreInstantiateCallbacks) {
         ReleaseSRWLockExclusive(&g_callbackRegLock);
+        log::Warn(
+            "BlueprintPatcher: pre-instantiate callback registry full (%zu/%zu); dropping callback.",
+            count,
+            kMaxPreInstantiateCallbacks);
         return;
     }
     g_preInstantiateCallbacks[count].store(callback, std::memory_order_release);

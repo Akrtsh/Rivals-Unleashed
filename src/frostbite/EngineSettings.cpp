@@ -2405,8 +2405,15 @@ void InstallLuaOptionSetFlushHooks() {
                              void* detour,
                              ru::NoDestruct<SafetyHookInline>& outHook,
                              const char* label) -> bool {
-        return ru::hooks::InstallInlineHookVerified(
-            outHook, beginAddr, endAddr, expectedSig, sizeof(expectedSig), detour, label, true);
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeEngineSettingsCalls, 200);
+        if (!tx.AddInlineVerified(
+                outHook, beginAddr, endAddr, expectedSig, sizeof(expectedSig), detour, label, true)) {
+            tx.Rollback();
+            return false;
+        }
+        tx.Commit();
+        return true;
     };
 
     const bool okLuaFlush = tryHookChecked(

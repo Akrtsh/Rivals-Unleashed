@@ -13,6 +13,7 @@
 #include "audio/EaAudioCoreFix.h"
 #include "audio/GinsuAudioFix.h"
 #include "audio/HeadphoneBinauralFix.h"
+#include "audio/SoundDataManagerFix.h"
 #include "display/AntiLag2.h"
 #include "display/ArOverlayFix.h"
 #include "display/AutoExposureFix.h"
@@ -160,6 +161,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::GameplayAndAudio,  "EmpTargetingFix",            [](const Config&) { gameplay::InstallEmpTargetingFix(); } },
     { InitPhase::GameplayAndAudio,  "EventSpawnerFix",            [](const Config&) { gameplay::InstallEventSpawnerFix(); } },
     { InitPhase::GameplayAndAudio,  "BlueprintPatcher",           [](const Config&) { frostbite::InstallBlueprintPatcher(); } },
+    { InitPhase::GameplayAndAudio,  "SoundDataManagerFix",        [](const Config&) { audio::InstallSoundDataManagerFix(); } },
     { InitPhase::GameplayAndAudio,  "SettingsMenuMod",            [](const Config&) { ui::InstallSettingsMenuMod(); } },
     { InitPhase::GameplayAndAudio,  "IntroSkipFix",               [](const Config& cfg) { gameplay::InstallIntroSkipFix(cfg.skipIntro, true); } },
     { InitPhase::GameplayAndAudio,  "VideoSlotFix",               [](const Config&) { gameplay::InstallVideoSlotFix(); } },

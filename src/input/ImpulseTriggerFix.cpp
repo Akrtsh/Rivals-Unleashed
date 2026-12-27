@@ -1807,15 +1807,19 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
             "ProfileOptionsCategory::getFloat");
     g_profileGetFloatVerified.store(profileGetFloatOk, std::memory_order_release);
 
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 100);
+
     void* origXInputPtr = nullptr;
     if (ru::mem::IsMemoryReadable(kAddrXInputSetStateIatSlot, sizeof(void*))) {
         origXInputPtr = *reinterpret_cast<void* const*>(kAddrXInputSetStateIatSlot);
         g_origXInputSetState.store(reinterpret_cast<PfnXInputSetState>(origXInputPtr), std::memory_order_release);
     }
-    const bool patchedIat = ru::mem::PatchVtableSlot(
+    const bool patchedIat = tx.AddVtablePatch(
         kAddrXInputSetStateIatSlot,
         reinterpret_cast<void*>(&hkXInputSetState),
-        &origXInputPtr);
+        &origXInputPtr,
+        "XInputSetState(IAT)");
     if (patchedIat && origXInputPtr != nullptr) {
         g_origXInputSetState.store(reinterpret_cast<PfnXInputSetState>(origXInputPtr), std::memory_order_release);
     } else if (!patchedIat) {
@@ -1827,8 +1831,6 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
                       static_cast<unsigned long long>(kAddrXInputSetStateIatSlot));
     }
 
-    ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activeHookCalls, 100);
     if (!tx.AddInline(
             g_vehicleContinuousRumbleHook,
             kAddrVehicleContinuousRumble,
@@ -1841,15 +1843,7 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
             "XInputPad::updateRumble")) {
         g_enabled.store(false, std::memory_order_release);
         tx.Rollback();
-        if (g_iatPatched.exchange(false, std::memory_order_acq_rel)) {
-            if (const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire)) {
-                (void)ru::mem::PatchVtableSlot(
-                    kAddrXInputSetStateIatSlot,
-                    reinterpret_cast<void*>(origSetState),
-                    nullptr);
-            }
-        }
-        (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 100);
+        g_iatPatched.store(false, std::memory_order_release);
         g_origXInputSetState.store(nullptr, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
         ru::log::Error("ImpulseTriggerFix: aborted hook installation due to inline hook failure.");
@@ -1868,13 +1862,15 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
         }
     }
 
+    ru::hooks::HookTransaction patchTx;
     if (VerifyPdataBounds(kAddrPadRumbleAddStart, kAddrPadRumbleAddEnd, false, "PadRumble::addRumble") &&
-        ru::mem::PatchBytesVerified(
+        patchTx.AddBytePatchVerified(
             kAddrPadRumbleFloorLoad,
             kSigPadRumbleFloorLoad,
             kNopPadRumbleFloorLoad,
             sizeof(kSigPadRumbleFloorLoad),
             "PadRumble::addRumble(floor=0.0f)")) {
+        patchTx.Commit();
         ru::log::Debug("ImpulseTriggerFix: patched PadRumble::addRumble at 0x%llX to remove 10%% cross-motor floor.",
                       static_cast<unsigned long long>(kAddrPadRumbleFloorLoad));
     } else {
