@@ -50,8 +50,8 @@ namespace {
 //    Later at 0x1406D2078, setupView queries [r14+0x4C8]->getWidth()/getHeight()
 //    for the planar viewport, and setupPassShaderViews / setupViewShaderParams /
 //    drawPlanarReflection dynamically bind and render using [view+0x4B0..+0x4E0].
-constexpr uintptr_t kAddrPrepareViewBegin        = 0x1406CA210ULL;
-constexpr uintptr_t kAddrPrepareViewEnd          = 0x1406CD418ULL;
+constexpr uintptr_t kAddrPrepareViewBegin        = ru::frostbite::render::kAddrPrepareViewBegin;
+constexpr uintptr_t kAddrPrepareViewEnd          = ru::frostbite::render::kAddrPrepareViewEnd;
 constexpr uintptr_t kAddrViewTargetsDtorBegin    = 0x1406BD8C0ULL;
 constexpr uintptr_t kAddrViewTargetsDtorEnd      = 0x1406BDFC9ULL;
 constexpr uintptr_t kAddrSetupViewChunk11Begin   = 0x1406D1CE5ULL;
@@ -62,7 +62,7 @@ constexpr uintptr_t kAddrRenderViewSetViewportOff = ru::frostbite::render::kAddr
 constexpr uintptr_t kGlobalDx11RenderDevice      = ru::frostbite::kGlobalDx11RenderDevice;
 
 constexpr uintptr_t kOffWorldRendererArena       = 0x0010ULL;
-constexpr uintptr_t kOffWorldRendererSettings    = 0x00C8ULL;
+constexpr uintptr_t kOffWorldRendererSettings    = ru::frostbite::render::kOffWorldRendererSettings;
 constexpr uintptr_t kOffWorldRendererViewsBase   = 0x0280ULL;
 constexpr uintptr_t kStrideWorldRendererView     = 0x32A00ULL;
 constexpr size_t    kWorldRendererViewCount      = 2u;
@@ -71,7 +71,7 @@ constexpr uintptr_t kOffWrsPlanarEnable          = 0x02B1ULL;
 
 constexpr uintptr_t kOffViewPlanarBase           = 0x04B0ULL; // 7 pointers: 4 textures + 3 RTVs
 constexpr size_t    kPlanarSlotCount             = 7u;
-constexpr uintptr_t kOffViewCurrCameraY          = 0x05D0ULL + 0x0034ULL; // currView.m_transform.trans.y
+constexpr uintptr_t kOffViewCurrCameraY          = ru::frostbite::render::kOffViewCurrRenderView + 0x0034ULL; // currView.m_transform.trans.y
 constexpr uintptr_t kOffViewPlanarCurrRenderView = 0x1930ULL; // m_planarReflectionView.currRenderView
 constexpr uintptr_t kOffViewPlanarCullRenderView = 0x1DC0ULL; // m_planarReflectionView.cullRenderView
 constexpr uintptr_t kOffViewPlanarVertBlur       = 0x32370ULL;
@@ -157,9 +157,6 @@ struct PlanarViewSlot {
 };
 
 constexpr size_t kMaxTrackedPlanarViews = 8u;
-
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookInline> g_prepareViewHook{};
 ru::NoDestruct<SafetyHookInline> g_viewTargetsDtorHook{};

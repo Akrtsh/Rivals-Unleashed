@@ -4,6 +4,7 @@
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -35,8 +36,8 @@ namespace {
 //   0x1406e1f68: lea r8, [rbp + 0xe0]            ; FinalPostParams* (+0x00 = PostProcessView*)
 //   0x1406e1f6f: mov rdx, r14                    ; Dx11RenderContext*
 //   0x1406e1f72: mov rcx, qword ptr [r15 + 0xa8] ; PostProcessSystem*
-constexpr uintptr_t kAddrWorldRendererDrawViewStart       = 0x1406DF0C0ULL;
-constexpr uintptr_t kAddrWorldRendererDrawViewEnd         = 0x1406E2B9CULL;
+constexpr uintptr_t kAddrWorldRendererDrawViewStart       = ru::frostbite::render::kAddrDrawRootViewBegin;
+constexpr uintptr_t kAddrWorldRendererDrawViewEnd         = ru::frostbite::render::kAddrDrawRootViewEnd;
 constexpr uintptr_t kAddrDrawViewBeforeFinalPostSite      = 0x1406E1F68ULL;
 
 // PostProcessSystem::drawFinalPost (.pdata 0x1405C38C0..0x1405C5513)
@@ -59,8 +60,8 @@ constexpr uintptr_t kAddrDx11TryMapEnd                    = 0x1405F7B65ULL;
 
 // Verified struct offsets:
 constexpr uintptr_t kOffWorldRendererFrameCount           = 0x0200ULL; // uint32_t frameCount
-constexpr uintptr_t kOffViewCurrRenderView                = 0x05D0ULL; // RenderView currView (+0x20 fwd, +0x30 pos)
-constexpr uintptr_t kOffViewIsCameraCut                   = 0x1810ULL; // uint8_t isCameraCut
+constexpr uintptr_t kOffViewCurrRenderView                = ru::frostbite::render::kOffViewCurrRenderView; // RenderView currView (+0x20 fwd, +0x30 pos)
+constexpr uintptr_t kOffViewIsCameraCut                   = ru::frostbite::render::kOffViewIsCameraCut; // uint8_t isCameraCut
 
 constexpr uintptr_t kOffPpSystemSettings                  = 0x0008ULL; // GlobalPostProcessSettings*
 constexpr uintptr_t kOffDx11CtxD3dContext                 = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
@@ -438,38 +439,24 @@ bool EnsureGpuResourcesLocked(ID3D11Device* dev) noexcept {
 
     ReleaseGpuResourcesLocked();
 
-    ID3DBlob* cs1Blob = nullptr;
-    ID3DBlob* cs2Blob = nullptr;
-    if (!CompileHlslShader("AutoExposureFix", kAutoExposureReduce1Hlsl, std::strlen(kAutoExposureReduce1Hlsl), "AutoExposureReduce1.hlsl", "CS_LogLumaReduce1", "cs_5_0", cs1Blob) ||
-        !CompileHlslShader("AutoExposureFix", kAutoExposureReduce2Hlsl, std::strlen(kAutoExposureReduce2Hlsl), "AutoExposureReduce2.hlsl", "CS_LogLumaReduce2", "cs_5_0", cs2Blob)) {
-        SafeRelease(cs1Blob);
-        SafeRelease(cs2Blob);
-        dev->AddRef();
-        g_gpu.device        = dev;
-        g_gpu.compileFailed = true;
-        return false;
-    }
-
-    HRESULT hr1 = dev->CreateComputeShader(cs1Blob->GetBufferPointer(), cs1Blob->GetBufferSize(), nullptr, &g_gpu.csReduce1);
-    HRESULT hr2 = dev->CreateComputeShader(cs2Blob->GetBufferPointer(), cs2Blob->GetBufferSize(), nullptr, &g_gpu.csReduce2);
-    SafeRelease(cs1Blob);
-    SafeRelease(cs2Blob);
-    if (FAILED(hr1) || FAILED(hr2) || !g_gpu.csReduce1 || !g_gpu.csReduce2) {
+    if (!CompileAndCreateComputeShader(
+            dev, "AutoExposureFix",
+            kAutoExposureReduce1Hlsl, std::strlen(kAutoExposureReduce1Hlsl),
+            "AutoExposureReduce1.hlsl", "CS_LogLumaReduce1",
+            g_gpu.csReduce1) ||
+        !CompileAndCreateComputeShader(
+            dev, "AutoExposureFix",
+            kAutoExposureReduce2Hlsl, std::strlen(kAutoExposureReduce2Hlsl),
+            "AutoExposureReduce2.hlsl", "CS_LogLumaReduce2",
+            g_gpu.csReduce2)) {
         ReleaseGpuResourcesLocked();
         dev->AddRef();
         g_gpu.device        = dev;
         g_gpu.compileFailed = true;
-        ru::log::Warn("AutoExposureFix: CreateComputeShader failed (hr1=0x%08lX, hr2=0x%08lX).",
-                      static_cast<unsigned long>(hr1), static_cast<unsigned long>(hr2));
         return false;
     }
 
-    D3D11_BUFFER_DESC cbDesc{};
-    cbDesc.ByteWidth      = sizeof(AutoExposureCB);
-    cbDesc.Usage          = D3D11_USAGE_DYNAMIC;
-    cbDesc.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
-    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(dev->CreateBuffer(&cbDesc, nullptr, &g_gpu.cbParams)) || !g_gpu.cbParams) {
+    if (!CreateDynamicConstantBuffer(dev, sizeof(AutoExposureCB), g_gpu.cbParams)) {
         ReleaseGpuResourcesLocked();
         return false;
     }
@@ -541,40 +528,15 @@ bool DispatchLuminanceReductionSeh(
     }
 
     bool ok = false;
-    ID3D11DeviceContext1* d3dCtx1 = nullptr;
-    ID3D11RenderTargetView* prevRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    ID3D11DepthStencilView* prevDsv = nullptr;
-    ID3D11ComputeShader* prevCs = nullptr;
-    SavedConstantBuffers<1> prevCsCb0{};
-    ID3D11ShaderResourceView* prevCsSrv0 = nullptr;
-    ID3D11UnorderedAccessView* prevCsUav0 = nullptr;
+    SavedCsState<1u, 1u, 0u, 1u, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> saved{};
     bool stateSaved = false;
 
     __try {
-        (void)d3dCtx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&d3dCtx1));
-
-        // Save raw D3D11 OM + CS bindings so Frostbite's Dx11RenderContext state caches
-        // and any active RTV/SRV bindings are completely unaffected.
-        d3dCtx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, &prevDsv);
-        d3dCtx->CSGetShader(&prevCs, nullptr, nullptr);
-        prevCsCb0.SaveCS(d3dCtx, 0u, d3dCtx1);
-        d3dCtx->CSGetShaderResources(0u, 1u, &prevCsSrv0);
-        d3dCtx->CSGetUnorderedAccessViews(0u, 1u, &prevCsUav0);
+        // Saves OM RTVs/DSV + CS bindings and unbinds RTVs before binding HDR as CS SRV.
+        saved.Save(d3dCtx);
         stateSaved = true;
 
-        // Upload CB params
-        D3D11_MAPPED_SUBRESOURCE mappedCb{};
-        if (SUCCEEDED(d3dCtx->Map(g_gpu.cbParams, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mappedCb)) &&
-            mappedCb.pData != nullptr) {
-            std::memcpy(mappedCb.pData, &cbData, sizeof(cbData));
-            d3dCtx->Unmap(g_gpu.cbParams, 0u);
-
-            // Unbind RTVs before binding HDR scene texture as CS SRV to prevent D3D11 hazard.
-            ID3D11RenderTargetView* nullRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-            d3dCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, nullRtvs, nullptr);
-
-            ID3D11ShaderResourceView* nullSrv = nullptr;
-            ID3D11UnorderedAccessView* nullUav = nullptr;
+        if (UpdateDynamicConstantBuffer(d3dCtx, g_gpu.cbParams, cbData)) {
             static constexpr UINT kKeepUavCount = ~0u;
 
             // Pass 1: full-coverage strided reduction -> 256 partial (sum, count) pairs.
@@ -585,8 +547,7 @@ bool DispatchLuminanceReductionSeh(
             d3dCtx->Dispatch(kGridDimX, kGridDimY, 1u);
 
             // Unbind Pass 1 UAV before binding partialBuf as Pass 2 SRV.
-            d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &nullUav, &kKeepUavCount);
-            d3dCtx->CSSetShaderResources(0u, 1u, &nullSrv);
+            UnbindCsResources(d3dCtx, 1u, 1u);
 
             // Pass 2: 256 -> 1 final FP32 reduction.
             d3dCtx->CSSetShader(g_gpu.csReduce2, nullptr, 0u);
@@ -595,8 +556,7 @@ bool DispatchLuminanceReductionSeh(
             d3dCtx->Dispatch(1u, 1u, 1u);
 
             // Unbind Pass 2 resources before staging copy and state restore.
-            d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &nullUav, &kKeepUavCount);
-            d3dCtx->CSSetShaderResources(0u, 1u, &nullSrv);
+            UnbindCsResources(d3dCtx, 1u, 1u);
 
             d3dCtx->CopyResource(destStagingBuf, g_gpu.finalBuf);
             ok = true;
@@ -606,27 +566,10 @@ bool DispatchLuminanceReductionSeh(
     }
 
     if (stateSaved) {
-        ID3D11UnorderedAccessView* nullUav = nullptr;
-        ID3D11ShaderResourceView* nullSrv = nullptr;
-        static constexpr UINT kKeepUavCount = ~0u;
-        d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &nullUav, &kKeepUavCount);
-        d3dCtx->CSSetShaderResources(0u, 1u, &nullSrv);
-        d3dCtx->CSSetShader(prevCs, nullptr, 0u);
-        prevCsCb0.RestoreCS(d3dCtx, 0u, d3dCtx1);
-        d3dCtx->CSSetShaderResources(0u, 1u, &prevCsSrv0);
-        d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &prevCsUav0, &kKeepUavCount);
-        d3dCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, prevDsv);
+        saved.Restore(d3dCtx);
+    } else {
+        saved.Release();
     }
-
-    for (auto& rtv : prevRtvs) {
-        SafeRelease(rtv);
-    }
-    SafeRelease(prevDsv);
-    SafeRelease(prevCs);
-    prevCsCb0.Release();
-    SafeRelease(prevCsSrv0);
-    SafeRelease(prevCsUav0);
-    SafeRelease(d3dCtx1);
     return ok;
 }
 
@@ -664,15 +607,9 @@ bool QueryHdrTextureDimsSeh(
         return false;
     }
     bool ok = false;
-    ID3D11Resource* res = nullptr;
-    ID3D11Texture2D* tex2d = nullptr;
     __try {
-        hdrSrv->GetResource(&res);
-        if (res != nullptr &&
-            SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex2d))) &&
-            tex2d != nullptr) {
-            D3D11_TEXTURE2D_DESC desc{};
-            tex2d->GetDesc(&desc);
+        D3D11_TEXTURE2D_DESC desc{};
+        if (QueryViewTexture2DDesc(hdrSrv, desc)) {
             outW = desc.Width;
             outH = desc.Height;
             outSampleCount = desc.SampleDesc.Count;
@@ -681,8 +618,6 @@ bool QueryHdrTextureDimsSeh(
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ok = false;
     }
-    SafeRelease(tex2d);
-    SafeRelease(res);
     return ok;
 }
 
@@ -733,7 +668,7 @@ void OnDrawViewBeforeFinalPostMid(SafetyHookContext& ctx) {
         return;
     }
 
-    AcquireSRWLockExclusive(&g_stateLock);
+    ru::SrwExclusiveLock lock(g_stateLock);
     if (ViewAeState* st = GetOrCreateViewLocked(ppViewAddr)) {
         bool isCut = (nativeCut != 0u) || !st->hasCameraHistory;
         if (!isCut) {
@@ -769,7 +704,6 @@ void OnDrawViewBeforeFinalPostMid(SafetyHookContext& ctx) {
         st->lastCamFwd[1]    = camFwd[1];
         st->lastCamFwd[2]    = camFwd[2];
     }
-    ReleaseSRWLockExclusive(&g_stateLock);
 }
 
 // Hook 2: PostProcessSystem::drawFinalPost @ 0x1405C3D64 -> resume @ 0x1405C402B
@@ -871,11 +805,12 @@ void OnDrawFinalPostAutoExposureMid(SafetyHookContext& ctx) {
     // When ForceExposure != -1.0f, skip GPU luminance dispatch AND skip the staging copy
     // so stale values never pollute the 4-frame readback ring.
     if (std::isfinite(forceExposure) && forceExposure != -1.0f) {
-        AcquireSRWLockExclusive(&g_stateLock);
-        if (ViewAeState* st = GetOrCreateViewLocked(ppViewAddr)) {
-            st->wasForced = true;
+        {
+            ru::SrwExclusiveLock lock(g_stateLock);
+            if (ViewAeState* st = GetOrCreateViewLocked(ppViewAddr)) {
+                st->wasForced = true;
+            }
         }
-        ReleaseSRWLockExclusive(&g_stateLock);
         commitAndResume(forceExposure, forceExposure, false, true);
         return;
     }
@@ -1106,9 +1041,8 @@ void ShutdownAutoExposureFix() noexcept {
         ru::log::Warn("AutoExposureFix: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
         return;
     }
-    AcquireSRWLockExclusive(&g_stateLock);
+    ru::SrwExclusiveLock lock(g_stateLock);
     ReleaseGpuResourcesLocked();
-    ReleaseSRWLockExclusive(&g_stateLock);
 }
 
 } // namespace

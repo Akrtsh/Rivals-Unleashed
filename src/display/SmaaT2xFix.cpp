@@ -53,7 +53,7 @@ constexpr uintptr_t kAddrDrawSmaaTemporalReprojection = 0x1405CB610ULL;
 // PostProcessSystem::drawQuad (0x1405C90F0..0x1405C915C)
 constexpr uintptr_t kAddrPostProcessDrawQuad          = 0x1405C90F0ULL;
 // RenderView::updateMatrices (0x1405B22C0): refreshes cached projectionMatrix (+0x2D0) when dirty (+0x90 & 1)
-constexpr uintptr_t kAddrRenderViewUpdateMatrices     = 0x1405B22C0ULL;
+constexpr uintptr_t kAddrRenderViewUpdateMatrices     = ru::frostbite::render::kAddrRenderViewUpdateMatrices;
 
 // Verified Frostbite global shader parameter IDs used by drawSmaaEdgeDetection & drawSmaaTemporalReprojection:
 constexpr uintptr_t kGlobalParamMainTexture  = 0x141D360BCULL; // t0 (srcColor / currColor)
@@ -62,16 +62,16 @@ constexpr uintptr_t kGlobalParamMainTexture4 = 0x141D360C8ULL; // t3 (repurposed
 constexpr uintptr_t kGlobalParamRcpFrame     = 0x141D362ACULL; // cb0[0] (rcpFrame)
 
 // Verified WorldRenderer / WorldRendererView / RenderView / Dx11RenderContext offsets:
-constexpr uintptr_t kOffWorldRendererSettings     = 0x00C8ULL;  // WorldRenderSettings*
+constexpr uintptr_t kOffWorldRendererSettings     = ru::frostbite::render::kOffWorldRendererSettings;  // WorldRenderSettings*
 constexpr uintptr_t kOffWorldRendererFrameCount   = 0x0200ULL;  // uint32_t frameCount
 constexpr uintptr_t kOffWrsReadOnlyDepthEnable    = 0x0115ULL;  // bool ReadOnlyDepthEnable
 
-constexpr uintptr_t kOffViewDepthTexReadOnly      = 0x00E8ULL;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable != 0)
+constexpr uintptr_t kOffViewDepthTexReadOnly      = ru::frostbite::render::kOffViewDepthTexReadOnly;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable != 0)
 constexpr uintptr_t kOffViewDepthTexFallback      = 0x0508ULL;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable == 0)
 constexpr uintptr_t kOffViewIndex                 = ru::frostbite::render::kOffViewIndex;  // uint32_t viewIndex (0..1)
-constexpr uintptr_t kOffViewCurrRenderView        = 0x05D0ULL;  // RenderView currView (jittered)
+constexpr uintptr_t kOffViewCurrRenderView        = ru::frostbite::render::kOffViewCurrRenderView;  // RenderView currView (jittered)
 constexpr uintptr_t kOffViewPrevRenderView        = 0x0EF0ULL;  // RenderView prevView (un-jittered)
-constexpr uintptr_t kOffViewIsCameraCut           = 0x1810ULL;  // uint8_t isCameraCut (WorldViewParams + 0x12A0)
+constexpr uintptr_t kOffViewIsCameraCut           = ru::frostbite::render::kOffViewIsCameraCut;  // uint8_t isCameraCut (WorldViewParams + 0x12A0)
 constexpr uintptr_t kOffViewInternalWidth         = ru::frostbite::render::kOffViewInternalWidth; // uint32_t scaled internal width
 constexpr uintptr_t kOffViewInternalHeight        = ru::frostbite::render::kOffViewInternalHeight; // uint32_t scaled internal height
 
@@ -79,10 +79,10 @@ constexpr uintptr_t kOffRenderViewTransform       = 0x0000ULL;  // float[4][4] r
 constexpr uintptr_t kOffRenderViewJitterOffset    = ru::frostbite::render::kOffRenderViewViewportOff;  // float2 (jx, jy) in screen fraction
 constexpr uintptr_t kOffRenderViewProjType        = 0x0060ULL;  // uint32_t projectionType (0 = perspective, non-zero = ortho)
 constexpr uintptr_t kOffRenderViewDirtyFlags      = 0x0090ULL;  // uint32_t dirty bitmask (bit 0 = matrices dirty)
-constexpr uintptr_t kOffRenderViewProjMatrix      = 0x02D0ULL;  // float[4][4] row-vector projection matrix
+constexpr uintptr_t kOffRenderViewProjMatrix      = ru::frostbite::render::kOffRenderViewProjMatrix;  // float[4][4] row-vector projection matrix
 
 constexpr uintptr_t kOffPpDrawCtxRcpFrame         = 0x0010ULL;  // float4 rcpFrame
-constexpr uintptr_t kOffPpDrawCtxRenderContext    = 0x0030ULL;  // Dx11RenderContext*
+constexpr uintptr_t kOffPpDrawCtxRenderContext    = ru::frostbite::render::kOffPpDrawCtxRenderContext;  // Dx11RenderContext*
 constexpr uintptr_t kOffDx11CtxD3D11Context       = ru::frostbite::render::kOffDx11CtxD3dContext;  // ID3D11DeviceContext*
 constexpr uintptr_t kOffDx11CtxCachedPS           = 0x1D00ULL;  // cached Dx11PixelShader*
 
@@ -480,9 +480,6 @@ ID3D11PixelShader* g_staticPS = nullptr;
 ID3D11PixelShader* g_cutPS = nullptr;
 ID3D11Buffer* g_cb1 = nullptr;
 bool g_shaderCompileFailed = false;
-
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookMid>    g_captureSmaaT2xMidHook{};
 ru::NoDestruct<SafetyHookInline> g_drawSmaaEdgeHook{};
@@ -893,6 +890,31 @@ bool ReadPpDrawCtxSeh(
     }
 }
 
+constexpr D3D_SHADER_MACRO kSmaaReact0[] = {{"USE_REACTIVE", "0"}, {nullptr, nullptr}};
+constexpr D3D_SHADER_MACRO kSmaaReact1[] = {{"USE_REACTIVE", "1"}, {nullptr, nullptr}};
+
+struct SmaaShaderSpec {
+    const char*             src;
+    size_t                  len;
+    const char*             name;
+    const char*             entry;
+    const D3D_SHADER_MACRO* defs;
+    ID3D11PixelShader**     dst;
+};
+
+const SmaaShaderSpec kSmaaShaders[] = {
+    {kSmaaEdgeDetectionHlsl,  sizeof(kSmaaEdgeDetectionHlsl) - 1,  "SmaaEdgeDetection.hlsl",   "main_pred",        nullptr,     &g_edgePredPS},
+    {kSmaaEdgeDetectionHlsl,  sizeof(kSmaaEdgeDetectionHlsl) - 1,  "SmaaEdgeDetection.hlsl",   "main_nopred",      nullptr,     &g_edgeNoPredPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_stdz",     kSmaaReact0, &g_mvStdZPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_revz",     kSmaaReact0, &g_mvRevZPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_stdz",     kSmaaReact1, &g_mvStdZReactPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_revz",     kSmaaReact1, &g_mvRevZReactPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_moving_stdz", nullptr,     &g_movingStdZPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_moving_revz", nullptr,     &g_movingRevZPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_static",      nullptr,     &g_staticPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_cut",         nullptr,     &g_cutPS},
+};
+
 bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noexcept {
     outDeviceChanged = false;
     if (!device || g_shuttingDown.load(std::memory_order_acquire)) {
@@ -914,29 +936,7 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
     g_cachedDevice = device;
     g_shaderCompileFailed = false;
 
-    static const D3D_SHADER_MACRO kReact0[] = {{"USE_REACTIVE", "0"}, {nullptr, nullptr}};
-    static const D3D_SHADER_MACRO kReact1[] = {{"USE_REACTIVE", "1"}, {nullptr, nullptr}};
-
-    const struct {
-        const char*             src;
-        size_t                  len;
-        const char*             name;
-        const char*             entry;
-        const D3D_SHADER_MACRO* defs;
-        ID3D11PixelShader**     dst;
-    } kShaders[] = {
-        {kSmaaEdgeDetectionHlsl,  sizeof(kSmaaEdgeDetectionHlsl) - 1,  "SmaaEdgeDetection.hlsl",   "main_pred",        nullptr, &g_edgePredPS},
-        {kSmaaEdgeDetectionHlsl,  sizeof(kSmaaEdgeDetectionHlsl) - 1,  "SmaaEdgeDetection.hlsl",   "main_nopred",      nullptr, &g_edgeNoPredPS},
-        {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_stdz",     kReact0, &g_mvStdZPS},
-        {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_revz",     kReact0, &g_mvRevZPS},
-        {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_stdz",     kReact1, &g_mvStdZReactPS},
-        {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_revz",     kReact1, &g_mvRevZReactPS},
-        {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_moving_stdz", nullptr, &g_movingStdZPS},
-        {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_moving_revz", nullptr, &g_movingRevZPS},
-        {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_static",      nullptr, &g_staticPS},
-        {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_cut",         nullptr, &g_cutPS},
-    };
-    for (const auto& s : kShaders) {
+    for (const auto& s : kSmaaShaders) {
         if (!CompileAndCreatePixelShader(device, "SmaaT2xFix", s.src, s.len, s.name, s.entry, *s.dst, s.defs)) {
             ReleaseD3DResourcesLocked();
             g_cachedDevice = device;
@@ -1239,22 +1239,18 @@ bool ExecuteCustomTemporalReprojectionSeh(
         // 2. Upload per-frame constants into cb1 (skipped on camera-cut 1-tap passthrough).
         bool cbReady = true;
         if (!effectiveCut) {
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (SUCCEEDED(d3dCtx->Map(cbLocal, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
-                SmaaT2xConstantBuffer cb{};
-                std::memcpy(cb.reprojX, frame.reprojX, sizeof(cb.reprojX));
-                std::memcpy(cb.reprojY, frame.reprojY, sizeof(cb.reprojY));
-                std::memcpy(cb.reprojZ, frame.reprojZ, sizeof(cb.reprojZ));
-                std::memcpy(cb.reprojW, frame.reprojW, sizeof(cb.reprojW));
-                cb.rcpFrame[0]     = 1.0f / static_cast<float>(frame.width);
-                cb.rcpFrame[1]     = 1.0f / static_cast<float>(frame.height);
-                cb.frameSize[0]    = static_cast<float>(frame.width);
-                cb.frameSize[1]    = static_cast<float>(frame.height);
-                cb.maxBlendWeight  = 0.50f;
-                cb.useReactiveMask = (useMvPath && reactiveSrvLocal != nullptr) ? 1u : 0u;
-                std::memcpy(mapped.pData, &cb, sizeof(cb));
-                d3dCtx->Unmap(cbLocal, 0);
-
+            SmaaT2xConstantBuffer cb{};
+            std::memcpy(cb.reprojX, frame.reprojX, sizeof(cb.reprojX));
+            std::memcpy(cb.reprojY, frame.reprojY, sizeof(cb.reprojY));
+            std::memcpy(cb.reprojZ, frame.reprojZ, sizeof(cb.reprojZ));
+            std::memcpy(cb.reprojW, frame.reprojW, sizeof(cb.reprojW));
+            cb.rcpFrame[0]     = 1.0f / static_cast<float>(frame.width);
+            cb.rcpFrame[1]     = 1.0f / static_cast<float>(frame.height);
+            cb.frameSize[0]    = static_cast<float>(frame.width);
+            cb.frameSize[1]    = static_cast<float>(frame.height);
+            cb.maxBlendWeight  = 0.50f;
+            cb.useReactiveMask = (useMvPath && reactiveSrvLocal != nullptr) ? 1u : 0u;
+            if (UpdateDynamicConstantBuffer(d3dCtx, cbLocal, cb)) {
                 prevPsCb1.SavePS(d3dCtx, 1u);
                 d3dCtx->PSSetConstantBuffers(1, 1, &cbLocal);
                 swappedCb1 = true;
@@ -1649,28 +1645,10 @@ void InstallSmaaT2xFix() {
     ru::events::RegisterOnCleanExit(&ShutdownSmaaT2xFix);
 
     const bool smaaHighPrio = (Config::Get().antiAliasing == AntiAliasingMode::SmaaT2x);
-    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
-                              "SmaaEdgeDetection.hlsl", "main_pred", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
-    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
-                              "SmaaEdgeDetection.hlsl", "main_nopred", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
-    static const D3D_SHADER_MACRO kReact0[] = {{"USE_REACTIVE", "0"}, {nullptr, nullptr}};
-    static const D3D_SHADER_MACRO kReact1[] = {{"USE_REACTIVE", "1"}, {nullptr, nullptr}};
-    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
-                              "SmaaT2xReprojection.hlsl", "main_mv_stdz", "ps_5_0", kReact0, kD3dCompileOptLevel3, smaaHighPrio);
-    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
-                              "SmaaT2xReprojection.hlsl", "main_mv_revz", "ps_5_0", kReact0, kD3dCompileOptLevel3, smaaHighPrio);
-    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
-                              "SmaaT2xReprojection.hlsl", "main_mv_stdz", "ps_5_0", kReact1, kD3dCompileOptLevel3, smaaHighPrio);
-    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
-                              "SmaaT2xReprojection.hlsl", "main_mv_revz", "ps_5_0", kReact1, kD3dCompileOptLevel3, smaaHighPrio);
-    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
-                              "SmaaT2xReprojection.hlsl", "main_moving_stdz", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
-    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
-                              "SmaaT2xReprojection.hlsl", "main_moving_revz", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
-    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
-                              "SmaaT2xReprojection.hlsl", "main_static", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
-    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
-                              "SmaaT2xReprojection.hlsl", "main_cut", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
+    for (const auto& s : kSmaaShaders) {
+        PrecompileHlslShaderAsync("SmaaT2xFix", s.src, s.len, s.name, s.entry, "ps_5_0",
+                                  s.defs, kD3dCompileOptLevel3, smaaHighPrio);
+    }
 
     log::Debug("SmaaT2xFix: armed view-capture @ 0x%llX, edge @ 0x%llX (active=%d), and temporal reprojection @ 0x%llX.",
               static_cast<unsigned long long>(kAddrWorldRendererSmaaT2xHook),

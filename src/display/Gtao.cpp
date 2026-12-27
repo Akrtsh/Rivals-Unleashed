@@ -8,6 +8,7 @@
 #include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -28,7 +29,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <type_traits>
+#include <memory>
 
 namespace ru::display {
 namespace {
@@ -42,8 +43,8 @@ namespace {
 //   0x1406E0A47: 8B 96 60 05 00 00      mov edx, dword ptr [rsi + 0x560] ; viewIndex (rsi = WorldRendererView*)
 //   0x1406E0A4D: 49 8B CE               mov rcx, r14                     ; Dx11RenderContext*
 //   0x1406E0A50: E8 EB 8B ED FF         call 0x1405b9640                 ; HbaoSystem::drawHbaoThunk
-constexpr uintptr_t kAddrDrawViewRoot       = 0x1406DF0C0ULL;
-constexpr uintptr_t kAddrDrawViewEnd        = 0x1406E2B9CULL;
+constexpr uintptr_t kAddrDrawViewRoot       = ru::frostbite::render::kAddrDrawRootViewBegin;
+constexpr uintptr_t kAddrDrawViewEnd        = ru::frostbite::render::kAddrDrawRootViewEnd;
 constexpr uintptr_t kAddrDrawViewHbaoMid    = 0x1406E0A47ULL;
 
 constexpr uint8_t kSigDrawViewHbaoMid[14] = {
@@ -175,9 +176,6 @@ static_assert(sizeof(GtaoCB) == 176, "GtaoCB size mismatch");
 // State & Hook Storage (Zero thread_local, Trivially Destructible Statics)
 // ============================================================================
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-
 ru::NoDestruct<SafetyHookMid>    g_drawViewHbaoMidHook{};
 ru::NoDestruct<SafetyHookInline> g_drawHbaoHook{};
 ru::NoDestruct<SafetyHookInline> g_hbaoInitHook{};
@@ -214,8 +212,47 @@ struct CapturedViewGBuffer {
 SRWLOCK g_captureLock = SRWLOCK_INIT;
 CapturedViewGBuffer g_capturedView{};
 
-struct GtaoD3DResources {
-    ID3D11Device*             device            = nullptr;
+constexpr D3D_SHADER_MACRO kMacrosGtaoStatic[] = {
+    { "RU_GTAO_TEMPORAL", "0" },
+    { nullptr, nullptr },
+};
+constexpr D3D_SHADER_MACRO kMacrosGtaoTemporal[] = {
+    { "RU_GTAO_TEMPORAL", "1" },
+    { nullptr, nullptr },
+};
+
+struct GtaoShaderSpec {
+    const char*             prefix;
+    size_t                  prefixLen;
+    const char*             src;
+    size_t                  srcLen;
+    const char*             sourceName;
+    const char*             entryPoint;
+    const char*             target;
+    const D3D_SHADER_MACRO* defines;
+};
+
+constexpr GtaoShaderSpec kGtaoShaders[7] = {
+    {nullptr, 0u, kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u,
+     "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", "vs_5_0", nullptr},
+    {gtao_detail::kHlslGtaoCommon, sizeof(gtao_detail::kHlslGtaoCommon) - 1u,
+     gtao_detail::kHlslGtaoPrefilterCs, sizeof(gtao_detail::kHlslGtaoPrefilterCs) - 1u,
+     "CS_GtaoPrefilterDepth", "CS_GtaoPrefilterDepth", "cs_5_0", nullptr},
+    {gtao_detail::kHlslGtaoCommon, sizeof(gtao_detail::kHlslGtaoCommon) - 1u,
+     gtao_detail::kHlslGtaoMainCs, sizeof(gtao_detail::kHlslGtaoMainCs) - 1u,
+     "CS_GtaoMain_Static", "CS_GtaoMain", "cs_5_0", kMacrosGtaoStatic},
+    {gtao_detail::kHlslGtaoCommon, sizeof(gtao_detail::kHlslGtaoCommon) - 1u,
+     gtao_detail::kHlslGtaoMainCs, sizeof(gtao_detail::kHlslGtaoMainCs) - 1u,
+     "CS_GtaoMain_Temporal", "CS_GtaoMain", "cs_5_0", kMacrosGtaoTemporal},
+    {nullptr, 0u, gtao_detail::kHlslGtaoDenoiseCs, sizeof(gtao_detail::kHlslGtaoDenoiseCs) - 1u,
+     "CS_GtaoDenoise_Static", "CS_GtaoDenoise", "cs_5_0", kMacrosGtaoStatic},
+    {nullptr, 0u, gtao_detail::kHlslGtaoDenoiseCs, sizeof(gtao_detail::kHlslGtaoDenoiseCs) - 1u,
+     "CS_GtaoDenoise_Temporal", "CS_GtaoDenoise", "cs_5_0", kMacrosGtaoTemporal},
+    {nullptr, 0u, gtao_detail::kHlslGtaoCompositePs, sizeof(gtao_detail::kHlslGtaoCompositePs) - 1u,
+     "PS_GtaoComposite", "PS_GtaoComposite", "ps_5_0", nullptr},
+};
+
+struct GtaoStaticResources {
     ID3D11VertexShader*       vs                = nullptr;
     ID3D11ComputeShader*      csPrefilter       = nullptr;
     ID3D11ComputeShader*      csMain            = nullptr;
@@ -236,211 +273,162 @@ struct GtaoD3DResources {
     ID3D11Texture2D*          hilbertLutTex     = nullptr;
     ID3D11ShaderResourceView* hilbertLutSrv     = nullptr;
 
-    uint32_t                  width                = 0;
-    uint32_t                  height               = 0;
-    uint32_t                  aoWidth              = 0;
-    uint32_t                  aoHeight             = 0;
-    ID3D11Texture2D*          depthPyrTex          = nullptr;
-    ID3D11ShaderResourceView* depthPyrSrv          = nullptr;
-    ID3D11UnorderedAccessView* depthPyrUav[kDepthPyramidMips]{};
-    ID3D11Texture2D*          aoRawTex             = nullptr;
-    ID3D11ShaderResourceView* aoRawSrv             = nullptr;
-    ID3D11UnorderedAccessView* aoRawUav            = nullptr;
-    ID3D11Texture2D*          aoDenTex             = nullptr;
-    ID3D11ShaderResourceView* aoDenSrv             = nullptr;
-    ID3D11UnorderedAccessView* aoDenUav            = nullptr;
+    ~GtaoStaticResources() noexcept {
+        SafeRelease(hilbertLutSrv);
+        SafeRelease(hilbertLutTex);
+        SafeRelease(blackSrv);
+        SafeRelease(blackTex);
+        SafeRelease(bsOpaque);
+        SafeRelease(bsMultiply);
+        SafeRelease(ds);
+        SafeRelease(rs);
+        SafeRelease(linearClamp);
+        SafeRelease(pointClamp);
+        SafeRelease(cbGtao);
+        SafeRelease(cbPrefilter);
+        SafeRelease(psComposite);
+        SafeRelease(csDenoiseTemporal);
+        SafeRelease(csDenoise);
+        SafeRelease(csMainTemporal);
+        SafeRelease(csMain);
+        SafeRelease(csPrefilter);
+        SafeRelease(vs);
+    }
 
+    GtaoStaticResources() = default;
+    GtaoStaticResources(const GtaoStaticResources&) = delete;
+    GtaoStaticResources& operator=(const GtaoStaticResources&) = delete;
+};
+
+struct GtaoTargetResources {
+    uint32_t                   width    = 0u;
+    uint32_t                   height   = 0u;
+    uint32_t                   aoWidth  = 0u;
+    uint32_t                   aoHeight = 0u;
+    ID3D11Texture2D*           depthPyrTex = nullptr;
+    ID3D11ShaderResourceView*  depthPyrSrv = nullptr;
+    ID3D11UnorderedAccessView* depthPyrUav[kDepthPyramidMips]{};
+    ID3D11Texture2D*           aoRawTex    = nullptr;
+    ID3D11ShaderResourceView*  aoRawSrv    = nullptr;
+    ID3D11UnorderedAccessView* aoRawUav    = nullptr;
+    ID3D11Texture2D*           aoDenTex    = nullptr;
+    ID3D11ShaderResourceView*  aoDenSrv    = nullptr;
+    ID3D11UnorderedAccessView* aoDenUav    = nullptr;
     ID3D11Texture2D*           prevAoTex[2]{};
     ID3D11ShaderResourceView*  prevAoSrv[2]{};
     ID3D11UnorderedAccessView* prevAoUav[2]{};
     ID3D11Texture2D*           prevGuideTex[2]{};
     ID3D11ShaderResourceView*  prevGuideSrv[2]{};
     ID3D11UnorderedAccessView* prevGuideUav[2]{};
-    uint32_t                   temporalCurrIdx     = 0u;
-    bool                       temporalHistoryValid = false;
-    int32_t                    lastDebugAoIdx      = -1;
+
+    ~GtaoTargetResources() noexcept {
+        for (uint32_t i = 0; i < 2u; ++i) {
+            SafeRelease(prevGuideUav[i]);
+            SafeRelease(prevGuideSrv[i]);
+            SafeRelease(prevGuideTex[i]);
+            SafeRelease(prevAoUav[i]);
+            SafeRelease(prevAoSrv[i]);
+            SafeRelease(prevAoTex[i]);
+        }
+        for (uint32_t i = 0; i < kDepthPyramidMips; ++i) {
+            SafeRelease(depthPyrUav[i]);
+        }
+        SafeRelease(depthPyrSrv);
+        SafeRelease(depthPyrTex);
+        SafeRelease(aoRawUav);
+        SafeRelease(aoRawSrv);
+        SafeRelease(aoRawTex);
+        SafeRelease(aoDenUav);
+        SafeRelease(aoDenSrv);
+        SafeRelease(aoDenTex);
+    }
+
+    GtaoTargetResources() = default;
+    GtaoTargetResources(const GtaoTargetResources&) = delete;
+    GtaoTargetResources& operator=(const GtaoTargetResources&) = delete;
 };
 
-SRWLOCK g_d3dLock = SRWLOCK_INIT;
-GtaoD3DResources g_d3d{};
-bool g_compileFailed = false;
-const ID3D11Device* g_failedDevice = nullptr;
+struct GtaoD3DState {
+    ID3D11Device*                                 device               = nullptr;
+    std::shared_ptr<const GtaoStaticResources>    stat;
+    std::shared_ptr<const GtaoTargetResources>    targets;
+    uint32_t                                      temporalCurrIdx      = 0u;
+    bool                                          temporalHistoryValid = false;
+    int32_t                                       lastDebugAoIdx       = -1;
+};
 
-void ReleaseResolutionTargetsLocked() noexcept {
-    for (uint32_t i = 0; i < 2u; ++i) {
-        SafeRelease(g_d3d.prevGuideUav[i]);
-        SafeRelease(g_d3d.prevGuideSrv[i]);
-        SafeRelease(g_d3d.prevGuideTex[i]);
-        SafeRelease(g_d3d.prevAoUav[i]);
-        SafeRelease(g_d3d.prevAoSrv[i]);
-        SafeRelease(g_d3d.prevAoTex[i]);
-    }
-    g_d3d.temporalCurrIdx      = 0u;
-    g_d3d.temporalHistoryValid = false;
-    g_d3d.lastDebugAoIdx       = -1;
+SRWLOCK                      g_d3dLock = SRWLOCK_INIT;
+ru::NoDestruct<GtaoD3DState> g_d3d{};
+bool                         g_compileFailed = false;
+const ID3D11Device*          g_failedDevice  = nullptr;
 
-    for (uint32_t i = 0; i < kDepthPyramidMips; ++i) {
-        SafeRelease(g_d3d.depthPyrUav[i]);
-    }
-    SafeRelease(g_d3d.depthPyrSrv);
-    SafeRelease(g_d3d.depthPyrTex);
-
-    SafeRelease(g_d3d.aoRawUav);
-    SafeRelease(g_d3d.aoRawSrv);
-    SafeRelease(g_d3d.aoRawTex);
-
-    SafeRelease(g_d3d.aoDenUav);
-    SafeRelease(g_d3d.aoDenSrv);
-    SafeRelease(g_d3d.aoDenTex);
-
-    g_d3d.width    = 0;
-    g_d3d.height   = 0;
-    g_d3d.aoWidth  = 0;
-    g_d3d.aoHeight = 0;
+void ReleaseResolutionTargetsLocked(std::shared_ptr<const GtaoTargetResources>& outStale) noexcept {
+    outStale = std::move(g_d3d->targets);
+    g_d3d->temporalCurrIdx      = 0u;
+    g_d3d->temporalHistoryValid = false;
+    g_d3d->lastDebugAoIdx       = -1;
 }
 
-void ReleaseAllD3DResourcesLocked() noexcept {
-    ReleaseResolutionTargetsLocked();
-    SafeRelease(g_d3d.hilbertLutSrv);
-    SafeRelease(g_d3d.hilbertLutTex);
-    SafeRelease(g_d3d.blackSrv);
-    SafeRelease(g_d3d.blackTex);
-    SafeRelease(g_d3d.bsOpaque);
-    SafeRelease(g_d3d.bsMultiply);
-    SafeRelease(g_d3d.ds);
-    SafeRelease(g_d3d.rs);
-    SafeRelease(g_d3d.linearClamp);
-    SafeRelease(g_d3d.pointClamp);
-    SafeRelease(g_d3d.cbGtao);
-    SafeRelease(g_d3d.cbPrefilter);
-    SafeRelease(g_d3d.psComposite);
-    SafeRelease(g_d3d.csDenoiseTemporal);
-    SafeRelease(g_d3d.csDenoise);
-    SafeRelease(g_d3d.csMainTemporal);
-    SafeRelease(g_d3d.csMain);
-    SafeRelease(g_d3d.csPrefilter);
-    SafeRelease(g_d3d.vs);
-    SafeRelease(g_d3d.device);
+void ReleaseAllD3DResourcesLocked(
+    std::shared_ptr<const GtaoStaticResources>& outStaleStat,
+    std::shared_ptr<const GtaoTargetResources>& outStaleTargets) noexcept {
+    ReleaseResolutionTargetsLocked(outStaleTargets);
+    outStaleStat = std::move(g_d3d->stat);
+    SafeRelease(g_d3d->device);
 }
 
-constexpr D3D_SHADER_MACRO kMacrosGtaoStatic[] = {
-    { "RU_GTAO_TEMPORAL", "0" },
-    { nullptr, nullptr },
-};
-constexpr D3D_SHADER_MACRO kMacrosGtaoTemporal[] = {
-    { "RU_GTAO_TEMPORAL", "1" },
-    { nullptr, nullptr },
-};
-
-bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
-    if (g_d3d.device == dev && g_d3d.psComposite != nullptr) {
-        return true;
-    }
-    if ((g_d3d.device != nullptr && g_d3d.device != dev) ||
-        (g_failedDevice != nullptr && g_failedDevice != dev)) {
-        ReleaseAllD3DResourcesLocked();
-        g_compileFailed = false;
-        g_failedDevice  = nullptr;
-    }
-    if (g_compileFailed) {
-        return false;
-    }
-
-    ID3DBlob* vsBlob       = nullptr;
-    ID3DBlob* prefBlob     = nullptr;
-    ID3DBlob* mainBlob     = nullptr;
-    ID3DBlob* mainTempBlob = nullptr;
-    ID3DBlob* denBlob      = nullptr;
-    ID3DBlob* denTempBlob  = nullptr;
-    ID3DBlob* compBlob     = nullptr;
-
-    const bool compiled =
-        CompileHlslShader("Gtao", gtao_detail::kHlslGtaoVs, sizeof(gtao_detail::kHlslGtaoVs) - 1,
-                          "VS_GtaoFullscreen", "VS_GtaoFullscreen", "vs_5_0", vsBlob) &&
-        CompileHlslShader("Gtao", gtao_detail::kHlslGtaoPrefilterCs, sizeof(gtao_detail::kHlslGtaoPrefilterCs) - 1,
-                          "CS_GtaoPrefilterDepth", "CS_GtaoPrefilterDepth", "cs_5_0", prefBlob) &&
-        CompileHlslShader("Gtao", gtao_detail::kHlslGtaoMainCs, sizeof(gtao_detail::kHlslGtaoMainCs) - 1,
-                          "CS_GtaoMain_Static", "CS_GtaoMain", "cs_5_0", mainBlob, kMacrosGtaoStatic) &&
-        CompileHlslShader("Gtao", gtao_detail::kHlslGtaoMainCs, sizeof(gtao_detail::kHlslGtaoMainCs) - 1,
-                          "CS_GtaoMain_Temporal", "CS_GtaoMain", "cs_5_0", mainTempBlob, kMacrosGtaoTemporal) &&
-        CompileHlslShader("Gtao", gtao_detail::kHlslGtaoDenoiseCs, sizeof(gtao_detail::kHlslGtaoDenoiseCs) - 1,
-                          "CS_GtaoDenoise_Static", "CS_GtaoDenoise", "cs_5_0", denBlob, kMacrosGtaoStatic) &&
-        CompileHlslShader("Gtao", gtao_detail::kHlslGtaoDenoiseCs, sizeof(gtao_detail::kHlslGtaoDenoiseCs) - 1,
-                          "CS_GtaoDenoise_Temporal", "CS_GtaoDenoise", "cs_5_0", denTempBlob, kMacrosGtaoTemporal) &&
-        CompileHlslShader("Gtao", gtao_detail::kHlslGtaoCompositePs, sizeof(gtao_detail::kHlslGtaoCompositePs) - 1,
-                          "PS_GtaoComposite", "PS_GtaoComposite", "ps_5_0", compBlob);
-
-    if (!compiled) {
-        SafeRelease(vsBlob);
-        SafeRelease(prefBlob);
-        SafeRelease(mainBlob);
-        SafeRelease(mainTempBlob);
-        SafeRelease(denBlob);
-        SafeRelease(denTempBlob);
-        SafeRelease(compBlob);
-        g_compileFailed = true;
-        g_failedDevice  = dev;
-        return false;
-    }
-
-    bool ok = true;
-    ok = ok && SUCCEEDED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &g_d3d.vs));
-    ok = ok && SUCCEEDED(dev->CreateComputeShader(prefBlob->GetBufferPointer(), prefBlob->GetBufferSize(), nullptr, &g_d3d.csPrefilter));
-    ok = ok && SUCCEEDED(dev->CreateComputeShader(mainBlob->GetBufferPointer(), mainBlob->GetBufferSize(), nullptr, &g_d3d.csMain));
-    ok = ok && SUCCEEDED(dev->CreateComputeShader(mainTempBlob->GetBufferPointer(), mainTempBlob->GetBufferSize(), nullptr, &g_d3d.csMainTemporal));
-    ok = ok && SUCCEEDED(dev->CreateComputeShader(denBlob->GetBufferPointer(), denBlob->GetBufferSize(), nullptr, &g_d3d.csDenoise));
-    ok = ok && SUCCEEDED(dev->CreateComputeShader(denTempBlob->GetBufferPointer(), denTempBlob->GetBufferSize(), nullptr, &g_d3d.csDenoiseTemporal));
-    ok = ok && SUCCEEDED(dev->CreatePixelShader(compBlob->GetBufferPointer(), compBlob->GetBufferSize(), nullptr, &g_d3d.psComposite));
-
-    SafeRelease(vsBlob);
-    SafeRelease(prefBlob);
-    SafeRelease(mainBlob);
-    SafeRelease(mainTempBlob);
-    SafeRelease(denBlob);
-    SafeRelease(denTempBlob);
-    SafeRelease(compBlob);
+std::shared_ptr<GtaoStaticResources> CreateStaticResources(ID3D11Device* dev) noexcept {
+    auto s = std::make_shared<GtaoStaticResources>();
+    const bool okShaders =
+        CompileAndCreateVertexShader(
+            dev, "Gtao",
+            kGtaoShaders[0].src, kGtaoShaders[0].srcLen,
+            kGtaoShaders[0].sourceName, kGtaoShaders[0].entryPoint,
+            s->vs) &&
+        CompileAndCreateComputeShaderWithPrefix(
+            dev, "Gtao",
+            kGtaoShaders[1].prefix, kGtaoShaders[1].prefixLen,
+            kGtaoShaders[1].src, kGtaoShaders[1].srcLen,
+            kGtaoShaders[1].sourceName, kGtaoShaders[1].entryPoint,
+            s->csPrefilter) &&
+        CompileAndCreateComputeShaderWithPrefix(
+            dev, "Gtao",
+            kGtaoShaders[2].prefix, kGtaoShaders[2].prefixLen,
+            kGtaoShaders[2].src, kGtaoShaders[2].srcLen,
+            kGtaoShaders[2].sourceName, kGtaoShaders[2].entryPoint,
+            s->csMain, kGtaoShaders[2].defines) &&
+        CompileAndCreateComputeShaderWithPrefix(
+            dev, "Gtao",
+            kGtaoShaders[3].prefix, kGtaoShaders[3].prefixLen,
+            kGtaoShaders[3].src, kGtaoShaders[3].srcLen,
+            kGtaoShaders[3].sourceName, kGtaoShaders[3].entryPoint,
+            s->csMainTemporal, kGtaoShaders[3].defines) &&
+        CompileAndCreateComputeShader(
+            dev, "Gtao",
+            kGtaoShaders[4].src, kGtaoShaders[4].srcLen,
+            kGtaoShaders[4].sourceName, kGtaoShaders[4].entryPoint,
+            s->csDenoise, kGtaoShaders[4].defines) &&
+        CompileAndCreateComputeShader(
+            dev, "Gtao",
+            kGtaoShaders[5].src, kGtaoShaders[5].srcLen,
+            kGtaoShaders[5].sourceName, kGtaoShaders[5].entryPoint,
+            s->csDenoiseTemporal, kGtaoShaders[5].defines) &&
+        CompileAndCreatePixelShader(
+            dev, "Gtao",
+            kGtaoShaders[6].src, kGtaoShaders[6].srcLen,
+            kGtaoShaders[6].sourceName, kGtaoShaders[6].entryPoint,
+            s->psComposite);
+    bool ok =
+        okShaders &&
+        CreateDynamicConstantBuffer(dev, sizeof(PrefilterCB), s->cbPrefilter) &&
+        CreateDynamicConstantBuffer(dev, sizeof(GtaoCB), s->cbGtao) &&
+        CreateClampSampler(dev, false, s->pointClamp) &&
+        CreateClampSampler(dev, true, s->linearClamp) &&
+        CreateCullNoneRasterizerState(dev, true, s->rs) &&
+        CreateDepthStencilState(dev, false, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_ALWAYS, s->ds) &&
+        CreateOpaqueBlendState(dev, s->bsOpaque, 1u);
 
     if (ok) {
-        D3D11_BUFFER_DESC cbDesc{};
-        cbDesc.Usage          = D3D11_USAGE_DYNAMIC;
-        cbDesc.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
-        cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-
-        cbDesc.ByteWidth = sizeof(PrefilterCB);
-        ok = ok && SUCCEEDED(dev->CreateBuffer(&cbDesc, nullptr, &g_d3d.cbPrefilter));
-
-        cbDesc.ByteWidth = sizeof(GtaoCB);
-        ok = ok && SUCCEEDED(dev->CreateBuffer(&cbDesc, nullptr, &g_d3d.cbGtao));
-    }
-
-    if (ok) {
-        D3D11_SAMPLER_DESC sd{};
-        sd.Filter         = D3D11_FILTER_MIN_MAG_MIP_POINT;
-        sd.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
-        sd.MinLOD         = 0.0f;
-        sd.MaxLOD         = D3D11_FLOAT32_MAX;
-        ok = ok && SUCCEEDED(dev->CreateSamplerState(&sd, &g_d3d.pointClamp));
-
-        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-        ok = ok && SUCCEEDED(dev->CreateSamplerState(&sd, &g_d3d.linearClamp));
-    }
-
-    if (ok) {
-        D3D11_RASTERIZER_DESC rd{};
-        rd.FillMode        = D3D11_FILL_SOLID;
-        rd.CullMode        = D3D11_CULL_NONE;
-        rd.DepthClipEnable = TRUE;
-        ok = ok && SUCCEEDED(dev->CreateRasterizerState(&rd, &g_d3d.rs));
-
-        D3D11_DEPTH_STENCIL_DESC dsd{};
-        dsd.DepthEnable    = FALSE;
-        dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-        dsd.StencilEnable  = FALSE;
-        ok = ok && SUCCEEDED(dev->CreateDepthStencilState(&dsd, &g_d3d.ds));
-
         // Hardware multiplicative composite onto m_hdrSceneRt (DestColor * SrcColor, preserving DestAlpha)
         D3D11_BLEND_DESC bdMul{};
         bdMul.RenderTarget[0].BlendEnable           = TRUE;
@@ -452,13 +440,7 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
         bdMul.RenderTarget[0].BlendOpAlpha          = D3D11_BLEND_OP_ADD;
         bdMul.RenderTarget[0].RenderTargetWriteMask =
             D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
-        ok = ok && SUCCEEDED(dev->CreateBlendState(&bdMul, &g_d3d.bsMultiply));
-
-        // Opaque blend for WorldViewMode_DynamicAO (0x14) debug view
-        D3D11_BLEND_DESC bdOpq{};
-        bdOpq.RenderTarget[0].BlendEnable           = FALSE;
-        bdOpq.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        ok = ok && SUCCEEDED(dev->CreateBlendState(&bdOpq, &g_d3d.bsOpaque));
+        ok = SUCCEEDED(dev->CreateBlendState(&bdMul, &s->bsMultiply)) && s->bsMultiply != nullptr;
     }
 
     if (ok) {
@@ -473,8 +455,8 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
         td.Usage            = D3D11_USAGE_IMMUTABLE;
         td.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
         D3D11_SUBRESOURCE_DATA initData{&zeroPx, 4, 0};
-        ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, &initData, &g_d3d.blackTex));
-        ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_d3d.blackTex, nullptr, &g_d3d.blackSrv));
+        ok = SUCCEEDED(dev->CreateTexture2D(&td, &initData, &s->blackTex)) &&
+             SUCCEEDED(dev->CreateShaderResourceView(s->blackTex, nullptr, &s->blackSrv));
     }
 
     if (ok) {
@@ -512,35 +494,26 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
         htd.Usage            = D3D11_USAGE_IMMUTABLE;
         htd.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
         D3D11_SUBRESOURCE_DATA hInit{hilbertData, 64u * sizeof(uint16_t), 0u};
-        ok = ok && SUCCEEDED(dev->CreateTexture2D(&htd, &hInit, &g_d3d.hilbertLutTex));
-        ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_d3d.hilbertLutTex, nullptr, &g_d3d.hilbertLutSrv));
+        ok = SUCCEEDED(dev->CreateTexture2D(&htd, &hInit, &s->hilbertLutTex)) &&
+             SUCCEEDED(dev->CreateShaderResourceView(s->hilbertLutTex, nullptr, &s->hilbertLutSrv));
     }
 
     if (!ok) {
         log::Error("Gtao: failed to create static D3D11 shaders/states.");
-        ReleaseAllD3DResourcesLocked();
-        g_compileFailed = true;
-        g_failedDevice  = dev;
-        return false;
+        return nullptr;
     }
-
-    dev->AddRef();
-    g_d3d.device   = dev;
-    g_failedDevice = nullptr;
-    return true;
+    return s;
 }
 
-bool EnsureResolutionTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) noexcept {
+std::shared_ptr<GtaoTargetResources> CreateResolutionTargets(ID3D11Device* dev, uint32_t w, uint32_t h) noexcept {
     if (w < 16U || h < 16U || w > 16384U || h > 16384U) {
-        return false;
+        return nullptr;
     }
-    if (g_d3d.width == w && g_d3d.height == h && g_d3d.depthPyrTex != nullptr && g_d3d.aoDenTex != nullptr) {
-        return true;
-    }
-    ReleaseResolutionTargetsLocked();
-
-    const uint32_t aoW = w;
-    const uint32_t aoH = h;
+    auto t = std::make_shared<GtaoTargetResources>();
+    t->width    = w;
+    t->height   = h;
+    t->aoWidth  = w;
+    t->aoHeight = h;
 
     bool ok = true;
     {
@@ -553,64 +526,29 @@ bool EnsureResolutionTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) no
         td.SampleDesc.Count = 1;
         td.Usage            = D3D11_USAGE_DEFAULT;
         td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-        ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &g_d3d.depthPyrTex));
-        ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_d3d.depthPyrTex, nullptr, &g_d3d.depthPyrSrv));
+        ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &t->depthPyrTex));
+        ok = ok && SUCCEEDED(dev->CreateShaderResourceView(t->depthPyrTex, nullptr, &t->depthPyrSrv));
         for (uint32_t m = 0; ok && m < kDepthPyramidMips; ++m) {
             D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
             ud.Format             = DXGI_FORMAT_R32_FLOAT;
             ud.ViewDimension      = D3D11_UAV_DIMENSION_TEXTURE2D;
             ud.Texture2D.MipSlice = m;
-            ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(g_d3d.depthPyrTex, &ud, &g_d3d.depthPyrUav[m]));
+            ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(t->depthPyrTex, &ud, &t->depthPyrUav[m]));
         }
     }
 
-    auto createFullR8 = [&](ID3D11Texture2D*& tex, ID3D11ShaderResourceView*& srv, ID3D11UnorderedAccessView*& uav) {
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width            = aoW;
-        td.Height           = aoH;
-        td.MipLevels        = 1;
-        td.ArraySize        = 1;
-        td.Format           = DXGI_FORMAT_R8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.Usage            = D3D11_USAGE_DEFAULT;
-        td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-        ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex));
-        ok = ok && SUCCEEDED(dev->CreateShaderResourceView(tex, nullptr, &srv));
-        ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(tex, nullptr, &uav));
-    };
-
-    if (ok) createFullR8(g_d3d.aoRawTex, g_d3d.aoRawSrv, g_d3d.aoRawUav);
-    if (ok) createFullR8(g_d3d.aoDenTex, g_d3d.aoDenSrv, g_d3d.aoDenUav);
-
+    ok = ok && CreateTex2dUavSrv(dev, w, h, DXGI_FORMAT_R8_UNORM, t->aoRawTex, t->aoRawUav, t->aoRawSrv);
+    ok = ok && CreateTex2dUavSrv(dev, w, h, DXGI_FORMAT_R8_UNORM, t->aoDenTex, t->aoDenUav, t->aoDenSrv);
     for (uint32_t i = 0; i < 2u && ok; ++i) {
-        createFullR8(g_d3d.prevAoTex[i], g_d3d.prevAoSrv[i], g_d3d.prevAoUav[i]);
-        if (ok) {
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width            = aoW;
-            td.Height           = aoH;
-            td.MipLevels        = 1;
-            td.ArraySize        = 1;
-            td.Format           = DXGI_FORMAT_R32_UINT;
-            td.SampleDesc.Count = 1;
-            td.Usage            = D3D11_USAGE_DEFAULT;
-            td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-            ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &g_d3d.prevGuideTex[i]));
-            ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_d3d.prevGuideTex[i], nullptr, &g_d3d.prevGuideSrv[i]));
-            ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(g_d3d.prevGuideTex[i], nullptr, &g_d3d.prevGuideUav[i]));
-        }
+        ok = ok && CreateTex2dUavSrv(dev, w, h, DXGI_FORMAT_R8_UNORM, t->prevAoTex[i], t->prevAoUav[i], t->prevAoSrv[i]);
+        ok = ok && CreateTex2dUavSrv(dev, w, h, DXGI_FORMAT_R32_UINT, t->prevGuideTex[i], t->prevGuideUav[i], t->prevGuideSrv[i]);
     }
 
     if (!ok) {
         log::Error("Gtao: failed to allocate %ux%u full-res scratch targets.", w, h);
-        ReleaseResolutionTargetsLocked();
-        return false;
+        return nullptr;
     }
-
-    g_d3d.width    = w;
-    g_d3d.height   = h;
-    g_d3d.aoWidth  = aoW;
-    g_d3d.aoHeight = aoH;
-    return true;
+    return t;
 }
 
 // ============================================================================
@@ -723,24 +661,8 @@ bool ExtractGtaoInputsSeh(
 bool QuerySrvDimensions(ID3D11ShaderResourceView* srv, uint32_t& outW, uint32_t& outH) noexcept {
     outW = 0U;
     outH = 0U;
-    if (!srv) {
-        return false;
-    }
-    ID3D11Resource* res = nullptr;
-    srv->GetResource(&res);
-    if (!res) {
-        return false;
-    }
-    ID3D11Texture2D* tex2d = nullptr;
-    const HRESULT hr = res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex2d));
-    res->Release();
-    if (FAILED(hr) || !tex2d) {
-        return false;
-    }
     D3D11_TEXTURE2D_DESC desc{};
-    tex2d->GetDesc(&desc);
-    tex2d->Release();
-    if (desc.Width < 16U || desc.Height < 16U) {
+    if (!QueryViewTexture2DDesc(srv, desc) || desc.Width < 16U || desc.Height < 16U) {
         return false;
     }
     outW = desc.Width;
@@ -754,103 +676,72 @@ bool AcquireGtaoSnapshot(
     uint32_t h,
     bool runTemporalPass,
     bool historyReset,
-    GtaoD3DResources& snap,
+    std::shared_ptr<const GtaoStaticResources>& outStat,
+    std::shared_ptr<const GtaoTargetResources>& outTargets,
     uint32_t& outReadIdx,
     uint32_t& outWriteIdx,
     bool& outPrevHistoryValid) noexcept {
-    snap = {};
+    outStat.reset();
+    outTargets.reset();
     outReadIdx = 0u;
     outWriteIdx = 0u;
     outPrevHistoryValid = false;
+
+    std::shared_ptr<const GtaoStaticResources> staleStat;
+    std::shared_ptr<const GtaoTargetResources> staleTargets;
     bool ready = false;
-    AcquireSRWLockExclusive(&g_d3dLock);
-    if (EnsureStaticResourcesLocked(dev) && EnsureResolutionTargetsLocked(dev, w, h)) {
-        if (runTemporalPass) {
-            outReadIdx = g_d3d.temporalCurrIdx & 1u;
-            outWriteIdx = outReadIdx ^ 1u;
-            outPrevHistoryValid = g_d3d.temporalHistoryValid && !historyReset;
-            g_d3d.temporalCurrIdx = outWriteIdx;
-            g_d3d.temporalHistoryValid = true;
-            g_d3d.lastDebugAoIdx = static_cast<int32_t>(outWriteIdx);
-        } else {
-            g_d3d.temporalHistoryValid = false;
-            g_d3d.lastDebugAoIdx = -1;
+    {
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        if ((g_d3d->device != nullptr && g_d3d->device != dev) ||
+            (g_failedDevice != nullptr && g_failedDevice != dev)) {
+            ReleaseAllD3DResourcesLocked(staleStat, staleTargets);
+            g_compileFailed = false;
+            g_failedDevice  = nullptr;
         }
 
-        snap = g_d3d;
-        snap.vs->AddRef();
-        snap.csPrefilter->AddRef();
-        snap.csMain->AddRef();
-        snap.csMainTemporal->AddRef();
-        snap.csDenoise->AddRef();
-        snap.csDenoiseTemporal->AddRef();
-        snap.psComposite->AddRef();
-        snap.cbPrefilter->AddRef();
-        snap.cbGtao->AddRef();
-        snap.pointClamp->AddRef();
-        snap.linearClamp->AddRef();
-        snap.rs->AddRef();
-        snap.ds->AddRef();
-        snap.bsMultiply->AddRef();
-        snap.bsOpaque->AddRef();
-        snap.blackSrv->AddRef();
-        snap.hilbertLutSrv->AddRef();
-        snap.depthPyrSrv->AddRef();
-        for (uint32_t m = 0; m < kDepthPyramidMips; ++m) {
-            snap.depthPyrUav[m]->AddRef();
+        ready = (g_d3d->device == dev && g_d3d->stat != nullptr);
+        if (!ready && !g_compileFailed) {
+            auto stat = CreateStaticResources(dev);
+            if (stat) {
+                dev->AddRef();
+                g_d3d->device  = dev;
+                g_d3d->stat    = std::move(stat);
+                g_failedDevice = nullptr;
+                ready          = true;
+            } else {
+                g_compileFailed = true;
+                g_failedDevice  = dev;
+            }
         }
-        snap.aoRawSrv->AddRef();
-        snap.aoRawUav->AddRef();
-        snap.aoDenSrv->AddRef();
-        snap.aoDenUav->AddRef();
-        for (uint32_t i = 0; i < 2u; ++i) {
-            snap.prevAoSrv[i]->AddRef();
-            snap.prevAoUav[i]->AddRef();
-            snap.prevGuideSrv[i]->AddRef();
-            snap.prevGuideUav[i]->AddRef();
+
+        if (ready && (!g_d3d->targets || g_d3d->targets->width != w || g_d3d->targets->height != h)) {
+            ReleaseResolutionTargetsLocked(staleTargets);
+            auto targets = CreateResolutionTargets(dev, w, h);
+            if (targets) {
+                g_d3d->targets = std::move(targets);
+            } else {
+                ready = false;
+            }
         }
-        ready = true;
+
+        if (ready) {
+            if (runTemporalPass) {
+                outReadIdx = g_d3d->temporalCurrIdx & 1u;
+                outWriteIdx = outReadIdx ^ 1u;
+                outPrevHistoryValid = g_d3d->temporalHistoryValid && !historyReset;
+                g_d3d->temporalCurrIdx = outWriteIdx;
+                g_d3d->temporalHistoryValid = true;
+                g_d3d->lastDebugAoIdx = static_cast<int32_t>(outWriteIdx);
+            } else {
+                g_d3d->temporalHistoryValid = false;
+                g_d3d->lastDebugAoIdx = -1;
+            }
+            outStat    = g_d3d->stat;
+            outTargets = g_d3d->targets;
+        }
     }
-    ReleaseSRWLockExclusive(&g_d3dLock);
     return ready;
 }
-
-struct GtaoSnapshotGuard {
-    GtaoD3DResources& s;
-    ~GtaoSnapshotGuard() noexcept {
-        for (uint32_t i = 0; i < 2u; ++i) {
-            SafeRelease(s.prevGuideUav[i]);
-            SafeRelease(s.prevGuideSrv[i]);
-            SafeRelease(s.prevAoUav[i]);
-            SafeRelease(s.prevAoSrv[i]);
-        }
-        SafeRelease(s.aoDenUav);
-        SafeRelease(s.aoDenSrv);
-        SafeRelease(s.aoRawUav);
-        SafeRelease(s.aoRawSrv);
-        for (uint32_t m = 0; m < kDepthPyramidMips; ++m) {
-            SafeRelease(s.depthPyrUav[m]);
-        }
-        SafeRelease(s.depthPyrSrv);
-        SafeRelease(s.hilbertLutSrv);
-        SafeRelease(s.blackSrv);
-        SafeRelease(s.bsOpaque);
-        SafeRelease(s.bsMultiply);
-        SafeRelease(s.ds);
-        SafeRelease(s.rs);
-        SafeRelease(s.linearClamp);
-        SafeRelease(s.pointClamp);
-        SafeRelease(s.cbGtao);
-        SafeRelease(s.cbPrefilter);
-        SafeRelease(s.psComposite);
-        SafeRelease(s.csDenoiseTemporal);
-        SafeRelease(s.csDenoise);
-        SafeRelease(s.csMainTemporal);
-        SafeRelease(s.csMain);
-        SafeRelease(s.csPrefilter);
-        SafeRelease(s.vs);
-    }
-};
 
 bool BuildGtaoConstantBuffers(
     uint32_t w,
@@ -928,7 +819,8 @@ bool BuildGtaoConstantBuffers(
 
 ID3D11ShaderResourceView* DispatchGtaoComputePasses(
     ID3D11DeviceContext* d3dCtx,
-    const GtaoD3DResources& snap,
+    const GtaoStaticResources& s,
+    const GtaoTargetResources& t,
     uint32_t w,
     uint32_t h,
     ID3D11ShaderResourceView* depthSrv,
@@ -946,68 +838,68 @@ ID3D11ShaderResourceView* DispatchGtaoComputePasses(
 
     // Pass 1 (CS): 1-Dispatch 4-Mip Half-Res Linear Depth Pyramid (1/2..1/16)
     ID3D11UnorderedAccessView* prefUavs[kPrefilterUavCount] = {
-        snap.depthPyrUav[0],
-        snap.depthPyrUav[1],
-        snap.depthPyrUav[2],
-        snap.depthPyrUav[3],
+        t.depthPyrUav[0],
+        t.depthPyrUav[1],
+        t.depthPyrUav[2],
+        t.depthPyrUav[3],
     };
-    d3dCtx->CSSetShader(snap.csPrefilter, nullptr, 0);
-    d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbPrefilter);
-    d3dCtx->CSSetSamplers(0, 1, &snap.pointClamp);
+    d3dCtx->CSSetShader(s.csPrefilter, nullptr, 0);
+    d3dCtx->CSSetConstantBuffers(0, 1, &s.cbPrefilter);
+    d3dCtx->CSSetSamplers(0, 1, &s.pointClamp);
     d3dCtx->CSSetShaderResources(0, 1, &depthSrv);
     d3dCtx->CSSetUnorderedAccessViews(0, kPrefilterUavCount, prefUavs, keepCounts);
     d3dCtx->Dispatch((w + 15U) / 16U, (h + 15U) / 16U, 1U);
 
     // Pass 2 (CS): Full-Res XeGTAO Horizon Integration (3x4 temporal, 4x4 static)
     d3dCtx->CSSetUnorderedAccessViews(0, kPrefilterUavCount, nullUavs, keepCounts);
-    d3dCtx->CSSetShader(runTemporalPass ? snap.csMainTemporal : snap.csMain, nullptr, 0);
-    d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbGtao);
-    d3dCtx->CSSetSamplers(0, 1, &snap.pointClamp);
+    d3dCtx->CSSetShader(runTemporalPass ? s.csMainTemporal : s.csMain, nullptr, 0);
+    d3dCtx->CSSetConstantBuffers(0, 1, &s.cbGtao);
+    d3dCtx->CSSetSamplers(0, 1, &s.pointClamp);
     ID3D11ShaderResourceView* mainSrvs[4] = {
         depthSrv,
-        snap.depthPyrSrv,
+        t.depthPyrSrv,
         gb0Srv,
-        snap.hilbertLutSrv,
+        s.hilbertLutSrv,
     };
     d3dCtx->CSSetShaderResources(0, 4, mainSrvs);
-    d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoRawUav, keepCounts);
-    d3dCtx->Dispatch((snap.aoWidth + 15U) / 16U, (snap.aoHeight + 15U) / 16U, 1U);
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, &t.aoRawUav, keepCounts);
+    d3dCtx->Dispatch((t.aoWidth + 15U) / 16U, (t.aoHeight + 15U) / 16U, 1U);
 
     // Pass 3 (CS): Full-Res LDS Bilateral Denoise (fused with temporal accumulation when active)
     d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, keepCounts);
-    ID3D11ShaderResourceView* finalAoSrv = snap.aoDenSrv;
+    ID3D11ShaderResourceView* finalAoSrv = t.aoDenSrv;
     if (runTemporalPass && mvSrv != nullptr) {
-        d3dCtx->CSSetShader(snap.csDenoiseTemporal, nullptr, 0);
-        ID3D11SamplerState* denSamps[2] = { snap.linearClamp, snap.pointClamp };
+        d3dCtx->CSSetShader(s.csDenoiseTemporal, nullptr, 0);
+        ID3D11SamplerState* denSamps[2] = { s.linearClamp, s.pointClamp };
         d3dCtx->CSSetSamplers(0, 2, denSamps);
         ID3D11ShaderResourceView* denTempSrvs[7] = {
-            snap.aoRawSrv,
+            t.aoRawSrv,
             depthSrv,
             gb0Srv,
-            snap.depthPyrSrv,
+            t.depthPyrSrv,
             mvSrv,
-            snap.prevAoSrv[readIdx],
-            snap.prevGuideSrv[readIdx],
+            t.prevAoSrv[readIdx],
+            t.prevGuideSrv[readIdx],
         };
         ID3D11UnorderedAccessView* denTempUavs[2] = {
-            snap.prevAoUav[writeIdx],
-            snap.prevGuideUav[writeIdx],
+            t.prevAoUav[writeIdx],
+            t.prevGuideUav[writeIdx],
         };
         d3dCtx->CSSetShaderResources(0, 7, denTempSrvs);
         d3dCtx->CSSetUnorderedAccessViews(0, 2, denTempUavs, keepCounts);
-        d3dCtx->Dispatch((snap.aoWidth + 15U) / 16U, (snap.aoHeight + 15U) / 16U, 1U);
-        finalAoSrv = snap.prevAoSrv[writeIdx];
+        d3dCtx->Dispatch((t.aoWidth + 15U) / 16U, (t.aoHeight + 15U) / 16U, 1U);
+        finalAoSrv = t.prevAoSrv[writeIdx];
     } else {
-        d3dCtx->CSSetShader(snap.csDenoise, nullptr, 0);
+        d3dCtx->CSSetShader(s.csDenoise, nullptr, 0);
         ID3D11ShaderResourceView* denSrvs[4] = {
-            snap.aoRawSrv,
+            t.aoRawSrv,
             depthSrv,
             gb0Srv,
-            snap.depthPyrSrv,
+            t.depthPyrSrv,
         };
         d3dCtx->CSSetShaderResources(0, 4, denSrvs);
-        d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoDenUav, keepCounts);
-        d3dCtx->Dispatch((snap.aoWidth + 15U) / 16U, (snap.aoHeight + 15U) / 16U, 1U);
+        d3dCtx->CSSetUnorderedAccessViews(0, 1, &t.aoDenUav, keepCounts);
+        d3dCtx->Dispatch((t.aoWidth + 15U) / 16U, (t.aoHeight + 15U) / 16U, 1U);
     }
 
     // Cleanly unbind all CS state before single CS -> PS transition
@@ -1043,40 +935,32 @@ bool RenderGtao(const GtaoDrawInputs& in) noexcept {
         return false;
     }
 
-    GtaoD3DResources snap{};
+    std::shared_ptr<const GtaoStaticResources> stat;
+    std::shared_ptr<const GtaoTargetResources> targets;
     uint32_t readIdx = 0u;
     uint32_t writeIdx = 0u;
     bool prevHistoryValid = false;
     const bool ready = AcquireGtaoSnapshot(
         dev, w, h, runTemporalPass, mvRes.historyReset,
-        snap, readIdx, writeIdx, prevHistoryValid);
+        stat, targets, readIdx, writeIdx, prevHistoryValid);
     dev->Release();
     if (!ready) {
         return false;
     }
-    GtaoSnapshotGuard snapGuard{snap};
 
     const bool temporalReset = !runTemporalPass || !prevHistoryValid || mvRes.historyReset;
     PrefilterCB prefCb{};
     GtaoCB      gtaoCb{};
     if (!BuildGtaoConstantBuffers(
-            w, h, snap.aoWidth, snap.aoHeight, in,
+            w, h, targets->aoWidth, targets->aoHeight, in,
             runTemporalPass, temporalFrameIdx, temporalReset, prefCb, gtaoCb)) {
         return false;
     }
 
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(in.d3dCtx->Map(snap.cbPrefilter, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
+    if (!UpdateDynamicConstantBuffer(in.d3dCtx, stat->cbPrefilter, prefCb) ||
+        !UpdateDynamicConstantBuffer(in.d3dCtx, stat->cbGtao, gtaoCb)) {
         return false;
     }
-    std::memcpy(mapped.pData, &prefCb, sizeof(prefCb));
-    in.d3dCtx->Unmap(snap.cbPrefilter, 0);
-
-    if (FAILED(in.d3dCtx->Map(snap.cbGtao, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
-        return false;
-    }
-    std::memcpy(mapped.pData, &gtaoCb, sizeof(gtaoCb));
-    in.d3dCtx->Unmap(snap.cbGtao, 0);
 
     ScopedD3D11State savedState(in.d3dCtx);
 
@@ -1087,7 +971,7 @@ bool RenderGtao(const GtaoDrawInputs& in) noexcept {
     in.d3dCtx->PSSetShaderResources(0, kUpsampleSrvCount, nullSrvs);
 
     ID3D11ShaderResourceView* const finalAoSrv = DispatchGtaoComputePasses(
-        in.d3dCtx, snap, w, h, in.depthSrv, in.gb0Srv,
+        in.d3dCtx, *stat, *targets, w, h, in.depthSrv, in.gb0Srv,
         runTemporalPass, mvRes.mvSrv, readIdx, writeIdx);
 
     // ------------------------------------------------------------------------
@@ -1096,13 +980,7 @@ bool RenderGtao(const GtaoDrawInputs& in) noexcept {
     ID3D11RenderTargetView* dstRtv = in.dstRtv;
     in.d3dCtx->OMSetRenderTargets(1, &dstRtv, nullptr);
 
-    D3D11_VIEWPORT vp{};
-    vp.TopLeftX = 0.0f;
-    vp.TopLeftY = 0.0f;
-    vp.Width    = static_cast<float>(w);
-    vp.Height   = static_cast<float>(h);
-    vp.MinDepth = 0.0f;
-    vp.MaxDepth = 1.0f;
+    const D3D11_VIEWPORT vp = MakeViewport(w, h);
     in.d3dCtx->RSSetViewports(1, &vp);
 
     in.d3dCtx->GSSetShader(nullptr, nullptr, 0);
@@ -1110,17 +988,17 @@ bool RenderGtao(const GtaoDrawInputs& in) noexcept {
     in.d3dCtx->DSSetShader(nullptr, nullptr, 0);
     in.d3dCtx->IASetInputLayout(nullptr);
     in.d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    in.d3dCtx->RSSetState(snap.rs);
-    in.d3dCtx->OMSetDepthStencilState(snap.ds, 0);
+    in.d3dCtx->RSSetState(stat->rs);
+    in.d3dCtx->OMSetDepthStencilState(stat->ds, 0);
     constexpr float kBlendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    in.d3dCtx->OMSetBlendState(in.multiplyBlend ? snap.bsMultiply : snap.bsOpaque, kBlendFactor, 0xFFFFFFFFU);
+    in.d3dCtx->OMSetBlendState(in.multiplyBlend ? stat->bsMultiply : stat->bsOpaque, kBlendFactor, 0xFFFFFFFFU);
 
-    in.d3dCtx->VSSetShader(snap.vs, nullptr, 0);
-    in.d3dCtx->PSSetShader(snap.psComposite, nullptr, 0);
-    in.d3dCtx->PSSetConstantBuffers(0, 1, &snap.cbGtao);
+    in.d3dCtx->VSSetShader(stat->vs, nullptr, 0);
+    in.d3dCtx->PSSetShader(stat->psComposite, nullptr, 0);
+    in.d3dCtx->PSSetConstantBuffers(0, 1, &stat->cbGtao);
     ID3D11ShaderResourceView* upsSrvs[kUpsampleSrvCount] = {
         finalAoSrv,
-        in.gb1Srv ? in.gb1Srv : snap.blackSrv,
+        in.gb1Srv ? in.gb1Srv : stat->blackSrv,
     };
     in.d3dCtx->PSSetShaderResources(0, kUpsampleSrvCount, upsSrvs);
     in.d3dCtx->Draw(3, 0);
@@ -1313,9 +1191,11 @@ void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t 
                 AcquireSRWLockExclusive(&g_captureLock);
                 g_capturedView = {};
                 ReleaseSRWLockExclusive(&g_captureLock);
-                AcquireSRWLockExclusive(&g_d3dLock);
-                ReleaseResolutionTargetsLocked();
-                ReleaseSRWLockExclusive(&g_d3dLock);
+                std::shared_ptr<const GtaoTargetResources> staleTargets;
+                {
+                    ru::SrwExclusiveLock lock(g_d3dLock);
+                    ReleaseResolutionTargetsLocked(staleTargets);
+                }
             }
         }
     }
@@ -1340,19 +1220,21 @@ void ShutdownGtao() noexcept {
     AcquireSRWLockExclusive(&g_captureLock);
     g_capturedView = {};
     ReleaseSRWLockExclusive(&g_captureLock);
-    AcquireSRWLockExclusive(&g_d3dLock);
-    ReleaseAllD3DResourcesLocked();
-    ReleaseSRWLockExclusive(&g_d3dLock);
+    std::shared_ptr<const GtaoStaticResources> staleStat;
+    std::shared_ptr<const GtaoTargetResources> staleTargets;
+    {
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        ReleaseAllD3DResourcesLocked(staleStat, staleTargets);
+    }
     ClearDeferredHbaoInit();
 }
 
 void SetGtaoEnabled(bool enabled) noexcept {
     const bool prev = g_gtaoEnabled.exchange(enabled, std::memory_order_acq_rel);
     if (prev != enabled) {
-        AcquireSRWLockExclusive(&g_d3dLock);
-        g_d3d.temporalHistoryValid = false;
-        g_d3d.lastDebugAoIdx       = -1;
-        ReleaseSRWLockExclusive(&g_d3dLock);
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        g_d3d->temporalHistoryValid = false;
+        g_d3d->lastDebugAoIdx       = -1;
     }
 }
 
@@ -1364,22 +1246,25 @@ GtaoDebugSrv GetGtaoDebugSrv() noexcept {
     if (g_shuttingDown.load(std::memory_order_acquire) || !g_gtaoEnabled.load(std::memory_order_acquire)) {
         return out;
     }
-    AcquireSRWLockShared(&g_d3dLock);
-    ID3D11ShaderResourceView* srv = g_d3d.aoDenSrv;
-    if (g_d3d.lastDebugAoIdx == 0 || g_d3d.lastDebugAoIdx == 1) {
-        ID3D11ShaderResourceView* tempSrv = g_d3d.prevAoSrv[g_d3d.lastDebugAoIdx];
+    ru::SrwSharedLock lock(g_d3dLock);
+    if (!g_d3d->targets) {
+        return out;
+    }
+    const GtaoTargetResources& t = *g_d3d->targets;
+    ID3D11ShaderResourceView* srv = t.aoDenSrv;
+    if (g_d3d->lastDebugAoIdx == 0 || g_d3d->lastDebugAoIdx == 1) {
+        ID3D11ShaderResourceView* tempSrv = t.prevAoSrv[g_d3d->lastDebugAoIdx];
         if (tempSrv != nullptr) {
             srv = tempSrv;
         }
     }
-    if (srv != nullptr && g_d3d.aoWidth > 0u && g_d3d.aoHeight > 0u) {
+    if (srv != nullptr && t.aoWidth > 0u && t.aoHeight > 0u) {
         srv->AddRef();
         out.aoSrv  = srv;
-        out.width  = g_d3d.aoWidth;
-        out.height = g_d3d.aoHeight;
+        out.width  = t.aoWidth;
+        out.height = t.aoHeight;
         out.valid  = true;
     }
-    ReleaseSRWLockShared(&g_d3dLock);
     return out;
 }
 
@@ -1472,20 +1357,17 @@ void InstallGtao() noexcept {
         }
     }
 
-    PrecompileHlslShaderAsync("Gtao", gtao_detail::kHlslGtaoVs, sizeof(gtao_detail::kHlslGtaoVs) - 1,
-                              "VS_GtaoFullscreen", "VS_GtaoFullscreen", "vs_5_0", nullptr, kD3dCompileOptLevel3, enabled);
-    PrecompileHlslShaderAsync("Gtao", gtao_detail::kHlslGtaoPrefilterCs, sizeof(gtao_detail::kHlslGtaoPrefilterCs) - 1,
-                              "CS_GtaoPrefilterDepth", "CS_GtaoPrefilterDepth", "cs_5_0", nullptr, kD3dCompileOptLevel3, enabled);
-    PrecompileHlslShaderAsync("Gtao", gtao_detail::kHlslGtaoMainCs, sizeof(gtao_detail::kHlslGtaoMainCs) - 1,
-                              "CS_GtaoMain_Static", "CS_GtaoMain", "cs_5_0", kMacrosGtaoStatic, kD3dCompileOptLevel3, enabled);
-    PrecompileHlslShaderAsync("Gtao", gtao_detail::kHlslGtaoMainCs, sizeof(gtao_detail::kHlslGtaoMainCs) - 1,
-                              "CS_GtaoMain_Temporal", "CS_GtaoMain", "cs_5_0", kMacrosGtaoTemporal, kD3dCompileOptLevel3, enabled);
-    PrecompileHlslShaderAsync("Gtao", gtao_detail::kHlslGtaoDenoiseCs, sizeof(gtao_detail::kHlslGtaoDenoiseCs) - 1,
-                              "CS_GtaoDenoise_Static", "CS_GtaoDenoise", "cs_5_0", kMacrosGtaoStatic, kD3dCompileOptLevel3, enabled);
-    PrecompileHlslShaderAsync("Gtao", gtao_detail::kHlslGtaoDenoiseCs, sizeof(gtao_detail::kHlslGtaoDenoiseCs) - 1,
-                              "CS_GtaoDenoise_Temporal", "CS_GtaoDenoise", "cs_5_0", kMacrosGtaoTemporal, kD3dCompileOptLevel3, enabled);
-    PrecompileHlslShaderAsync("Gtao", gtao_detail::kHlslGtaoCompositePs, sizeof(gtao_detail::kHlslGtaoCompositePs) - 1,
-                              "PS_GtaoComposite", "PS_GtaoComposite", "ps_5_0", nullptr, kD3dCompileOptLevel3, enabled);
+    for (const auto& s : kGtaoShaders) {
+        if (s.prefix != nullptr) {
+            PrecompileHlslShaderWithPrefixAsync("Gtao", s.prefix, s.prefixLen, s.src, s.srcLen,
+                                                s.sourceName, s.entryPoint, s.target,
+                                                s.defines, kD3dCompileOptLevel3, enabled);
+        } else {
+            PrecompileHlslShaderAsync("Gtao", s.src, s.srcLen,
+                                      s.sourceName, s.entryPoint, s.target,
+                                      s.defines, kD3dCompileOptLevel3, enabled);
+        }
+    }
 
     log::Debug("Gtao: hooked drawView(HBAO) @ 0x%llX, drawHbao @ 0x%llX (enabled=%d).",
               static_cast<unsigned long long>(kAddrDrawViewHbaoMid),

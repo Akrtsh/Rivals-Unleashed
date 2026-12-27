@@ -12,6 +12,7 @@
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "core/Time.h"
 #include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 #include "interpolation/CameraInterpolation.h"
@@ -106,11 +107,11 @@ constexpr uintptr_t kOffGppsBlurEnable          = 0x1E8ULL; // uint8_t GlobalPos
 // Verified WorldRendererView / RenderView / Player Vehicle offsets (WorldRenderer::drawView & SmaaT2xFix & PhotoModeCamera):
 constexpr uintptr_t kOffWrViewDofState          = 0x31DE0ULL; // DofComponentState inline inside WorldRendererView
 constexpr uintptr_t kOffWrViewLinearDepthTex    = 0x00518ULL; // Dx11Texture* linearDepthTex
-constexpr uintptr_t kOffWrViewCurrRenderView    = 0x005D0ULL; // RenderView inline inside WorldRendererView
-constexpr uintptr_t kOffWrViewIsCameraCut       = 0x01810ULL; // uint8_t isCameraCut (WorldViewParams + 0x12A0)
+constexpr uintptr_t kOffWrViewCurrRenderView    = ru::frostbite::render::kOffViewCurrRenderView; // RenderView inline inside WorldRendererView
+constexpr uintptr_t kOffWrViewIsCameraCut       = ru::frostbite::render::kOffViewIsCameraCut; // uint8_t isCameraCut (WorldViewParams + 0x12A0)
 constexpr uintptr_t kOffRenderViewTransform     = 0x00000ULL; // float[16], world position at +0x30
 constexpr uintptr_t kOffRenderViewNearPlane     = 0x0006CULL; // float nearPlane (RenderView::setNearPlane @ 0x1405AF460)
-constexpr uintptr_t kOffRenderViewProjMatrix    = 0x002D0ULL; // float[16], m11 at +0x14 (index 5)
+constexpr uintptr_t kOffRenderViewProjMatrix    = ru::frostbite::render::kOffRenderViewProjMatrix; // float[16], m11 at +0x14 (index 5)
 
 constexpr uintptr_t kGlobalLocalPlayerVehiclePtr = ru::frostbite::kGlobalLocalPlayerVehicle;
 constexpr uintptr_t kOffVehicleEntityComponent   = 0x0618ULL;      // ClientRaceVehicleComponent*
@@ -222,7 +223,6 @@ ID3D11PixelShader*        g_psGatherFar        = nullptr;
 ID3D11PixelShader*        g_psGatherNear       = nullptr;
 ID3D11PixelShader*        g_psNearTent         = nullptr;
 ID3D11PixelShader*        g_psComposite        = nullptr;
-ID3D11PixelShader*        g_psCompositeFarOnly = nullptr;
 ID3D11PixelShader*        g_psFocusMeter       = nullptr;
 
 ID3D11Buffer*             g_cbFrame       = nullptr;
@@ -273,8 +273,7 @@ bool                      g_pmWasAutoFocus     = false;
 bool                      g_opticsPrimed       = false;
 float                     g_liveLog2FStop      = 3.4594316f; // log2(11.0f)
 float                     g_liveAfBlend        = 0.0f;       // 1.0 = car-surface AF, 0.0 = car-center focus
-LARGE_INTEGER             g_afQpcFreq{};
-LARGE_INTEGER             g_afLastQpc{};
+int64_t                   g_afLastQpcTicks     = 0;
 int                       g_lastLoggedDofMode  = 0; // 0=none, 1=gameplay, 2=garage, 3=exitOrCrash
 
 void ReleaseDeferredDofLocked() noexcept;
@@ -285,7 +284,6 @@ int                       g_cachedKernelRings = -1;
 int                       g_cachedTapCount    = 0;
 float                     g_cachedCatsEye     = 0.0f;
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_drawSpriteDofHook{};
 std::atomic<bool>         g_installed{false};
 std::atomic<bool>         g_shuttingDown{false};
@@ -455,7 +453,6 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     if (g_psGatherNear)       { g_psGatherNear->Release();       g_psGatherNear       = nullptr; }
     if (g_psNearTent)         { g_psNearTent->Release();         g_psNearTent         = nullptr; }
     if (g_psComposite)        { g_psComposite->Release();        g_psComposite        = nullptr; }
-    if (g_psCompositeFarOnly) { g_psCompositeFarOnly->Release(); g_psCompositeFarOnly = nullptr; }
     if (g_psFocusMeter)       { g_psFocusMeter->Release();       g_psFocusMeter       = nullptr; }
     g_rtFocusMeter.Release();
     for (auto*& st : g_stagingDepth) { if (st) { st->Release(); st = nullptr; } }
@@ -478,7 +475,7 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     g_opticsPrimed      = false;
     g_liveLog2FStop     = 3.4594316f;
     g_liveAfBlend       = 0.0f;
-    g_afLastQpc.QuadPart = 0;
+    g_afLastQpcTicks    = 0;
     g_lastLoggedDofMode = 0;
     if (g_cbFrame)      { g_cbFrame->Release();      g_cbFrame      = nullptr; }
     if (g_cbKernel)     { g_cbKernel->Release();     g_cbKernel     = nullptr; }
@@ -596,6 +593,26 @@ bool CreatePyramidTarget(
     return true;
 }
 
+struct DofPsSpec {
+    const char*          entry;
+    ID3D11PixelShader**  dst;
+};
+
+constexpr DofPsSpec kDofPsSpecs[] = {
+    {"PS_Copy",                &g_psCopy},
+    {"PS_Prefilter",           &g_psPrefilter},
+    {"PS_Prefilter_FarOnly",   &g_psPrefilterFarOnly},
+    {"PS_DownsamplePyramid",   &g_psDownsamplePyr},
+    {"PS_TileReduce",          &g_psTileReduce},
+    {"PS_TileMaxH",            &g_psTileMaxH},
+    {"PS_TileMaxV",            &g_psTileMaxV},
+    {"PS_DiaphragmGatherFar",  &g_psGatherFar},
+    {"PS_DiaphragmGatherNear", &g_psGatherNear},
+    {"PS_NearTentCleanup",     &g_psNearTent},
+    {"PS_Composite",           &g_psComposite},
+    {"PS_SampleFocusMeter",    &g_psFocusMeter},
+};
+
 bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     if (!device) {
         return false;
@@ -620,54 +637,20 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         return false;
     };
 
-    auto makeVS = [&](const char* entry, ID3D11VertexShader** out) -> bool {
-        ID3DBlob* blob = nullptr;
-        if (!CompileHlslShader(
-                "DiaphragmDof",
-                kDiaphragmDofHlsl,
-                sizeof(kDiaphragmDofHlsl) - 1,
-                "DiaphragmDof.hlsl",
-                entry,
-                "vs_5_0",
-                blob)) {
-            return false;
-        }
-        const HRESULT hr = device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, out);
-        SafeRelease(blob);
-        return SUCCEEDED(hr) && *out != nullptr;
-    };
-    auto makePS = [&](const char* entry, ID3D11PixelShader** out) -> bool {
-        ID3DBlob* blob = nullptr;
-        if (!CompileHlslShader(
-                "DiaphragmDof",
-                kDiaphragmDofHlsl,
-                sizeof(kDiaphragmDofHlsl) - 1,
-                "DiaphragmDof.hlsl",
-                entry,
-                "ps_5_0",
-                blob)) {
-            return false;
-        }
-        const HRESULT hr = device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, out);
-        SafeRelease(blob);
-        return SUCCEEDED(hr) && *out != nullptr;
-    };
-
-    if (!makeVS("VS_Fullscreen",          &g_vsFullscreen)       ||
-        !makePS("PS_Copy",                &g_psCopy)             ||
-        !makePS("PS_Prefilter",           &g_psPrefilter)        ||
-        !makePS("PS_Prefilter_FarOnly",   &g_psPrefilterFarOnly) ||
-        !makePS("PS_DownsamplePyramid",   &g_psDownsamplePyr)    ||
-        !makePS("PS_TileReduce",          &g_psTileReduce)       ||
-        !makePS("PS_TileMaxH",            &g_psTileMaxH)         ||
-        !makePS("PS_TileMaxV",            &g_psTileMaxV)         ||
-        !makePS("PS_DiaphragmGatherFar",  &g_psGatherFar)        ||
-        !makePS("PS_DiaphragmGatherNear", &g_psGatherNear)       ||
-        !makePS("PS_NearTentCleanup",     &g_psNearTent)         ||
-        !makePS("PS_Composite",           &g_psComposite)        ||
-        !makePS("PS_Composite_FarOnly",   &g_psCompositeFarOnly) ||
-        !makePS("PS_SampleFocusMeter",    &g_psFocusMeter)) {
+    if (!CompileAndCreateVertexShader(
+            device, "DiaphragmDof",
+            kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u,
+            "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv",
+            g_vsFullscreen)) {
         return failCompile();
+    }
+    for (const auto& s : kDofPsSpecs) {
+        if (!CompileAndCreatePixelShader(
+                device, "DiaphragmDof",
+                kDiaphragmDofHlsl, sizeof(kDiaphragmDofHlsl) - 1u,
+                "DiaphragmDof.hlsl", s.entry, *s.dst)) {
+            return failCompile();
+        }
     }
 
     // 1x1 RGBA32_FLOAT target + 3-slot ring staging buffer for zero-stall spot-focus + AF + minSceneZ
@@ -686,61 +669,17 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         }
     }
 
-    D3D11_BUFFER_DESC cbDesc{};
-    cbDesc.Usage          = D3D11_USAGE_DYNAMIC;
-    cbDesc.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
-    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-
-    cbDesc.ByteWidth = sizeof(DofFrameCB);
-    if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &g_cbFrame)) || !g_cbFrame) {
-        return failCompile();
-    }
-    cbDesc.ByteWidth = sizeof(DofKernelCB);
-    if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &g_cbKernel)) || !g_cbKernel) {
+    if (!CreateDynamicConstantBuffer(device, sizeof(DofFrameCB), g_cbFrame) ||
+        !CreateDynamicConstantBuffer(device, sizeof(DofKernelCB), g_cbKernel) ||
+        !CreateClampSampler(device, true, g_sampLinear) ||
+        !CreateClampSampler(device, false, g_sampPoint) ||
+        !CreateOpaqueBlendState(device, g_blendOpaque, 1u) ||
+        !CreateDepthStencilState(device, false, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_ALWAYS, g_dsDisabled) ||
+        !CreateCullNoneRasterizerState(device, true, g_rsNoCull)) {
         return failCompile();
     }
 
-    D3D11_SAMPLER_DESC sd{};
-    sd.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sd.MaxLOD         = D3D11_FLOAT32_MAX;
-
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    if (FAILED(device->CreateSamplerState(&sd, &g_sampLinear))) {
-        return failCompile();
-    }
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-    if (FAILED(device->CreateSamplerState(&sd, &g_sampPoint))) {
-        return failCompile();
-    }
-
-    D3D11_BLEND_DESC bd{};
-    bd.IndependentBlendEnable = FALSE;
-    bd.RenderTarget[0].BlendEnable           = FALSE;
-    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(device->CreateBlendState(&bd, &g_blendOpaque))) {
-        return failCompile();
-    }
-
-    D3D11_DEPTH_STENCIL_DESC dsd{};
-    dsd.DepthEnable   = FALSE;
-    dsd.StencilEnable = FALSE;
-    if (FAILED(device->CreateDepthStencilState(&dsd, &g_dsDisabled))) {
-        return failCompile();
-    }
-
-    D3D11_RASTERIZER_DESC rsd{};
-    rsd.FillMode              = D3D11_FILL_SOLID;
-    rsd.CullMode              = D3D11_CULL_NONE;
-    rsd.DepthClipEnable       = TRUE;
-    rsd.ScissorEnable         = FALSE;
-    if (FAILED(device->CreateRasterizerState(&rsd, &g_rsNoCull))) {
-        return failCompile();
-    }
-
-    log::Debug("DiaphragmDof: compiled bokeh shaders (vs_5_0 + 13x ps_5_0).");
+    log::Debug("DiaphragmDof: compiled bokeh shaders (vs_5_0 + 12x ps_5_0).");
     return true;
 }
 
@@ -782,8 +721,8 @@ bool EnsureRenderTargetsLocked(ID3D11Device* device, uint32_t fullW, uint32_t fu
 }
 
 // Complete D3D11 immediate-context state guard so Frostbite's Dx11RenderContext cache sees zero drift.
-using ScopedD3D11State = ScopedD3dState<SavedCombinedD3dState<
-    D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, 16u, 2u, 2u, 0u, 0u, 0u, 0u, 0u, 0u, true, true>>;
+using ScopedD3D11State = ScopedD3dState<SavedGraphicsState<
+    D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, 16u, 2u, 2u, 0u, 0u, 0u, false, true, true, true, true>>;
 
 // ============================================================================
 // SEH Parameter Extraction From Frostbite PostProcessSystem::drawSpriteDof
@@ -1350,47 +1289,35 @@ bool CopyHdrPassthroughLocked(
         return true;
     }
 
-    ID3D11Texture2D* copySrc = nullptr;
-    ID3D11Texture2D* copyDst = nullptr;
     uint32_t fullW = width;
     uint32_t fullH = height;
-    ID3D11Texture2D* s2d = nullptr;
-    ID3D11Texture2D* d2d = nullptr;
-    if (SUCCEEDED(srcRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&s2d))) && s2d &&
-        SUCCEEDED(dstRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&d2d))) && d2d) {
-        D3D11_TEXTURE2D_DESC sd{};
-        D3D11_TEXTURE2D_DESC dd{};
-        s2d->GetDesc(&sd);
-        d2d->GetDesc(&dd);
+    bool canCopy = false;
+    D3D11_TEXTURE2D_DESC sd{};
+    D3D11_TEXTURE2D_DESC dd{};
+    if (QueryTexture2DDesc(srcRes, sd) && QueryTexture2DDesc(dstRes, dd)) {
         if (dd.Width >= 64U && dd.Height >= 64U) {
             fullW = dd.Width;
             fullH = dd.Height;
         }
-        if (sd.Width == dd.Width && sd.Height == dd.Height &&
-            sd.Format == dd.Format && sd.MipLevels == dd.MipLevels &&
-            sd.ArraySize == dd.ArraySize &&
-            sd.SampleDesc.Count == dd.SampleDesc.Count &&
-            sd.SampleDesc.Quality == dd.SampleDesc.Quality) {
-            copySrc = s2d;
-            copyDst = d2d;
-            s2d = nullptr;
-            d2d = nullptr;
-        }
+        canCopy =
+            (sd.Width == dd.Width && sd.Height == dd.Height &&
+             sd.Format == dd.Format && sd.MipLevels == dd.MipLevels &&
+             sd.ArraySize == dd.ArraySize &&
+             sd.SampleDesc.Count == dd.SampleDesc.Count &&
+             sd.SampleDesc.Quality == dd.SampleDesc.Quality);
     }
-    if (d2d) d2d->Release();
-    if (s2d) s2d->Release();
-    srcRes->Release();
-    dstRes->Release();
 
-    if (copySrc && copyDst) {
+    if (canCopy) {
         ScopedD3D11State stateGuard(d3dCtx);
         ID3D11RenderTargetView* const nullRtvs[3]{};
         d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-        d3dCtx->CopyResource(copyDst, copySrc);
-        copyDst->Release();
-        copySrc->Release();
+        d3dCtx->CopyResource(dstRes, srcRes);
+        srcRes->Release();
+        dstRes->Release();
         return true;
     }
+    srcRes->Release();
+    dstRes->Release();
 
     ID3D11Device* device = nullptr;
     d3dCtx->GetDevice(&device);
@@ -1477,18 +1404,13 @@ bool PrepareDeferredDofImpl(
     const uint32_t fullH = g_rtFullH;
 
     // Poll the 3-slot async focus-meter ring buffer (zero GPU stall) BEFORE computing frame focus
-    if (g_afQpcFreq.QuadPart == 0) {
-        QueryPerformanceFrequency(&g_afQpcFreq);
-    }
-    LARGE_INTEGER nowQpc{};
-    QueryPerformanceCounter(&nowQpc);
+    const int64_t nowQpc = ru::time::NowQpc();
     float afDtSec = 1.0f / 60.0f;
-    if (g_afLastQpc.QuadPart != 0 && g_afQpcFreq.QuadPart > 0 && nowQpc.QuadPart > g_afLastQpc.QuadPart) {
-        const double rawDt = static_cast<double>(nowQpc.QuadPart - g_afLastQpc.QuadPart) /
-                             static_cast<double>(g_afQpcFreq.QuadPart);
+    if (g_afLastQpcTicks != 0 && nowQpc > g_afLastQpcTicks) {
+        const double rawDt = ru::time::QpcToMs(nowQpc - g_afLastQpcTicks) * 0.001;
         afDtSec = (std::clamp)(static_cast<float>(rawDt), 0.001f, 0.1f);
     }
-    g_afLastQpc = nowQpc;
+    g_afLastQpcTicks = nowQpc;
 
     // Detect hard camera cuts using Frostbite's authoritative isCameraCut flag plus a framerate-independent
     // speed-safe teleport threshold so 30-60 FPS high-speed driving (> 320 km/h) never false-triggers AF snaps.
@@ -2188,14 +2110,11 @@ bool PrepareDeferredDofImpl(
         float ce = 0.0f;
         const int taps = Build7BladeCinemaKernel(effectiveFStop, targetRings, kcb, ce);
 
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(in.d3dCtx->Map(g_cbKernel, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        if (!UpdateDynamicConstantBuffer(in.d3dCtx, g_cbKernel, kcb)) {
             in.depthSrv->Release();
             ReleaseSRWLockExclusive(&g_d3dLock);
             return false;
         }
-        std::memcpy(mapped.pData, &kcb, sizeof(kcb));
-        in.d3dCtx->Unmap(g_cbKernel, 0);
         g_cachedKernelFStop = kernelCurveStop;
         g_cachedKernelRings = targetRings;
         g_cachedTapCount    = taps;
@@ -2208,15 +2127,10 @@ bool PrepareDeferredDofImpl(
     fcb.bokehHighlightPop = 0.55f;
 
     // Upload frame CB for Pass 6 FocusMeter (ExecuteDeferredDof re-uploads with sRGB flags).
-    {
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(in.d3dCtx->Map(g_cbFrame, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            in.depthSrv->Release();
-            ReleaseSRWLockExclusive(&g_d3dLock);
-            return false;
-        }
-        std::memcpy(mapped.pData, &fcb, sizeof(fcb));
-        in.d3dCtx->Unmap(g_cbFrame, 0);
+    if (!UpdateDynamicConstantBuffer(in.d3dCtx, g_cbFrame, fcb)) {
+        in.depthSrv->Release();
+        ReleaseSRWLockExclusive(&g_d3dLock);
+        return false;
     }
 
     // Pass 6 (Always active on immediate contexts, 1x1 pixel): Stall-free center 3x3 median spot-focus (.r) + 5x5 Multi-Zone AF (.g)
@@ -2322,15 +2236,10 @@ bool ExecuteDeferredDofImpl(
 
     prep.fcb.temporalParams[2] = decodeSrgbInput ? 1.0f : 0.0f;
     prep.fcb.temporalParams[3] = encodeSrgbOutput ? 1.0f : 0.0f;
-    {
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(d3dCtx->Map(g_cbFrame, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            prep.depthSrv->Release();
-            ReleaseSRWLockExclusive(&g_d3dLock);
-            return false;
-        }
-        std::memcpy(mapped.pData, &prep.fcb, sizeof(prep.fcb));
-        d3dCtx->Unmap(g_cbFrame, 0);
+    if (!UpdateDynamicConstantBuffer(d3dCtx, g_cbFrame, prep.fcb)) {
+        prep.depthSrv->Release();
+        ReleaseSRWLockExclusive(&g_d3dLock);
+        return false;
     }
 
     const bool skipNearField = prep.skipNearField;
@@ -2472,7 +2381,7 @@ bool ExecuteDeferredDofImpl(
         d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
         d3dCtx->OMSetRenderTargets(1, &dstRtv, nullptr);
         SetViewport(d3dCtx, g_rtFullW, g_rtFullH);
-        d3dCtx->PSSetShader(skipNearField ? g_psCompositeFarOnly : g_psComposite, nullptr, 0);
+        d3dCtx->PSSetShader(g_psComposite, nullptr, 0);
         ID3D11ShaderResourceView* p5Srvs[4] = {
             srcSrv, prep.depthSrv, g_rtFarB.srv, skipNearField ? nullptr : g_rtNearClean.srv
         };
@@ -2589,26 +2498,11 @@ void InstallDiaphragmDof() noexcept {
     log::Debug("DiaphragmDof: hooked SpriteDof @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawSpriteDof));
 
-    static constexpr const char* kDofPsEntries[] = {
-        "PS_Copy",
-        "PS_Prefilter",
-        "PS_Prefilter_FarOnly",
-        "PS_DownsamplePyramid",
-        "PS_TileReduce",
-        "PS_TileMaxH",
-        "PS_TileMaxV",
-        "PS_DiaphragmGatherFar",
-        "PS_DiaphragmGatherNear",
-        "PS_NearTentCleanup",
-        "PS_Composite",
-        "PS_Composite_FarOnly",
-        "PS_SampleFocusMeter",
-    };
-    PrecompileHlslShaderAsync("DiaphragmDof", kDiaphragmDofHlsl, sizeof(kDiaphragmDofHlsl) - 1,
-                              "DiaphragmDof.hlsl", "VS_Fullscreen", "vs_5_0", nullptr, kD3dCompileOptLevel3, false);
-    for (const char* entry : kDofPsEntries) {
-        PrecompileHlslShaderAsync("DiaphragmDof", kDiaphragmDofHlsl, sizeof(kDiaphragmDofHlsl) - 1,
-                                  "DiaphragmDof.hlsl", entry, "ps_5_0", nullptr, kD3dCompileOptLevel3, false);
+    PrecompileHlslShaderAsync("DiaphragmDof", kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u,
+                              "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", "vs_5_0", nullptr, kD3dCompileOptLevel3, false);
+    for (const auto& s : kDofPsSpecs) {
+        PrecompileHlslShaderAsync("DiaphragmDof", kDiaphragmDofHlsl, sizeof(kDiaphragmDofHlsl) - 1u,
+                                  "DiaphragmDof.hlsl", s.entry, "ps_5_0", nullptr, kD3dCompileOptLevel3, false);
     }
 }
 

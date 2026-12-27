@@ -11,16 +11,9 @@ namespace ru::display::gtao_detail {
 //   Pass 4 (PS): Full-res Jimenez GB1 multi-bounce composite
 // ---------------------------------------------------------------------------
 
-inline constexpr char kHlslGtaoVs[] = R"HLSL(
-struct VSOut {
-    float4 pos : SV_Position;
-};
-
-VSOut VS_GtaoFullscreen(uint vid : SV_VertexID) {
-    VSOut o;
-    float2 uv = float2((vid << 1) & 2, vid & 2);
-    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-    return o;
+inline constexpr char kHlslGtaoCommon[] = R"HLSL(
+float ClampDepth(float d) {
+    return (d > 0.001 && d < 65000.0) ? d : 65000.0;
 }
 )HLSL";
 
@@ -53,10 +46,6 @@ float DepthMipFilter(float d0, float d1, float d2, float d3) {
     float w3 = saturate(1.0 - (d3 - minD) * invRange); w3 *= w3;
     float invW = rcp(max(w0 + w1 + w2 + w3, 1e-6));
     return (d0 * w0 + d1 * w1 + d2 * w2 + d3 * w3) * invW;
-}
-
-float ClampDepth(float d) {
-    return (d > 0.001 && d < 65000.0) ? d : 65000.0;
 }
 
 [numthreads(8, 8, 1)]
@@ -174,10 +163,6 @@ float2 SpatioNoise(uint2 pix) {
         n = frac(n + float(g_temporalFrameIndex & 63u) * float2(0.75487766624669276005, 0.56984029099805326591));
     }
     return n;
-}
-
-float ClampDepth(float d) {
-    return (d > 0.001 && d < 65000.0) ? d : 65000.0;
 }
 
 float FastAcos(float x) {

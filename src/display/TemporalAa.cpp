@@ -42,8 +42,8 @@ using ru::mem::SafeRelease;
 // Verified NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000) Addresses & Offsets
 // ============================================================================
 
-constexpr uintptr_t kAddrDrawRootView    = 0x1406DF0C0ULL;
-constexpr uintptr_t kAddrDrawRootViewEnd = 0x1406E2B9CULL;
+constexpr uintptr_t kAddrDrawRootView    = ru::frostbite::render::kAddrDrawRootViewBegin;
+constexpr uintptr_t kAddrDrawRootViewEnd = ru::frostbite::render::kAddrDrawRootViewEnd;
 constexpr uint8_t   kSigDrawRootView[16] = {
     0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
     0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24,
@@ -63,8 +63,8 @@ constexpr uint8_t   kSigWorldOverlayMid[12] = {
 
 constexpr size_t kOffViewIndex                 = ru::frostbite::render::kOffViewIndex;
 constexpr size_t kOffViewWorldViewMode         = 0x00588ULL;
-constexpr size_t kOffViewCurrRenderView        = 0x005D0ULL;
-constexpr size_t kOffViewIsCameraCut           = 0x01810ULL;
+constexpr size_t kOffViewCurrRenderView        = ru::frostbite::render::kOffViewCurrRenderView;
+constexpr size_t kOffViewIsCameraCut           = ru::frostbite::render::kOffViewIsCameraCut;
 constexpr size_t kOffViewInternalWidth         = ru::frostbite::render::kOffViewInternalWidth;
 constexpr size_t kOffViewInternalHeight        = ru::frostbite::render::kOffViewInternalHeight;
 constexpr size_t kOffViewOutputRenderTarget    = 0x329C0ULL;
@@ -73,7 +73,7 @@ constexpr size_t kOffViewOutputViewport        = 0x329D0ULL;
 constexpr size_t kOffRenderViewViewportOffset  = ru::frostbite::render::kOffRenderViewViewportOff;
 constexpr size_t kOffRenderViewNearPlane       = 0x006CULL;
 constexpr size_t kOffRenderViewFarPlane        = 0x0070ULL;
-constexpr size_t kOffRenderViewProjMatrix      = 0x02D0ULL;
+constexpr size_t kOffRenderViewProjMatrix      = ru::frostbite::render::kOffRenderViewProjMatrix;
 
 constexpr size_t kOffFinalPostSrcHdrTex        = 0x0030ULL;
 constexpr size_t kOffFinalPostLinearDepthTex   = 0x0058ULL;

@@ -23,7 +23,6 @@ namespace {
 
 constexpr uint32_t kAmdVendorId = 0x1002u;
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_amdxcVerifyHook{};
 HMODULE                          g_amdxcVerifyHookedModule = nullptr;
 std::atomic<uint32_t>            g_activeVerifyCalls{0u};
@@ -396,19 +395,11 @@ bool EnsureAmdxcVerifyBypassLocked(HMODULE hAmdxcffx) noexcept {
         return false;
     }
 
-    auto res = safetyhook::InlineHook::create(
-        reinterpret_cast<void*>(validatorAddr),
-        reinterpret_cast<void*>(&DetourVerifyFfxDll),
-        safetyhook::InlineHook::StartDisabled);
-    if (!res) {
-        log::Warn("FsrDx12Bridge: SafetyHookInline create failed for amdxcffx64.dll validator.");
-        return false;
-    }
-
-    g_amdxcVerifyHook = std::move(*res);
-    if (const auto enableRes = g_amdxcVerifyHook->enable(); !enableRes) {
-        g_amdxcVerifyHook->reset();
-        log::Warn("FsrDx12Bridge: SafetyHookInline enable failed for amdxcffx64.dll validator.");
+    if (!ru::hooks::InstallInlineHook(
+            g_amdxcVerifyHook,
+            validatorAddr,
+            reinterpret_cast<void*>(&DetourVerifyFfxDll),
+            "amdxcffx64.dll signature validator")) {
         return false;
     }
 

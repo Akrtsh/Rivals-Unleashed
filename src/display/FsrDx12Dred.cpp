@@ -110,101 +110,56 @@ void CopyDredTextToAscii(const wchar_t* nameW, const char* nameA, char* outBuf, 
     }
 }
 
-void LogDredBreadcrumbs1Seh(const D3D12_AUTO_BREADCRUMB_NODE1* head) noexcept {
+template <bool HasContexts, typename NodeT>
+void LogDredBreadcrumbsSeh(const NodeT* head, const char* versionTag) noexcept {
     __try {
         uint32_t nodeIdx = 0u;
-        for (const D3D12_AUTO_BREADCRUMB_NODE1* n = head; n != nullptr && nodeIdx < 8u; n = n->pNext, ++nodeIdx) {
+        for (const NodeT* n = head; n != nullptr && nodeIdx < 8u; n = n->pNext, ++nodeIdx) {
             char qName[128]{};
             char clName[128]{};
             CopyDredTextToAscii(n->pCommandQueueDebugNameW, n->pCommandQueueDebugNameA, qName, sizeof(qName));
             CopyDredTextToAscii(n->pCommandListDebugNameW, n->pCommandListDebugNameA, clName, sizeof(clName));
             const uint32_t count = n->BreadcrumbCount;
             const uint32_t lastCompleted = (n->pLastBreadcrumbValue != nullptr) ? *n->pLastBreadcrumbValue : 0u;
-            log::Error(
-                "FsrDx12Bridge [DRED] Node[%u]: queue='%s' cmdList='%s' breadcrumbs=%u lastCompleted=%u contexts=%u.",
-                nodeIdx,
-                qName[0] != '\0' ? qName : "<unnamed>",
-                clName[0] != '\0' ? clName : "<unnamed>",
-                count,
-                lastCompleted,
-                n->BreadcrumbContextsCount);
+            if constexpr (HasContexts) {
+                log::Error(
+                    "FsrDx12Bridge [DRED] Node[%u]: queue='%s' cmdList='%s' breadcrumbs=%u lastCompleted=%u contexts=%u.",
+                    nodeIdx,
+                    qName[0] != '\0' ? qName : "<unnamed>",
+                    clName[0] != '\0' ? clName : "<unnamed>",
+                    count,
+                    lastCompleted,
+                    n->BreadcrumbContextsCount);
 
-            if (n->pBreadcrumbContexts != nullptr && n->BreadcrumbContextsCount > 0u) {
-                bool hasLatestCtx = false;
-                uint32_t latestIdx = 0u;
-                const wchar_t* latestStr = nullptr;
-                for (uint32_t ci = 0u; ci < n->BreadcrumbContextsCount; ++ci) {
-                    const D3D12_DRED_BREADCRUMB_CONTEXT& bc = n->pBreadcrumbContexts[ci];
-                    if (bc.BreadcrumbIndex <= lastCompleted && bc.pContextString != nullptr &&
-                        (!hasLatestCtx || bc.BreadcrumbIndex >= latestIdx)) {
-                        hasLatestCtx = true;
-                        latestIdx    = bc.BreadcrumbIndex;
-                        latestStr    = bc.pContextString;
+                if (n->pBreadcrumbContexts != nullptr && n->BreadcrumbContextsCount > 0u) {
+                    bool hasLatestCtx = false;
+                    uint32_t latestIdx = 0u;
+                    const wchar_t* latestStr = nullptr;
+                    for (uint32_t ci = 0u; ci < n->BreadcrumbContextsCount; ++ci) {
+                        const D3D12_DRED_BREADCRUMB_CONTEXT& bc = n->pBreadcrumbContexts[ci];
+                        if (bc.BreadcrumbIndex <= lastCompleted && bc.pContextString != nullptr &&
+                            (!hasLatestCtx || bc.BreadcrumbIndex >= latestIdx)) {
+                            hasLatestCtx = true;
+                            latestIdx    = bc.BreadcrumbIndex;
+                            latestStr    = bc.pContextString;
+                        }
+                    }
+                    if (hasLatestCtx && latestStr != nullptr) {
+                        char ctxBuf[256]{};
+                        CopyDredTextToAscii(latestStr, nullptr, ctxBuf, sizeof(ctxBuf));
+                        log::Error("FsrDx12Bridge [DRED]   lastContext[@%u]: '%s'", latestIdx, ctxBuf);
                     }
                 }
-                if (hasLatestCtx && latestStr != nullptr) {
-                    char ctxBuf[256]{};
-                    CopyDredTextToAscii(latestStr, nullptr, ctxBuf, sizeof(ctxBuf));
-                    log::Error("FsrDx12Bridge [DRED]   lastContext[@%u]: '%s'", latestIdx, ctxBuf);
-                }
+            } else {
+                log::Error(
+                    "FsrDx12Bridge [DRED] Node[%u]: queue='%s' cmdList='%s' breadcrumbs=%u lastCompleted=%u.",
+                    nodeIdx,
+                    qName[0] != '\0' ? qName : "<unnamed>",
+                    clName[0] != '\0' ? clName : "<unnamed>",
+                    count,
+                    lastCompleted);
             }
 
-            if (n->pCommandHistory != nullptr && count > 0u) {
-                const uint32_t winStart = (lastCompleted > 4u) ? (lastCompleted - 4u) : 0u;
-                uint32_t winEnd = lastCompleted + 8u;
-                if (winEnd > count) {
-                    winEnd = count;
-                }
-                if (winStart < winEnd) {
-                    uint32_t printed = 0u;
-                    for (uint32_t i = winStart; i < winEnd && printed < 12u; ++i, ++printed) {
-                        char opFallback[16]{};
-                        const char* opName = DredAutoBreadcrumbOpName(n->pCommandHistory[i], opFallback);
-                        const char* marker = "";
-                        if (lastCompleted > 0u && i + 1u == lastCompleted) {
-                            marker = " <-- lastCompleted";
-                        } else if (i == lastCompleted) {
-                            marker = " <-- in-flight";
-                        }
-                        char ctxSuffix[288]{};
-                        if (n->pBreadcrumbContexts != nullptr) {
-                            for (uint32_t ci = 0u; ci < n->BreadcrumbContextsCount; ++ci) {
-                                const D3D12_DRED_BREADCRUMB_CONTEXT& bc = n->pBreadcrumbContexts[ci];
-                                if (bc.BreadcrumbIndex == i && bc.pContextString != nullptr) {
-                                    char ctxBuf[256]{};
-                                    CopyDredTextToAscii(bc.pContextString, nullptr, ctxBuf, sizeof(ctxBuf));
-                                    std::snprintf(ctxSuffix, sizeof(ctxSuffix), " ctx='%s'", ctxBuf);
-                                    break;
-                                }
-                            }
-                        }
-                        log::Error("FsrDx12Bridge [DRED]   op[%u]=%s%s%s", i, opName, ctxSuffix, marker);
-                    }
-                }
-            }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        log::Error("FsrDx12Bridge [DRED]: exception while reading auto-breadcrumbs v1.");
-    }
-}
-
-void LogDredBreadcrumbs0Seh(const D3D12_AUTO_BREADCRUMB_NODE* head) noexcept {
-    __try {
-        uint32_t nodeIdx = 0u;
-        for (const D3D12_AUTO_BREADCRUMB_NODE* n = head; n != nullptr && nodeIdx < 8u; n = n->pNext, ++nodeIdx) {
-            char qName[128]{};
-            char clName[128]{};
-            CopyDredTextToAscii(n->pCommandQueueDebugNameW, n->pCommandQueueDebugNameA, qName, sizeof(qName));
-            CopyDredTextToAscii(n->pCommandListDebugNameW, n->pCommandListDebugNameA, clName, sizeof(clName));
-            const uint32_t count = n->BreadcrumbCount;
-            const uint32_t lastCompleted = (n->pLastBreadcrumbValue != nullptr) ? *n->pLastBreadcrumbValue : 0u;
-            log::Error(
-                "FsrDx12Bridge [DRED] Node[%u]: queue='%s' cmdList='%s' breadcrumbs=%u lastCompleted=%u.",
-                nodeIdx,
-                qName[0] != '\0' ? qName : "<unnamed>",
-                clName[0] != '\0' ? clName : "<unnamed>",
-                count,
-                lastCompleted);
             if (n->pCommandHistory != nullptr && count > 0u) {
                 const uint32_t winStart = (lastCompleted > 4u) ? (lastCompleted - 4u) : 0u;
                 uint32_t winEnd = lastCompleted + 8u;
@@ -221,72 +176,57 @@ void LogDredBreadcrumbs0Seh(const D3D12_AUTO_BREADCRUMB_NODE* head) noexcept {
                     } else if (i == lastCompleted) {
                         marker = " <-- in-flight";
                     }
-                    log::Error("FsrDx12Bridge [DRED]   op[%u]=%s%s", i, opName, marker);
+                    char ctxSuffix[288]{};
+                    if constexpr (HasContexts) {
+                        if (n->pBreadcrumbContexts != nullptr) {
+                            for (uint32_t ci = 0u; ci < n->BreadcrumbContextsCount; ++ci) {
+                                const D3D12_DRED_BREADCRUMB_CONTEXT& bc = n->pBreadcrumbContexts[ci];
+                                if (bc.BreadcrumbIndex == i && bc.pContextString != nullptr) {
+                                    char ctxBuf[256]{};
+                                    CopyDredTextToAscii(bc.pContextString, nullptr, ctxBuf, sizeof(ctxBuf));
+                                    std::snprintf(ctxSuffix, sizeof(ctxSuffix), " ctx='%s'", ctxBuf);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    log::Error("FsrDx12Bridge [DRED]   op[%u]=%s%s%s", i, opName, ctxSuffix, marker);
                 }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        log::Error("FsrDx12Bridge [DRED]: exception while reading auto-breadcrumbs v0.");
+        log::Error("FsrDx12Bridge [DRED]: exception while reading auto-breadcrumbs %s.", versionTag);
     }
 }
 
-void LogDredPageFault1Seh(const D3D12_DRED_PAGE_FAULT_OUTPUT1& pf) noexcept {
+template <typename AllocNodeT>
+void LogDredAllocationList(const AllocNodeT* head, const char* kind) noexcept {
+    uint32_t idx = 0u;
+    for (const AllocNodeT* a = head; a != nullptr && idx < 8u; a = a->pNext, ++idx) {
+        char nameBuf[128]{};
+        char typeFallback[16]{};
+        CopyDredTextToAscii(a->ObjectNameW, a->ObjectNameA, nameBuf, sizeof(nameBuf));
+        log::Error(
+            "FsrDx12Bridge [DRED]   %s[%u]: '%s' (%s)",
+            kind,
+            idx,
+            nameBuf[0] != '\0' ? nameBuf : "<unnamed>",
+            DredAllocationTypeName(a->AllocationType, typeFallback));
+    }
+}
+
+template <typename PageFaultT>
+void LogDredPageFaultSeh(const PageFaultT& pf, const char* versionTag) noexcept {
     __try {
         if (pf.PageFaultVA == 0ULL) {
             log::Error("FsrDx12Bridge [DRED] PageFaultVA=0x0 (no D3D12 page fault).");
             return;
         }
         log::Error("FsrDx12Bridge [DRED] PageFaultVA=0x%llX.", static_cast<unsigned long long>(pf.PageFaultVA));
-        uint32_t idx = 0u;
-        for (const D3D12_DRED_ALLOCATION_NODE1* a = pf.pHeadExistingAllocationNode; a != nullptr && idx < 8u; a = a->pNext, ++idx) {
-            char nameBuf[128]{};
-            char typeFallback[16]{};
-            CopyDredTextToAscii(a->ObjectNameW, a->ObjectNameA, nameBuf, sizeof(nameBuf));
-            log::Error(
-                "FsrDx12Bridge [DRED]   existing[%u]: '%s' (%s)",
-                idx, nameBuf[0] != '\0' ? nameBuf : "<unnamed>", DredAllocationTypeName(a->AllocationType, typeFallback));
-        }
-        idx = 0u;
-        for (const D3D12_DRED_ALLOCATION_NODE1* a = pf.pHeadRecentFreedAllocationNode; a != nullptr && idx < 8u; a = a->pNext, ++idx) {
-            char nameBuf[128]{};
-            char typeFallback[16]{};
-            CopyDredTextToAscii(a->ObjectNameW, a->ObjectNameA, nameBuf, sizeof(nameBuf));
-            log::Error(
-                "FsrDx12Bridge [DRED]   freed[%u]: '%s' (%s)",
-                idx, nameBuf[0] != '\0' ? nameBuf : "<unnamed>", DredAllocationTypeName(a->AllocationType, typeFallback));
-        }
+        LogDredAllocationList(pf.pHeadExistingAllocationNode, "existing");
+        LogDredAllocationList(pf.pHeadRecentFreedAllocationNode, "freed");
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        log::Error("FsrDx12Bridge [DRED]: exception while reading page-fault output v1.");
-    }
-}
-
-void LogDredPageFault0Seh(const D3D12_DRED_PAGE_FAULT_OUTPUT& pf) noexcept {
-    __try {
-        if (pf.PageFaultVA == 0ULL) {
-            log::Error("FsrDx12Bridge [DRED] PageFaultVA=0x0 (no D3D12 page fault).");
-            return;
-        }
-        log::Error("FsrDx12Bridge [DRED] PageFaultVA=0x%llX.", static_cast<unsigned long long>(pf.PageFaultVA));
-        uint32_t idx = 0u;
-        for (const D3D12_DRED_ALLOCATION_NODE* a = pf.pHeadExistingAllocationNode; a != nullptr && idx < 8u; a = a->pNext, ++idx) {
-            char nameBuf[128]{};
-            char typeFallback[16]{};
-            CopyDredTextToAscii(a->ObjectNameW, a->ObjectNameA, nameBuf, sizeof(nameBuf));
-            log::Error(
-                "FsrDx12Bridge [DRED]   existing[%u]: '%s' (%s)",
-                idx, nameBuf[0] != '\0' ? nameBuf : "<unnamed>", DredAllocationTypeName(a->AllocationType, typeFallback));
-        }
-        idx = 0u;
-        for (const D3D12_DRED_ALLOCATION_NODE* a = pf.pHeadRecentFreedAllocationNode; a != nullptr && idx < 8u; a = a->pNext, ++idx) {
-            char nameBuf[128]{};
-            char typeFallback[16]{};
-            CopyDredTextToAscii(a->ObjectNameW, a->ObjectNameA, nameBuf, sizeof(nameBuf));
-            log::Error(
-                "FsrDx12Bridge [DRED]   freed[%u]: '%s' (%s)",
-                idx, nameBuf[0] != '\0' ? nameBuf : "<unnamed>", DredAllocationTypeName(a->AllocationType, typeFallback));
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        log::Error("FsrDx12Bridge [DRED]: exception while reading page-fault output v0.");
+        log::Error("FsrDx12Bridge [DRED]: exception while reading page-fault output %s.", versionTag);
     }
 }
 
@@ -300,7 +240,7 @@ void QueryAndLogDredDeviceSeh(ID3D12Device* dev) noexcept {
             const HRESULT hrBc1 = dred1->GetAutoBreadcrumbsOutput1(&bc1);
             if (SUCCEEDED(hrBc1)) {
                 if (bc1.pHeadAutoBreadcrumbNode != nullptr) {
-                    LogDredBreadcrumbs1Seh(bc1.pHeadAutoBreadcrumbNode);
+                    LogDredBreadcrumbsSeh<true>(bc1.pHeadAutoBreadcrumbNode, "v1");
                 } else {
                     log::Error("FsrDx12Bridge [DRED]: auto-breadcrumbs v1 returned empty list.");
                 }
@@ -312,7 +252,7 @@ void QueryAndLogDredDeviceSeh(ID3D12Device* dev) noexcept {
             D3D12_DRED_PAGE_FAULT_OUTPUT1 pf1{};
             const HRESULT hrPf1 = dred1->GetPageFaultAllocationOutput1(&pf1);
             if (SUCCEEDED(hrPf1)) {
-                LogDredPageFault1Seh(pf1);
+                LogDredPageFaultSeh(pf1, "v1");
             } else {
                 log::Error("FsrDx12Bridge [DRED]: GetPageFaultAllocationOutput1 failed (hr=0x%08lX).",
                            static_cast<unsigned long>(hrPf1));
@@ -329,7 +269,7 @@ void QueryAndLogDredDeviceSeh(ID3D12Device* dev) noexcept {
             const HRESULT hrBc0 = dred0->GetAutoBreadcrumbsOutput(&bc0);
             if (SUCCEEDED(hrBc0)) {
                 if (bc0.pHeadAutoBreadcrumbNode != nullptr) {
-                    LogDredBreadcrumbs0Seh(bc0.pHeadAutoBreadcrumbNode);
+                    LogDredBreadcrumbsSeh<false>(bc0.pHeadAutoBreadcrumbNode, "v0");
                 } else {
                     log::Error("FsrDx12Bridge [DRED]: auto-breadcrumbs v0 returned empty list.");
                 }
@@ -341,7 +281,7 @@ void QueryAndLogDredDeviceSeh(ID3D12Device* dev) noexcept {
             D3D12_DRED_PAGE_FAULT_OUTPUT pf0{};
             const HRESULT hrPf0 = dred0->GetPageFaultAllocationOutput(&pf0);
             if (SUCCEEDED(hrPf0)) {
-                LogDredPageFault0Seh(pf0);
+                LogDredPageFaultSeh(pf0, "v0");
             } else {
                 log::Error("FsrDx12Bridge [DRED]: GetPageFaultAllocationOutput failed (hr=0x%08lX).",
                            static_cast<unsigned long>(hrPf0));

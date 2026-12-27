@@ -5,6 +5,7 @@
 #include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/RendererLayout.h"
@@ -23,7 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <type_traits>
+#include <memory>
 
 namespace ru::display {
 namespace {
@@ -55,7 +56,7 @@ constexpr uintptr_t kAddrUiScreenBillboardRightNorm = 0x14039E1C0ULL;
 // - 0x1405AF660: RenderView::setJitterOffset (37-byte leaf: writes float2 [rcx+0x40], sets [rcx+0x90] |= 9)
 // - 0x1405B22C0..0x1405B278E: RenderView::updateMatrices (rebuilds projection/viewProj matrices from [rcx+0x40])
 constexpr uintptr_t kAddrRenderViewSetJitterOffset       = ru::frostbite::render::kAddrRenderViewSetViewportOffset;
-constexpr uintptr_t kAddrRenderViewUpdateMatrices        = 0x1405B22C0ULL;
+constexpr uintptr_t kAddrRenderViewUpdateMatrices        = ru::frostbite::render::kAddrRenderViewUpdateMatrices;
 constexpr uintptr_t kAddrRenderViewUpdateMatricesEnd     = 0x1405B278EULL;
 constexpr size_t    kOffRenderViewJitterOffset           = ru::frostbite::render::kOffRenderViewViewportOff;
 constexpr size_t    kOffRenderViewDirtyFlags             = 0x90ULL;
@@ -105,11 +106,24 @@ struct ArDepthResampleTargets {
 };
 
 struct ArDepthResampleResources {
-    ID3D11VertexShader*      vs;
-    ID3D11PixelShader*       ps;
-    ID3D11Buffer*            cb;
-    ID3D11DepthStencilState* dsState;
-    ID3D11RasterizerState*   rsState;
+    ID3D11Device*            device  = nullptr; // non-owning identity key
+    ID3D11VertexShader*      vs      = nullptr;
+    ID3D11PixelShader*       ps      = nullptr;
+    ID3D11Buffer*            cb      = nullptr;
+    ID3D11DepthStencilState* dsState = nullptr;
+    ID3D11RasterizerState*   rsState = nullptr;
+
+    ~ArDepthResampleResources() noexcept {
+        SafeRelease(rsState);
+        SafeRelease(dsState);
+        SafeRelease(cb);
+        SafeRelease(ps);
+        SafeRelease(vs);
+    }
+
+    ArDepthResampleResources() = default;
+    ArDepthResampleResources(const ArDepthResampleResources&) = delete;
+    ArDepthResampleResources& operator=(const ArDepthResampleResources&) = delete;
 };
 
 using FnRenderContextGetViewport     = const FrostbiteShaderViewport*(__fastcall*)(void* renderCtx);
@@ -131,22 +145,16 @@ float main(float4 pos : SV_Position) : SV_Depth {
 }
 )HLSL";
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookInline> g_drawArOverlaysHook{};
 ru::NoDestruct<SafetyHookMid>    g_uiBillboardDirNormHook{};
 ru::NoDestruct<SafetyHookMid>    g_uiBillboardRightNormHook{};
 std::atomic<bool>              g_canCallRenderViewUpdateMatrices{false};
 std::atomic<bool>              g_canCallRenderViewSetJitterOffset{false};
 
-SRWLOCK                        g_arDepthD3dLock     = SRWLOCK_INIT;
-ID3D11Device*                  g_arDepthDevice      = nullptr;
-ID3D11VertexShader*            g_arDepthVs          = nullptr;
-ID3D11PixelShader*             g_arDepthPs          = nullptr;
-ID3D11Buffer*                  g_arDepthCb          = nullptr;
-ID3D11DepthStencilState*       g_arDepthDsState     = nullptr;
-ID3D11RasterizerState*         g_arDepthRsState     = nullptr;
-bool                           g_arDepthInitFailed  = false;
+SRWLOCK                                                     g_arDepthD3dLock    = SRWLOCK_INIT;
+ID3D11Device*                                               g_arDepthDevice     = nullptr;
+ru::NoDestruct<std::shared_ptr<const ArDepthResampleResources>> g_arDepthRes{};
+bool                                                        g_arDepthInitFailed = false;
 std::atomic<uint32_t>          g_activeArOverlayHookCalls{0};
 std::atomic<bool>              g_installed{false};
 std::atomic<bool>              g_shuttingDownArOverlay{false};
@@ -287,175 +295,59 @@ bool ExtractArDepthResampleTargetsSeh(
     }
 }
 
-void ReleaseArDepthResourcesLocked() noexcept {
-    SafeRelease(g_arDepthRsState);
-    SafeRelease(g_arDepthDsState);
-    SafeRelease(g_arDepthCb);
-    SafeRelease(g_arDepthPs);
-    SafeRelease(g_arDepthVs);
-    g_arDepthDevice = nullptr;
-}
-
-bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
+std::shared_ptr<const ArDepthResampleResources> AcquireArDepthResampleResources(ID3D11Device* device) noexcept {
     if (!device || g_shuttingDownArOverlay.load(std::memory_order_acquire)) {
-        return false;
+        return nullptr;
     }
-    if (g_arDepthDevice == device &&
-        g_arDepthVs && g_arDepthPs && g_arDepthCb && g_arDepthDsState && g_arDepthRsState) {
-        return true;
+
+    {
+        ru::SrwSharedLock lock(g_arDepthD3dLock);
+        if (g_arDepthDevice == device) {
+            return *g_arDepthRes;
+        }
+    }
+
+    std::shared_ptr<const ArDepthResampleResources> stale;
+    ru::SrwExclusiveLock lock(g_arDepthD3dLock);
+    if (g_shuttingDownArOverlay.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    if (g_arDepthDevice == device && *g_arDepthRes) {
+        return *g_arDepthRes;
     }
     if (g_arDepthInitFailed && g_arDepthDevice == device) {
-        return false;
+        return nullptr;
     }
 
-    ReleaseArDepthResourcesLocked();
+    stale = std::move(*g_arDepthRes);
     g_arDepthDevice     = device;
     g_arDepthInitFailed = false;
 
-    ID3DBlob* vsBlob = nullptr;
-    if (!CompileHlslShader(
-            "ArOverlayFix",
-            kHlslFullscreenTriangleVs,
-            sizeof(kHlslFullscreenTriangleVs) - 1u,
-            "FullscreenTriangle.hlsl",
-            "VS_FullscreenTriangle",
-            "vs_5_0",
-            vsBlob)) {
+    auto res = std::make_shared<ArDepthResampleResources>();
+    res->device = device;
+    const bool ok =
+        CompileAndCreateVertexShader(
+            device, "ArOverlayFix",
+            kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u,
+            "FullscreenTriangle.hlsl", "VS_FullscreenTriangle",
+            res->vs) &&
+        CompileAndCreatePixelShader(
+            device, "ArOverlayFix",
+            kArDepthResamplePsHlsl, sizeof(kArDepthResamplePsHlsl) - 1u,
+            "ArDepthResamplePS.hlsl", "main",
+            res->ps) &&
+        CreateDynamicConstantBuffer(device, sizeof(ArDepthResampleCb), res->cb) &&
+        CreateDepthStencilState(device, true, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_ALWAYS, res->dsState) &&
+        CreateCullNoneRasterizerState(device, true, res->rsState);
+
+    if (!ok) {
         g_arDepthInitFailed = true;
-        return false;
+        return nullptr;
     }
 
-    const HRESULT hrVs = device->CreateVertexShader(
-        vsBlob->GetBufferPointer(),
-        vsBlob->GetBufferSize(),
-        nullptr,
-        &g_arDepthVs);
-    vsBlob->Release();
-    if (FAILED(hrVs) || !g_arDepthVs) {
-        log::Error("ArOverlayFix: CreateVertexShader failed (hr=0x%08lX).",
-                   static_cast<unsigned long>(hrVs));
-        ReleaseArDepthResourcesLocked();
-        g_arDepthDevice     = device;
-        g_arDepthInitFailed = true;
-        return false;
-    }
-
-    ID3DBlob* psBlob = nullptr;
-    if (!CompileHlslShader(
-            "ArOverlayFix",
-            kArDepthResamplePsHlsl,
-            sizeof(kArDepthResamplePsHlsl) - 1,
-            "ArDepthResamplePS.hlsl",
-            "main",
-            "ps_5_0",
-            psBlob)) {
-        ReleaseArDepthResourcesLocked();
-        g_arDepthDevice     = device;
-        g_arDepthInitFailed = true;
-        return false;
-    }
-
-    const HRESULT hrPs = device->CreatePixelShader(
-        psBlob->GetBufferPointer(),
-        psBlob->GetBufferSize(),
-        nullptr,
-        &g_arDepthPs);
-    psBlob->Release();
-    if (FAILED(hrPs) || !g_arDepthPs) {
-        log::Error("ArOverlayFix: CreatePixelShader failed (hr=0x%08lX).",
-                   static_cast<unsigned long>(hrPs));
-        ReleaseArDepthResourcesLocked();
-        g_arDepthDevice     = device;
-        g_arDepthInitFailed = true;
-        return false;
-    }
-
-    D3D11_BUFFER_DESC cbDesc{};
-    cbDesc.ByteWidth      = sizeof(ArDepthResampleCb);
-    cbDesc.Usage          = D3D11_USAGE_DYNAMIC;
-    cbDesc.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
-    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-
-    const HRESULT hrCb = device->CreateBuffer(&cbDesc, nullptr, &g_arDepthCb);
-    if (FAILED(hrCb) || !g_arDepthCb) {
-        log::Error("ArOverlayFix: CreateBuffer(cb0) failed (hr=0x%08lX).",
-                   static_cast<unsigned long>(hrCb));
-        ReleaseArDepthResourcesLocked();
-        g_arDepthDevice     = device;
-        g_arDepthInitFailed = true;
-        return false;
-    }
-
-    D3D11_DEPTH_STENCIL_DESC dsDesc{};
-    dsDesc.DepthEnable      = TRUE;
-    dsDesc.DepthWriteMask   = D3D11_DEPTH_WRITE_MASK_ALL;
-    dsDesc.DepthFunc        = D3D11_COMPARISON_ALWAYS;
-    dsDesc.StencilEnable    = FALSE;
-    dsDesc.StencilReadMask  = D3D11_DEFAULT_STENCIL_READ_MASK;
-    dsDesc.StencilWriteMask = D3D11_DEFAULT_STENCIL_WRITE_MASK;
-
-    const HRESULT hrDs = device->CreateDepthStencilState(&dsDesc, &g_arDepthDsState);
-    if (FAILED(hrDs) || !g_arDepthDsState) {
-        log::Error("ArOverlayFix: CreateDepthStencilState failed (hr=0x%08lX).",
-                   static_cast<unsigned long>(hrDs));
-        ReleaseArDepthResourcesLocked();
-        g_arDepthDevice     = device;
-        g_arDepthInitFailed = true;
-        return false;
-    }
-
-    D3D11_RASTERIZER_DESC rsDesc{};
-    rsDesc.FillMode              = D3D11_FILL_SOLID;
-    rsDesc.CullMode              = D3D11_CULL_NONE;
-    rsDesc.FrontCounterClockwise = FALSE;
-    rsDesc.DepthBias             = 0;
-    rsDesc.DepthBiasClamp        = 0.0f;
-    rsDesc.SlopeScaledDepthBias  = 0.0f;
-    rsDesc.DepthClipEnable       = TRUE;
-    rsDesc.ScissorEnable         = FALSE;
-    rsDesc.MultisampleEnable     = FALSE;
-    rsDesc.AntialiasedLineEnable = FALSE;
-
-    const HRESULT hrRs = device->CreateRasterizerState(&rsDesc, &g_arDepthRsState);
-    if (FAILED(hrRs) || !g_arDepthRsState) {
-        log::Error("ArOverlayFix: CreateRasterizerState failed (hr=0x%08lX).",
-                   static_cast<unsigned long>(hrRs));
-        ReleaseArDepthResourcesLocked();
-        g_arDepthDevice     = device;
-        g_arDepthInitFailed = true;
-        return false;
-    }
-
+    *g_arDepthRes = res;
     log::Debug("ArOverlayFix: compiled on-demand de-jittered AR SV_Depth resample shaders (vs_5_0 + ps_5_0).");
-    return true;
-}
-
-bool AcquireArDepthResampleResources(ID3D11Device* device, ArDepthResampleResources* outRes) noexcept {
-    *outRes = ArDepthResampleResources{};
-    AcquireSRWLockExclusive(&g_arDepthD3dLock);
-    const bool ok = EnsureArDepthResourcesLocked(device);
-    if (ok) {
-        outRes->vs      = g_arDepthVs;
-        outRes->ps      = g_arDepthPs;
-        outRes->cb      = g_arDepthCb;
-        outRes->dsState = g_arDepthDsState;
-        outRes->rsState = g_arDepthRsState;
-        outRes->vs->AddRef();
-        outRes->ps->AddRef();
-        outRes->cb->AddRef();
-        outRes->dsState->AddRef();
-        outRes->rsState->AddRef();
-    }
-    ReleaseSRWLockExclusive(&g_arDepthD3dLock);
-    return ok;
-}
-
-void ReleaseArDepthResampleResources(ArDepthResampleResources* res) noexcept {
-    SafeRelease(res->rsState);
-    SafeRelease(res->dsState);
-    SafeRelease(res->cb);
-    SafeRelease(res->ps);
-    SafeRelease(res->vs);
+    return res;
 }
 
 void ResampleArDepthBuffer(
@@ -480,30 +372,19 @@ void ResampleArDepthBuffer(
     // Early-out if either resource is missing or aliased (zero simultaneous SRV+DSV hazard;
     // also handles ResolutionScale == 100% with ReadOnlyDepthEnable != 0).
     if (!dstRes || !srcRes || dstRes == srcRes) {
-        if (dstRes) dstRes->Release();
-        if (srcRes) srcRes->Release();
-        return;
-    }
-
-    ID3D11Texture2D* dstTex = nullptr;
-    ID3D11Texture2D* srcTex = nullptr;
-    const HRESULT hrDstQi = dstRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&dstTex));
-    const HRESULT hrSrcQi = srcRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&srcTex));
-    dstRes->Release();
-    srcRes->Release();
-
-    if (FAILED(hrDstQi) || FAILED(hrSrcQi) || !dstTex || !srcTex) {
-        if (dstTex) dstTex->Release();
-        if (srcTex) srcTex->Release();
+        SafeRelease(dstRes);
+        SafeRelease(srcRes);
         return;
     }
 
     D3D11_TEXTURE2D_DESC dstDesc{};
     D3D11_TEXTURE2D_DESC srcDesc{};
-    dstTex->GetDesc(&dstDesc);
-    srcTex->GetDesc(&srcDesc);
-    dstTex->Release();
-    srcTex->Release();
+    const bool gotDescs = QueryTexture2DDesc(dstRes, dstDesc) && QueryTexture2DDesc(srcRes, srcDesc);
+    dstRes->Release();
+    srcRes->Release();
+    if (!gotDescs) {
+        return;
+    }
 
     D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
     targets.outDsv->GetDesc(&dsvDesc);
@@ -527,19 +408,13 @@ void ResampleArDepthBuffer(
         return;
     }
 
-    ArDepthResampleResources res{};
-    const bool ready = AcquireArDepthResampleResources(d3dDev, &res);
+    const std::shared_ptr<const ArDepthResampleResources> res = AcquireArDepthResampleResources(d3dDev);
     d3dDev->Release();
-    if (!ready) {
+    if (!res) {
         return;
     }
 
     // Upload cb0 before touching any D3D11 pipeline state so a failed Map leaves context untouched.
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(d3dCtx->Map(res.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
-        ReleaseArDepthResampleResources(&res);
-        return;
-    }
     ArDepthResampleCb cbData{};
     cbData.invOutSize[0]    = 1.0f / static_cast<float>(dstW);
     cbData.invOutSize[1]    = 1.0f / static_cast<float>(dstH);
@@ -549,118 +424,34 @@ void ResampleArDepthBuffer(
     cbData.uvJitterDelta[1] = savedJitter.modified ? +savedJitter.y : 0.0f;
     cbData.maxSrcTexel[0]   = static_cast<int32_t>(srcW) - 1;
     cbData.maxSrcTexel[1]   = static_cast<int32_t>(srcH) - 1;
-    std::memcpy(mapped.pData, &cbData, sizeof(cbData));
-    d3dCtx->Unmap(res.cb, 0);
-
-    // Save all D3D11 pipeline state touched by the fullscreen SV_Depth pass.
-    ID3D11RenderTargetView* prevRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    ID3D11DepthStencilView* prevDsv = nullptr;
-    d3dCtx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, &prevDsv);
-
-    ID3D11DepthStencilState* prevDs = nullptr;
-    UINT prevStencilRef = 0U;
-    d3dCtx->OMGetDepthStencilState(&prevDs, &prevStencilRef);
-
-    ID3D11RasterizerState* prevRs = nullptr;
-    d3dCtx->RSGetState(&prevRs);
-
-    UINT numVps = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    D3D11_VIEWPORT prevVps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-    d3dCtx->RSGetViewports(&numVps, prevVps);
-
-    D3D11_PRIMITIVE_TOPOLOGY prevTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    d3dCtx->IAGetPrimitiveTopology(&prevTopo);
-
-    ID3D11InputLayout* prevIl = nullptr;
-    d3dCtx->IAGetInputLayout(&prevIl);
-
-    ID3D11VertexShader*   prevVs       = nullptr;
-    ID3D11PixelShader*    prevPs       = nullptr;
-    ID3D11GeometryShader* prevGs       = nullptr;
-    ID3D11HullShader*     prevHs       = nullptr;
-    ID3D11DomainShader*   prevDsShader = nullptr;
-
-    d3dCtx->VSGetShader(&prevVs, nullptr, nullptr);
-    d3dCtx->PSGetShader(&prevPs, nullptr, nullptr);
-    d3dCtx->GSGetShader(&prevGs, nullptr, nullptr);
-    d3dCtx->HSGetShader(&prevHs, nullptr, nullptr);
-    d3dCtx->DSGetShader(&prevDsShader, nullptr, nullptr);
-
-    ID3D11ShaderResourceView* prevPsSrvs[16]{};
-    d3dCtx->PSGetShaderResources(0, 16, prevPsSrvs);
-
-    SavedConstantBuffers<1> prevPsCb0{};
-    prevPsCb0.SavePS(d3dCtx, 0u);
-
-    // Clear all 16 PS SRV slots BEFORE binding outDsv to eliminate any DSV/SRV simultaneous-bind hazard
-    // across slots t0..t15, then bind srcSrv to t0 for the depth resample draw.
-    ID3D11ShaderResourceView* const nullSrvs[16]{};
-    d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-    d3dCtx->OMSetRenderTargets(0, nullptr, targets.outDsv);
-    d3dCtx->OMSetDepthStencilState(res.dsState, 0U);
-    d3dCtx->RSSetState(res.rsState);
-
-    const D3D11_VIEWPORT dstFullVp = {
-        0.0f,
-        0.0f,
-        static_cast<float>(dstW),
-        static_cast<float>(dstH),
-        0.0f,
-        1.0f,
-    };
-    d3dCtx->RSSetViewports(1, &dstFullVp);
-    d3dCtx->IASetInputLayout(nullptr);
-    d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    d3dCtx->VSSetShader(res.vs, nullptr, 0);
-    d3dCtx->PSSetShader(res.ps, nullptr, 0);
-    d3dCtx->GSSetShader(nullptr, nullptr, 0);
-    d3dCtx->HSSetShader(nullptr, nullptr, 0);
-    d3dCtx->DSSetShader(nullptr, nullptr, 0);
-    d3dCtx->PSSetConstantBuffers(0, 1, &res.cb);
-    d3dCtx->PSSetShaderResources(0, 1, &targets.srcSrv);
-
-    d3dCtx->Draw(3, 0);
-
-    // Unbind srcSrv from t0 FIRST before restoring OM render targets / DSV, then restore all state bit-for-bit.
-    d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-    prevPsCb0.RestorePS(d3dCtx, 0u);
-    d3dCtx->VSSetShader(prevVs, nullptr, 0);
-    d3dCtx->PSSetShader(prevPs, nullptr, 0);
-    d3dCtx->GSSetShader(prevGs, nullptr, 0);
-    d3dCtx->HSSetShader(prevHs, nullptr, 0);
-    d3dCtx->DSSetShader(prevDsShader, nullptr, 0);
-    d3dCtx->IASetInputLayout(prevIl);
-    d3dCtx->IASetPrimitiveTopology(prevTopo);
-    d3dCtx->RSSetState(prevRs);
-    d3dCtx->RSSetViewports(numVps, numVps > 0U ? prevVps : nullptr);
-    d3dCtx->OMSetDepthStencilState(prevDs, prevStencilRef);
-    d3dCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, prevDsv);
-    d3dCtx->PSSetShaderResources(0, 16, prevPsSrvs);
-
-    for (UINT i = 0U; i < 16U; ++i) {
-        if (prevPsSrvs[i]) {
-            prevPsSrvs[i]->Release();
-            prevPsSrvs[i] = nullptr;
-        }
-    }
-    prevPsCb0.Release();
-    if (prevVs) prevVs->Release();
-    if (prevPs) prevPs->Release();
-    if (prevGs) prevGs->Release();
-    if (prevHs) prevHs->Release();
-    if (prevDsShader) prevDsShader->Release();
-    if (prevIl) prevIl->Release();
-    if (prevRs) prevRs->Release();
-    if (prevDs) prevDs->Release();
-    if (prevDsv) prevDsv->Release();
-    for (UINT i = 0U; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-        if (prevRtvs[i]) {
-            prevRtvs[i]->Release();
-            prevRtvs[i] = nullptr;
-        }
+    if (!UpdateDynamicConstantBuffer(d3dCtx, res->cb, cbData)) {
+        return;
     }
 
-    ReleaseArDepthResampleResources(&res);
+    {
+        ScopedD3dState<SavedGraphicsState<D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, 16u, 0u, 1u>> saved(d3dCtx);
+
+        // Clear all 16 PS SRV slots before binding outDsv to eliminate any DSV/SRV hazard.
+        ID3D11ShaderResourceView* const nullSrvs[16]{};
+        d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
+        d3dCtx->OMSetRenderTargets(0, nullptr, targets.outDsv);
+        d3dCtx->OMSetDepthStencilState(res->dsState, 0U);
+        d3dCtx->RSSetState(res->rsState);
+
+        const D3D11_VIEWPORT dstFullVp = MakeViewport(dstW, dstH);
+        d3dCtx->RSSetViewports(1, &dstFullVp);
+        d3dCtx->IASetInputLayout(nullptr);
+        d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d3dCtx->VSSetShader(res->vs, nullptr, 0);
+        d3dCtx->PSSetShader(res->ps, nullptr, 0);
+        d3dCtx->GSSetShader(nullptr, nullptr, 0);
+        d3dCtx->HSSetShader(nullptr, nullptr, 0);
+        d3dCtx->DSSetShader(nullptr, nullptr, 0);
+        d3dCtx->PSSetConstantBuffers(0, 1, &res->cb);
+        d3dCtx->PSSetShaderResources(0, 1, &targets.srcSrv);
+
+        d3dCtx->Draw(3, 0);
+    }
 
     if (!g_loggedFirstArDepthResample.exchange(true, std::memory_order_relaxed)) {
         log::Debug(
@@ -885,10 +676,13 @@ void ShutdownArOverlayFix() noexcept {
         log::Warn("ArOverlayFix: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
         return;
     }
-    AcquireSRWLockExclusive(&g_arDepthD3dLock);
-    ReleaseArDepthResourcesLocked();
-    g_arDepthInitFailed = false;
-    ReleaseSRWLockExclusive(&g_arDepthD3dLock);
+    std::shared_ptr<const ArDepthResampleResources> stale;
+    {
+        ru::SrwExclusiveLock lock(g_arDepthD3dLock);
+        stale = std::move(*g_arDepthRes);
+        g_arDepthDevice     = nullptr;
+        g_arDepthInitFailed = false;
+    }
 }
 
 } // namespace

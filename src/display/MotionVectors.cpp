@@ -1225,8 +1225,7 @@ void OnStage22_23Mid(SafetyHookContext& ctx) {
             // Stage 24 Pre skips a redundant full-frame HDR snapshot read.
             const bool wantPostTmSnap = doDiff && (s24Blocks != 0u) &&
                 (!spriteDof || v.lastDofPassthrough) && EnsurePreTm2Target(v) &&
-                ((v.preTm2Uav != nullptr && g_shaders->csReactiveDiffAndSnap[v.reactiveHalfRes ? 1u : 0u] != nullptr) ||
-                 (v.preTm2Rtv != nullptr && g_shaders->psReactiveDiffAndSnap[v.reactiveHalfRes ? 1u : 0u] != nullptr));
+                (v.preTm2Uav != nullptr && g_shaders->csReactiveDiffAndSnap[v.reactiveHalfRes ? 1u : 0u] != nullptr);
             std::vector<std::shared_ptr<FinishedDrawListData>> emitterLists;
             CollectEmitterDrawLists(v, emitterLists);
 
@@ -1247,44 +1246,23 @@ void OnStage22_23Mid(SafetyHookContext& ctx) {
                 }
             } else {
                 const MvGpuPassHook passHook = g_gpuPassHook.load(std::memory_order_acquire);
-                const size_t halfIdx = v.reactiveHalfRes ? 1u : 0u;
-                const bool useCsBeforeEmitters = doDiff &&
-                    (v.reactiveUav != nullptr) &&
-                    (!wantPostTmSnap || v.preTm2Uav != nullptr) &&
-                    (wantPostTmSnap ? g_shaders->csReactiveDiffAndSnap[halfIdx] : g_shaders->csReactiveDiff[halfIdx]) != nullptr;
-                if (useCsBeforeEmitters) {
+                if (doDiff && !doClear) {
                     DispatchReactivePass(d3dCtx, v, v.preTmSrv, postHdrSrv, false, wantPostTmSnap);
                     v.stage22PostTmValid = wantPostTmSnap;
-                    if (passHook != nullptr) {
-                        passHook(d3dCtx, 2u, true);
-                    }
-                    SavedD3dState saved{};
-                    saved.Save(d3dCtx);
-                    StampOpaqueEmittersIntoReactiveBody(d3dCtx, v, emitterLists);
-                    saved.Restore(d3dCtx);
-                    if (passHook != nullptr) {
-                        passHook(d3dCtx, 2u, false);
-                    }
-                } else {
-                    if (passHook != nullptr) {
-                        passHook(d3dCtx, 2u, true);
-                    }
-                    SavedD3dState saved{};
-                    saved.Save(d3dCtx);
-
-                    if (doClear) {
-                        const FLOAT zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                        d3dCtx->ClearRenderTargetView(v.reactiveRtv, zero);
-                    } else {
-                        DrawReactiveFullscreenPs(d3dCtx, v, v.preTmSrv, postHdrSrv, false, wantPostTmSnap);
-                        v.stage22PostTmValid = wantPostTmSnap;
-                    }
-                    StampOpaqueEmittersIntoReactiveBody(d3dCtx, v, emitterLists);
-
-                    saved.Restore(d3dCtx);
-                    if (passHook != nullptr) {
-                        passHook(d3dCtx, 2u, false);
-                    }
+                }
+                if (passHook != nullptr) {
+                    passHook(d3dCtx, 2u, true);
+                }
+                SavedD3dState saved{};
+                saved.Save(d3dCtx);
+                if (doClear) {
+                    const FLOAT zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    d3dCtx->ClearRenderTargetView(v.reactiveRtv, zero);
+                }
+                StampOpaqueEmittersIntoReactiveBody(d3dCtx, v, emitterLists);
+                saved.Restore(d3dCtx);
+                if (passHook != nullptr) {
+                    passHook(d3dCtx, 2u, false);
                 }
             }
         }

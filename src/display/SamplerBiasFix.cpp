@@ -81,8 +81,6 @@ constexpr float    kMaxMipLodBias                  = 15.99f; // 0x417FD70A in 0x
 using FnRebuildSamplers = void(__fastcall*)(void* db);
 using FnMutexOp         = void(__fastcall*)(void* mutex);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_beginFrameHook{};
 ru::NoDestruct<SafetyHookMid>    g_bindSamplersHook{};
 std::atomic<bool>                g_installed{false};

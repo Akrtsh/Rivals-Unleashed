@@ -3,6 +3,7 @@
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -44,9 +45,6 @@ constexpr uintptr_t kAddrVehicleStencilChunkBegin = 0x1407BBDD2ULL;
 constexpr uintptr_t kAddrVehicleStencilChunkEnd   = 0x1407BCBE6ULL;
 constexpr uintptr_t kAddrVehicleStencilCallSite   = 0x1407BCB51ULL;
 constexpr uint8_t   kSigVehicleStencilCall[5]     = { 0xE8, 0x9A, 0xC9, 0xE4, 0xFF }; // call 0x1406094f0
-
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookInline>            g_vehicleSelectLodHook{};
 ru::NoDestruct<SafetyHookMid>               g_vehicleStencilZeroHook{};
@@ -175,9 +173,11 @@ void __fastcall Hooked_VehicleSubmit_SelectLod(
     bool checkRecordSh  = false;
     const uint64_t epoch = g_shDedupFrameEpoch.load(std::memory_order_acquire);
     if (ReadVehicleShScaleInfoSeh(renderBatch, snap, shPtr, shScale, savedSh)) {
-        AcquireSRWLockShared(&g_shDedupLock);
-        const bool alreadyScaled = ShDedupContainsLocked(epoch, shPtr);
-        ReleaseSRWLockShared(&g_shDedupLock);
+        bool alreadyScaled = false;
+        {
+            ru::SrwSharedLock lock(g_shDedupLock);
+            alreadyScaled = ShDedupContainsLocked(epoch, shPtr);
+        }
         if (alreadyScaled) {
             restoreShAfter = true;
         } else {
@@ -193,14 +193,17 @@ void __fastcall Hooked_VehicleSubmit_SelectLod(
     if (restoreShAfter) {
         RestoreVehicleShCoeffsSeh(shPtr, savedSh);
     } else if (checkRecordSh && VehicleShCoeffsChangedSeh(shPtr, savedSh)) {
-        AcquireSRWLockExclusive(&g_shDedupLock);
+        ru::SrwExclusiveLock lock(g_shDedupLock);
         ShDedupInsertLocked(epoch, shPtr);
-        ReleaseSRWLockExclusive(&g_shDedupLock);
     }
 
     if (const auto postCb = g_selectLodPostCallback.load(std::memory_order_acquire)) {
         postCb(vehicleRenderHandler, snap, meshDrawArgs, passInfo);
     }
+}
+
+void NotifyVehicleShRenderFrame() noexcept {
+    g_shDedupFrameEpoch.fetch_add(1u, std::memory_order_release);
 }
 
 } // namespace
@@ -268,10 +271,6 @@ void InstallVehicleRenderFix() noexcept {
         static_cast<unsigned long long>(kAddrVehicleSelectLod),
         okVehStencil ? 1 : 0,
         static_cast<unsigned long long>(kAddrVehicleStencilCallSite));
-}
-
-void NotifyVehicleShRenderFrame() noexcept {
-    g_shDedupFrameEpoch.fetch_add(1u, std::memory_order_release);
 }
 
 void SetVehicleSelectLodPostCallback(VehicleSelectLodPostCallback callback) noexcept {

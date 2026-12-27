@@ -128,8 +128,8 @@ constexpr uintptr_t kAddrBuildAnimBones             = 0x1406B39A0ULL;
 constexpr uintptr_t kAddrBuildAnimBonesEnd          = 0x1406B39B3ULL;
 constexpr uint8_t   kBytesBuildAnimBones[16]        = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x48, 0x89, 0x68, 0x20, 0x56, 0x57, 0x41, 0x56, 0x48 };
 
-constexpr uintptr_t kAddrDrawRootViewBegin          = 0x1406DF0C0ULL;
-constexpr uintptr_t kAddrDrawRootViewEnd            = 0x1406E2B9CULL;
+constexpr uintptr_t kAddrDrawRootViewBegin          = ru::frostbite::render::kAddrDrawRootViewBegin;
+constexpr uintptr_t kAddrDrawRootViewEnd            = ru::frostbite::render::kAddrDrawRootViewEnd;
 constexpr uintptr_t kAddrDrawRootViewStage15_5      = 0x1406E03EBULL;
 constexpr uint8_t   kBytesStage15_5[10]             = { 0x4D, 0x8B, 0x44, 0x24, 0x48, 0x4D, 0x85, 0xC0, 0x74, 0x10 };
 constexpr uintptr_t kAddrDrawRootViewStage22_23     = 0x1406E1A2AULL;
@@ -142,24 +142,24 @@ constexpr uintptr_t kGlobalLocalPlayerVehiclePtr    = ru::frostbite::kGlobalLoca
 constexpr size_t    kOffVehicleEntityComponent      = 0x0618ULL;
 constexpr size_t    kOffVehicleTransformCache       = 0x1360ULL;
 constexpr size_t    kOffVehicleInterpolatedValue    = 0x13F0ULL;
-constexpr uintptr_t kAddrRenderViewUpdateMatrices   = 0x1405B22C0ULL;
+constexpr uintptr_t kAddrRenderViewUpdateMatrices   = ru::frostbite::render::kAddrRenderViewUpdateMatrices;
 
 // Verified engine structure offsets.
-constexpr size_t kOffWorldRendererSettings          = 0x00C8ULL;
-constexpr size_t kOffWorldRendererDeltaTime         = 0x0204ULL;
+constexpr size_t kOffWorldRendererSettings          = ru::frostbite::render::kOffWorldRendererSettings;
+constexpr size_t kOffWorldRendererDeltaTime         = ru::frostbite::render::kOffWorldRendererDeltaTime;
 constexpr size_t kOffWrsMotionBlurEnable            = 0x0106ULL;
 constexpr size_t kOffWrsReadOnlyDepthEnable         = 0x0115ULL;
 constexpr size_t kOffWrsAaMode                      = 0x0244ULL;
 
 constexpr size_t kOffViewHdr0Tex                    = 0x0108ULL;
-constexpr size_t kOffViewDepthTexReadOnly           = 0x00E8ULL;
+constexpr size_t kOffViewDepthTexReadOnly           = ru::frostbite::render::kOffViewDepthTexReadOnly;
 constexpr size_t kOffViewGBuffer0Tex                = 0x0150ULL;
 constexpr size_t kOffViewDepthTexFallback           = 0x0508ULL;
 constexpr size_t kOffViewLinearDepthTex             = 0x0518ULL;
 constexpr size_t kOffViewIndex                      = ru::frostbite::render::kOffViewIndex;
-constexpr size_t kOffViewCurrRenderView             = 0x05D0ULL;
+constexpr size_t kOffViewCurrRenderView             = ru::frostbite::render::kOffViewCurrRenderView;
 constexpr size_t kOffViewPrevRenderView             = 0x0EF0ULL;
-constexpr size_t kOffViewIsCameraCut                = 0x1810ULL;
+constexpr size_t kOffViewIsCameraCut                = ru::frostbite::render::kOffViewIsCameraCut;
 constexpr size_t kOffViewMotionBlurEnabled          = 0x3279FULL;
 constexpr size_t kOffViewSpriteDofEnabled           = 0x327A0ULL;
 constexpr size_t kOffViewInternalWidth              = ru::frostbite::render::kOffViewInternalWidth;
@@ -169,7 +169,7 @@ constexpr size_t kOffRenderViewTransform            = 0x0000ULL;
 constexpr size_t kOffRenderViewJitterOffset         = ru::frostbite::render::kOffRenderViewViewportOff;
 constexpr size_t kOffRenderViewProjType             = 0x0060ULL;
 constexpr size_t kOffRenderViewDirtyFlags           = 0x0090ULL;
-constexpr size_t kOffRenderViewProjMatrix           = 0x02D0ULL;
+constexpr size_t kOffRenderViewProjMatrix           = ru::frostbite::render::kOffRenderViewProjMatrix;
 constexpr size_t kOffRenderViewViewMatAtOrigin      = 0x0310ULL;
 
 constexpr size_t kOffDx11CtxD3dCtx                  = ru::frostbite::render::kOffDx11CtxD3dContext;
@@ -1075,9 +1075,6 @@ struct ShaderAssets {
     ID3D11VertexShader*       vsFullscreen              = nullptr;
     ID3D11VertexShader*       vsCamMv                   = nullptr;
     ID3D11PixelShader*        psCamMv                   = nullptr;
-    ID3D11PixelShader*        psReactiveSnap[2]{};
-    ID3D11PixelShader*        psReactiveDiff[2]{};
-    ID3D11PixelShader*        psReactiveDiffAndSnap[2]{};
     ID3D11PixelShader*        psReactiveAccum[2]{};
     ID3D11ComputeShader*      csReactiveSnap[2]{};
     ID3D11ComputeShader*      csReactiveDiff[2]{};
@@ -1126,15 +1123,6 @@ struct ViewResourcePool {
 struct ThreadCaptureOverflow {
     std::unordered_map<uint32_t, ThreadCaptureState*> map;
 };
-
-static_assert(std::is_trivially_destructible_v<ru::hooks::StripedCallCounter>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<DynamicPtrTable>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<DrawCaptureRegistry>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<ViewResourcePool>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<ShaderAssets>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<ThreadCaptureOverflow>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 // Shared fault site and lifecycle/control globals (defined in MotionVectors.cpp).
 extern ru::seh::FaultSite               g_mvMemFault;
@@ -1196,7 +1184,6 @@ void DrawFullscreenPsPass(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* cons
 void SetupStaticStageBViewport(ID3D11DeviceContext* ctx, uint32_t width, uint32_t height) noexcept;
 bool ReadReactiveHdrSrvSeh(uintptr_t viewAddr, uint32_t activeHdrIdx, ID3D11ShaderResourceView*& outSrcSrv) noexcept;
 bool DispatchReactiveSnapshot(ID3D11DeviceContext* d3dCtx, PerViewResources& v, ID3D11ShaderResourceView* hdrSrv) noexcept;
-void DrawReactiveFullscreenPs(ID3D11DeviceContext* d3dCtx, PerViewResources& v, ID3D11ShaderResourceView* preTmSrv, ID3D11ShaderResourceView* postSrv, bool isAccum, bool writePostTmSnap) noexcept;
 void DispatchReactivePass(ID3D11DeviceContext* d3dCtx, PerViewResources& v, ID3D11ShaderResourceView* preTmSrv, ID3D11ShaderResourceView* postSrv, bool isAccum, bool writePostTmSnap) noexcept;
 void CollectEmitterDrawLists(const PerViewResources& v, std::vector<std::shared_ptr<FinishedDrawListData>>& outLists) noexcept;
 void StampOpaqueEmittersIntoReactiveBody(ID3D11DeviceContext* d3dCtx, PerViewResources& v, const std::vector<std::shared_ptr<FinishedDrawListData>>& emitterLists) noexcept;

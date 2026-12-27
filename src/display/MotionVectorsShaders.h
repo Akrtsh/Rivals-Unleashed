@@ -58,11 +58,7 @@ float2 PS_CameraMotionVectors(CamMvVsOut input) : SV_Target0 {
 }
 )";
 
-inline constexpr char kHlslReactive[] = R"(
-Texture2D<float4> g_preTmIn  : register(t0);
-Texture2D<float4> g_postHdr  : register(t1);
-SamplerState      g_linClamp : register(s0);
-
+inline constexpr char kHlslReactiveCommon[] = R"(
 cbuffer ReactiveCB : register(b0) {
     float2 g_rcpFullFrame;
     float  g_diffGain;
@@ -72,26 +68,16 @@ cbuffer ReactiveCB : register(b0) {
     uint2  g_reactiveDims;
 };
 
-struct ReactiveDiffSnapOut {
-    float  reactive : SV_Target0;
-    float4 postTm   : SV_Target1;
-};
-
 float3 SanitizeHdrColor(float3 c) {
     // D3D11 max(NaN, 0) yields 0; min(+Inf, 65504) preserves overflowed HDR peaks as max FP16.
     return min(max(c, float3(0.0f, 0.0f, 0.0f)), float3(65504.0f, 65504.0f, 65504.0f));
 }
+)";
 
-float4 PS_ReactiveSnapshot(float4 svPos : SV_Position) : SV_Target0 {
-#if HALF_RES
-    float2 uv = svPos.xy * (2.0f * g_rcpFullFrame);
-    float3 hdr = SanitizeHdrColor(g_preTmIn.SampleLevel(g_linClamp, uv, 0.0f).rgb);
-#else
-    float3 hdr = SanitizeHdrColor(g_preTmIn.Load(int3(int2(svPos.xy), 0)).rgb);
-#endif
-    float peak = max(hdr.r, max(hdr.g, hdr.b));
-    return float4(hdr * rcp(1.0f + peak), 0.0f);
-}
+inline constexpr char kHlslReactive[] = R"(
+Texture2D<float4> g_preTmIn  : register(t0);
+Texture2D<float4> g_postHdr  : register(t1);
+SamplerState      g_linClamp : register(s0);
 
 float ComputeReactiveSample(float2 svPosXY, out float3 outPostTm) {
     int2 xy = int2(svPosXY);
@@ -111,19 +97,6 @@ float ComputeReactiveSample(float2 svPosXY, out float3 outPostTm) {
     return min(r, g_maxClamp);
 }
 
-float PS_ReactiveDiff(float4 svPos : SV_Position) : SV_Target0 {
-    float3 postTm;
-    return ComputeReactiveSample(svPos.xy, postTm);
-}
-
-ReactiveDiffSnapOut PS_ReactiveDiffAndSnap(float4 svPos : SV_Position) {
-    float3 postTm;
-    ReactiveDiffSnapOut o;
-    o.reactive = ComputeReactiveSample(svPos.xy, postTm);
-    o.postTm   = float4(postTm, 0.0f);
-    return o;
-}
-
 float PS_ReactiveAccum(float4 svPos : SV_Position) : SV_Target0 {
     float3 postTm;
     float curR = ComputeReactiveSample(svPos.xy, postTm);
@@ -138,19 +111,6 @@ inline constexpr char kHlslReactiveSnapCs[] = R"(
 Texture2D<float4>         g_srcHdr   : register(t0);
 SamplerState              g_linClamp : register(s0);
 RWTexture2D<unorm float4> u_preTmOut : register(u0);
-
-cbuffer ReactiveCB : register(b0) {
-    float2 g_rcpFullFrame;
-    float  g_diffGain;
-    float  g_diffThreshold;
-    float  g_maxClamp;
-    uint   g_isHalfRes;
-    uint2  g_reactiveDims;
-};
-
-float3 SanitizeHdrColor(float3 c) {
-    return min(max(c, float3(0.0f, 0.0f, 0.0f)), float3(65504.0f, 65504.0f, 65504.0f));
-}
 
 [numthreads(8, 8, 1)]
 void CS_ReactiveSnapshot(uint3 dtid : SV_DispatchThreadID) {
@@ -174,19 +134,6 @@ Texture2D<float4>         g_postHdr  : register(t1);
 SamplerState              g_linClamp : register(s0);
 RWTexture2D<unorm float>  u_reactive : register(u0);
 RWTexture2D<unorm float4> u_preTm2   : register(u1);
-
-cbuffer ReactiveCB : register(b0) {
-    float2 g_rcpFullFrame;
-    float  g_diffGain;
-    float  g_diffThreshold;
-    float  g_maxClamp;
-    uint   g_isHalfRes;
-    uint2  g_reactiveDims;
-};
-
-float3 SanitizeHdrColor(float3 c) {
-    return min(max(c, float3(0.0f, 0.0f, 0.0f)), float3(65504.0f, 65504.0f, 65504.0f));
-}
 
 float ComputeReactiveCs(uint2 xy, out float3 outPostTm) {
     float3 preTm = g_preTmIn.Load(int3(int2(xy), 0)).rgb;

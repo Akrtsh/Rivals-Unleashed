@@ -6,6 +6,7 @@
 #include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/RendererLayout.h"
@@ -27,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 namespace ru::display {
 namespace {
@@ -59,7 +61,7 @@ constexpr uint8_t kSigDrawTonemap[16] = {
 constexpr uintptr_t kOffPpDrawCtxInvWidth      = 0x0010ULL; // float 1/W
 constexpr uintptr_t kOffPpDrawCtxInvHeight     = 0x0014ULL; // float 1/H
 constexpr uintptr_t kOffPpDrawCtxViewport      = 0x0020ULL; // float[4]: x, y, w, h
-constexpr uintptr_t kOffPpDrawCtxRenderContext = 0x0030ULL; // Dx11RenderContext*
+constexpr uintptr_t kOffPpDrawCtxRenderContext = ru::frostbite::render::kOffPpDrawCtxRenderContext; // Dx11RenderContext*
 constexpr uintptr_t kOffDx11CtxD3dContext      = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
 constexpr uintptr_t kOffDx11CtxCurrentRt       = 0x0028ULL; // Dx11RenderTarget*
 constexpr uintptr_t kOffDx11RtRtv0             = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView* rtv[0]
@@ -214,15 +216,6 @@ struct VSOut
     float4 pos : SV_Position;
     float2 uv  : TEXCOORD0;
 };
-
-VSOut VS_FullscreenTriangle(uint vertexId : SV_VertexID)
-{
-    VSOut o;
-    float2 uv = float2((vertexId << 1) & 2, vertexId & 2);
-    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-    o.uv  = uv;
-    return o;
-}
 
 // ============================================================================
 // Exact Analytic GT7 & AgX Operators (Executed in 64^3 Compute Bake)
@@ -491,31 +484,71 @@ std::atomic<uint64_t> g_colorGradingLutGen{1ULL};
 
 ru::seh::FaultSite g_sehFaultSite{"Tonemapper::ExtractInputs"};
 
-SRWLOCK                  g_d3dLock         = SRWLOCK_INIT;
-ID3D11Device*            g_device          = nullptr;
-bool                     g_compileFailed   = false;
-uint64_t                 g_resourceEpoch   = 0ULL;
-DXGI_FORMAT              g_fusedLutFormat  = DXGI_FORMAT_UNKNOWN;
+struct TonemapShaderSpec {
+    const char* src;
+    size_t      srcLen;
+    const char* sourceName;
+    const char* entryPoint;
+    const char* target;
+};
 
-ID3D11VertexShader*      g_vs              = nullptr;
-ID3D11ComputeShader*     g_csBakeGt7       = nullptr;
-ID3D11ComputeShader*     g_csBakeAgx       = nullptr;
-ID3D11PixelShader*       g_psFusedFast07   = nullptr;
-ID3D11PixelShader*       g_psFusedUber     = nullptr;
-ID3D11Buffer*            g_cb0             = nullptr;
-ID3D11Buffer*            g_cbBake          = nullptr;
-ID3D11Texture3D*         g_fusedLutTex     = nullptr;
-ID3D11ShaderResourceView*  g_fusedLutSrv   = nullptr;
-ID3D11UnorderedAccessView* g_fusedLutUav   = nullptr;
-ID3D11SamplerState*      g_pointClamp      = nullptr;
-ID3D11SamplerState*      g_linearClamp     = nullptr;
-ID3D11SamplerState*      g_pointWrap       = nullptr;
-ID3D11SamplerState*      g_linearWrap      = nullptr;
-ID3D11RasterizerState*   g_rsState         = nullptr;
-ID3D11DepthStencilState* g_dsState         = nullptr;
-ID3D11BlendState*        g_bsState         = nullptr;
+constexpr TonemapShaderSpec kTonemapShaders[5] = {
+    {kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u, "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", "vs_5_0"},
+    {kTonemapCombineHlsl,         sizeof(kTonemapCombineHlsl) - 1u,         "TonemapCombine.hlsl",       "CS_BakeGt7Lut",           "cs_5_0"},
+    {kTonemapCombineHlsl,         sizeof(kTonemapCombineHlsl) - 1u,         "TonemapCombine.hlsl",       "CS_BakeAgxLut",           "cs_5_0"},
+    {kTonemapCombineHlsl,         sizeof(kTonemapCombineHlsl) - 1u,         "TonemapCombine.hlsl",       "PS_TonemapFusedFast07",   "ps_5_0"},
+    {kTonemapCombineHlsl,         sizeof(kTonemapCombineHlsl) - 1u,         "TonemapCombine.hlsl",       "PS_TonemapFusedUber",     "ps_5_0"},
+};
 
-// Protected by g_d3dLock: tracks what is currently baked into g_fusedLutTex.
+struct TonemapPipeline {
+    uint64_t                   epoch         = 0ULL;
+    DXGI_FORMAT                fusedLutFmt   = DXGI_FORMAT_UNKNOWN;
+    ID3D11VertexShader*        vs            = nullptr;
+    ID3D11ComputeShader*       csBakeGt7     = nullptr;
+    ID3D11ComputeShader*       csBakeAgx     = nullptr;
+    ID3D11PixelShader*         psFusedFast07 = nullptr;
+    ID3D11PixelShader*         psFusedUber   = nullptr;
+    ID3D11Buffer*              cb0           = nullptr;
+    ID3D11Buffer*              cbBake        = nullptr;
+    ID3D11Texture3D*           fusedLutTex   = nullptr;
+    ID3D11ShaderResourceView*  fusedLutSrv   = nullptr;
+    ID3D11UnorderedAccessView* fusedLutUav   = nullptr;
+    ID3D11SamplerState*        pointClamp    = nullptr;
+    ID3D11SamplerState*        linearClamp   = nullptr;
+    ID3D11SamplerState*        pointWrap     = nullptr;
+    ID3D11SamplerState*        linearWrap    = nullptr;
+    FullscreenPassStates       passStates{};
+
+    ~TonemapPipeline() noexcept {
+        passStates.Release();
+        SafeRelease(linearWrap);
+        SafeRelease(pointWrap);
+        SafeRelease(linearClamp);
+        SafeRelease(pointClamp);
+        SafeRelease(fusedLutUav);
+        SafeRelease(fusedLutSrv);
+        SafeRelease(fusedLutTex);
+        SafeRelease(cbBake);
+        SafeRelease(cb0);
+        SafeRelease(psFusedUber);
+        SafeRelease(psFusedFast07);
+        SafeRelease(csBakeAgx);
+        SafeRelease(csBakeGt7);
+        SafeRelease(vs);
+    }
+
+    TonemapPipeline() = default;
+    TonemapPipeline(const TonemapPipeline&) = delete;
+    TonemapPipeline& operator=(const TonemapPipeline&) = delete;
+};
+
+SRWLOCK                                          g_d3dLock       = SRWLOCK_INIT;
+ID3D11Device*                                    g_device        = nullptr;
+bool                                             g_compileFailed = false;
+uint64_t                                         g_resourceEpoch = 0ULL;
+ru::NoDestruct<std::shared_ptr<const TonemapPipeline>> g_pipeline{};
+
+// Protected by g_d3dLock: tracks what is currently baked into g_pipeline->fusedLutTex.
 bool                      g_cachedLutValid    = false;
 TonemapperMode            g_cachedLutMode     = TonemapperMode::Default;
 ID3D11ShaderResourceView* g_cachedColorLutSrv = nullptr;
@@ -523,26 +556,9 @@ uint64_t                  g_cachedColorLutGen = 0ULL;
 
 std::atomic<int> g_lastLoggedActiveMode{-1};
 
-void ReleaseAllD3DResourcesLocked() noexcept {
-    SafeRelease(g_bsState);
-    SafeRelease(g_dsState);
-    SafeRelease(g_rsState);
-    SafeRelease(g_linearWrap);
-    SafeRelease(g_pointWrap);
-    SafeRelease(g_linearClamp);
-    SafeRelease(g_pointClamp);
-    SafeRelease(g_fusedLutUav);
-    SafeRelease(g_fusedLutSrv);
-    SafeRelease(g_fusedLutTex);
-    SafeRelease(g_cbBake);
-    SafeRelease(g_cb0);
-    SafeRelease(g_psFusedUber);
-    SafeRelease(g_psFusedFast07);
-    SafeRelease(g_csBakeAgx);
-    SafeRelease(g_csBakeGt7);
-    SafeRelease(g_vs);
+void InvalidatePipelineLocked(std::shared_ptr<const TonemapPipeline>& outStale) noexcept {
+    outStale = std::move(*g_pipeline);
     g_device            = nullptr;
-    g_fusedLutFormat    = DXGI_FORMAT_UNKNOWN;
     g_cachedLutValid    = false;
     g_cachedLutMode     = TonemapperMode::Default;
     g_cachedColorLutSrv = nullptr;
@@ -550,7 +566,7 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     ++g_resourceEpoch;
 }
 
-bool TryCreateFusedLut3DLocked(ID3D11Device* device, DXGI_FORMAT fmt) noexcept {
+bool TryCreateFusedLut3D(ID3D11Device* device, DXGI_FORMAT fmt, TonemapPipeline& p) noexcept {
     D3D11_TEXTURE3D_DESC td{};
     td.Width     = kFusedLutDim;
     td.Height    = kFusedLutDim;
@@ -575,241 +591,112 @@ bool TryCreateFusedLut3DLocked(ID3D11Device* device, DXGI_FORMAT fmt) noexcept {
         SafeRelease(tex);
         return false;
     }
-    g_fusedLutTex    = tex;
-    g_fusedLutSrv    = srv;
-    g_fusedLutUav    = uav;
-    g_fusedLutFormat = fmt;
+    p.fusedLutTex = tex;
+    p.fusedLutSrv = srv;
+    p.fusedLutUav = uav;
+    p.fusedLutFmt = fmt;
     return true;
 }
 
-bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
-    if (!device || g_shuttingDown.load(std::memory_order_acquire)) {
-        return false;
-    }
-    if (g_device == device && g_vs && g_csBakeGt7 && g_csBakeAgx &&
-        g_psFusedFast07 && g_psFusedUber && g_cb0 && g_cbBake &&
-        g_fusedLutTex && g_fusedLutSrv && g_fusedLutUav &&
-        g_pointClamp && g_linearClamp && g_pointWrap && g_linearWrap &&
-        g_rsState && g_dsState && g_bsState) {
-        return true;
-    }
-    if (g_compileFailed && g_device == device) {
-        return false;
-    }
-
-    ReleaseAllD3DResourcesLocked();
-    g_device        = device;
-    g_compileFailed = false;
-
-    auto failLocked = [&]() noexcept -> bool {
-        ReleaseAllD3DResourcesLocked();
-        g_device        = device;
-        g_compileFailed = true;
-        return false;
-    };
-
-    ID3DBlob* vsBlob       = nullptr;
-    ID3DBlob* csGt7Blob    = nullptr;
-    ID3DBlob* csAgxBlob    = nullptr;
-    ID3DBlob* psFast07Blob = nullptr;
-    ID3DBlob* psUberBlob   = nullptr;
-    if (!CompileHlslShader("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
-                           "TonemapCombine.hlsl", "VS_FullscreenTriangle", "vs_5_0", vsBlob) ||
-        !CompileHlslShader("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
-                           "TonemapCombine.hlsl", "CS_BakeGt7Lut", "cs_5_0", csGt7Blob) ||
-        !CompileHlslShader("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
-                           "TonemapCombine.hlsl", "CS_BakeAgxLut", "cs_5_0", csAgxBlob) ||
-        !CompileHlslShader("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
-                           "TonemapCombine.hlsl", "PS_TonemapFusedFast07", "ps_5_0", psFast07Blob) ||
-        !CompileHlslShader("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
-                           "TonemapCombine.hlsl", "PS_TonemapFusedUber", "ps_5_0", psUberBlob)) {
-        SafeRelease(psUberBlob);
-        SafeRelease(psFast07Blob);
-        SafeRelease(csAgxBlob);
-        SafeRelease(csGt7Blob);
-        SafeRelease(vsBlob);
-        return failLocked();
-    }
-
-    HRESULT hr = device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &g_vs);
-    SafeRelease(vsBlob);
-    if (SUCCEEDED(hr) && g_vs) {
-        hr = device->CreateComputeShader(csGt7Blob->GetBufferPointer(), csGt7Blob->GetBufferSize(), nullptr, &g_csBakeGt7);
-    }
-    SafeRelease(csGt7Blob);
-    if (SUCCEEDED(hr) && g_csBakeGt7) {
-        hr = device->CreateComputeShader(csAgxBlob->GetBufferPointer(), csAgxBlob->GetBufferSize(), nullptr, &g_csBakeAgx);
-    }
-    SafeRelease(csAgxBlob);
-    if (SUCCEEDED(hr) && g_csBakeAgx) {
-        hr = device->CreatePixelShader(psFast07Blob->GetBufferPointer(), psFast07Blob->GetBufferSize(), nullptr, &g_psFusedFast07);
-    }
-    SafeRelease(psFast07Blob);
-    if (SUCCEEDED(hr) && g_psFusedFast07) {
-        hr = device->CreatePixelShader(psUberBlob->GetBufferPointer(), psUberBlob->GetBufferSize(), nullptr, &g_psFusedUber);
-    }
-    SafeRelease(psUberBlob);
-
-    if (FAILED(hr) || !g_vs || !g_csBakeGt7 || !g_csBakeAgx || !g_psFusedFast07 || !g_psFusedUber) {
-        log::Error("Tonemapper: failed to create DX11 shader objects (hr=0x%08lX).", static_cast<unsigned long>(hr));
-        return failLocked();
-    }
-
-    D3D11_BUFFER_DESC cbDesc{};
-    cbDesc.ByteWidth      = sizeof(TonemapCombineCB);
-    cbDesc.Usage          = D3D11_USAGE_DYNAMIC;
-    cbDesc.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
-    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &g_cb0)) || !g_cb0) {
-        return failLocked();
-    }
-
-    cbDesc.ByteWidth = sizeof(TonemapBakeCB);
-    if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &g_cbBake)) || !g_cbBake) {
-        return failLocked();
-    }
-
-    // Prefer 10-bit R10G10B10A2_UNORM for the 64^3 fused LUT; fall back to mandatory RGBA8_UNORM on legacy FL 11.0 GPUs.
-    if (!TryCreateFusedLut3DLocked(device, DXGI_FORMAT_R10G10B10A2_UNORM) &&
-        !TryCreateFusedLut3DLocked(device, DXGI_FORMAT_R8G8B8A8_UNORM)) {
-        log::Error("Tonemapper: failed to create 64^3 fused 3D LUT texture/UAV.");
-        return failLocked();
-    }
-
-    auto createSampler = [&](D3D11_FILTER filter, D3D11_TEXTURE_ADDRESS_MODE addr, ID3D11SamplerState*& out) -> bool {
-        D3D11_SAMPLER_DESC sd{};
-        sd.Filter         = filter;
-        sd.AddressU       = addr;
-        sd.AddressV       = addr;
-        sd.AddressW       = addr;
-        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
-        sd.MinLOD         = 0.0f;
-        sd.MaxLOD         = D3D11_FLOAT32_MAX;
-        return SUCCEEDED(device->CreateSamplerState(&sd, &out)) && out != nullptr;
-    };
-
-    if (!createSampler(D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_CLAMP, g_pointClamp) ||
-        !createSampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP, g_linearClamp) ||
-        !createSampler(D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_WRAP, g_pointWrap) ||
-        !createSampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_WRAP, g_linearWrap)) {
-        return failLocked();
-    }
-
-    D3D11_RASTERIZER_DESC rsDesc{};
-    rsDesc.FillMode        = D3D11_FILL_SOLID;
-    rsDesc.CullMode        = D3D11_CULL_NONE;
-    rsDesc.DepthClipEnable = FALSE;
-    if (FAILED(device->CreateRasterizerState(&rsDesc, &g_rsState)) || !g_rsState) {
-        return failLocked();
-    }
-
-    D3D11_DEPTH_STENCIL_DESC dsDesc{};
-    dsDesc.DepthEnable    = FALSE;
-    dsDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-    dsDesc.StencilEnable  = FALSE;
-    if (FAILED(device->CreateDepthStencilState(&dsDesc, &g_dsState)) || !g_dsState) {
-        return failLocked();
-    }
-
-    D3D11_BLEND_DESC bsDesc{};
-    bsDesc.RenderTarget[0].BlendEnable           = FALSE;
-    bsDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(device->CreateBlendState(&bsDesc, &g_bsState)) || !g_bsState) {
-        return failLocked();
-    }
-
-    log::Debug("Tonemapper: compiled fused 64^3 3D LUT (%s) GT7 / AgX DX11 Combine pipeline.",
-              (g_fusedLutFormat == DXGI_FORMAT_R10G10B10A2_UNORM) ? "R10G10B10A2" : "RGBA8");
-    return true;
+bool CreateWrapSampler(ID3D11Device* device, bool linear, ID3D11SamplerState*& out) noexcept {
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter         = linear ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU       = D3D11_TEXTURE_ADDRESS_WRAP;
+    sd.AddressV       = D3D11_TEXTURE_ADDRESS_WRAP;
+    sd.AddressW       = D3D11_TEXTURE_ADDRESS_WRAP;
+    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sd.MinLOD         = 0.0f;
+    sd.MaxLOD         = D3D11_FLOAT32_MAX;
+    return SUCCEEDED(device->CreateSamplerState(&sd, &out)) && out != nullptr;
 }
 
-struct PipelineSnapshot {
-    uint64_t                   epoch         = 0ULL;
-    ID3D11VertexShader*        vs            = nullptr;
-    ID3D11ComputeShader*       csBakeGt7     = nullptr;
-    ID3D11ComputeShader*       csBakeAgx     = nullptr;
-    ID3D11PixelShader*         psFusedFast07 = nullptr;
-    ID3D11PixelShader*         psFusedUber   = nullptr;
-    ID3D11Buffer*              cb0           = nullptr;
-    ID3D11Buffer*              cbBake        = nullptr;
-    ID3D11ShaderResourceView*  fusedLutSrv   = nullptr;
-    ID3D11UnorderedAccessView* fusedLutUav   = nullptr;
-    ID3D11SamplerState*        pointClamp    = nullptr;
-    ID3D11SamplerState*        linearClamp   = nullptr;
-    ID3D11SamplerState*        pointWrap     = nullptr;
-    ID3D11SamplerState*        linearWrap    = nullptr;
-    ID3D11RasterizerState*     rs            = nullptr;
-    ID3D11DepthStencilState*   ds            = nullptr;
-    ID3D11BlendState*          bs            = nullptr;
-
-    ~PipelineSnapshot() noexcept {
-        SafeRelease(bs);
-        SafeRelease(ds);
-        SafeRelease(rs);
-        SafeRelease(linearWrap);
-        SafeRelease(pointWrap);
-        SafeRelease(linearClamp);
-        SafeRelease(pointClamp);
-        SafeRelease(fusedLutUav);
-        SafeRelease(fusedLutSrv);
-        SafeRelease(cbBake);
-        SafeRelease(cb0);
-        SafeRelease(psFusedUber);
-        SafeRelease(psFusedFast07);
-        SafeRelease(csBakeAgx);
-        SafeRelease(csBakeGt7);
-        SafeRelease(vs);
-    }
-
-    PipelineSnapshot() = default;
-    PipelineSnapshot(const PipelineSnapshot&) = delete;
-    PipelineSnapshot& operator=(const PipelineSnapshot&) = delete;
-};
-
-bool AcquirePipelineSnapshot(
+std::shared_ptr<const TonemapPipeline> AcquirePipelineSnapshot(
     ID3D11Device* device,
     TonemapperMode mode,
     ID3D11ShaderResourceView* colorLutSrv,
     uint64_t colorLutGen,
     bool trackerActive,
-    PipelineSnapshot& out,
     bool& outNeedsBake) noexcept {
-    bool ok = false;
     outNeedsBake = true;
-    AcquireSRWLockExclusive(&g_d3dLock);
-    if (EnsureShadersAndStatesLocked(device)) {
-        out.epoch         = g_resourceEpoch;
-        out.vs            = g_vs;            out.vs->AddRef();
-        out.csBakeGt7     = g_csBakeGt7;     out.csBakeGt7->AddRef();
-        out.csBakeAgx     = g_csBakeAgx;     out.csBakeAgx->AddRef();
-        out.psFusedFast07 = g_psFusedFast07; out.psFusedFast07->AddRef();
-        out.psFusedUber   = g_psFusedUber;   out.psFusedUber->AddRef();
-        out.cb0           = g_cb0;           out.cb0->AddRef();
-        out.cbBake        = g_cbBake;        out.cbBake->AddRef();
-        out.fusedLutSrv   = g_fusedLutSrv;   out.fusedLutSrv->AddRef();
-        out.fusedLutUav   = g_fusedLutUav;   out.fusedLutUav->AddRef();
-        out.pointClamp    = g_pointClamp;    out.pointClamp->AddRef();
-        out.linearClamp   = g_linearClamp;   out.linearClamp->AddRef();
-        out.pointWrap     = g_pointWrap;     out.pointWrap->AddRef();
-        out.linearWrap    = g_linearWrap;    out.linearWrap->AddRef();
-        out.rs            = g_rsState;       out.rs->AddRef();
-        out.ds            = g_dsState;       out.ds->AddRef();
-        out.bs            = g_bsState;       out.bs->AddRef();
-
-        // Skip re-baking when the exact (mode, Frostbite LUT SRV, ColorGradingUpdater generation)
-        // is already baked into g_fusedLutTex. If the ColorGradingUpdater hook is inactive
-        // (e.g. PhotoMode disabled), always re-bake (~7 us) so zone transitions stay live.
-        const bool cacheHit =
-            trackerActive &&
-            g_cachedLutValid &&
-            (g_cachedLutMode == mode) &&
-            (g_cachedColorLutSrv == colorLutSrv) &&
-            (g_cachedColorLutGen == colorLutGen);
-        outNeedsBake = !cacheHit;
-        ok = true;
+    if (!device || g_shuttingDown.load(std::memory_order_acquire)) {
+        return nullptr;
     }
-    ReleaseSRWLockExclusive(&g_d3dLock);
-    return ok;
+
+    std::shared_ptr<const TonemapPipeline> stale;
+    ru::SrwExclusiveLock lock(g_d3dLock);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+
+    if (g_device != device || !*g_pipeline) {
+        if (g_compileFailed && g_device == device) {
+            return nullptr;
+        }
+        InvalidatePipelineLocked(stale);
+        g_device        = device;
+        g_compileFailed = false;
+
+        auto p = std::make_shared<TonemapPipeline>();
+        p->epoch = g_resourceEpoch;
+
+        const bool ok =
+            CompileAndCreateVertexShader(
+                device, "Tonemapper",
+                kTonemapShaders[0].src, kTonemapShaders[0].srcLen,
+                kTonemapShaders[0].sourceName, kTonemapShaders[0].entryPoint,
+                p->vs) &&
+            CompileAndCreateComputeShader(
+                device, "Tonemapper",
+                kTonemapShaders[1].src, kTonemapShaders[1].srcLen,
+                kTonemapShaders[1].sourceName, kTonemapShaders[1].entryPoint,
+                p->csBakeGt7) &&
+            CompileAndCreateComputeShader(
+                device, "Tonemapper",
+                kTonemapShaders[2].src, kTonemapShaders[2].srcLen,
+                kTonemapShaders[2].sourceName, kTonemapShaders[2].entryPoint,
+                p->csBakeAgx) &&
+            CompileAndCreatePixelShader(
+                device, "Tonemapper",
+                kTonemapShaders[3].src, kTonemapShaders[3].srcLen,
+                kTonemapShaders[3].sourceName, kTonemapShaders[3].entryPoint,
+                p->psFusedFast07) &&
+            CompileAndCreatePixelShader(
+                device, "Tonemapper",
+                kTonemapShaders[4].src, kTonemapShaders[4].srcLen,
+                kTonemapShaders[4].sourceName, kTonemapShaders[4].entryPoint,
+                p->psFusedUber) &&
+            CreateDynamicConstantBuffer(device, sizeof(TonemapCombineCB), p->cb0) &&
+            CreateDynamicConstantBuffer(device, sizeof(TonemapBakeCB), p->cbBake) &&
+            (TryCreateFusedLut3D(device, DXGI_FORMAT_R10G10B10A2_UNORM, *p) ||
+             TryCreateFusedLut3D(device, DXGI_FORMAT_R8G8B8A8_UNORM, *p)) &&
+            CreateClampSampler(device, false, p->pointClamp) &&
+            CreateClampSampler(device, true, p->linearClamp) &&
+            CreateWrapSampler(device, false, p->pointWrap) &&
+            CreateWrapSampler(device, true, p->linearWrap) &&
+            p->passStates.Create(device, false);
+
+        if (!ok) {
+            log::Error("Tonemapper: failed to create fused 64^3 3D LUT DX11 Combine pipeline.");
+            g_compileFailed = true;
+            return nullptr;
+        }
+
+        *g_pipeline = p;
+        log::Debug("Tonemapper: compiled fused 64^3 3D LUT (%s) GT7 / AgX DX11 Combine pipeline.",
+                  (p->fusedLutFmt == DXGI_FORMAT_R10G10B10A2_UNORM) ? "R10G10B10A2" : "RGBA8");
+    }
+
+    // Skip re-baking when the exact (mode, Frostbite LUT SRV, ColorGradingUpdater generation)
+    // is already baked into fusedLutTex. If the ColorGradingUpdater hook is inactive
+    // (e.g. PhotoMode disabled), always re-bake (~7 us) so zone transitions stay live.
+    const bool cacheHit =
+        trackerActive &&
+        g_cachedLutValid &&
+        (g_cachedLutMode == mode) &&
+        (g_cachedColorLutSrv == colorLutSrv) &&
+        (g_cachedColorLutGen == colorLutGen);
+    outNeedsBake = !cacheHit;
+    return *g_pipeline;
 }
 
 void CommitFusedLutCache(
@@ -817,14 +704,13 @@ void CommitFusedLutCache(
     TonemapperMode mode,
     ID3D11ShaderResourceView* colorLutSrv,
     uint64_t colorLutGen) noexcept {
-    AcquireSRWLockExclusive(&g_d3dLock);
+    ru::SrwExclusiveLock lock(g_d3dLock);
     if (g_resourceEpoch == expectedEpoch) {
         g_cachedLutValid    = true;
         g_cachedLutMode     = mode;
         g_cachedColorLutSrv = colorLutSrv;
         g_cachedColorLutGen = colorLutGen;
     }
-    ReleaseSRWLockExclusive(&g_d3dLock);
 }
 
 struct ScopedD3D11ComputeState {
@@ -1046,11 +932,11 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
     const uint64_t lutGen        = g_colorGradingLutGen.load(std::memory_order_acquire);
     const bool     trackerActive = g_colorGradingTrackerActive.load(std::memory_order_acquire);
 
-    PipelineSnapshot snap;
     bool needsBake = true;
-    const bool acquired = AcquirePipelineSnapshot(device, mode, gameLutSrv, lutGen, trackerActive, snap, needsBake);
+    const std::shared_ptr<const TonemapPipeline> snap =
+        AcquirePipelineSnapshot(device, mode, gameLutSrv, lutGen, trackerActive, needsBake);
     device->Release();
-    if (!acquired) {
+    if (!snap) {
         return false;
     }
 
@@ -1137,12 +1023,9 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
 
     cb.flags = flags;
 
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(in.d3dCtx->Map(snap.cb0, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
+    if (!UpdateDynamicConstantBuffer(in.d3dCtx, snap->cb0, cb)) {
         return false;
     }
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
-    in.d3dCtx->Unmap(snap.cb0, 0);
 
     ScopedD3D11State savedState(in.d3dCtx);
 
@@ -1158,27 +1041,24 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
         bakeCb.logLo           = logLo;
         bakeCb.logSpan         = logSpan;
 
-        D3D11_MAPPED_SUBRESOURCE bakeMapped{};
-        if (FAILED(in.d3dCtx->Map(snap.cbBake, 0, D3D11_MAP_WRITE_DISCARD, 0, &bakeMapped)) || !bakeMapped.pData) {
+        if (!UpdateDynamicConstantBuffer(in.d3dCtx, snap->cbBake, bakeCb)) {
             return false;
         }
-        std::memcpy(bakeMapped.pData, &bakeCb, sizeof(bakeCb));
-        in.d3dCtx->Unmap(snap.cbBake, 0);
 
         {
             ScopedD3D11ComputeState savedCs(in.d3dCtx);
-            in.d3dCtx->CSSetShader(useAgx ? snap.csBakeAgx : snap.csBakeGt7, nullptr, 0);
-            in.d3dCtx->CSSetConstantBuffers(1, 1, &snap.cbBake);
+            in.d3dCtx->CSSetShader(useAgx ? snap->csBakeAgx : snap->csBakeGt7, nullptr, 0);
+            in.d3dCtx->CSSetConstantBuffers(1, 1, &snap->cbBake);
             in.d3dCtx->CSSetShaderResources(2, 1, &gameLutSrv);
-            in.d3dCtx->CSSetSamplers(1, 1, &snap.linearClamp);
+            in.d3dCtx->CSSetSamplers(1, 1, &snap->linearClamp);
             constexpr UINT kKeepCount = ~0U;
-            in.d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.fusedLutUav, &kKeepCount);
+            in.d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap->fusedLutUav, &kKeepCount);
 
             constexpr UINT kGroups = (kFusedLutDim + 3U) / 4U;
             in.d3dCtx->Dispatch(kGroups, kGroups, kGroups);
         }
 
-        CommitFusedLutCache(snap.epoch, mode, gameLutSrv, lutGen);
+        CommitFusedLutCache(snap->epoch, mode, gameLutSrv, lutGen);
     }
 
     ID3D11RenderTargetView* dst = in.dstRtv;
@@ -1198,29 +1078,29 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
     in.d3dCtx->DSSetShader(nullptr, nullptr, 0);
     in.d3dCtx->IASetInputLayout(nullptr);
     in.d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    in.d3dCtx->RSSetState(snap.rs);
-    in.d3dCtx->OMSetDepthStencilState(snap.ds, 0);
+    in.d3dCtx->RSSetState(snap->passStates.rs);
+    in.d3dCtx->OMSetDepthStencilState(snap->passStates.dss, 0);
     constexpr float kBlendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    in.d3dCtx->OMSetBlendState(snap.bs, kBlendFactor, 0xFFFFFFFFU);
+    in.d3dCtx->OMSetBlendState(snap->passStates.bs, kBlendFactor, 0xFFFFFFFFU);
 
-    // Color grading is already fused into snap.fusedLutSrv, so 0x05 and 0x07 both take the zero-branch fast path.
+    // Color grading is already fused into snap->fusedLutSrv, so 0x05 and 0x07 both take the zero-branch fast path.
     const bool useFast07 = ((flags & ~kFlagColorGrading) == (kFlagBloom | kFlagFilmGrain));
-    in.d3dCtx->VSSetShader(snap.vs, nullptr, 0);
-    in.d3dCtx->PSSetShader(useFast07 ? snap.psFusedFast07 : snap.psFusedUber, nullptr, 0);
-    in.d3dCtx->PSSetConstantBuffers(0, 1, &snap.cb0);
+    in.d3dCtx->VSSetShader(snap->vs, nullptr, 0);
+    in.d3dCtx->PSSetShader(useFast07 ? snap->psFusedFast07 : snap->psFusedUber, nullptr, 0);
+    in.d3dCtx->PSSetConstantBuffers(0, 1, &snap->cb0);
 
     const bool mainNeedsLinear = ((flags & (kFlagDistortion | kFlagChromo)) != 0U);
     ID3D11SamplerState* const samplers[3] = {
-        mainNeedsLinear ? snap.linearClamp : snap.pointClamp,
-        snap.linearClamp,
-        (in.filmGrainLinear != 0u) ? snap.linearWrap : snap.pointWrap,
+        mainNeedsLinear ? snap->linearClamp : snap->pointClamp,
+        snap->linearClamp,
+        (in.filmGrainLinear != 0u) ? snap->linearWrap : snap->pointWrap,
     };
     in.d3dCtx->PSSetSamplers(0, 3, samplers);
 
     ID3D11ShaderResourceView* const psSrvs[6] = {
         in.mainSrv,
         in.bloomSrv,
-        snap.fusedLutSrv,
+        snap->fusedLutSrv,
         in.filmGrainSrv,
         in.distortionSrv,
         (in.ironsightsEnable != 0u) ? in.ironsightsSrv : nullptr,
@@ -1294,10 +1174,12 @@ void ShutdownTonemapper() noexcept {
         log::Warn("Tonemapper: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
         return;
     }
-    AcquireSRWLockExclusive(&g_d3dLock);
-    ReleaseAllD3DResourcesLocked();
-    g_compileFailed = false;
-    ReleaseSRWLockExclusive(&g_d3dLock);
+    std::shared_ptr<const TonemapPipeline> stale;
+    {
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        InvalidatePipelineLocked(stale);
+        g_compileFailed = false;
+    }
 }
 
 void SetTonemapperMode(TonemapperMode mode) noexcept {
@@ -1364,16 +1246,10 @@ void InstallTonemapper() noexcept {
         modeName = "GT7";
     }
     const bool tmHighPrio = (curMode != TonemapperMode::Default);
-    PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
-                              "TonemapCombine.hlsl", "VS_FullscreenTriangle", "vs_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
-    PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
-                              "TonemapCombine.hlsl", "CS_BakeGt7Lut", "cs_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
-    PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
-                              "TonemapCombine.hlsl", "CS_BakeAgxLut", "cs_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
-    PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
-                              "TonemapCombine.hlsl", "PS_TonemapFusedFast07", "ps_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
-    PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
-                              "TonemapCombine.hlsl", "PS_TonemapFusedUber", "ps_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
+    for (const auto& s : kTonemapShaders) {
+        PrecompileHlslShaderAsync("Tonemapper", s.src, s.srcLen, s.sourceName, s.entryPoint, s.target,
+                                  nullptr, kD3dCompileOptLevel3, tmHighPrio);
+    }
 
     log::Debug("Tonemapper: hooked PostProcessSystem::drawTonemap @ 0x%llX (mode=%s).",
               static_cast<unsigned long long>(kAddrDrawTonemap), modeName);

@@ -51,7 +51,7 @@ constexpr uintptr_t kAddrGlobalDxShaderSystem      = 0x141D35818ULL;
 constexpr size_t kOffWorldRendererFrameCount       = 0x200ULL;
 constexpr size_t kOffWrsAaMode                     = 0x244ULL;
 constexpr size_t kOffViewIndex                     = ru::frostbite::render::kOffViewIndex;
-constexpr size_t kOffViewCurrRenderView            = 0x5D0ULL;
+constexpr size_t kOffViewCurrRenderView            = ru::frostbite::render::kOffViewCurrRenderView;
 constexpr size_t kOffViewCullRenderView            = 0xA60ULL;
 constexpr size_t kOffViewInternalWidth             = ru::frostbite::render::kOffViewInternalWidth;
 constexpr size_t kOffViewInternalHeight            = ru::frostbite::render::kOffViewInternalHeight;
@@ -67,7 +67,6 @@ constexpr uint32_t kMaxViews                       = 2u;
 
 using FnSetViewportOffset = void(__fastcall*)(void* renderView, const float* offset2);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_setupViewsJitterHook{};
 std::atomic<bool>             g_installed{false};
 std::atomic<bool>             g_canCallSetViewportOffset{false};

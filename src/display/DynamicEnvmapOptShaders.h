@@ -36,13 +36,6 @@ struct VSOut {
     float4 svPos : SV_Position;
 };
 
-VSOut VS_Fullscreen(uint vid : SV_VertexID) {
-    VSOut o;
-    float2 uv = float2((vid << 1) & 2, vid & 2);
-    o.svPos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-    return o;
-}
-
 uint GetFaceIdx(uint z) {
     return (z < 4u) ? g_faces[0][z] : g_faces[1][z - 4u];
 }

@@ -138,7 +138,6 @@ constexpr uintptr_t kAddrDxRendererDriverErrorEnd   = 0x1405EC51FULL;
 using ProfileOptionGetFloatFn = float(__fastcall*)(void* catMap, const char* key, float fallback);
 using SettingsGetContainerFn = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 std::atomic<bool>     g_installed{false};
 ru::NoDestruct<SafetyHookInline> g_createDXGIFactoryHook{};
 ru::NoDestruct<SafetyHookInline> g_createDXGIFactory1Hook{};

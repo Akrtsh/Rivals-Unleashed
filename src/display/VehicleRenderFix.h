@@ -18,9 +18,6 @@ using VehicleSelectLodPostCallback = void (*)(
 //   calls to VehicleRenderHandler::selectLod (0x1407C8860).
 void InstallVehicleRenderFix() noexcept;
 
-// Advances the per-frame vehicle SH scaling deduplication epoch once per rendered Present frame.
-void NotifyVehicleShRenderFrame() noexcept;
-
 // Registers or clears (nullptr) an optional post-selectLod callback so consumers such as
 // Photo Mode can clamp the local player vehicle to LOD0 without installing a second hook
 // on 0x1407C8860.

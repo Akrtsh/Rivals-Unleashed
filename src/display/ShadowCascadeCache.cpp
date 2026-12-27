@@ -46,8 +46,8 @@ namespace {
 //   [rbp - 0x50] = viewLoopIdx (0 = primary camera view)
 // Jumping to 0x1406F0442 skips both worldOutdoorShadow[slice] and worldOutdoorTransShadow[slice]
 // CPU culling and draw-list construction, leaving drawLists[0x108 + slice*8] == nullptr.
-constexpr uintptr_t kAddrBuildDrawPassesBegin       = 0x1406ED890ULL;
-constexpr uintptr_t kAddrBuildDrawPassesEnd         = 0x1406F11C6ULL;
+constexpr uintptr_t kAddrBuildDrawPassesBegin       = ru::frostbite::render::kAddrBuildDrawPassesBegin;
+constexpr uintptr_t kAddrBuildDrawPassesEnd         = ru::frostbite::render::kAddrBuildDrawPassesEnd;
 constexpr uintptr_t kAddrBuildDrawPassesCsmMid      = 0x1406F006DULL;
 constexpr uintptr_t kAddrBuildDrawPassesCsmSkip     = 0x1406F0442ULL;
 constexpr uint8_t kSigBuildDrawPassesCsmMid[16]     = {
@@ -119,7 +119,7 @@ constexpr uint8_t kSigSetupSunShadowSlicesMid[15] = {
 };
 
 // Verified Frostbite struct offsets:
-constexpr uintptr_t kOffWrSettings                  = 0x00C8ULL; // WorldRenderSettings*
+constexpr uintptr_t kOffWrSettings                  = ru::frostbite::render::kOffWorldRendererSettings; // WorldRenderSettings*
 constexpr uintptr_t kOffWrLightRenderer             = 0x0160ULL; // LightRenderer*
 
 constexpr uintptr_t kOffWrsShadowRes                = 0x0050ULL; // uint32 ShadowmapResolution
@@ -136,7 +136,7 @@ constexpr uintptr_t kOffViewShadowRts               = 0x0350ULL; // Dx11RenderTa
 constexpr uintptr_t kOffViewTransShadowRts          = 0x0380ULL; // Dx11RenderTarget* shared trans shadow RTS
 constexpr uintptr_t kOffViewIndex                   = ru::frostbite::render::kOffViewIndex; // uint32 viewIndex (0 = primary view)
 constexpr uintptr_t kOffViewMainCamPos              = 0x0600ULL; // float3 (view+0x570 WorldView + 0x60 RenderView + 0x30 trans)
-constexpr uintptr_t kOffViewIsCameraCut             = 0x1810ULL; // uint8  isCameraCut
+constexpr uintptr_t kOffViewIsCameraCut             = ru::frostbite::render::kOffViewIsCameraCut; // uint8  isCameraCut
 constexpr uintptr_t kOffViewShadowSliceCount        = 0x21370ULL; // uint32
 constexpr uintptr_t kOffViewSunDir                  = 0x313F0ULL; // float3 unit sun direction (0x31430 is sun color)
 constexpr uintptr_t kOffViewInternalWidth           = ru::frostbite::render::kOffViewInternalWidth; // uint32 internalWidth
@@ -334,9 +334,6 @@ ru::NoDestruct<SafetyHookMid>                    g_drawShadowsLoopHeadHook{};
 ru::NoDestruct<SafetyHookMid>                    g_drawShadowsPostRenderHook{};
 ru::NoDestruct<SafetyHookMid>                    g_drawShadowsPreAccumHook{};
 ru::NoDestruct<SafetyHookMid>                    g_drawShadowsPostAccumHook{};
-
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 
 ru::seh::FaultSite g_faultBuild{"ShadowCascadeCache::BuildDrawPasses"};
 ru::seh::FaultSite g_faultUnjitter{"ShadowCascadeCache::UnjitterSunSlices"};
@@ -696,6 +693,54 @@ void RestoreSwappedSrvsSeh(ActiveShadowCallState& st) noexcept {
     st.origTransSrvB0     = nullptr;
 }
 
+bool CreateCachedTex2dSrvLocked(
+    ID3D11Device* dev,
+    const D3D11_TEXTURE2D_DESC& srcTexDesc,
+    const D3D11_SHADER_RESOURCE_VIEW_DESC& srcSrvDesc,
+    UINT extraBindFlags,
+    ID3D11Texture2D*& outTex,
+    ID3D11ShaderResourceView*& outSrv) noexcept {
+    outTex = nullptr;
+    outSrv = nullptr;
+    if (srcTexDesc.Width < kMinShadowDim || srcTexDesc.Width > kMaxShadowDim ||
+        srcTexDesc.Height < kMinShadowDim || srcTexDesc.Height > kMaxShadowDim) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width              = srcTexDesc.Width;
+    td.Height             = srcTexDesc.Height;
+    td.MipLevels          = 1u;
+    td.ArraySize          = 1u;
+    td.Format             = srcTexDesc.Format;
+    td.SampleDesc.Count   = 1u;
+    td.SampleDesc.Quality = 0u;
+    td.Usage              = D3D11_USAGE_DEFAULT;
+    td.BindFlags          = extraBindFlags | D3D11_BIND_SHADER_RESOURCE;
+    td.CPUAccessFlags     = 0u;
+    td.MiscFlags          = 0u;
+
+    ID3D11Texture2D* newTex = nullptr;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &newTex)) || !newTex) {
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = srcSrvDesc;
+    sd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = 0u;
+    sd.Texture2D.MipLevels       = 1u;
+
+    ID3D11ShaderResourceView* newSrv = nullptr;
+    if (FAILED(dev->CreateShaderResourceView(newTex, &sd, &newSrv)) || !newSrv) {
+        newTex->Release();
+        return false;
+    }
+
+    outTex = newTex;
+    outSrv = newSrv;
+    return true;
+}
+
 bool EnsureCachedDepthTargetLocked(
     ID3D11Device* dev,
     CachedSliceSlot& slot,
@@ -751,39 +796,10 @@ bool EnsureCachedDepthTargetLocked(
     slot.transDsvFormat  = DXGI_FORMAT_UNKNOWN;
     slot.transDsvFlags   = 0u;
 
-    if (srcTexDesc.Width < kMinShadowDim || srcTexDesc.Width > kMaxShadowDim ||
-        srcTexDesc.Height < kMinShadowDim || srcTexDesc.Height > kMaxShadowDim) {
-        return false;
-    }
-
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width              = srcTexDesc.Width;
-    td.Height             = srcTexDesc.Height;
-    td.MipLevels          = 1u;
-    td.ArraySize          = 1u;
-    td.Format             = srcTexDesc.Format;
-    td.SampleDesc.Count   = 1u;
-    td.SampleDesc.Quality = 0u;
-    td.Usage              = D3D11_USAGE_DEFAULT;
-    td.BindFlags          = wantDirectRender
-        ? (D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE)
-        : D3D11_BIND_SHADER_RESOURCE;
-    td.CPUAccessFlags     = 0u;
-    td.MiscFlags          = 0u;
-
     ID3D11Texture2D* newTex = nullptr;
-    if (FAILED(dev->CreateTexture2D(&td, nullptr, &newTex)) || !newTex) {
-        return false;
-    }
-
-    D3D11_SHADER_RESOURCE_VIEW_DESC sd = srcSrvDesc;
-    sd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
-    sd.Texture2D.MostDetailedMip = 0u;
-    sd.Texture2D.MipLevels       = 1u;
-
     ID3D11ShaderResourceView* newSrv = nullptr;
-    if (FAILED(dev->CreateShaderResourceView(newTex, &sd, &newSrv)) || !newSrv) {
-        newTex->Release();
+    if (!CreateCachedTex2dSrvLocked(
+            dev, srcTexDesc, srcSrvDesc, wantDirectRender ? D3D11_BIND_DEPTH_STENCIL : 0u, newTex, newSrv)) {
         return false;
     }
 
@@ -879,39 +895,10 @@ bool EnsureCachedTransTargetLocked(
     slot.transSrvFormat    = DXGI_FORMAT_UNKNOWN;
     slot.transRtvFormat    = DXGI_FORMAT_UNKNOWN;
 
-    if (srcTexDesc.Width < kMinShadowDim || srcTexDesc.Width > kMaxShadowDim ||
-        srcTexDesc.Height < kMinShadowDim || srcTexDesc.Height > kMaxShadowDim) {
-        return false;
-    }
-
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width              = srcTexDesc.Width;
-    td.Height             = srcTexDesc.Height;
-    td.MipLevels          = 1u;
-    td.ArraySize          = 1u;
-    td.Format             = srcTexDesc.Format;
-    td.SampleDesc.Count   = 1u;
-    td.SampleDesc.Quality = 0u;
-    td.Usage              = D3D11_USAGE_DEFAULT;
-    td.BindFlags          = wantDirectRender
-        ? (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)
-        : D3D11_BIND_SHADER_RESOURCE;
-    td.CPUAccessFlags     = 0u;
-    td.MiscFlags          = 0u;
-
     ID3D11Texture2D* newTex = nullptr;
-    if (FAILED(dev->CreateTexture2D(&td, nullptr, &newTex)) || !newTex) {
-        return false;
-    }
-
-    D3D11_SHADER_RESOURCE_VIEW_DESC sd = srcSrvDesc;
-    sd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
-    sd.Texture2D.MostDetailedMip = 0u;
-    sd.Texture2D.MipLevels       = 1u;
-
     ID3D11ShaderResourceView* newSrv = nullptr;
-    if (FAILED(dev->CreateShaderResourceView(newTex, &sd, &newSrv)) || !newSrv) {
-        newTex->Release();
+    if (!CreateCachedTex2dSrvLocked(
+            dev, srcTexDesc, srcSrvDesc, wantDirectRender ? D3D11_BIND_RENDER_TARGET : 0u, newTex, newSrv)) {
         return false;
     }
 

@@ -6,6 +6,7 @@
 
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Callbacks.h"
 #include "core/Memory.h"
@@ -25,7 +26,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <string>
+#include <iterator>
+#include <memory>
 
 namespace ru::display {
 namespace {
@@ -150,27 +152,56 @@ bool                g_compileFailed     = false;
 bool                g_pcssCompileFailed = false;
 const ID3D11Device* g_failedDevice      = nullptr;
 
-struct ShadowD3dState {
-    ID3D11Device* device = nullptr;
+struct ShadowCoreResources {
+    ID3D11PixelShader*  psStockFast[2]{};
+    ID3D11Buffer*       cbParams   = nullptr;
+    ID3D11SamplerState* pointClamp = nullptr;
 
-    // Indexed by [transEnable ? 1 : 0] (and [temporalTaa ? 1 : 0] where temporal-coupled)
+    ~ShadowCoreResources() noexcept {
+        SafeRelease(pointClamp);
+        SafeRelease(cbParams);
+        for (auto*& ps : psStockFast) SafeRelease(ps);
+    }
+
+    ShadowCoreResources() = default;
+    ShadowCoreResources(const ShadowCoreResources&) = delete;
+    ShadowCoreResources& operator=(const ShadowCoreResources&) = delete;
+};
+
+struct ShadowPcssShaders {
     ID3D11PixelShader*   psFastC3[2]{};
     ID3D11PixelShader*   psFastC2[2][2]{};
     ID3D11PixelShader*   psFastC1[2][2]{};
     ID3D11PixelShader*   psReconstruct[2][2]{};
-    ID3D11PixelShader*   psStockFast[2]{};
     ID3D11ComputeShader* csClassify[2]{};
     ID3D11ComputeShader* csHalfPcss[2][2]{};
-
-    // Trans-independent compute shaders
-    ID3D11ComputeShader* csDilate       = nullptr;
-    ID3D11ComputeShader* csSolidBorder  = nullptr;
+    ID3D11ComputeShader* csDilate      = nullptr;
+    ID3D11ComputeShader* csSolidBorder = nullptr;
     ID3D11ComputeShader* csHalfBilat[2]{};
 
-    ID3D11Buffer*       cbParams   = nullptr;
-    ID3D11SamplerState* pointClamp = nullptr;
+    ~ShadowPcssShaders() noexcept {
+        SafeRelease(csHalfBilat[0]);
+        SafeRelease(csHalfBilat[1]);
+        SafeRelease(csSolidBorder);
+        SafeRelease(csDilate);
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < 2; ++j) {
+                SafeRelease(csHalfPcss[i][j]);
+                SafeRelease(psReconstruct[i][j]);
+                SafeRelease(psFastC1[i][j]);
+                SafeRelease(psFastC2[i][j]);
+            }
+            SafeRelease(csClassify[i]);
+            SafeRelease(psFastC3[i]);
+        }
+    }
 
-    // Resolution-matched Cascade 0 intermediate buffers (resized lazily on render-scale/resolution change)
+    ShadowPcssShaders() = default;
+    ShadowPcssShaders(const ShadowPcssShaders&) = delete;
+    ShadowPcssShaders& operator=(const ShadowPcssShaders&) = delete;
+};
+
+struct ShadowC0Targets {
     uint32_t targetW = 0u;
     uint32_t targetH = 0u;
     uint32_t tileW   = 0u;
@@ -203,161 +234,62 @@ struct ShadowD3dState {
     ID3D11Buffer*              indirectArgsBuf     = nullptr;
     ID3D11UnorderedAccessView* indirectArgsUav     = nullptr;
     ID3D11Buffer*              indirectArgsInitBuf = nullptr;
-};
 
-ShadowD3dState g_d3d{};
-
-struct ShadowD3dSnapshot {
-    ID3D11PixelShader*         ps                  = nullptr;
-    ID3D11PixelShader*         psFallbackC1        = nullptr;
-    ID3D11ComputeShader*       csClassify          = nullptr;
-    ID3D11ComputeShader*       csDilate            = nullptr;
-    ID3D11ComputeShader*       csSolidBorder       = nullptr;
-    ID3D11ComputeShader*       csHalfPcss          = nullptr;
-    ID3D11ComputeShader*       csHalfBilat         = nullptr;
-    ID3D11Buffer*              cbParams            = nullptr;
-    ID3D11SamplerState*        pointClamp          = nullptr;
-    ID3D11ShaderResourceView*  tileSrvA            = nullptr;
-    ID3D11UnorderedAccessView* tileUavA            = nullptr;
-    ID3D11ShaderResourceView*  tileSrvB            = nullptr;
-    ID3D11UnorderedAccessView* tileUavB            = nullptr;
-    ID3D11ShaderResourceView*  halfSrvA            = nullptr;
-    ID3D11UnorderedAccessView* halfUavA            = nullptr;
-    ID3D11ShaderResourceView*  halfSrvB            = nullptr;
-    ID3D11UnorderedAccessView* halfUavB            = nullptr;
-    ID3D11ShaderResourceView*  halfDSrv            = nullptr;
-    ID3D11UnorderedAccessView* halfDUav            = nullptr;
-    ID3D11ShaderResourceView*  penumbraTileSrv     = nullptr;
-    ID3D11UnorderedAccessView* penumbraTileUav     = nullptr;
-    ID3D11ShaderResourceView*  solidTileSrv        = nullptr;
-    ID3D11UnorderedAccessView* solidTileUav        = nullptr;
-    ID3D11Buffer*              indirectArgsBuf     = nullptr;
-    ID3D11UnorderedAccessView* indirectArgsUav     = nullptr;
-    ID3D11Buffer*              indirectArgsInitBuf = nullptr;
-    uint32_t                   tileW               = 0u;
-    uint32_t                   tileH               = 0u;
-    bool                       hasC0Targets        = false;
-
-    void Release() noexcept {
+    ~ShadowC0Targets() noexcept {
         SafeRelease(indirectArgsInitBuf);
         SafeRelease(indirectArgsUav);
         SafeRelease(indirectArgsBuf);
         SafeRelease(solidTileUav);
         SafeRelease(solidTileSrv);
+        SafeRelease(solidTileBuf);
         SafeRelease(penumbraTileUav);
         SafeRelease(penumbraTileSrv);
+        SafeRelease(penumbraTileBuf);
         SafeRelease(halfDUav);
         SafeRelease(halfDSrv);
+        SafeRelease(halfDTex);
         SafeRelease(halfUavB);
         SafeRelease(halfSrvB);
+        SafeRelease(halfTexB);
         SafeRelease(halfUavA);
         SafeRelease(halfSrvA);
+        SafeRelease(halfTexA);
         SafeRelease(tileUavB);
         SafeRelease(tileSrvB);
+        SafeRelease(tileTexB);
         SafeRelease(tileUavA);
         SafeRelease(tileSrvA);
-        SafeRelease(pointClamp);
-        SafeRelease(cbParams);
-        SafeRelease(csHalfBilat);
-        SafeRelease(csHalfPcss);
-        SafeRelease(csSolidBorder);
-        SafeRelease(csDilate);
-        SafeRelease(csClassify);
-        SafeRelease(psFallbackC1);
-        SafeRelease(ps);
-        tileW        = 0u;
-        tileH        = 0u;
-        hasC0Targets = false;
+        SafeRelease(tileTexA);
     }
+
+    ShadowC0Targets() = default;
+    ShadowC0Targets(const ShadowC0Targets&) = delete;
+    ShadowC0Targets& operator=(const ShadowC0Targets&) = delete;
 };
 
-void ReleaseIntermediateTargetsLocked() noexcept {
-    SafeRelease(g_d3d.indirectArgsInitBuf);
-    SafeRelease(g_d3d.indirectArgsUav);
-    SafeRelease(g_d3d.indirectArgsBuf);
-    SafeRelease(g_d3d.solidTileUav);
-    SafeRelease(g_d3d.solidTileSrv);
-    SafeRelease(g_d3d.solidTileBuf);
-    SafeRelease(g_d3d.penumbraTileUav);
-    SafeRelease(g_d3d.penumbraTileSrv);
-    SafeRelease(g_d3d.penumbraTileBuf);
-    SafeRelease(g_d3d.halfDUav);
-    SafeRelease(g_d3d.halfDSrv);
-    SafeRelease(g_d3d.halfDTex);
-    SafeRelease(g_d3d.halfUavB);
-    SafeRelease(g_d3d.halfSrvB);
-    SafeRelease(g_d3d.halfTexB);
-    SafeRelease(g_d3d.halfUavA);
-    SafeRelease(g_d3d.halfSrvA);
-    SafeRelease(g_d3d.halfTexA);
-    SafeRelease(g_d3d.tileUavB);
-    SafeRelease(g_d3d.tileSrvB);
-    SafeRelease(g_d3d.tileTexB);
-    SafeRelease(g_d3d.tileUavA);
-    SafeRelease(g_d3d.tileSrvA);
-    SafeRelease(g_d3d.tileTexA);
-    g_d3d.targetW = 0u;
-    g_d3d.targetH = 0u;
-    g_d3d.tileW   = 0u;
-    g_d3d.tileH   = 0u;
-}
+struct ShadowD3dState {
+    ID3D11Device*                              device = nullptr;
+    std::shared_ptr<const ShadowCoreResources> core;
+    std::shared_ptr<const ShadowPcssShaders>   pcss;
+    std::shared_ptr<const ShadowC0Targets>     c0;
+};
 
-void ReleasePcssShadersLocked() noexcept {
-    ReleaseIntermediateTargetsLocked();
-    SafeRelease(g_d3d.csHalfBilat[0]);
-    SafeRelease(g_d3d.csHalfBilat[1]);
-    SafeRelease(g_d3d.csSolidBorder);
-    SafeRelease(g_d3d.csDilate);
-    for (int i = 0; i < 2; ++i) {
-        for (int j = 0; j < 2; ++j) {
-            SafeRelease(g_d3d.csHalfPcss[i][j]);
-            SafeRelease(g_d3d.psReconstruct[i][j]);
-            SafeRelease(g_d3d.psFastC1[i][j]);
-            SafeRelease(g_d3d.psFastC2[i][j]);
-        }
-        SafeRelease(g_d3d.csClassify[i]);
-        SafeRelease(g_d3d.psFastC3[i]);
-    }
-}
+ru::NoDestruct<ShadowD3dState> g_d3d{};
 
-void ReleaseAllD3dResourcesLocked() noexcept {
-    ReleasePcssShadersLocked();
-    SafeRelease(g_d3d.pointClamp);
-    SafeRelease(g_d3d.cbParams);
-    for (int i = 0; i < 2; ++i) {
-        SafeRelease(g_d3d.psStockFast[i]);
-    }
-    SafeRelease(g_d3d.device);
-}
+struct ShadowD3dSnapshot {
+    std::shared_ptr<const ShadowCoreResources> core;
+    std::shared_ptr<const ShadowPcssShaders>   pcss;
+    std::shared_ptr<const ShadowC0Targets>     c0;
+    ID3D11PixelShader*                         ps           = nullptr;
+    ID3D11PixelShader*                         psFallbackC1 = nullptr;
+    bool                                       hasC0Targets = false;
+};
 
-bool CreateRwTextureLocked(
-    ID3D11Device* dev,
-    uint32_t w,
-    uint32_t h,
-    DXGI_FORMAT fmt,
-    ID3D11Texture2D*& outTex,
-    ID3D11ShaderResourceView*& outSrv,
-    ID3D11UnorderedAccessView*& outUav) noexcept {
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width            = w;
-    td.Height           = h;
-    td.MipLevels        = 1u;
-    td.ArraySize        = 1u;
-    td.Format           = fmt;
-    td.SampleDesc.Count = 1u;
-    td.Usage            = D3D11_USAGE_DEFAULT;
-    td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-
-    if (FAILED(dev->CreateTexture2D(&td, nullptr, &outTex)) || !outTex) {
-        return false;
-    }
-    if (FAILED(dev->CreateShaderResourceView(outTex, nullptr, &outSrv)) || !outSrv) {
-        return false;
-    }
-    if (FAILED(dev->CreateUnorderedAccessView(outTex, nullptr, &outUav)) || !outUav) {
-        return false;
-    }
-    return true;
+void ReleaseAllD3dResourcesLocked(ShadowD3dSnapshot& outStale) noexcept {
+    outStale.c0   = std::move(g_d3d->c0);
+    outStale.pcss = std::move(g_d3d->pcss);
+    outStale.core = std::move(g_d3d->core);
+    SafeRelease(g_d3d->device);
 }
 
 bool CreateStructuredUintBufferLocked(
@@ -429,18 +361,12 @@ bool CreateIndirectArgsBuffersLocked(
     return SUCCEEDED(dev->CreateBuffer(&initBd, &initData, &outInitBuf)) && outInitBuf != nullptr;
 }
 
-bool EnsureIntermediateTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) noexcept {
+std::shared_ptr<ShadowC0Targets> CreateIntermediateTargets(ID3D11Device* dev, uint32_t w, uint32_t h) noexcept {
     if (w < kMinTargetDim || h < kMinTargetDim || w > kMaxTargetDim || h > kMaxTargetDim) {
-        return false;
-    }
-    if (g_d3d.targetW == w && g_d3d.targetH == h && g_d3d.tileSrvB != nullptr && g_d3d.halfSrvB != nullptr &&
-        g_d3d.halfDSrv != nullptr && g_d3d.penumbraTileSrv != nullptr && g_d3d.solidTileSrv != nullptr &&
-        g_d3d.indirectArgsUav != nullptr && g_d3d.indirectArgsInitBuf != nullptr) {
-        return true;
+        return nullptr;
     }
 
-    ReleaseIntermediateTargetsLocked();
-
+    auto t = std::make_shared<ShadowC0Targets>();
     const uint32_t tileW = (w + 15u) / 16u;
     const uint32_t tileH = (h + 15u) / 16u;
     const uint32_t halfW = (w + 1u) / 2u;
@@ -448,210 +374,177 @@ bool EnsureIntermediateTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) 
     const uint32_t maxTiles = tileW * tileH;
 
     const bool ok =
-        CreateRwTextureLocked(dev, tileW, tileH, DXGI_FORMAT_R8_UINT, g_d3d.tileTexA, g_d3d.tileSrvA, g_d3d.tileUavA) &&
-        CreateRwTextureLocked(dev, tileW, tileH, DXGI_FORMAT_R8_UINT, g_d3d.tileTexB, g_d3d.tileSrvB, g_d3d.tileUavB) &&
-        CreateRwTextureLocked(dev, halfW, halfH, DXGI_FORMAT_R8G8_UNORM, g_d3d.halfTexA, g_d3d.halfSrvA, g_d3d.halfUavA) &&
-        CreateRwTextureLocked(dev, halfW, halfH, DXGI_FORMAT_R8G8_UNORM, g_d3d.halfTexB, g_d3d.halfSrvB, g_d3d.halfUavB) &&
-        CreateRwTextureLocked(dev, halfW, halfH, DXGI_FORMAT_R16_FLOAT, g_d3d.halfDTex, g_d3d.halfDSrv, g_d3d.halfDUav) &&
-        CreateStructuredUintBufferLocked(dev, maxTiles, g_d3d.penumbraTileBuf, g_d3d.penumbraTileSrv, g_d3d.penumbraTileUav) &&
-        CreateStructuredUintBufferLocked(dev, maxTiles, g_d3d.solidTileBuf, g_d3d.solidTileSrv, g_d3d.solidTileUav) &&
-        CreateIndirectArgsBuffersLocked(dev, g_d3d.indirectArgsBuf, g_d3d.indirectArgsUav, g_d3d.indirectArgsInitBuf);
+        CreateTex2dUavSrv(dev, tileW, tileH, DXGI_FORMAT_R8_UINT, t->tileTexA, t->tileUavA, t->tileSrvA) &&
+        CreateTex2dUavSrv(dev, tileW, tileH, DXGI_FORMAT_R8_UINT, t->tileTexB, t->tileUavB, t->tileSrvB) &&
+        CreateTex2dUavSrv(dev, halfW, halfH, DXGI_FORMAT_R8G8_UNORM, t->halfTexA, t->halfUavA, t->halfSrvA) &&
+        CreateTex2dUavSrv(dev, halfW, halfH, DXGI_FORMAT_R8G8_UNORM, t->halfTexB, t->halfUavB, t->halfSrvB) &&
+        CreateTex2dUavSrv(dev, halfW, halfH, DXGI_FORMAT_R16_FLOAT, t->halfDTex, t->halfDUav, t->halfDSrv) &&
+        CreateStructuredUintBufferLocked(dev, maxTiles, t->penumbraTileBuf, t->penumbraTileSrv, t->penumbraTileUav) &&
+        CreateStructuredUintBufferLocked(dev, maxTiles, t->solidTileBuf, t->solidTileSrv, t->solidTileUav) &&
+        CreateIndirectArgsBuffersLocked(dev, t->indirectArgsBuf, t->indirectArgsUav, t->indirectArgsInitBuf);
 
     if (!ok) {
-        ReleaseIntermediateTargetsLocked();
         log::Warn("UnleashedShadows: failed to allocate C0 intermediate targets (%ux%u); using C1 fallback.", w, h);
-        return false;
+        return nullptr;
     }
 
-    g_d3d.targetW = w;
-    g_d3d.targetH = h;
-    g_d3d.tileW   = tileW;
-    g_d3d.tileH   = tileH;
-    return true;
+    t->targetW = w;
+    t->targetH = h;
+    t->tileW   = tileW;
+    t->tileH   = tileH;
+    return t;
 }
 
-bool CompileShadowShaderLocked(
+bool CreateShadowPS(
+    ID3D11Device* dev,
     const char* src,
     size_t srcLen,
-    const char* entry,
-    const char* target,
-    bool hasTransSlot,
-    bool temporalTaa,
-    ID3DBlob*& outBlob) noexcept {
-    const D3D_SHADER_MACRO defines[3] = {
-        {"RU_HAS_TRANS_SLOT", hasTransSlot ? "1" : "0"},
-        {"RU_TEMPORAL_TAA", temporalTaa ? "1" : "0"},
-        {nullptr, nullptr},
-    };
-    return CompileHlslShader("UnleashedShadows", src, srcLen, entry, entry, target, outBlob, defines);
-}
-
-bool CreatePSLocked(
-    ID3D11Device* dev,
-    const std::string& src,
     const char* entry,
     bool hasTransSlot,
     bool temporalTaa,
     ID3D11PixelShader*& outPs) noexcept {
-    ID3DBlob* blob = nullptr;
-    if (!CompileShadowShaderLocked(src.data(), src.size(), entry, "ps_5_0", hasTransSlot, temporalTaa, blob)) {
-        return false;
-    }
-    const HRESULT hr = dev->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outPs);
-    SafeRelease(blob);
-    return SUCCEEDED(hr) && outPs != nullptr;
-}
-
-bool CreateCSLocked(
-    ID3D11Device* dev,
-    const std::string& src,
-    const char* entry,
-    bool hasTransSlot,
-    bool temporalTaa,
-    ID3D11ComputeShader*& outCs) noexcept {
-    ID3DBlob* blob = nullptr;
-    if (!CompileShadowShaderLocked(src.data(), src.size(), entry, "cs_5_0", hasTransSlot, temporalTaa, blob)) {
-        return false;
-    }
-    const HRESULT hr = dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outCs);
-    SafeRelease(blob);
-    return SUCCEEDED(hr) && outCs != nullptr;
-}
-
-void PrecompileShadowShaderAsync(
-    const char* src,
-    size_t srcLen,
-    const char* entry,
-    const char* target,
-    bool hasTransSlot,
-    bool temporalTaa,
-    bool highPriority) noexcept {
     const D3D_SHADER_MACRO defines[3] = {
         {"RU_HAS_TRANS_SLOT", hasTransSlot ? "1" : "0"},
         {"RU_TEMPORAL_TAA", temporalTaa ? "1" : "0"},
         {nullptr, nullptr},
     };
-    PrecompileHlslShaderAsync("UnleashedShadows", src, srcLen, entry, entry, target, defines,
-                              kD3dCompileOptLevel3, highPriority);
+    return CompileAndCreatePixelShader(dev, "UnleashedShadows", src, srcLen, entry, entry, outPs, defines);
+}
+
+bool CreateShadowCS(
+    ID3D11Device* dev,
+    const char* body,
+    size_t bodyLen,
+    const char* entry,
+    bool hasTransSlot,
+    bool temporalTaa,
+    ID3D11ComputeShader*& outCs) noexcept {
+    const D3D_SHADER_MACRO defines[3] = {
+        {"RU_HAS_TRANS_SLOT", hasTransSlot ? "1" : "0"},
+        {"RU_TEMPORAL_TAA", temporalTaa ? "1" : "0"},
+        {nullptr, nullptr},
+    };
+    return CompileAndCreateComputeShaderWithPrefix(
+        dev, "UnleashedShadows",
+        kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1u,
+        body, bodyLen, entry, entry, outCs, defines);
+}
+
+struct ShadowShaderSpec {
+    const char* body;
+    size_t      bodyLen;
+    const char* entry;
+    const char* target;
+    bool        hasCommonPrefix;
+    bool        hasTransSlot;
+    bool        temporalTaa;
+};
+
+constexpr ShadowShaderSpec kStockShadowSpecs[] = {
+    {kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1u, "PS_StockTentFast", "ps_5_0", false, false, false},
+    {kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1u, "PS_StockTentFast", "ps_5_0", false, true,  false},
+};
+
+constexpr ShadowShaderSpec kPcssShadowSpecs[] = {
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC3_1Tap",       "ps_5_0", true, false, false},
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC3_1Tap",       "ps_5_0", true, true,  false},
+    {kPcssTileCsHlsl,       sizeof(kPcssTileCsHlsl) - 1u,       "CS_ClassifyQtr5_Core", "cs_5_0", true, false, false},
+    {kPcssTileCsHlsl,       sizeof(kPcssTileCsHlsl) - 1u,       "CS_ClassifyQtr5_Core", "cs_5_0", true, true,  false},
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC2_4Tap",       "ps_5_0", true, false, false},
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC2_4Tap",       "ps_5_0", true, false, true },
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC2_4Tap",       "ps_5_0", true, true,  false},
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC2_4Tap",       "ps_5_0", true, true,  true },
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC1_GatePcss",   "ps_5_0", true, false, false},
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC1_GatePcss",   "ps_5_0", true, false, true },
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC1_GatePcss",   "ps_5_0", true, true,  false},
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC1_GatePcss",   "ps_5_0", true, true,  true },
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_C0_Reconstruct",    "ps_5_0", true, false, false},
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_C0_Reconstruct",    "ps_5_0", true, false, true },
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_C0_Reconstruct",    "ps_5_0", true, true,  false},
+    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_C0_Reconstruct",    "ps_5_0", true, true,  true },
+    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfPcss",       "cs_5_0", true, false, false},
+    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfPcss",       "cs_5_0", true, false, true },
+    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfPcss",       "cs_5_0", true, true,  false},
+    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfPcss",       "cs_5_0", true, true,  true },
+    {kPcssTileCsHlsl,       sizeof(kPcssTileCsHlsl) - 1u,       "CS_DilateTile3x3_Core","cs_5_0", true, false, false},
+    {kPcssSolidBorderCsHlsl,sizeof(kPcssSolidBorderCsHlsl) - 1u,"CS_C0_SolidBorder",    "cs_5_0", true, false, false},
+    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfBilateral",  "cs_5_0", true, false, false},
+    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfBilateral",  "cs_5_0", true, false, true },
+};
+
+void PrecompileShadowSpecsAsync(const ShadowShaderSpec* specs, size_t count) noexcept {
+    for (size_t i = 0u; i < count; ++i) {
+        const auto& s = specs[i];
+        const D3D_SHADER_MACRO defines[3] = {
+            {"RU_HAS_TRANS_SLOT", s.hasTransSlot ? "1" : "0"},
+            {"RU_TEMPORAL_TAA", s.temporalTaa ? "1" : "0"},
+            {nullptr, nullptr},
+        };
+        if (s.hasCommonPrefix) {
+            PrecompileHlslShaderWithPrefixAsync(
+                "UnleashedShadows",
+                kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1u,
+                s.body, s.bodyLen, s.entry, s.entry, s.target, defines, kD3dCompileOptLevel3, true);
+        } else {
+            PrecompileHlslShaderAsync(
+                "UnleashedShadows",
+                s.body, s.bodyLen, s.entry, s.entry, s.target, defines, kD3dCompileOptLevel3, true);
+        }
+    }
 }
 
 void PrecompileStockShadowShadersAsync() noexcept {
-    for (int t = 0; t < 2; ++t) {
-        PrecompileShadowShaderAsync(
-            kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1,
-            "PS_StockTentFast", "ps_5_0", t != 0, false, /*highPriority=*/true);
-    }
+    PrecompileShadowSpecsAsync(kStockShadowSpecs, std::size(kStockShadowSpecs));
 }
 
 void PrecompilePcssShadowShadersAsync() noexcept {
-    std::string psSrc;
-    psSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssPixelShadersHlsl));
-    psSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
-    psSrc.append(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1);
-
-    std::string tileCsSrc;
-    tileCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssTileCsHlsl));
-    tileCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
-    tileCsSrc.append(kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1);
-
-    std::string halfCsSrc;
-    halfCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssHalfCsHlsl));
-    halfCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
-    halfCsSrc.append(kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1);
-
-    for (int t = 0; t < 2; ++t) {
-        const bool hasTrans = (t != 0);
-        PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC3_1Tap", "ps_5_0", hasTrans, false, true);
-        PrecompileShadowShaderAsync(tileCsSrc.data(), tileCsSrc.size(), "CS_ClassifyQtr5_Core", "cs_5_0", hasTrans, false, true);
-        for (int tm = 0; tm < 2; ++tm) {
-            const bool temporalTaa = (tm != 0);
-            PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC2_4Tap", "ps_5_0", hasTrans, temporalTaa, true);
-            PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC1_GatePcss", "ps_5_0", hasTrans, temporalTaa, true);
-            PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_C0_Reconstruct", "ps_5_0", hasTrans, temporalTaa, true);
-            PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfPcss", "cs_5_0", hasTrans, temporalTaa, true);
-        }
-    }
-    PrecompileShadowShaderAsync(tileCsSrc.data(), tileCsSrc.size(), "CS_DilateTile3x3_Core", "cs_5_0", false, false, true);
-    std::string borderCsSrc;
-    borderCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssSolidBorderCsHlsl));
-    borderCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
-    borderCsSrc.append(kPcssSolidBorderCsHlsl, sizeof(kPcssSolidBorderCsHlsl) - 1);
-    PrecompileShadowShaderAsync(borderCsSrc.data(), borderCsSrc.size(), "CS_C0_SolidBorder", "cs_5_0", false, false, true);
-    PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfBilateral", "cs_5_0", false, false, true);
-    PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfBilateral", "cs_5_0", false, true, true);
+    PrecompileShadowSpecsAsync(kPcssShadowSpecs, std::size(kPcssShadowSpecs));
 }
 
-bool InitializeCoreShadersLocked(ID3D11Device* dev) noexcept {
-    const std::string stockSrc(kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1);
-
+std::shared_ptr<ShadowCoreResources> CreateCoreResources(ID3D11Device* dev) noexcept {
+    auto c = std::make_shared<ShadowCoreResources>();
     bool ok = true;
     for (int t = 0; t < 2 && ok; ++t) {
-        ok = ok && CreatePSLocked(dev, stockSrc, "PS_StockTentFast", t != 0, false, g_d3d.psStockFast[t]);
+        ok = CreateShadowPS(dev, kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1u,
+                            "PS_StockTentFast", t != 0, false, c->psStockFast[t]);
     }
-
-    if (ok) {
-        D3D11_BUFFER_DESC cbd{};
-        cbd.ByteWidth      = sizeof(PcssParamsCB);
-        cbd.Usage          = D3D11_USAGE_DYNAMIC;
-        cbd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
-        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        ok = ok && SUCCEEDED(dev->CreateBuffer(&cbd, nullptr, &g_d3d.cbParams));
-    }
-
-    if (ok) {
-        D3D11_SAMPLER_DESC sd{};
-        sd.Filter         = D3D11_FILTER_MIN_MAG_MIP_POINT;
-        sd.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
-        sd.MinLOD         = 0.0f;
-        sd.MaxLOD         = D3D11_FLOAT32_MAX;
-        ok = ok && SUCCEEDED(dev->CreateSamplerState(&sd, &g_d3d.pointClamp));
-    }
-
-    return ok;
+    ok = ok && CreateDynamicConstantBuffer(dev, sizeof(PcssParamsCB), c->cbParams);
+    ok = ok && CreateClampSampler(dev, false, c->pointClamp);
+    return ok ? c : nullptr;
 }
 
-bool InitializePcssShadersLocked(ID3D11Device* dev) noexcept {
-    std::string psSrc;
-    psSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssPixelShadersHlsl));
-    psSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
-    psSrc.append(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1);
-
-    std::string tileCsSrc;
-    tileCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssTileCsHlsl));
-    tileCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
-    tileCsSrc.append(kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1);
-
-    std::string halfCsSrc;
-    halfCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssHalfCsHlsl));
-    halfCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
-    halfCsSrc.append(kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1);
-
-    std::string borderCsSrc;
-    borderCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssSolidBorderCsHlsl));
-    borderCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
-    borderCsSrc.append(kPcssSolidBorderCsHlsl, sizeof(kPcssSolidBorderCsHlsl) - 1);
+std::shared_ptr<ShadowPcssShaders> CreatePcssShaders(ID3D11Device* dev) noexcept {
+    auto p = std::make_shared<ShadowPcssShaders>();
+    auto psWithCommon = [&](const char* body, size_t len, const char* entry, bool hasTrans, bool temp, ID3D11PixelShader*& out) {
+        const D3D_SHADER_MACRO defines[3] = {
+            {"RU_HAS_TRANS_SLOT", hasTrans ? "1" : "0"},
+            {"RU_TEMPORAL_TAA", temp ? "1" : "0"},
+            {nullptr, nullptr},
+        };
+        return CompileAndCreatePixelShaderWithPrefix(
+            dev, "UnleashedShadows",
+            kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1u,
+            body, len, entry, entry, out, defines);
+    };
 
     bool ok = true;
     for (int t = 0; t < 2 && ok; ++t) {
         const bool hasTrans = (t != 0);
-        ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC3_1Tap", hasTrans, false, g_d3d.psFastC3[t]);
-        ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_ClassifyQtr5_Core", hasTrans, false, g_d3d.csClassify[t]);
+        ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC3_1Tap", hasTrans, false, p->psFastC3[t]);
+        ok = ok && CreateShadowCS(dev, kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1u, "CS_ClassifyQtr5_Core", hasTrans, false, p->csClassify[t]);
         for (int tm = 0; tm < 2 && ok; ++tm) {
             const bool temporalTaa = (tm != 0);
-            ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC2_4Tap", hasTrans, temporalTaa, g_d3d.psFastC2[t][tm]);
-            ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC1_GatePcss", hasTrans, temporalTaa, g_d3d.psFastC1[t][tm]);
-            ok = ok && CreatePSLocked(dev, psSrc, "PS_C0_Reconstruct", hasTrans, temporalTaa, g_d3d.psReconstruct[t][tm]);
-            ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfPcss", hasTrans, temporalTaa, g_d3d.csHalfPcss[t][tm]);
+            ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC2_4Tap", hasTrans, temporalTaa, p->psFastC2[t][tm]);
+            ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC1_GatePcss", hasTrans, temporalTaa, p->psFastC1[t][tm]);
+            ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_C0_Reconstruct", hasTrans, temporalTaa, p->psReconstruct[t][tm]);
+            ok = ok && CreateShadowCS(dev, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfPcss", hasTrans, temporalTaa, p->csHalfPcss[t][tm]);
         }
     }
-    ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_DilateTile3x3_Core", false, false, g_d3d.csDilate);
-    ok = ok && CreateCSLocked(dev, borderCsSrc, "CS_C0_SolidBorder", false, false, g_d3d.csSolidBorder);
-    ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfBilateral", false, false, g_d3d.csHalfBilat[0]);
-    ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfBilateral", false, true, g_d3d.csHalfBilat[1]);
-    return ok;
+    ok = ok && CreateShadowCS(dev, kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1u, "CS_DilateTile3x3_Core", false, false, p->csDilate);
+    ok = ok && CreateShadowCS(dev, kPcssSolidBorderCsHlsl, sizeof(kPcssSolidBorderCsHlsl) - 1u, "CS_C0_SolidBorder", false, false, p->csSolidBorder);
+    ok = ok && CreateShadowCS(dev, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfBilateral", false, false, p->csHalfBilat[0]);
+    ok = ok && CreateShadowCS(dev, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfBilateral", false, true, p->csHalfBilat[1]);
+    return ok ? p : nullptr;
 }
 
 bool AcquireD3dSnapshot(
@@ -664,50 +557,45 @@ bool AcquireD3dSnapshot(
     uint32_t depthW,
     uint32_t depthH,
     ShadowD3dSnapshot& out) noexcept {
+    out = {};
     if (!dev) {
         return false;
     }
 
-    AcquireSRWLockExclusive(&g_d3dLock);
-    if ((g_d3d.device != nullptr && g_d3d.device != dev) ||
-        (g_failedDevice != nullptr && g_failedDevice != dev)) {
-        ReleaseAllD3dResourcesLocked();
-        g_compileFailed     = false;
-        g_pcssCompileFailed = false;
-        g_failedDevice      = nullptr;
-    }
-
-    bool ready = (g_d3d.device == dev && g_d3d.cbParams != nullptr && g_d3d.pointClamp != nullptr &&
-                  g_d3d.psStockFast[0] != nullptr && g_d3d.psStockFast[1] != nullptr);
-
-    if (!ready && !g_compileFailed) {
-        if (InitializeCoreShadersLocked(dev)) {
-            dev->AddRef();
-            g_d3d.device   = dev;
-            g_failedDevice = nullptr;
-            ready = true;
-        } else {
-            ReleaseAllD3dResourcesLocked();
-            g_compileFailed = true;
-            g_failedDevice  = dev;
-            log::Error("UnleashedShadows: failed to initialize core D3D11 shadow resources.");
+    ShadowD3dSnapshot stale{};
+    bool ready = false;
+    {
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        if ((g_d3d->device != nullptr && g_d3d->device != dev) ||
+            (g_failedDevice != nullptr && g_failedDevice != dev)) {
+            ReleaseAllD3dResourcesLocked(stale);
+            g_compileFailed     = false;
+            g_pcssCompileFailed = false;
+            g_failedDevice      = nullptr;
         }
-    }
 
-    if (ready && pcssMode) {
-        const bool pcssReady =
-            (g_d3d.psReconstruct[0][0] != nullptr && g_d3d.psReconstruct[1][1] != nullptr &&
-             g_d3d.psFastC1[0][0] != nullptr && g_d3d.psFastC1[1][1] != nullptr &&
-             g_d3d.psFastC2[0][0] != nullptr && g_d3d.psFastC2[1][1] != nullptr &&
-             g_d3d.psFastC3[0] != nullptr && g_d3d.psFastC3[1] != nullptr &&
-             g_d3d.csClassify[0] != nullptr && g_d3d.csClassify[1] != nullptr &&
-             g_d3d.csHalfPcss[0][0] != nullptr && g_d3d.csHalfPcss[1][1] != nullptr &&
-             g_d3d.csDilate != nullptr && g_d3d.csSolidBorder != nullptr &&
-             g_d3d.csHalfBilat[0] != nullptr && g_d3d.csHalfBilat[1] != nullptr);
-        if (!pcssReady) {
+        ready = (g_d3d->device == dev && g_d3d->core != nullptr);
+        if (!ready && !g_compileFailed) {
+            auto core = CreateCoreResources(dev);
+            if (core) {
+                dev->AddRef();
+                g_d3d->device  = dev;
+                g_d3d->core    = std::move(core);
+                g_failedDevice = nullptr;
+                ready          = true;
+            } else {
+                g_compileFailed = true;
+                g_failedDevice  = dev;
+                log::Error("UnleashedShadows: failed to initialize core D3D11 shadow resources.");
+            }
+        }
+
+        if (ready && pcssMode && !g_d3d->pcss) {
             if (!g_pcssCompileFailed) {
-                if (!InitializePcssShadersLocked(dev)) {
-                    ReleasePcssShadersLocked();
+                auto pcss = CreatePcssShaders(dev);
+                if (pcss) {
+                    g_d3d->pcss = std::move(pcss);
+                } else {
                     g_pcssCompileFailed = true;
                     g_failedDevice      = dev;
                     ready               = false;
@@ -717,83 +605,38 @@ bool AcquireD3dSnapshot(
                 ready = false;
             }
         }
-    }
 
-    if (ready) {
-        const int t  = transEnable ? 1 : 0;
-        const int tm = temporalTaa ? 1 : 0;
-        if (!pcssMode) {
-            out.ps = g_d3d.psStockFast[t];
-        } else if (sliceIndex >= 3u) {
-            out.ps = g_d3d.psFastC3[t];
-        } else if (sliceIndex == 2u) {
-            out.ps = g_d3d.psFastC2[t][tm];
-        } else if (sliceIndex == 1u) {
-            out.ps = g_d3d.psFastC1[t][tm];
-        } else {
-            out.ps           = g_d3d.psReconstruct[t][tm];
-            out.psFallbackC1 = g_d3d.psFastC1[t][tm];
-            out.psFallbackC1->AddRef();
-
-            if (wantC0Compute && EnsureIntermediateTargetsLocked(dev, depthW, depthH)) {
-                out.csClassify          = g_d3d.csClassify[t];
-                out.csDilate            = g_d3d.csDilate;
-                out.csSolidBorder       = g_d3d.csSolidBorder;
-                out.csHalfPcss          = g_d3d.csHalfPcss[t][tm];
-                out.csHalfBilat         = g_d3d.csHalfBilat[tm];
-                out.tileSrvA            = g_d3d.tileSrvA;
-                out.tileUavA            = g_d3d.tileUavA;
-                out.tileSrvB            = g_d3d.tileSrvB;
-                out.tileUavB            = g_d3d.tileUavB;
-                out.halfSrvA            = g_d3d.halfSrvA;
-                out.halfUavA            = g_d3d.halfUavA;
-                out.halfSrvB            = g_d3d.halfSrvB;
-                out.halfUavB            = g_d3d.halfUavB;
-                out.halfDSrv            = g_d3d.halfDSrv;
-                out.halfDUav            = g_d3d.halfDUav;
-                out.penumbraTileSrv     = g_d3d.penumbraTileSrv;
-                out.penumbraTileUav     = g_d3d.penumbraTileUav;
-                out.solidTileSrv        = g_d3d.solidTileSrv;
-                out.solidTileUav        = g_d3d.solidTileUav;
-                out.indirectArgsBuf     = g_d3d.indirectArgsBuf;
-                out.indirectArgsUav     = g_d3d.indirectArgsUav;
-                out.indirectArgsInitBuf = g_d3d.indirectArgsInitBuf;
-                out.tileW               = g_d3d.tileW;
-                out.tileH               = g_d3d.tileH;
-                out.hasC0Targets        = true;
-
-                out.csClassify->AddRef();
-                out.csDilate->AddRef();
-                out.csSolidBorder->AddRef();
-                out.csHalfPcss->AddRef();
-                out.csHalfBilat->AddRef();
-                out.tileSrvA->AddRef();
-                out.tileUavA->AddRef();
-                out.tileSrvB->AddRef();
-                out.tileUavB->AddRef();
-                out.halfSrvA->AddRef();
-                out.halfUavA->AddRef();
-                out.halfSrvB->AddRef();
-                out.halfUavB->AddRef();
-                out.halfDSrv->AddRef();
-                out.halfDUav->AddRef();
-                out.penumbraTileSrv->AddRef();
-                out.penumbraTileUav->AddRef();
-                out.solidTileSrv->AddRef();
-                out.solidTileUav->AddRef();
-                out.indirectArgsBuf->AddRef();
-                out.indirectArgsUav->AddRef();
-                out.indirectArgsInitBuf->AddRef();
+        if (ready) {
+            const int t  = transEnable ? 1 : 0;
+            const int tm = temporalTaa ? 1 : 0;
+            out.core = g_d3d->core;
+            if (!pcssMode) {
+                out.ps = out.core->psStockFast[t];
+            } else {
+                out.pcss = g_d3d->pcss;
+                if (sliceIndex >= 3u) {
+                    out.ps = out.pcss->psFastC3[t];
+                } else if (sliceIndex == 2u) {
+                    out.ps = out.pcss->psFastC2[t][tm];
+                } else if (sliceIndex == 1u) {
+                    out.ps = out.pcss->psFastC1[t][tm];
+                } else {
+                    out.ps           = out.pcss->psReconstruct[t][tm];
+                    out.psFallbackC1 = out.pcss->psFastC1[t][tm];
+                    if (wantC0Compute) {
+                        if (!g_d3d->c0 || g_d3d->c0->targetW != depthW || g_d3d->c0->targetH != depthH) {
+                            stale.c0 = std::move(g_d3d->c0);
+                            g_d3d->c0 = CreateIntermediateTargets(dev, depthW, depthH);
+                        }
+                        if (g_d3d->c0) {
+                            out.c0           = g_d3d->c0;
+                            out.hasC0Targets = true;
+                        }
+                    }
+                }
             }
         }
-
-        out.cbParams   = g_d3d.cbParams;
-        out.pointClamp = g_d3d.pointClamp;
-        out.ps->AddRef();
-        out.cbParams->AddRef();
-        out.pointClamp->AddRef();
     }
-    ReleaseSRWLockExclusive(&g_d3dLock);
     return ready;
 }
 
@@ -881,36 +724,23 @@ bool QueryDepthDimensionsSeh(const ShadowSliceContext& sc, uint32_t& outW, uint3
     outW = 0u;
     outH = 0u;
     ID3D11ShaderResourceView* depthSrv = nullptr;
-    ID3D11Resource*           depthRes = nullptr;
-    ID3D11Texture2D*          depthTex = nullptr;
     bool ok = false;
 
     __try {
         const UINT slot = sc.transEnable ? 2u : 1u;
         sc.d3dCtx->PSGetShaderResources(slot, 1u, &depthSrv);
-        if (depthSrv != nullptr) {
-            depthSrv->GetResource(&depthRes);
-            if (depthRes != nullptr) {
-                if (SUCCEEDED(depthRes->QueryInterface(__uuidof(ID3D11Texture2D),
-                                                       reinterpret_cast<void**>(&depthTex))) &&
-                    depthTex != nullptr) {
-                    D3D11_TEXTURE2D_DESC td{};
-                    depthTex->GetDesc(&td);
-                    if (td.Width >= kMinTargetDim && td.Height >= kMinTargetDim &&
-                        td.Width <= kMaxTargetDim && td.Height <= kMaxTargetDim) {
-                        outW = td.Width;
-                        outH = td.Height;
-                        ok   = true;
-                    }
-                }
-            }
+        D3D11_TEXTURE2D_DESC td{};
+        if (QueryViewTexture2DDesc(depthSrv, td) &&
+            td.Width >= kMinTargetDim && td.Height >= kMinTargetDim &&
+            td.Width <= kMaxTargetDim && td.Height <= kMaxTargetDim) {
+            outW = td.Width;
+            outH = td.Height;
+            ok   = true;
         }
     } __except (ru::seh::RecordFaultFilter(g_faultDepthDim, GetExceptionCode())) {
         ok = false;
     }
 
-    SafeRelease(depthTex);
-    SafeRelease(depthRes);
     SafeRelease(depthSrv);
     return ok;
 }
@@ -935,19 +765,16 @@ bool ExecuteSinglePassPcssDrawSeh(
     const uintptr_t renderCtxAddr = reinterpret_cast<uintptr_t>(sc.renderCtx);
 
     __try {
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(sc.d3dCtx->Map(cbParams, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
-            PcssParamsCB cb{};
-            cb.sliceIndex      = sc.sliceIndex;
-            cb.sliceCount      = sc.sliceCount;
-            cb.flags           = (sc.hasTransTex ? kFlagSampleTrans : 0U) | (temporalTaa ? kFlagTemporalTaa : 0U);
-            cb.tanHalfSunAngle = kTanHalfSunAngle;
-            cb.maxBlockerDistM = kMaxBlockerDistM;
-            cb.maxFilterPx     = kMaxFilterPx;
-            cb.minFilterPx     = kMinFilterPx;
-            cb.temporalPhase   = temporalTaa ? (temporalPhase % 16u) : 0U;
-            std::memcpy(mapped.pData, &cb, sizeof(cb));
-            sc.d3dCtx->Unmap(cbParams, 0);
+        PcssParamsCB cb{};
+        cb.sliceIndex      = sc.sliceIndex;
+        cb.sliceCount      = sc.sliceCount;
+        cb.flags           = (sc.hasTransTex ? kFlagSampleTrans : 0U) | (temporalTaa ? kFlagTemporalTaa : 0U);
+        cb.tanHalfSunAngle = kTanHalfSunAngle;
+        cb.maxBlockerDistM = kMaxBlockerDistM;
+        cb.maxFilterPx     = kMaxFilterPx;
+        cb.minFilterPx     = kMinFilterPx;
+        cb.temporalPhase   = temporalTaa ? (temporalPhase % 16u) : 0U;
+        if (UpdateDynamicConstantBuffer(sc.d3dCtx, cbParams, cb)) {
 
             prevCb4.SavePS(sc.d3dCtx, 4u);
             sc.d3dCtx->PSSetConstantBuffers(4, 1, &cbParams);
@@ -1006,11 +833,17 @@ bool ExecuteSinglePassPcssDrawSeh(
 
 bool ExecuteC0TieredDrawSeh(
     const ShadowSliceContext& sc,
-    const ShadowD3dSnapshot& snap,
+    const ShadowCoreResources& core,
+    const ShadowPcssShaders& pcss,
+    const ShadowC0Targets& c0,
+    ID3D11PixelShader* ps,
     bool temporalTaa,
     uint32_t temporalPhase,
     bool& outDrawSubmitted) noexcept {
     outDrawSubmitted = false;
+
+    const int t  = sc.transEnable ? 1 : 0;
+    const int tm = temporalTaa ? 1 : 0;
 
     ID3D11DeviceContext1*      d3dCtx1         = nullptr;
     ID3D11Buffer*              psCb0           = nullptr;
@@ -1051,21 +884,16 @@ bool ExecuteC0TieredDrawSeh(
 
             const UINT depthSlot = sc.transEnable ? 2u : 1u;
             if (psCb0 != nullptr && psSrvs[0] != nullptr && psSrvs[depthSlot] != nullptr && psSamps[0] != nullptr) {
-                D3D11_MAPPED_SUBRESOURCE mapped{};
-                if (SUCCEEDED(sc.d3dCtx->Map(snap.cbParams, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped)) &&
-                    mapped.pData != nullptr) {
-                    PcssParamsCB cb{};
-                    cb.sliceIndex      = sc.sliceIndex;
-                    cb.sliceCount      = sc.sliceCount;
-                    cb.flags           = (sc.hasTransTex ? kFlagSampleTrans : 0U) | (temporalTaa ? kFlagTemporalTaa : 0U);
-                    cb.tanHalfSunAngle = kTanHalfSunAngle;
-                    cb.maxBlockerDistM = kMaxBlockerDistM;
-                    cb.maxFilterPx     = kMaxFilterPx;
-                    cb.minFilterPx     = kMinFilterPx;
-                    cb.temporalPhase   = temporalTaa ? (temporalPhase % 16u) : 0U;
-                    std::memcpy(mapped.pData, &cb, sizeof(cb));
-                    sc.d3dCtx->Unmap(snap.cbParams, 0u);
-
+                PcssParamsCB cb{};
+                cb.sliceIndex      = sc.sliceIndex;
+                cb.sliceCount      = sc.sliceCount;
+                cb.flags           = (sc.hasTransTex ? kFlagSampleTrans : 0U) | (temporalTaa ? kFlagTemporalTaa : 0U);
+                cb.tanHalfSunAngle = kTanHalfSunAngle;
+                cb.maxBlockerDistM = kMaxBlockerDistM;
+                cb.maxFilterPx     = kMaxFilterPx;
+                cb.minFilterPx     = kMinFilterPx;
+                cb.temporalPhase   = temporalTaa ? (temporalPhase % 16u) : 0U;
+                if (UpdateDynamicConstantBuffer(sc.d3dCtx, core.cbParams, cb)) {
                     ID3D11UnorderedAccessView* const nullUavs4[4] = {nullptr, nullptr, nullptr, nullptr};
 
                     // Save raw D3D11 CS stage bindings around Passes 1-4 so Dx11RenderContext's CS
@@ -1083,12 +911,12 @@ bool ExecuteC0TieredDrawSeh(
                     } else {
                         d3dCtx1->CSSetConstantBuffers1(0u, 1u, &psCb0, &cb0FirstConst, &cb0NumConsts);
                     }
-                    sc.d3dCtx->CSSetConstantBuffers(4u, 1u, &snap.cbParams);
+                    sc.d3dCtx->CSSetConstantBuffers(4u, 1u, &core.cbParams);
 
                     ID3D11SamplerState* csSamps[3] = {
                         psSamps[0],
-                        psSamps[1] != nullptr ? psSamps[1] : snap.pointClamp,
-                        snap.pointClamp,
+                        psSamps[1] != nullptr ? psSamps[1] : core.pointClamp,
+                        core.pointClamp,
                     };
                     sc.d3dCtx->CSSetSamplers(0u, 3u, csSamps);
 
@@ -1096,52 +924,52 @@ bool ExecuteC0TieredDrawSeh(
                     ID3D11ShaderResourceView* const nullSrv = nullptr;
                     sc.d3dCtx->CSSetShaderResources(6u, 1u, &nullSrv);
                     sc.d3dCtx->CSSetShaderResources(0u, 3u, psSrvs);
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &snap.tileUavA, nullptr);
-                    sc.d3dCtx->CSSetShader(snap.csClassify, nullptr, 0u);
-                    sc.d3dCtx->Dispatch((snap.tileW + 1u) / 2u, (snap.tileH + 1u) / 2u, 1u);
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &c0.tileUavA, nullptr);
+                    sc.d3dCtx->CSSetShader(pcss.csClassify[t], nullptr, 0u);
+                    sc.d3dCtx->Dispatch((c0.tileW + 1u) / 2u, (c0.tileH + 1u) / 2u, 1u);
 
                     // Pass 2: Conservative 3x3 Tile Dilation + DispatchIndirect Tile List Compaction
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
-                    sc.d3dCtx->CopyResource(snap.indirectArgsBuf, snap.indirectArgsInitBuf);
-                    sc.d3dCtx->CSSetShaderResources(5u, 1u, &snap.tileSrvA);
+                    sc.d3dCtx->CopyResource(c0.indirectArgsBuf, c0.indirectArgsInitBuf);
+                    sc.d3dCtx->CSSetShaderResources(5u, 1u, &c0.tileSrvA);
                     ID3D11UnorderedAccessView* dilateUavs[4] = {
-                        snap.tileUavB,
-                        snap.penumbraTileUav,
-                        snap.solidTileUav,
-                        snap.indirectArgsUav,
+                        c0.tileUavB,
+                        c0.penumbraTileUav,
+                        c0.solidTileUav,
+                        c0.indirectArgsUav,
                     };
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, dilateUavs, nullptr);
-                    sc.d3dCtx->CSSetShader(snap.csDilate, nullptr, 0u);
-                    sc.d3dCtx->Dispatch((snap.tileW + 7u) / 8u, (snap.tileH + 7u) / 8u, 1u);
+                    sc.d3dCtx->CSSetShader(pcss.csDilate, nullptr, 0u);
+                    sc.d3dCtx->Dispatch((c0.tileW + 7u) / 8u, (c0.tileH + 7u) / 8u, 1u);
 
                     // Pass 3a: Solid C0 Tile Halo Border Fill (skips sky/out-of-cascade tiles)
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
-                    sc.d3dCtx->CSSetShaderResources(5u, 1u, &snap.tileSrvB);
-                    sc.d3dCtx->CSSetShaderResources(6u, 1u, &snap.solidTileSrv);
+                    sc.d3dCtx->CSSetShaderResources(5u, 1u, &c0.tileSrvB);
+                    sc.d3dCtx->CSSetShaderResources(6u, 1u, &c0.solidTileSrv);
                     ID3D11UnorderedAccessView* borderUavs[3] = {
-                        snap.halfUavA,
-                        snap.halfUavB,
-                        snap.halfDUav,
+                        c0.halfUavA,
+                        c0.halfUavB,
+                        c0.halfDUav,
                     };
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 3u, borderUavs, nullptr);
-                    sc.d3dCtx->CSSetShader(snap.csSolidBorder, nullptr, 0u);
-                    sc.d3dCtx->DispatchIndirect(snap.indirectArgsBuf, 12u);
+                    sc.d3dCtx->CSSetShader(pcss.csSolidBorder, nullptr, 0u);
+                    sc.d3dCtx->DispatchIndirect(c0.indirectArgsBuf, 12u);
 
                     // Pass 3b: Indirect Penumbra-Only Half-Res TGSM PCSS + R16F Linear Camera Distance
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
-                    sc.d3dCtx->CSSetShaderResources(6u, 1u, &snap.penumbraTileSrv);
-                    ID3D11UnorderedAccessView* halfUavs[2] = {snap.halfUavA, snap.halfDUav};
+                    sc.d3dCtx->CSSetShaderResources(6u, 1u, &c0.penumbraTileSrv);
+                    ID3D11UnorderedAccessView* halfUavs[2] = {c0.halfUavA, c0.halfDUav};
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, halfUavs, nullptr);
-                    sc.d3dCtx->CSSetShader(snap.csHalfPcss, nullptr, 0u);
-                    sc.d3dCtx->DispatchIndirect(snap.indirectArgsBuf, 0u);
+                    sc.d3dCtx->CSSetShader(pcss.csHalfPcss[t][tm], nullptr, 0u);
+                    sc.d3dCtx->DispatchIndirect(c0.indirectArgsBuf, 0u);
 
                     // Pass 4: Indirect Penumbra-Only Half-Res Gather-LDS 5-Tap Cross Bilateral Denoise
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
-                    ID3D11ShaderResourceView* bilatSrvs[2] = {snap.halfSrvA, snap.halfDSrv};
+                    ID3D11ShaderResourceView* bilatSrvs[2] = {c0.halfSrvA, c0.halfDSrv};
                     sc.d3dCtx->CSSetShaderResources(3u, 2u, bilatSrvs);
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &snap.halfUavB, nullptr);
-                    sc.d3dCtx->CSSetShader(snap.csHalfBilat, nullptr, 0u);
-                    sc.d3dCtx->DispatchIndirect(snap.indirectArgsBuf, 0u);
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &c0.halfUavB, nullptr);
+                    sc.d3dCtx->CSSetShader(pcss.csHalfBilat[tm], nullptr, 0u);
+                    sc.d3dCtx->DispatchIndirect(c0.indirectArgsBuf, 0u);
 
                     // Restore prior CS stage bindings (unbind our UAVs first to avoid SRV/UAV hazards)
                     // and invalidate Dx11RenderContext's cached CS pointer (+0x1D18).
@@ -1158,19 +986,19 @@ bool ExecuteC0TieredDrawSeh(
 
                     // Pass 5: Full-Res Reconstruction + Contact Shadow Draw inside Frostbite's stencil pass
                     sc.d3dCtx->PSGetShaderResources(3u, 3u, prevPsSrvs35);
-                    ID3D11ShaderResourceView* c0Srvs[3] = {snap.halfSrvB, snap.halfDSrv, snap.tileSrvB};
+                    ID3D11ShaderResourceView* c0Srvs[3] = {c0.halfSrvB, c0.halfDSrv, c0.tileSrvB};
                     sc.d3dCtx->PSSetShaderResources(3u, 3u, c0Srvs);
                     swappedPsSrvs35 = true;
 
                     prevCb4.SavePS(sc.d3dCtx, 4u, d3dCtx1);
-                    sc.d3dCtx->PSSetConstantBuffers(4u, 1u, &snap.cbParams);
+                    sc.d3dCtx->PSSetConstantBuffers(4u, 1u, &core.cbParams);
                     swappedCb4 = true;
 
                     sc.d3dCtx->PSGetSamplers(2u, 1u, &prevS2);
-                    sc.d3dCtx->PSSetSamplers(2u, 1u, &snap.pointClamp);
+                    sc.d3dCtx->PSSetSamplers(2u, 1u, &core.pointClamp);
                     swappedS2 = true;
 
-                    sc.d3dCtx->PSSetShader(snap.ps, nullptr, 0u);
+                    sc.d3dCtx->PSSetShader(ps, nullptr, 0u);
                     swappedPs = true;
 
                     outDrawSubmitted = true;
@@ -1344,20 +1172,18 @@ void OnDrawShadowAccumSliceMid(SafetyHookContext& ctx) {
     if (!pcssMode) {
         ok = ExecuteStockFastDrawSeh(sc, snap.ps, drawSubmitted);
     } else if (sc.sliceIndex == 0u) {
-        if (snap.hasC0Targets) {
-            ok           = ExecuteC0TieredDrawSeh(sc, snap, temporalTaa, temporalPhase, drawSubmitted);
+        if (snap.hasC0Targets && snap.pcss && snap.c0) {
+            ok           = ExecuteC0TieredDrawSeh(sc, *snap.core, *snap.pcss, *snap.c0, snap.ps, temporalTaa, temporalPhase, drawSubmitted);
             usedC0Tiered = ok;
         }
         if (!ok && !drawSubmitted && snap.psFallbackC1 != nullptr) {
             ok = ExecuteSinglePassPcssDrawSeh(
-                sc, snap.psFallbackC1, snap.cbParams, snap.pointClamp, temporalTaa, temporalPhase, drawSubmitted);
+                sc, snap.psFallbackC1, snap.core->cbParams, snap.core->pointClamp, temporalTaa, temporalPhase, drawSubmitted);
         }
     } else {
         ok = ExecuteSinglePassPcssDrawSeh(
-            sc, snap.ps, snap.cbParams, snap.pointClamp, temporalTaa, temporalPhase, drawSubmitted);
+            sc, snap.ps, snap.core->cbParams, snap.core->pointClamp, temporalTaa, temporalPhase, drawSubmitted);
     }
-
-    snap.Release();
 
     if (ok || drawSubmitted) {
         if (ok && (!pcssMode || sc.sliceIndex == 0u)) {
@@ -1414,9 +1240,9 @@ void InstallUnleashedShadows() noexcept {
             log::Warn("UnleashedShadows: active hook calls did not drain within 200 ms; skipping resource release.");
             return;
         }
-        AcquireSRWLockExclusive(&g_d3dLock);
-        ReleaseAllD3dResourcesLocked();
-        ReleaseSRWLockExclusive(&g_d3dLock);
+        ShadowD3dSnapshot stale{};
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        ReleaseAllD3dResourcesLocked(stale);
     });
     if (!mem::IsMainExecutableRivalsX64()) {
         g_installed.store(false, std::memory_order_release);

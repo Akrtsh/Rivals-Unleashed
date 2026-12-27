@@ -55,15 +55,6 @@ struct VSOut
     float2 uv  : TEXCOORD0;
 };
 
-VSOut VS_Fullscreen(uint vid : SV_VertexID)
-{
-    VSOut o;
-    float2 uv = float2((vid << 1) & 2, vid & 2);
-    o.uv  = uv;
-    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-    return o;
-}
-
 // Signed physical CoC radius in FULL-RES pixels (< 0 Near foreground, > 0 Far background).
 float ComputeSignedRadiusPx(float rawZ)
 {
@@ -120,11 +111,19 @@ struct PrefilterOut
     float2 cocMinMax     : SV_Target2; // r = coverage-premult Near radius (half px), g = Far radius (half px)
 };
 
-PrefilterOut PS_Prefilter(VSOut inp)
+struct PrefilterFarOut
 {
-    float2 baseUv = inp.uv;
-    float2 hOff   = gRcpFullSize * 0.5;
+    float4 farColorAndR : SV_Target0; // rgb = radius-premult Far HDR, a = Far radius (half-res px)
+    float2 cocMinMax    : SV_Target1; // r = 0, g = Far radius (half px)
+};
 
+float4 EvalPrefilterCore(
+    float2 baseUv,
+    bool includeNear,
+    out float4 outNearColorAndR,
+    out float outNearRCov)
+{
+    float2 hOff = gRcpFullSize * 0.5;
     float2 uvs[4] = {
         baseUv + float2(-hOff.x, -hOff.y),
         baseUv + float2( hOff.x, -hOff.y),
@@ -135,7 +134,6 @@ PrefilterOut PS_Prefilter(VSOut inp)
     float3 farSum   = 0.0;
     float  farWSum  = 0.0;
     float  farRMax  = 0.0;
-
     float3 nearSum  = 0.0;
     float  nearWSum = 0.0;
     float  nearRSum = 0.0;
@@ -148,88 +146,64 @@ PrefilterOut PS_Prefilter(VSOut inp)
         {
             rgb = SrgbToLinear(rgb);
         }
-        float  z   = gLinearZ.SampleLevel(gPointClamp, uvs[i], 0).r;
-        float  rFull = ComputeSignedRadiusPx(z);
-        float  rHalf = rFull * 0.5;
+        float z     = gLinearZ.SampleLevel(gPointClamp, uvs[i], 0).r;
+        float rHalf = ComputeSignedRadiusPx(z) * 0.5;
 
-        // Far field (> 0): pure energy-conserving average (NO Karis crush so specular headlights/taillights
-        // keep 100% of their HDR punch and bloom into vivid 7-blade bokeh discs)
+        // Far field (> 0): pure energy-conserving average (no Karis crush so specular
+        // lights keep their HDR punch and bloom into 7-blade bokeh discs).
         float farR    = max(0.0, rHalf);
         float farMask = smoothstep(0.18, 0.75, farR);
         farSum  += rgb * farMask;
         farWSum += farMask;
         farRMax  = max(farRMax, farR);
 
-        // Near field (< 0): coverage-premultiplied foreground bokeh (keeps sub-0.36px raindrops crisp)
-        float nearR    = max(0.0, -rHalf);
-        float nearMask = smoothstep(0.18, 0.75, nearR);
-        nearSum  += rgb * nearMask;
-        nearWSum += nearMask;
-        nearRSum += nearR * nearMask;
+        if (includeNear)
+        {
+            // Near field (< 0): coverage-premultiplied foreground bokeh (keeps raindrops crisp).
+            float nearR    = max(0.0, -rHalf);
+            float nearMask = smoothstep(0.18, 0.75, nearR);
+            nearSum  += rgb * nearMask;
+            nearWSum += nearMask;
+            nearRSum += nearR * nearMask;
+        }
     }
 
-    PrefilterOut o;
-    float3 farCol  = (farWSum  > 1e-5) ? (farSum  / farWSum) : float3(0.0, 0.0, 0.0);
-    float  outFarR = (farWSum  > 1e-5) ? farRMax : 0.0;
-    o.farColorAndR = float4(farCol * outFarR, outFarR);
+    float3 farCol  = (farWSum > 1e-5) ? (farSum / farWSum) : float3(0.0, 0.0, 0.0);
+    float  outFarR = (farWSum > 1e-5) ? farRMax : 0.0;
+    if (includeNear)
+    {
+        // Pure 2x2 linear box averages of (rgb * mask, mask) and (nearR * mask) preserve
+        // exact foreground color and radius across mips without background bleed.
+        float  nearCov  = nearWSum * 0.25;
+        float3 nearPrem = nearSum  * 0.25;
+        float  nearRCov = nearRSum * 0.25;
+        outNearColorAndR = (nearCov > 1e-4) ? float4(nearPrem, nearCov) : float4(0.0, 0.0, 0.0, 0.0);
+        outNearRCov      = (nearCov > 1e-4) ? nearRCov : 0.0;
+    }
+    else
+    {
+        outNearColorAndR = float4(0.0, 0.0, 0.0, 0.0);
+        outNearRCov      = 0.0;
+    }
+    return float4(farCol * outFarR, outFarR);
+}
 
-    // Pure 2x2 linear box averages of (rgb * mask, mask) and (nearR * mask):
-    // Background texels stay (0,0,0,0), so hardware bilinear/trilinear filtering across any mip
-    // recovers exact foreground color (s.rgb / cov) AND exact foreground radius (sRCov / cov)
-    // with zero background color bleed and zero max-dilation mip block inflation.
-    float  nearCov  = nearWSum * 0.25;
-    float3 nearPrem = nearSum  * 0.25;
-    float  nearRCov = nearRSum * 0.25;
-    o.nearColorAndR = (nearCov > 1e-4) ? float4(nearPrem, nearCov) : float4(0.0, 0.0, 0.0, 0.0);
-    o.cocMinMax     = float2((nearCov > 1e-4) ? nearRCov : 0.0, outFarR);
+PrefilterOut PS_Prefilter(VSOut inp)
+{
+    PrefilterOut o;
+    float nearRCov = 0.0;
+    o.farColorAndR = EvalPrefilterCore(inp.uv, true, o.nearColorAndR, nearRCov);
+    o.cocMinMax    = float2(nearRCov, o.farColorAndR.a);
     return o;
 }
 
-struct PrefilterFarOut
-{
-    float4 farColorAndR : SV_Target0; // rgb = radius-premult Far HDR, a = Far radius (half-res px)
-    float2 cocMinMax    : SV_Target1; // r = 0, g = Far radius (half px)
-};
-
 PrefilterFarOut PS_Prefilter_FarOnly(VSOut inp)
 {
-    float2 baseUv = inp.uv;
-    float2 hOff   = gRcpFullSize * 0.5;
-
-    float2 uvs[4] = {
-        baseUv + float2(-hOff.x, -hOff.y),
-        baseUv + float2( hOff.x, -hOff.y),
-        baseUv + float2(-hOff.x,  hOff.y),
-        baseUv + float2( hOff.x,  hOff.y)
-    };
-
-    float3 farSum  = 0.0;
-    float  farWSum = 0.0;
-    float  farRMax = 0.0;
-
-    [unroll]
-    for (int i = 0; i < 4; ++i)
-    {
-        float3 rgb = SanitizeHdr(gSrcHdr.SampleLevel(gPointClamp, uvs[i], 0).rgb);
-        if (gTemporalParams.z > 0.5)
-        {
-            rgb = SrgbToLinear(rgb);
-        }
-        float  z   = gLinearZ.SampleLevel(gPointClamp, uvs[i], 0).r;
-        float  rHalf = ComputeSignedRadiusPx(z) * 0.5;
-
-        float farR    = max(0.0, rHalf);
-        float farMask = smoothstep(0.18, 0.75, farR);
-        farSum  += rgb * farMask;
-        farWSum += farMask;
-        farRMax  = max(farRMax, farR);
-    }
-
     PrefilterFarOut o;
-    float3 farCol  = (farWSum > 1e-5) ? (farSum / farWSum) : float3(0.0, 0.0, 0.0);
-    float  outFarR = (farWSum > 1e-5) ? farRMax : 0.0;
-    o.farColorAndR = float4(farCol * outFarR, outFarR);
-    o.cocMinMax    = float2(0.0, outFarR);
+    float4 unusedNear = float4(0.0, 0.0, 0.0, 0.0);
+    float  unusedR    = 0.0;
+    o.farColorAndR = EvalPrefilterCore(inp.uv, false, unusedNear, unusedR);
+    o.cocMinMax    = float2(0.0, o.farColorAndR.a);
     return o;
 }
 
@@ -317,34 +291,28 @@ float PS_TileReduce(VSOut inp) : SV_Target0
     return maxR;
 }
 
-float PS_TileMaxH(VSOut inp) : SV_Target0
+float TileMaxAxis(float2 uv, float2 stepVec)
 {
     int rad = clamp((int)(gDofPerfParams.x + 0.5), 1, 21);
     float maxNear = 0.0;
-    float2 stepX  = float2(gRcpTileSize.x, 0.0);
 
     [loop]
     for (int i = -rad; i <= rad; ++i)
     {
-        float n = gNearTileMax.SampleLevel(gPointClamp, inp.uv + stepX * float(i), 0).r;
+        float n = gNearTileMax.SampleLevel(gPointClamp, uv + stepVec * float(i), 0).r;
         maxNear = max(maxNear, n);
     }
     return maxNear;
 }
 
+float PS_TileMaxH(VSOut inp) : SV_Target0
+{
+    return TileMaxAxis(inp.uv, float2(gRcpTileSize.x, 0.0));
+}
+
 float PS_TileMaxV(VSOut inp) : SV_Target0
 {
-    int rad = clamp((int)(gDofPerfParams.x + 0.5), 1, 21);
-    float maxNear = 0.0;
-    float2 stepY  = float2(0.0, gRcpTileSize.y);
-
-    [loop]
-    for (int i = -rad; i <= rad; ++i)
-    {
-        float n = gNearTileMax.SampleLevel(gPointClamp, inp.uv + stepY * float(i), 0).r;
-        maxNear = max(maxNear, n);
-    }
-    return maxNear;
+    return TileMaxAxis(inp.uv, float2(0.0, gRcpTileSize.y));
 }
 
 // ----------------------------------------------------------------------------
@@ -632,29 +600,6 @@ float4 PS_Composite(VSOut inp) : SV_Target0
         float  nearAlpha = saturate(nearB.a);
         col = lerp(col, nearCol, nearAlpha);
     }
-
-    if (gTemporalParams.w > 0.5)
-    {
-        col = LinearToSrgb(col);
-    }
-    return float4(col, isfinite(sharp.a) ? sharp.a : 1.0);
-}
-
-float4 PS_Composite_FarOnly(VSOut inp) : SV_Target0
-{
-    float4 sharp    = gSrcHdr.SampleLevel(gPointClamp, inp.uv, 0);
-    sharp.rgb       = isfinite(sharp.rgb) ? max(sharp.rgb, 0.0) : float3(0.0, 0.0, 0.0);
-    if (gTemporalParams.z > 0.5)
-    {
-        sharp.rgb = SrgbToLinear(sharp.rgb);
-    }
-    float  z        = gLinearZ.SampleLevel(gPointClamp, inp.uv, 0).r;
-    float  rFull    = ComputeSignedRadiusPx(z);
-
-    float4 farB     = gHalfFar.SampleLevel(gLinearClamp, inp.uv, 0);
-    float3 farCol   = (farB.a > 1e-4) ? (farB.rgb / farB.a) : sharp.rgb;
-    float  farBlend = smoothstep(gDofPerfParams.w, 2.25, max(0.0, rFull)) * saturate(farB.a);
-    float3 col      = lerp(sharp.rgb, farCol, farBlend);
 
     if (gTemporalParams.w > 0.5)
     {

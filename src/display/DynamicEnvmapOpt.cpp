@@ -5,6 +5,7 @@
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -25,7 +26,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <type_traits>
+#include <memory>
 
 namespace ru::display {
 namespace {
@@ -49,8 +50,8 @@ namespace {
 //     [rsp + 0x78] = WorldRenderer*
 //     [rbp - 0x50] = viewLoopIdx
 //   Jumping to 0x1406F081C skips CPU draw-list building for envmapShadow (drawLists+0xB8).
-constexpr uintptr_t kAddrBuildDrawPassesBegin       = 0x1406ED890ULL;
-constexpr uintptr_t kAddrBuildDrawPassesEnd         = 0x1406F11C6ULL;
+constexpr uintptr_t kAddrBuildDrawPassesBegin       = ru::frostbite::render::kAddrBuildDrawPassesBegin;
+constexpr uintptr_t kAddrBuildDrawPassesEnd         = ru::frostbite::render::kAddrBuildDrawPassesEnd;
 constexpr uintptr_t kAddrBuildEnvFaceLoopMid        = 0x1406F0C50ULL;
 constexpr uintptr_t kAddrBuildEnvFaceLoopSkip       = 0x1406F0DE7ULL;
 constexpr uintptr_t kAddrBuildEnvShadowMid          = 0x1406F0677ULL;
@@ -149,7 +150,7 @@ constexpr uint8_t kSigInitRtDepthArraySliceMid[16]  = {
 };
 
 // Verified Frostbite struct offsets:
-constexpr uintptr_t kOffWrSettings                  = 0x00C8ULL; // WorldRenderSettings*
+constexpr uintptr_t kOffWrSettings                  = ru::frostbite::render::kOffWorldRendererSettings; // WorldRenderSettings*
 constexpr uintptr_t kOffWrsDynEnvRes                = 0x00DCULL; // uint32 DynamicEnvmapResolution
 constexpr uintptr_t kOffWrsDynEnvShadowRes          = 0x00E8ULL; // uint32 DynamicEnvmapShadowResolution
 constexpr uintptr_t kOffWrsDynEnvMipGenEnable       = 0x0154ULL; // uint8 DynamicEnvmapMipmapGenEnable
@@ -206,74 +207,50 @@ using ScopedD3D11State = ScopedD3dState<SavedGraphicsState<
     D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, 4u, 2u, 1u, 0u, 0u, 0u, false, true, true, true>>;
 
 // Minimal OM + CS state guard for compute-only mipgen dispatches.
-struct ScopedEnvComputeState {
-    ID3D11DeviceContext*       ctx = nullptr;
-    ID3D11RenderTargetView*    rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    ID3D11DepthStencilView*    dsv = nullptr;
-    ID3D11ComputeShader*       cs = nullptr;
-    SavedConstantBuffers<1u>   csCb{};
-    ID3D11ShaderResourceView*  csSrv = nullptr;
-    ID3D11SamplerState*        csSamp = nullptr;
-    ID3D11UnorderedAccessView* csUavs[5]{};
+using ScopedEnvComputeState = ScopedD3dState<SavedCsState<1u, 5u, 1u, 1u, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT>>;
 
-    explicit ScopedEnvComputeState(ID3D11DeviceContext* c) noexcept : ctx(c) {
-        if (!ctx) {
-            return;
-        }
-        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
-        ctx->CSGetShader(&cs, nullptr, nullptr);
-        csCb.SaveCS(ctx, 0u);
-        ctx->CSGetShaderResources(0u, 1u, &csSrv);
-        ctx->CSGetSamplers(0u, 1u, &csSamp);
-        ctx->CSGetUnorderedAccessViews(0u, 5u, csUavs);
-        // Unbind OM targets before binding live color/depth as CS SRVs or UAVs.
-        ctx->OMSetRenderTargets(0u, nullptr, nullptr);
-    }
-
-    ~ScopedEnvComputeState() noexcept {
-        if (ctx) {
-            UnbindCsResources(ctx, 1u, 5u);
-            ctx->CSSetShader(cs, nullptr, 0u);
-            csCb.RestoreCS(ctx, 0u);
-            ctx->CSSetShaderResources(0u, 1u, &csSrv);
-            ctx->CSSetSamplers(0u, 1u, &csSamp);
-            ctx->CSSetUnorderedAccessViews(0u, 5u, csUavs, nullptr);
-            ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
-        }
-        for (auto*& r : rtvs) SafeRelease(r);
-        SafeRelease(dsv);
-        SafeRelease(cs);
-        csCb.Release();
-        SafeRelease(csSrv);
-        SafeRelease(csSamp);
-        for (auto*& u : csUavs) SafeRelease(u);
-    }
-
-    ScopedEnvComputeState(const ScopedEnvComputeState&) = delete;
-    ScopedEnvComputeState& operator=(const ScopedEnvComputeState&) = delete;
+struct EnvShaderSpec {
+    const char* src;
+    size_t      srcLen;
+    const char* sourceName;
+    const char* entryPoint;
+    const char* target;
 };
 
-struct EnvD3dResources {
-    ID3D11Device*             device       = nullptr;
-    ID3D11VertexShader*       vs           = nullptr;
-    ID3D11PixelShader*        ps           = nullptr;
-    ID3D11ComputeShader*      csMips1To5   = nullptr;
-    ID3D11ComputeShader*      csTail       = nullptr;
-    ID3D11Buffer*             cb           = nullptr;
-    ID3D11SamplerState*       linearClamp  = nullptr;
-    ID3D11SamplerState*       pointClamp   = nullptr;
-    ID3D11RasterizerState*    noCullRs     = nullptr;
-    ID3D11BlendState*         noBlendBs    = nullptr;
-    ID3D11DepthStencilState*  noDepthDs    = nullptr;
+constexpr EnvShaderSpec kEnvOptShaders[4] = {
+    {kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u, "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", "vs_5_0"},
+    {envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u, "DynamicEnvmapOpt.hlsl", "PS_ReprojectEnvFace",   "ps_5_0"},
+    {envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u, "DynamicEnvmapOpt.hlsl", "CS_DownsampleMips1To5", "cs_5_0"},
+    {envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u, "DynamicEnvmapOpt.hlsl", "CS_DownsampleTail",     "cs_5_0"},
+};
 
-    uint32_t                  cubeRes        = 0u;
-    DXGI_FORMAT               colorFormat    = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT               colorSrvFormat = DXGI_FORMAT_UNKNOWN;
-    ID3D11Texture2D*          rawColorCube     = nullptr;
-    ID3D11ShaderResourceView* rawColorCubeSrv  = nullptr;
-    ID3D11ShaderResourceView* rawColorArraySrv = nullptr;
+struct EnvStaticResources {
+    ID3D11VertexShader*      vs          = nullptr;
+    ID3D11PixelShader*       ps          = nullptr;
+    ID3D11ComputeShader*     csMips1To5  = nullptr;
+    ID3D11ComputeShader*     csTail      = nullptr;
+    ID3D11Buffer*            cb          = nullptr;
+    ID3D11SamplerState*      linearClamp = nullptr;
+    ID3D11SamplerState*      pointClamp  = nullptr;
+    FullscreenPassStates     passStates{};
 
-    // Cached views over Frostbite's live color and depth cubemaps:
+    ~EnvStaticResources() noexcept {
+        passStates.Release();
+        SafeRelease(pointClamp);
+        SafeRelease(linearClamp);
+        SafeRelease(cb);
+        SafeRelease(csTail);
+        SafeRelease(csMips1To5);
+        SafeRelease(ps);
+        SafeRelease(vs);
+    }
+
+    EnvStaticResources() = default;
+    EnvStaticResources(const EnvStaticResources&) = delete;
+    EnvStaticResources& operator=(const EnvStaticResources&) = delete;
+};
+
+struct EnvLiveViews {
     ID3D11Texture2D*           cachedLiveColorTex = nullptr;
     ID3D11Texture2D*           cachedLiveDepthTex = nullptr;
     uint32_t                   cachedColorMips    = 0u;
@@ -284,50 +261,44 @@ struct EnvD3dResources {
     ID3D11UnorderedAccessView* liveColorMipUavs[kMaxEnvMips]{};
     ID3D11ShaderResourceView*  liveDepthCubeSrv   = nullptr;
     ID3D11ShaderResourceView*  liveDepthArraySrv  = nullptr;
-};
 
-struct EnvD3dSnapshot {
-    ID3D11VertexShader*        vs                = nullptr;
-    ID3D11PixelShader*         ps                = nullptr;
-    ID3D11ComputeShader*       csMips1To5        = nullptr;
-    ID3D11ComputeShader*       csTail            = nullptr;
-    ID3D11Buffer*              cb                = nullptr;
-    ID3D11SamplerState*        linearClamp       = nullptr;
-    ID3D11SamplerState*        pointClamp        = nullptr;
-    ID3D11RasterizerState*     noCullRs          = nullptr;
-    ID3D11BlendState*          noBlendBs         = nullptr;
-    ID3D11DepthStencilState*   noDepthDs         = nullptr;
-    ID3D11Texture2D*           rawColorCube      = nullptr;
-    ID3D11ShaderResourceView*  rawColorCubeSrv   = nullptr;
-    ID3D11ShaderResourceView*  rawColorArraySrv  = nullptr;
-    ID3D11ShaderResourceView*  liveColorMip0Srv  = nullptr;
-    ID3D11ShaderResourceView*  liveColorMip5Srv  = nullptr;
-    ID3D11ShaderResourceView*  liveColorMip10Srv = nullptr;
-    ID3D11UnorderedAccessView* liveColorMipUavs[kMaxEnvMips]{};
-    ID3D11ShaderResourceView*  liveDepthCubeSrv  = nullptr;
-    ID3D11ShaderResourceView*  liveDepthArraySrv = nullptr;
-
-    void Release() noexcept {
+    ~EnvLiveViews() noexcept {
         SafeRelease(liveDepthArraySrv);
         SafeRelease(liveDepthCubeSrv);
         for (auto*& u : liveColorMipUavs) SafeRelease(u);
         SafeRelease(liveColorMip10Srv);
         SafeRelease(liveColorMip5Srv);
         SafeRelease(liveColorMip0Srv);
+    }
+
+    EnvLiveViews() = default;
+    EnvLiveViews(const EnvLiveViews&) = delete;
+    EnvLiveViews& operator=(const EnvLiveViews&) = delete;
+};
+
+struct EnvRawCubeResources {
+    uint32_t                  cubeRes          = 0u;
+    DXGI_FORMAT               colorFormat      = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT               colorSrvFormat   = DXGI_FORMAT_UNKNOWN;
+    ID3D11Texture2D*          rawColorCube     = nullptr;
+    ID3D11ShaderResourceView* rawColorCubeSrv  = nullptr;
+    ID3D11ShaderResourceView* rawColorArraySrv = nullptr;
+
+    ~EnvRawCubeResources() noexcept {
         SafeRelease(rawColorArraySrv);
         SafeRelease(rawColorCubeSrv);
         SafeRelease(rawColorCube);
-        SafeRelease(noDepthDs);
-        SafeRelease(noBlendBs);
-        SafeRelease(noCullRs);
-        SafeRelease(pointClamp);
-        SafeRelease(linearClamp);
-        SafeRelease(cb);
-        SafeRelease(csTail);
-        SafeRelease(csMips1To5);
-        SafeRelease(ps);
-        SafeRelease(vs);
     }
+
+    EnvRawCubeResources() = default;
+    EnvRawCubeResources(const EnvRawCubeResources&) = delete;
+    EnvRawCubeResources& operator=(const EnvRawCubeResources&) = delete;
+};
+
+struct EnvD3dSnapshot {
+    std::shared_ptr<const EnvStaticResources>  stat;
+    std::shared_ptr<const EnvRawCubeResources> raw;
+    std::shared_ptr<const EnvLiveViews>        live;
 };
 
 struct EnvBuildEntry {
@@ -351,7 +322,8 @@ struct ActiveEnvDrawState {
 SRWLOCK                                           g_lock = SRWLOCK_INIT;
 bool                                              g_compileFailed  = false;
 const ID3D11Device*                               g_failedDevice   = nullptr;
-EnvD3dResources                                   g_d3d{};
+ID3D11Device*                                     g_d3dDevice      = nullptr;
+ru::NoDestruct<EnvD3dSnapshot>                    g_d3d{};
 
 // Cubemap temporal cache state (protected by g_lock):
 uint32_t                                          g_cachedFaceMask  = 0u;
@@ -403,9 +375,6 @@ ru::NoDestruct<SafetyHookMid>                     g_drawEnvPostHook{};
 ru::NoDestruct<SafetyHookInline>                  g_drawEnvShadowHook{};
 ru::NoDestruct<SafetyHookMid>                     g_initRtDepthSliceHook{};
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-
 ru::seh::FaultSite g_faultBuild{"DynamicEnvmapOpt::BuildDrawPasses"};
 ru::seh::FaultSite g_faultDraw{"DynamicEnvmapOpt::DrawDynamicEnvmap"};
 ru::seh::FaultSite g_faultShadow{"DynamicEnvmapOpt::DrawEnvmapShadow"};
@@ -419,128 +388,42 @@ void ResetCubeCacheStateLocked() noexcept {
     g_lastLiveColorTex  = nullptr;
 }
 
-void ReleaseLiveViewsLocked() noexcept {
-    SafeRelease(g_d3d.liveDepthArraySrv);
-    SafeRelease(g_d3d.liveDepthCubeSrv);
-    for (auto*& u : g_d3d.liveColorMipUavs) SafeRelease(u);
-    SafeRelease(g_d3d.liveColorMip10Srv);
-    SafeRelease(g_d3d.liveColorMip5Srv);
-    SafeRelease(g_d3d.liveColorMip0Srv);
-    g_d3d.cachedLiveColorTex = nullptr;
-    g_d3d.cachedLiveDepthTex = nullptr;
-    g_d3d.cachedColorMips    = 0u;
-    g_d3d.cachedDepthSrvFmt  = DXGI_FORMAT_UNKNOWN;
-}
-
-void ReleaseCubeTexturesLocked() noexcept {
-    ReleaseLiveViewsLocked();
-    SafeRelease(g_d3d.rawColorArraySrv);
-    SafeRelease(g_d3d.rawColorCubeSrv);
-    SafeRelease(g_d3d.rawColorCube);
-    g_d3d.cubeRes        = 0u;
-    g_d3d.colorFormat    = DXGI_FORMAT_UNKNOWN;
-    g_d3d.colorSrvFormat = DXGI_FORMAT_UNKNOWN;
+void ReleaseAllD3dResourcesLocked(EnvD3dSnapshot& outStale) noexcept {
+    outStale.live = std::move(g_d3d->live);
+    outStale.raw  = std::move(g_d3d->raw);
+    outStale.stat = std::move(g_d3d->stat);
+    SafeRelease(g_d3dDevice);
     ResetCubeCacheStateLocked();
 }
 
-void ReleaseAllD3dResourcesLocked() noexcept {
-    ReleaseCubeTexturesLocked();
-    SafeRelease(g_d3d.noDepthDs);
-    SafeRelease(g_d3d.noBlendBs);
-    SafeRelease(g_d3d.noCullRs);
-    SafeRelease(g_d3d.pointClamp);
-    SafeRelease(g_d3d.linearClamp);
-    SafeRelease(g_d3d.cb);
-    SafeRelease(g_d3d.csTail);
-    SafeRelease(g_d3d.csMips1To5);
-    SafeRelease(g_d3d.ps);
-    SafeRelease(g_d3d.vs);
-    SafeRelease(g_d3d.device);
-}
-
-bool InitShadersLocked(ID3D11Device* dev) noexcept {
-    ID3DBlob* vsBlob     = nullptr;
-    ID3DBlob* psBlob     = nullptr;
-    ID3DBlob* csM15Blob  = nullptr;
-    ID3DBlob* csTailBlob = nullptr;
-    const bool compiled =
-        CompileHlslShader("DynamicEnvmapOpt", envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u,
-                          "DynamicEnvmapOpt.hlsl", "VS_Fullscreen", "vs_5_0", vsBlob) &&
-        CompileHlslShader("DynamicEnvmapOpt", envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u,
-                          "DynamicEnvmapOpt.hlsl", "PS_ReprojectEnvFace", "ps_5_0", psBlob) &&
-        CompileHlslShader("DynamicEnvmapOpt", envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u,
-                          "DynamicEnvmapOpt.hlsl", "CS_DownsampleMips1To5", "cs_5_0", csM15Blob) &&
-        CompileHlslShader("DynamicEnvmapOpt", envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u,
-                          "DynamicEnvmapOpt.hlsl", "CS_DownsampleTail", "cs_5_0", csTailBlob);
-    if (!compiled) {
-        SafeRelease(csTailBlob);
-        SafeRelease(csM15Blob);
-        SafeRelease(psBlob);
-        SafeRelease(vsBlob);
-        return false;
-    }
-
-    const bool okShaders =
-        SUCCEEDED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &g_d3d.vs)) &&
-        SUCCEEDED(dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &g_d3d.ps)) &&
-        SUCCEEDED(dev->CreateComputeShader(csM15Blob->GetBufferPointer(), csM15Blob->GetBufferSize(), nullptr, &g_d3d.csMips1To5)) &&
-        SUCCEEDED(dev->CreateComputeShader(csTailBlob->GetBufferPointer(), csTailBlob->GetBufferSize(), nullptr, &g_d3d.csTail));
-    SafeRelease(csTailBlob);
-    SafeRelease(csM15Blob);
-    SafeRelease(psBlob);
-    SafeRelease(vsBlob);
-    if (!okShaders) {
-        return false;
-    }
-
-    D3D11_BUFFER_DESC cbd{};
-    cbd.ByteWidth      = sizeof(EnvOptCB);
-    cbd.Usage          = D3D11_USAGE_DYNAMIC;
-    cbd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
-    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(dev->CreateBuffer(&cbd, nullptr, &g_d3d.cb))) {
-        return false;
-    }
-
-    D3D11_SAMPLER_DESC sd{};
-    sd.Filter         = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sd.MaxLOD         = D3D11_FLOAT32_MAX;
-    if (FAILED(dev->CreateSamplerState(&sd, &g_d3d.linearClamp))) {
-        return false;
-    }
-
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-    if (FAILED(dev->CreateSamplerState(&sd, &g_d3d.pointClamp))) {
-        return false;
-    }
-
-    D3D11_RASTERIZER_DESC rsd{};
-    rsd.FillMode        = D3D11_FILL_SOLID;
-    rsd.CullMode        = D3D11_CULL_NONE;
-    rsd.DepthClipEnable = FALSE;
-    if (FAILED(dev->CreateRasterizerState(&rsd, &g_d3d.noCullRs))) {
-        return false;
-    }
-
-    D3D11_BLEND_DESC bsd{};
-    bsd.RenderTarget[0].BlendEnable           = FALSE;
-    bsd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(dev->CreateBlendState(&bsd, &g_d3d.noBlendBs))) {
-        return false;
-    }
-
-    D3D11_DEPTH_STENCIL_DESC dsd{};
-    dsd.DepthEnable    = FALSE;
-    dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-    dsd.StencilEnable  = FALSE;
-    if (FAILED(dev->CreateDepthStencilState(&dsd, &g_d3d.noDepthDs))) {
-        return false;
-    }
-    return true;
+std::shared_ptr<EnvStaticResources> CreateStaticResources(ID3D11Device* dev) noexcept {
+    auto s = std::make_shared<EnvStaticResources>();
+    const bool ok =
+        CompileAndCreateVertexShader(
+            dev, "DynamicEnvmapOpt",
+            kEnvOptShaders[0].src, kEnvOptShaders[0].srcLen,
+            kEnvOptShaders[0].sourceName, kEnvOptShaders[0].entryPoint,
+            s->vs) &&
+        CompileAndCreatePixelShader(
+            dev, "DynamicEnvmapOpt",
+            kEnvOptShaders[1].src, kEnvOptShaders[1].srcLen,
+            kEnvOptShaders[1].sourceName, kEnvOptShaders[1].entryPoint,
+            s->ps) &&
+        CompileAndCreateComputeShader(
+            dev, "DynamicEnvmapOpt",
+            kEnvOptShaders[2].src, kEnvOptShaders[2].srcLen,
+            kEnvOptShaders[2].sourceName, kEnvOptShaders[2].entryPoint,
+            s->csMips1To5) &&
+        CompileAndCreateComputeShader(
+            dev, "DynamicEnvmapOpt",
+            kEnvOptShaders[3].src, kEnvOptShaders[3].srcLen,
+            kEnvOptShaders[3].sourceName, kEnvOptShaders[3].entryPoint,
+            s->csTail) &&
+        CreateDynamicConstantBuffer(dev, sizeof(EnvOptCB), s->cb) &&
+        CreateClampSampler(dev, true, s->linearClamp) &&
+        CreateClampSampler(dev, false, s->pointClamp) &&
+        s->passStates.Create(dev, false);
+    return ok ? s : nullptr;
 }
 
 DXGI_FORMAT ResolveDepthSrvFormat(DXGI_FORMAT texFmt) noexcept {
@@ -571,7 +454,8 @@ bool EnsureCubeTexturesLocked(
     ID3D11Texture2D* liveColorTex,
     ID3D11Texture2D* liveDepthTex,
     DXGI_FORMAT depthFmt,
-    DXGI_FORMAT depthSrvFmtIn) noexcept {
+    DXGI_FORMAT depthSrvFmtIn,
+    EnvD3dSnapshot& outStale) noexcept {
     if (res < kMinEnvRes || res > kMaxEnvRes || (res & (res - 1u)) != 0u ||
         colorMips < 7u || colorMips > kMaxEnvMips || !liveColorTex || !liveDepthTex) {
         return false;
@@ -584,11 +468,14 @@ bool EnsureCubeTexturesLocked(
         return false;
     }
 
-    if (g_d3d.rawColorCube == nullptr ||
-        g_d3d.cubeRes != res ||
-        g_d3d.colorFormat != colorFmt || g_d3d.colorSrvFormat != colorSrvFmt) {
-        ReleaseCubeTexturesLocked();
+    if (!g_d3d->raw ||
+        g_d3d->raw->cubeRes != res ||
+        g_d3d->raw->colorFormat != colorFmt || g_d3d->raw->colorSrvFormat != colorSrvFmt) {
+        outStale.raw  = std::move(g_d3d->raw);
+        outStale.live = std::move(g_d3d->live);
+        ResetCubeCacheStateLocked();
 
+        auto raw = std::make_shared<EnvRawCubeResources>();
         D3D11_TEXTURE2D_DESC ctd{};
         ctd.Width            = res;
         ctd.Height           = res;
@@ -599,8 +486,7 @@ bool EnsureCubeTexturesLocked(
         ctd.Usage            = D3D11_USAGE_DEFAULT;
         ctd.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
         ctd.MiscFlags        = D3D11_RESOURCE_MISC_TEXTURECUBE;
-        if (FAILED(dev->CreateTexture2D(&ctd, nullptr, &g_d3d.rawColorCube)) || !g_d3d.rawColorCube) {
-            ReleaseCubeTexturesLocked();
+        if (FAILED(dev->CreateTexture2D(&ctd, nullptr, &raw->rawColorCube)) || !raw->rawColorCube) {
             return false;
         }
 
@@ -609,8 +495,7 @@ bool EnsureCubeTexturesLocked(
         csd.ViewDimension               = D3D11_SRV_DIMENSION_TEXTURECUBE;
         csd.TextureCube.MostDetailedMip = 0u;
         csd.TextureCube.MipLevels       = 1u;
-        if (FAILED(dev->CreateShaderResourceView(g_d3d.rawColorCube, &csd, &g_d3d.rawColorCubeSrv)) || !g_d3d.rawColorCubeSrv) {
-            ReleaseCubeTexturesLocked();
+        if (FAILED(dev->CreateShaderResourceView(raw->rawColorCube, &csd, &raw->rawColorCubeSrv)) || !raw->rawColorCubeSrv) {
             return false;
         }
 
@@ -621,24 +506,28 @@ bool EnsureCubeTexturesLocked(
         asd.Texture2DArray.MipLevels       = 1u;
         asd.Texture2DArray.FirstArraySlice = 0u;
         asd.Texture2DArray.ArraySize       = kCubeFaces;
-        if (FAILED(dev->CreateShaderResourceView(g_d3d.rawColorCube, &asd, &g_d3d.rawColorArraySrv)) || !g_d3d.rawColorArraySrv) {
-            ReleaseCubeTexturesLocked();
+        if (FAILED(dev->CreateShaderResourceView(raw->rawColorCube, &asd, &raw->rawColorArraySrv)) || !raw->rawColorArraySrv) {
             return false;
         }
 
-        g_d3d.cubeRes        = res;
-        g_d3d.colorFormat    = colorFmt;
-        g_d3d.colorSrvFormat = colorSrvFmt;
+        raw->cubeRes        = res;
+        raw->colorFormat    = colorFmt;
+        raw->colorSrvFormat = colorSrvFmt;
+        g_d3d->raw          = std::move(raw);
     }
 
-    if (g_d3d.cachedLiveColorTex != liveColorTex ||
-        g_d3d.cachedLiveDepthTex != liveDepthTex ||
-        g_d3d.cachedColorMips != colorMips ||
-        g_d3d.cachedDepthSrvFmt != depthSrvFmt ||
-        !g_d3d.liveColorMip0Srv || !g_d3d.liveColorMip5Srv ||
-        !g_d3d.liveDepthCubeSrv || !g_d3d.liveDepthArraySrv) {
-        ReleaseLiveViewsLocked();
+    if (!g_d3d->live ||
+        g_d3d->live->cachedLiveColorTex != liveColorTex ||
+        g_d3d->live->cachedLiveDepthTex != liveDepthTex ||
+        g_d3d->live->cachedColorMips != colorMips ||
+        g_d3d->live->cachedDepthSrvFmt != depthSrvFmt) {
+        if (!outStale.live) {
+            outStale.live = std::move(g_d3d->live);
+        } else {
+            g_d3d->live.reset();
+        }
 
+        auto live = std::make_shared<EnvLiveViews>();
         auto makeArrSrv = [&](ID3D11Texture2D* tex, DXGI_FORMAT fmt, UINT mip, ID3D11ShaderResourceView** outSrv) noexcept {
             D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
             sd.Format                         = fmt;
@@ -650,16 +539,12 @@ bool EnsureCubeTexturesLocked(
             return SUCCEEDED(dev->CreateShaderResourceView(tex, &sd, outSrv)) && (*outSrv != nullptr);
         };
 
-        if (!makeArrSrv(liveColorTex, colorSrvFmt, 0u, &g_d3d.liveColorMip0Srv) ||
-            !makeArrSrv(liveColorTex, colorSrvFmt, 5u, &g_d3d.liveColorMip5Srv)) {
-            ReleaseLiveViewsLocked();
+        if (!makeArrSrv(liveColorTex, colorSrvFmt, 0u, &live->liveColorMip0Srv) ||
+            !makeArrSrv(liveColorTex, colorSrvFmt, 5u, &live->liveColorMip5Srv)) {
             return false;
         }
-        if (colorMips > 11u) {
-            if (!makeArrSrv(liveColorTex, colorSrvFmt, 10u, &g_d3d.liveColorMip10Srv)) {
-                ReleaseLiveViewsLocked();
-                return false;
-            }
+        if (colorMips > 11u && !makeArrSrv(liveColorTex, colorSrvFmt, 10u, &live->liveColorMip10Srv)) {
+            return false;
         }
         for (uint32_t m = 1u; m < colorMips; ++m) {
             D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
@@ -668,9 +553,8 @@ bool EnsureCubeTexturesLocked(
             ud.Texture2DArray.MipSlice        = m;
             ud.Texture2DArray.FirstArraySlice = 0u;
             ud.Texture2DArray.ArraySize       = kCubeFaces;
-            if (FAILED(dev->CreateUnorderedAccessView(liveColorTex, &ud, &g_d3d.liveColorMipUavs[m])) ||
-                !g_d3d.liveColorMipUavs[m]) {
-                ReleaseLiveViewsLocked();
+            if (FAILED(dev->CreateUnorderedAccessView(liveColorTex, &ud, &live->liveColorMipUavs[m])) ||
+                !live->liveColorMipUavs[m]) {
                 return false;
             }
         }
@@ -680,17 +564,17 @@ bool EnsureCubeTexturesLocked(
         dcd.ViewDimension               = D3D11_SRV_DIMENSION_TEXTURECUBE;
         dcd.TextureCube.MostDetailedMip = 0u;
         dcd.TextureCube.MipLevels       = 1u;
-        if (FAILED(dev->CreateShaderResourceView(liveDepthTex, &dcd, &g_d3d.liveDepthCubeSrv)) ||
-            !g_d3d.liveDepthCubeSrv ||
-            !makeArrSrv(liveDepthTex, depthSrvFmt, 0u, &g_d3d.liveDepthArraySrv)) {
-            ReleaseLiveViewsLocked();
+        if (FAILED(dev->CreateShaderResourceView(liveDepthTex, &dcd, &live->liveDepthCubeSrv)) ||
+            !live->liveDepthCubeSrv ||
+            !makeArrSrv(liveDepthTex, depthSrvFmt, 0u, &live->liveDepthArraySrv)) {
             return false;
         }
 
-        g_d3d.cachedLiveColorTex = liveColorTex;
-        g_d3d.cachedLiveDepthTex = liveDepthTex;
-        g_d3d.cachedColorMips    = colorMips;
-        g_d3d.cachedDepthSrvFmt  = depthSrvFmt;
+        live->cachedLiveColorTex = liveColorTex;
+        live->cachedLiveDepthTex = liveDepthTex;
+        live->cachedColorMips    = colorMips;
+        live->cachedDepthSrvFmt  = depthSrvFmt;
+        g_d3d->live              = std::move(live);
     }
 
     return true;
@@ -707,65 +591,49 @@ bool AcquireEnvD3dSnapshot(
     DXGI_FORMAT depthFmt,
     DXGI_FORMAT depthSrvFmt,
     EnvD3dSnapshot& out) noexcept {
+    out = {};
     if (!dev || g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
-    AcquireSRWLockExclusive(&g_lock);
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_lock);
-        return false;
-    }
-    bool ready = (g_d3d.device == dev && g_d3d.vs != nullptr && g_d3d.ps != nullptr &&
-                  g_d3d.csMips1To5 != nullptr && g_d3d.csTail != nullptr);
-    if (!ready) {
-        if ((g_d3d.device != nullptr && g_d3d.device != dev) ||
-            (g_failedDevice != nullptr && g_failedDevice != dev)) {
-            ReleaseAllD3dResourcesLocked();
-            g_compileFailed = false;
-            g_failedDevice  = nullptr;
+
+    EnvD3dSnapshot stale{};
+    bool ready = false;
+    {
+        ru::SrwExclusiveLock lock(g_lock);
+        if (g_shuttingDown.load(std::memory_order_acquire)) {
+            return false;
         }
-        if (!g_compileFailed) {
-            if (InitShadersLocked(dev)) {
-                dev->AddRef();
-                g_d3d.device   = dev;
-                g_failedDevice = nullptr;
-                ready = true;
-            } else {
-                ReleaseAllD3dResourcesLocked();
-                g_compileFailed = true;
-                g_failedDevice  = dev;
+        ready = (g_d3dDevice == dev && g_d3d->stat != nullptr);
+        if (!ready) {
+            if ((g_d3dDevice != nullptr && g_d3dDevice != dev) ||
+                (g_failedDevice != nullptr && g_failedDevice != dev)) {
+                ReleaseAllD3dResourcesLocked(stale);
+                g_compileFailed = false;
+                g_failedDevice  = nullptr;
+            }
+            if (!g_compileFailed) {
+                auto stat = CreateStaticResources(dev);
+                if (stat) {
+                    dev->AddRef();
+                    g_d3dDevice    = dev;
+                    g_d3d->stat    = std::move(stat);
+                    g_failedDevice = nullptr;
+                    ready          = true;
+                } else {
+                    ReleaseAllD3dResourcesLocked(stale);
+                    g_compileFailed = true;
+                    g_failedDevice  = dev;
+                }
             }
         }
-    }
-    if (ready) {
-        ready = EnsureCubeTexturesLocked(
-            dev, res, colorFmt, colorSrvFmt, colorMips, liveColorTex, liveDepthTex, depthFmt, depthSrvFmt);
-    }
-    if (ready) {
-        out.vs                = g_d3d.vs;                out.vs->AddRef();
-        out.ps                = g_d3d.ps;                out.ps->AddRef();
-        out.csMips1To5        = g_d3d.csMips1To5;        out.csMips1To5->AddRef();
-        out.csTail            = g_d3d.csTail;            out.csTail->AddRef();
-        out.cb                = g_d3d.cb;                out.cb->AddRef();
-        out.linearClamp       = g_d3d.linearClamp;       out.linearClamp->AddRef();
-        out.pointClamp        = g_d3d.pointClamp;        out.pointClamp->AddRef();
-        out.noCullRs          = g_d3d.noCullRs;          out.noCullRs->AddRef();
-        out.noBlendBs         = g_d3d.noBlendBs;         out.noBlendBs->AddRef();
-        out.noDepthDs         = g_d3d.noDepthDs;         out.noDepthDs->AddRef();
-        out.rawColorCube      = g_d3d.rawColorCube;      out.rawColorCube->AddRef();
-        out.rawColorCubeSrv   = g_d3d.rawColorCubeSrv;   out.rawColorCubeSrv->AddRef();
-        out.rawColorArraySrv  = g_d3d.rawColorArraySrv;  out.rawColorArraySrv->AddRef();
-        out.liveColorMip0Srv  = g_d3d.liveColorMip0Srv;  out.liveColorMip0Srv->AddRef();
-        out.liveColorMip5Srv  = g_d3d.liveColorMip5Srv;  out.liveColorMip5Srv->AddRef();
-        out.liveColorMip10Srv = g_d3d.liveColorMip10Srv; if (out.liveColorMip10Srv) out.liveColorMip10Srv->AddRef();
-        for (uint32_t m = 1u; m < colorMips; ++m) {
-            out.liveColorMipUavs[m] = g_d3d.liveColorMipUavs[m];
-            out.liveColorMipUavs[m]->AddRef();
+        if (ready) {
+            ready = EnsureCubeTexturesLocked(
+                dev, res, colorFmt, colorSrvFmt, colorMips, liveColorTex, liveDepthTex, depthFmt, depthSrvFmt, stale);
         }
-        out.liveDepthCubeSrv  = g_d3d.liveDepthCubeSrv;  out.liveDepthCubeSrv->AddRef();
-        out.liveDepthArraySrv = g_d3d.liveDepthArraySrv; out.liveDepthArraySrv->AddRef();
+        if (ready) {
+            out = *g_d3d;
+        }
     }
-    ReleaseSRWLockExclusive(&g_lock);
     return ready;
 }
 
@@ -1235,7 +1103,7 @@ bool CopyFreshColorFacesSeh(
                 continue;
             }
             const UINT srcColorSub = D3D11CalcSubresource(0u, f, res.colorDesc.MipLevels);
-            res.d3dCtx->CopySubresourceRegion(snap.rawColorCube, f, 0u, 0u, 0u, res.liveColorTex, srcColorSub, nullptr);
+            res.d3dCtx->CopySubresourceRegion(snap.raw->rawColorCube, f, 0u, 0u, 0u, res.liveColorTex, srcColorSub, nullptr);
         }
         return true;
     } __except (ru::seh::RecordFaultFilter(g_faultDraw, GetExceptionCode())) {
@@ -1283,49 +1151,42 @@ void ReprojectStaleFacesDrawSeh(
         // Detach Frostbite's depth DSV before binding liveDepthCube/liveDepthArray as PS SRVs.
         res.d3dCtx->OMSetRenderTargets(0u, nullptr, nullptr);
 
-        const float dim = static_cast<float>(res.colorDesc.Width);
-        D3D11_VIEWPORT vp{};
-        vp.Width    = dim;
-        vp.Height   = dim;
-        vp.MaxDepth = 1.0f;
+        const D3D11_VIEWPORT vp = MakeViewport(res.colorDesc.Width, res.colorDesc.Width);
 
         res.d3dCtx->RSSetViewports(1u, &vp);
         res.d3dCtx->RSSetScissorRects(0u, nullptr);
-        res.d3dCtx->RSSetState(snap.noCullRs);
+        res.d3dCtx->RSSetState(snap.stat->passStates.rs);
         const FLOAT zeroBlend[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        res.d3dCtx->OMSetBlendState(snap.noBlendBs, zeroBlend, 0xFFFFFFFFu);
-        res.d3dCtx->OMSetDepthStencilState(snap.noDepthDs, 0u);
+        res.d3dCtx->OMSetBlendState(snap.stat->passStates.bs, zeroBlend, 0xFFFFFFFFu);
+        res.d3dCtx->OMSetDepthStencilState(snap.stat->passStates.dss, 0u);
         res.d3dCtx->IASetInputLayout(nullptr);
         res.d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        res.d3dCtx->VSSetShader(snap.vs, nullptr, 0u);
-        res.d3dCtx->PSSetShader(snap.ps, nullptr, 0u);
+        res.d3dCtx->VSSetShader(snap.stat->vs, nullptr, 0u);
+        res.d3dCtx->PSSetShader(snap.stat->ps, nullptr, 0u);
         res.d3dCtx->GSSetShader(nullptr, nullptr, 0u);
         res.d3dCtx->HSSetShader(nullptr, nullptr, 0u);
         res.d3dCtx->DSSetShader(nullptr, nullptr, 0u);
-        res.d3dCtx->PSSetConstantBuffers(0u, 1u, &snap.cb);
+        res.d3dCtx->PSSetConstantBuffers(0u, 1u, &snap.stat->cb);
 
         ID3D11ShaderResourceView* srvs[4] = {
-            snap.rawColorCubeSrv,
-            snap.liveDepthCubeSrv,
-            snap.rawColorArraySrv,
-            snap.liveDepthArraySrv,
+            snap.raw->rawColorCubeSrv,
+            snap.live->liveDepthCubeSrv,
+            snap.raw->rawColorArraySrv,
+            snap.live->liveDepthArraySrv,
         };
         res.d3dCtx->PSSetShaderResources(0u, 4u, srvs);
-        ID3D11SamplerState* samps[2] = {snap.linearClamp, snap.pointClamp};
+        ID3D11SamplerState* samps[2] = {snap.stat->linearClamp, snap.stat->pointClamp};
         res.d3dCtx->PSSetSamplers(0u, 2u, samps);
 
         for (uint32_t f = 0u; f < kCubeFaces; ++f) {
             if ((staleMask & (1u << f)) == 0u) {
                 continue;
             }
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (FAILED(res.d3dCtx->Map(snap.cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped)) || !mapped.pData) {
-                continue;
-            }
             EnvOptCB cb{};
             FillEnvOptCb(cb, res.colorDesc.Width, nullptr, 0u, 0u, 0u, f, curPos, faceCapPos);
-            std::memcpy(mapped.pData, &cb, sizeof(cb));
-            res.d3dCtx->Unmap(snap.cb, 0u);
+            if (!UpdateDynamicConstantBuffer(res.d3dCtx, snap.stat->cb, cb)) {
+                continue;
+            }
 
             ID3D11RenderTargetView* rtv = res.faceRtvs[f];
             res.d3dCtx->OMSetRenderTargets(1u, &rtv, nullptr);
@@ -1360,29 +1221,26 @@ bool RunSpdMipgenSeh(
         const float    zeroPos[3] = {0.0f, 0.0f, 0.0f};
         const float    zeroCap[kCubeFaces][3]{};
 
-        res.d3dCtx->CSSetSamplers(0u, 1u, &snap.linearClamp);
-        res.d3dCtx->CSSetConstantBuffers(0u, 1u, &snap.cb);
+        res.d3dCtx->CSSetSamplers(0u, 1u, &snap.stat->linearClamp);
+        res.d3dCtx->CSSetConstantBuffers(0u, 1u, &snap.stat->cb);
 
         // Pass 1: mips 1..5 (32x32 tile per threadgroup, 1 bilinear tap per thread into 4 KB LDS).
         {
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (FAILED(res.d3dCtx->Map(snap.cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped)) || !mapped.pData) {
-                return false;
-            }
             EnvOptCB cb{};
             FillEnvOptCb(cb, width, faceList, faceCount, 0u, 0u, 0u, zeroPos, zeroCap);
-            std::memcpy(mapped.pData, &cb, sizeof(cb));
-            res.d3dCtx->Unmap(snap.cb, 0u);
+            if (!UpdateDynamicConstantBuffer(res.d3dCtx, snap.stat->cb, cb)) {
+                return false;
+            }
 
             ID3D11UnorderedAccessView* uavs[5] = {
-                snap.liveColorMipUavs[1],
-                snap.liveColorMipUavs[2],
-                snap.liveColorMipUavs[3],
-                snap.liveColorMipUavs[4],
-                snap.liveColorMipUavs[5],
+                snap.live->liveColorMipUavs[1],
+                snap.live->liveColorMipUavs[2],
+                snap.live->liveColorMipUavs[3],
+                snap.live->liveColorMipUavs[4],
+                snap.live->liveColorMipUavs[5],
             };
-            res.d3dCtx->CSSetShader(snap.csMips1To5, nullptr, 0u);
-            res.d3dCtx->CSSetShaderResources(0u, 1u, &snap.liveColorMip0Srv);
+            res.d3dCtx->CSSetShader(snap.stat->csMips1To5, nullptr, 0u);
+            res.d3dCtx->CSSetShaderResources(0u, 1u, &snap.live->liveColorMip0Srv);
             res.d3dCtx->CSSetUnorderedAccessViews(0u, 5u, uavs, nullptr);
             res.d3dCtx->Dispatch(width / 32u, width / 32u, faceCount);
             UnbindCsResources(res.d3dCtx, 1u, 5u);
@@ -1396,26 +1254,23 @@ bool RunSpdMipgenSeh(
             const uint32_t rem    = mipLevels - nextMip;
             const uint32_t batch  = (rem > 5u) ? 5u : rem;
 
-            ID3D11ShaderResourceView* srcSrv = (srcMip == 5u) ? snap.liveColorMip5Srv : snap.liveColorMip10Srv;
+            ID3D11ShaderResourceView* srcSrv = (srcMip == 5u) ? snap.live->liveColorMip5Srv : snap.live->liveColorMip10Srv;
             if (!srcSrv) {
                 return false;
             }
 
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (FAILED(res.d3dCtx->Map(snap.cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped)) || !mapped.pData) {
-                return false;
-            }
             EnvOptCB cb{};
             FillEnvOptCb(cb, width, faceList, faceCount, srcDim, batch, 0u, zeroPos, zeroCap);
-            std::memcpy(mapped.pData, &cb, sizeof(cb));
-            res.d3dCtx->Unmap(snap.cb, 0u);
+            if (!UpdateDynamicConstantBuffer(res.d3dCtx, snap.stat->cb, cb)) {
+                return false;
+            }
 
             ID3D11UnorderedAccessView* uavs[5]{};
             for (uint32_t i = 0u; i < batch; ++i) {
-                uavs[i] = snap.liveColorMipUavs[nextMip + i];
+                uavs[i] = snap.live->liveColorMipUavs[nextMip + i];
             }
             const uint32_t groups = (std::max)(1u, (srcDim >> 1u) / 16u);
-            res.d3dCtx->CSSetShader(snap.csTail, nullptr, 0u);
+            res.d3dCtx->CSSetShader(snap.stat->csTail, nullptr, 0u);
             res.d3dCtx->CSSetShaderResources(0u, 1u, &srcSrv);
             res.d3dCtx->CSSetUnorderedAccessViews(0u, 5u, uavs, nullptr);
             res.d3dCtx->Dispatch(groups, groups, faceCount);
@@ -1582,8 +1437,6 @@ void OnDrawEnvPostLoopMid(SafetyHookContext& ctx) {
         NotifyEnvmapGpuPass(res.d3dCtx, kPassKindEnvMips, false);
     }
 
-    snap.Release();
-
     if (wantMips && mipsDone) {
         ctx.rip = kAddrDrawEnvMipsDone;
     }
@@ -1661,11 +1514,13 @@ void ShutdownDynamicEnvmapOpt() noexcept {
         log::Warn("DynamicEnvmapOpt: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
         return;
     }
-    AcquireSRWLockExclusive(&g_lock);
-    ReleaseAllD3dResourcesLocked();
-    g_compileFailed = false;
-    g_failedDevice  = nullptr;
-    ReleaseSRWLockExclusive(&g_lock);
+    EnvD3dSnapshot stale{};
+    {
+        ru::SrwExclusiveLock lock(g_lock);
+        ReleaseAllD3dResourcesLocked(stale);
+        g_compileFailed = false;
+        g_failedDevice  = nullptr;
+    }
 }
 
 void InvalidateDynamicEnvmapCache() noexcept {
@@ -1829,14 +1684,9 @@ void InstallDynamicEnvmapOpt() noexcept {
         }
     }
 
-    PrecompileHlslShaderAsync("DynamicEnvmapOpt", envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u,
-                              "DynamicEnvmapOpt.hlsl", "VS_Fullscreen", "vs_5_0");
-    PrecompileHlslShaderAsync("DynamicEnvmapOpt", envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u,
-                              "DynamicEnvmapOpt.hlsl", "PS_ReprojectEnvFace", "ps_5_0");
-    PrecompileHlslShaderAsync("DynamicEnvmapOpt", envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u,
-                              "DynamicEnvmapOpt.hlsl", "CS_DownsampleMips1To5", "cs_5_0");
-    PrecompileHlslShaderAsync("DynamicEnvmapOpt", envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u,
-                              "DynamicEnvmapOpt.hlsl", "CS_DownsampleTail", "cs_5_0");
+    for (const auto& s : kEnvOptShaders) {
+        PrecompileHlslShaderAsync("DynamicEnvmapOpt", s.src, s.srcLen, s.sourceName, s.entryPoint, s.target);
+    }
 
     log::Debug("DynamicEnvmapOpt: armed 3 sides/frame (half-rate) amortization + depth-guided cubemap parallax reprojection.");
 }

@@ -84,9 +84,6 @@ ThreadCaptureState* GetThreadCaptureState(bool createIfMissing) noexcept {
 }
 
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-
 ru::NoDestruct<SafetyHookInline> g_hookWorldRendererDraw{};
 ru::NoDestruct<SafetyHookInline> g_hookBuildDispatch{};
 ru::NoDestruct<SafetyHookInline> g_hookDrawListBegin{};

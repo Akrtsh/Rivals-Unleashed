@@ -29,7 +29,6 @@ constexpr uintptr_t kAddrHbaoTempCompStart     = 0x1405C63E0ULL;
 constexpr uintptr_t kAddrHbaoTempCompEnd       = 0x1405C676AULL;
 constexpr uintptr_t kAddrHbaoTempMaxFramesSite = 0x1405C66AAULL;
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_hbaoTempMaxFramesHook{};
 std::atomic<uint32_t>         g_activeCalls{0};
 std::atomic<int64_t>          g_hbaoLastQpc{0};

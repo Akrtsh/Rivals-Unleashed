@@ -9,6 +9,7 @@
 #include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/Singletons.h"
@@ -30,6 +31,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 namespace ru::display {
 namespace {
@@ -54,8 +56,8 @@ constexpr uint8_t kSigDrawRenderScaleLanczos[15] = {
 };
 
 // WorldRenderer::drawRootView (0x1406DF0C0..0x1406E2B9C) Stage 28.5 / Stage 29 sites:
-constexpr uintptr_t kAddrDrawRootViewStart     = 0x1406DF0C0ULL;
-constexpr uintptr_t kAddrDrawRootViewEnd       = 0x1406E2B9CULL;
+constexpr uintptr_t kAddrDrawRootViewStart     = ru::frostbite::render::kAddrDrawRootViewBegin;
+constexpr uintptr_t kAddrDrawRootViewEnd       = ru::frostbite::render::kAddrDrawRootViewEnd;
 constexpr uintptr_t kAddrStage28_5Converged    = 0x1406E2565ULL;
 constexpr uintptr_t kAddrStage29ResampleEntry  = 0x1406E258EULL;
 constexpr uintptr_t kAddrStage29ResampleDone   = 0x1406E264AULL;
@@ -69,7 +71,7 @@ constexpr uint8_t kSigStage29ResampleEntry[9] = {
 };
 
 // Verified Frostbite struct offsets (matched in SmaaT2xFix, DiaphragmDof, and ArOverlayFix):
-constexpr uintptr_t kOffPpDrawCtxRenderContext     = 0x0030ULL; // Dx11RenderContext*
+constexpr uintptr_t kOffPpDrawCtxRenderContext     = ru::frostbite::render::kOffPpDrawCtxRenderContext; // Dx11RenderContext*
 constexpr uintptr_t kOffDx11CtxD3dContext          = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
 constexpr uintptr_t kOffDx11CtxCurrentRt           = 0x0028ULL; // Dx11RenderTarget*
 constexpr uintptr_t kOffDx11RtRtv0                 = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView* rtv[0]
@@ -335,29 +337,68 @@ std::atomic<uint32_t>            g_activeHookCalls{0};
 
 ru::seh::FaultSite g_sehFaultSite{"ResampleFix::ExtractInputs"};
 
-SRWLOCK                   g_d3dLock       = SRWLOCK_INIT;
-ID3D11Device*             g_device        = nullptr;
-bool                      g_compileFailed = false;
+struct ResampleShaderSpec {
+    const char* src;
+    size_t      srcLen;
+    const char* sourceName;
+    const char* entryPoint;
+    const char* profile;
+    size_t      slot; // 0 = vs, 1 = ps4x4, 2 = ps3x3
+};
 
-ID3D11VertexShader*      g_vs          = nullptr;
-ID3D11PixelShader*       g_ps4x4       = nullptr;
-ID3D11PixelShader*       g_ps3x3       = nullptr;
-ID3D11Buffer*            g_cb0         = nullptr;
-ID3D11SamplerState*      g_linearClamp = nullptr;
-FullscreenPassStates     g_passStates{};
+constexpr ResampleShaderSpec kResampleShaders[3] = {
+    {kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1, "FullscreenTriangle.hlsl",     "VS_FullscreenTriangle", "vs_5_0", 0u},
+    {kResampleHlsl,             sizeof(kResampleHlsl) - 1,             "ResampleFixSignedBilin.hlsl", "PS_Resample4x4",        "ps_5_0", 1u},
+    {kResampleHlsl,             sizeof(kResampleHlsl) - 1,             "ResampleFixSignedBilin.hlsl", "PS_Resample3x3",        "ps_5_0", 2u},
+};
 
-ID3D11Texture2D*          g_lutTex      = nullptr;
-ID3D11ShaderResourceView* g_lutSrv      = nullptr;
-uint32_t                  g_lutSrcW     = 0;
-uint32_t                  g_lutSrcH     = 0;
-uint32_t                  g_lutDstW     = 0;
-uint32_t                  g_lutDstH     = 0;
-uint32_t                  g_lutMaxTapsX = 4;
-uint32_t                  g_lutMaxTapsY = 4;
-float                     g_lutScaleX   = 1.0f;
-float                     g_lutScaleY   = 1.0f;
-float                     g_lutPowX     = 1.0f;
-float                     g_lutPowY     = 1.0f;
+struct ResampleStaticResources {
+    ID3D11VertexShader*  vs          = nullptr;
+    ID3D11PixelShader*   ps4x4       = nullptr;
+    ID3D11PixelShader*   ps3x3       = nullptr;
+    ID3D11Buffer*        cb0         = nullptr;
+    ID3D11SamplerState*  linearClamp = nullptr;
+    FullscreenPassStates passStates{};
+
+    ~ResampleStaticResources() noexcept {
+        passStates.Release();
+        SafeRelease(linearClamp);
+        SafeRelease(cb0);
+        SafeRelease(ps3x3);
+        SafeRelease(ps4x4);
+        SafeRelease(vs);
+    }
+};
+
+struct ResampleLutResources {
+    ID3D11Texture2D*          tex      = nullptr;
+    ID3D11ShaderResourceView* srv      = nullptr;
+    uint32_t                  srcW     = 0;
+    uint32_t                  srcH     = 0;
+    uint32_t                  dstW     = 0;
+    uint32_t                  dstH     = 0;
+    uint32_t                  maxTapsX = 4;
+    uint32_t                  maxTapsY = 4;
+    float                     scaleX   = 1.0f;
+    float                     scaleY   = 1.0f;
+    float                     powX     = 1.0f;
+    float                     powY     = 1.0f;
+
+    ~ResampleLutResources() noexcept {
+        SafeRelease(srv);
+        SafeRelease(tex);
+    }
+};
+
+struct ResampleD3dState {
+    ID3D11Device*                                  device        = nullptr;
+    bool                                           compileFailed = false;
+    std::shared_ptr<const ResampleStaticResources> stat{};
+    std::shared_ptr<const ResampleLutResources>    lut{};
+};
+
+SRWLOCK                          g_d3dLock = SRWLOCK_INIT;
+ru::NoDestruct<ResampleD3dState> g_d3d{};
 
 std::atomic<bool> g_hasCachedLut{false};
 
@@ -366,85 +407,66 @@ uint32_t g_lastLoggedSrcH = 0;
 uint32_t g_lastLoggedDstW = 0;
 uint32_t g_lastLoggedDstH = 0;
 
-void ReleaseLutLocked() noexcept {
-    SafeRelease(g_lutSrv);
-    SafeRelease(g_lutTex);
-    g_lutSrcW     = 0;
-    g_lutSrcH     = 0;
-    g_lutDstW     = 0;
-    g_lutDstH     = 0;
-    g_lutMaxTapsX = 4;
-    g_lutMaxTapsY = 4;
-    g_lutScaleX   = 1.0f;
-    g_lutScaleY   = 1.0f;
-    g_lutPowX     = 1.0f;
-    g_lutPowY     = 1.0f;
-    g_hasCachedLut.store(false, std::memory_order_release);
-}
-
-void ReleaseAllD3DResourcesLocked() noexcept {
-    ReleaseLutLocked();
-    g_passStates.Release();
-    SafeRelease(g_linearClamp);
-    SafeRelease(g_cb0);
-    SafeRelease(g_ps3x3);
-    SafeRelease(g_ps4x4);
-    SafeRelease(g_vs);
-    g_device = nullptr;
-}
-
-bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
-    if (!device) {
-        return false;
+std::shared_ptr<ResampleStaticResources> CreateStaticResources(ID3D11Device* device) noexcept {
+    auto s = std::make_shared<ResampleStaticResources>();
+    for (const auto& spec : kResampleShaders) {
+        const bool ok = (spec.slot == 0u)
+            ? CompileAndCreateVertexShader(
+                  device, "ResampleFix", spec.src, spec.srcLen,
+                  spec.sourceName, spec.entryPoint, s->vs)
+            : CompileAndCreatePixelShader(
+                  device, "ResampleFix", spec.src, spec.srcLen,
+                  spec.sourceName, spec.entryPoint,
+                  (spec.slot == 1u) ? s->ps4x4 : s->ps3x3);
+        if (!ok) {
+            return nullptr;
+        }
     }
-    if (g_device == device && g_vs && g_ps4x4 && g_ps3x3 && g_cb0 &&
-        g_linearClamp && g_passStates.rs && g_passStates.dss && g_passStates.bs) {
-        return true;
-    }
-    if (g_compileFailed && g_device == device) {
-        return false;
-    }
-
-    ReleaseAllD3DResourcesLocked();
-    g_device        = device;
-    g_compileFailed = false;
-
-    if (!CompileAndCreateVertexShader(
-            device, "ResampleFix", kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1,
-            "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", g_vs) ||
-        !CompileAndCreatePixelShader(
-            device, "ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
-            "ResampleFixSignedBilin.hlsl", "PS_Resample4x4", g_ps4x4) ||
-        !CompileAndCreatePixelShader(
-            device, "ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
-            "ResampleFixSignedBilin.hlsl", "PS_Resample3x3", g_ps3x3) ||
-        !CreateDynamicConstantBuffer(device, sizeof(ResampleCB), g_cb0) ||
-        !CreateClampSampler(device, true, g_linearClamp) ||
-        !g_passStates.Create(device, false)) {
-        ReleaseAllD3DResourcesLocked();
-        g_device        = device;
-        g_compileFailed = true;
-        return false;
+    if (!CreateDynamicConstantBuffer(device, sizeof(ResampleCB), s->cb0) ||
+        !CreateClampSampler(device, true, s->linearClamp) ||
+        !s->passStates.Create(device, false)) {
+        return nullptr;
     }
 
     log::Debug("ResampleFix: compiled 1-pass same-sign bilinear shaders (vs_5_0 + ps_5_0 3x3/4x4).");
+    return s;
+}
+
+bool EnsureStaticResourcesLocked(
+    ID3D11Device* device,
+    std::shared_ptr<const ResampleStaticResources>& outStaleStat,
+    std::shared_ptr<const ResampleLutResources>& outStaleLut) noexcept {
+    if (!device) {
+        return false;
+    }
+    if (g_d3d->device == device && g_d3d->stat) {
+        return true;
+    }
+    if (g_d3d->compileFailed && g_d3d->device == device) {
+        return false;
+    }
+
+    outStaleLut          = std::move(g_d3d->lut);
+    outStaleStat         = std::move(g_d3d->stat);
+    g_hasCachedLut.store(false, std::memory_order_release);
+    g_d3d->device        = device;
+    g_d3d->compileFailed = false;
+
+    auto created = CreateStaticResources(device);
+    if (!created) {
+        g_d3d->compileFailed = true;
+        return false;
+    }
+    g_d3d->stat = std::move(created);
     return true;
 }
 
-bool EnsureLutLocked(
+std::shared_ptr<ResampleLutResources> CreateLutResources(
     ID3D11Device* device,
     uint32_t srcW,
     uint32_t srcH,
     uint32_t dstW,
     uint32_t dstH) noexcept {
-    if (g_lutTex && g_lutSrv &&
-        g_lutSrcW == srcW && g_lutSrcH == srcH &&
-        g_lutDstW == dstW && g_lutDstH == dstH) {
-        return true;
-    }
-
-    ReleaseLutLocked();
-
     const float srcPerDstX = static_cast<float>(srcW) / static_cast<float>(dstW);
     const float srcPerDstY = static_cast<float>(srcH) / static_cast<float>(dstH);
 
@@ -473,8 +495,10 @@ bool EnsureLutLocked(
             powY)) {
         log::Error("ResampleFix: failed to build bilinear LUT for %ux%u -> %ux%u.",
                    srcW, srcH, dstW, dstH);
-        return false;
+        return nullptr;
     }
+
+    auto lut = std::make_shared<ResampleLutResources>();
 
     D3D11_TEXTURE2D_DESC texDesc{};
     texDesc.Width            = kLutPhases;
@@ -490,12 +514,11 @@ bool EnsureLutLocked(
     initData.pSysMem     = lutData;
     initData.SysMemPitch = kLutPhases * 4U * sizeof(float);
 
-    const HRESULT hrTex = device->CreateTexture2D(&texDesc, &initData, &g_lutTex);
-    if (FAILED(hrTex) || !g_lutTex) {
+    const HRESULT hrTex = device->CreateTexture2D(&texDesc, &initData, &lut->tex);
+    if (FAILED(hrTex) || !lut->tex) {
         log::Error("ResampleFix: CreateTexture2D(257x4, R32G32B32A32_FLOAT) failed (hr=0x%08lX).",
                    static_cast<unsigned long>(hrTex));
-        ReleaseLutLocked();
-        return false;
+        return nullptr;
     }
 
     D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
@@ -503,58 +526,54 @@ bool EnsureLutLocked(
     srvDesc.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
     srvDesc.Texture2D.MostDetailedMip = 0;
     srvDesc.Texture2D.MipLevels       = 1U;
-    const HRESULT hrSrv = device->CreateShaderResourceView(g_lutTex, &srvDesc, &g_lutSrv);
-    if (FAILED(hrSrv) || !g_lutSrv) {
+    const HRESULT hrSrv = device->CreateShaderResourceView(lut->tex, &srvDesc, &lut->srv);
+    if (FAILED(hrSrv) || !lut->srv) {
         log::Error("ResampleFix: CreateShaderResourceView(LUT) failed (hr=0x%08lX).",
                    static_cast<unsigned long>(hrSrv));
-        ReleaseLutLocked();
-        return false;
+        return nullptr;
     }
 
-    g_lutSrcW     = srcW;
-    g_lutSrcH     = srcH;
-    g_lutDstW     = dstW;
-    g_lutDstH     = dstH;
-    g_lutMaxTapsX = maxTapsX;
-    g_lutMaxTapsY = maxTapsY;
-    g_lutScaleX   = scaleX;
-    g_lutScaleY   = scaleY;
-    g_lutPowX     = powX;
-    g_lutPowY     = powY;
+    lut->srcW     = srcW;
+    lut->srcH     = srcH;
+    lut->dstW     = dstW;
+    lut->dstH     = dstH;
+    lut->maxTapsX = maxTapsX;
+    lut->maxTapsY = maxTapsY;
+    lut->scaleX   = scaleX;
+    lut->scaleY   = scaleY;
+    lut->powX     = powX;
+    lut->powY     = powY;
+    return lut;
+}
+
+bool EnsureLutLocked(
+    ID3D11Device* device,
+    uint32_t srcW,
+    uint32_t srcH,
+    uint32_t dstW,
+    uint32_t dstH,
+    std::shared_ptr<const ResampleLutResources>& outStaleLut) noexcept {
+    if (g_d3d->lut &&
+        g_d3d->lut->srcW == srcW && g_d3d->lut->srcH == srcH &&
+        g_d3d->lut->dstW == dstW && g_d3d->lut->dstH == dstH) {
+        return true;
+    }
+
+    outStaleLut = std::move(g_d3d->lut);
+    g_hasCachedLut.store(false, std::memory_order_release);
+
+    auto created = CreateLutResources(device, srcW, srcH, dstW, dstH);
+    if (!created) {
+        return false;
+    }
+    g_d3d->lut = std::move(created);
     g_hasCachedLut.store(true, std::memory_order_release);
     return true;
 }
 
-// AddRef'd local COM snapshot so immediate-context draws hold independent refs outside g_d3dLock.
 struct PipelineSnapshot {
-    ID3D11VertexShader*       vs          = nullptr;
-    ID3D11PixelShader*        ps          = nullptr;
-    ID3D11Buffer*             cb0         = nullptr;
-    ID3D11SamplerState*       linearClamp = nullptr;
-    ID3D11ShaderResourceView* lutSrv      = nullptr;
-    ID3D11RasterizerState*    rs          = nullptr;
-    ID3D11DepthStencilState*  ds          = nullptr;
-    ID3D11BlendState*         bs          = nullptr;
-    bool                      use3x3      = false;
-    float                     scaleX      = 1.0f;
-    float                     scaleY      = 1.0f;
-    float                     powX        = 1.0f;
-    float                     powY        = 1.0f;
-
-    ~PipelineSnapshot() noexcept {
-        SafeRelease(bs);
-        SafeRelease(ds);
-        SafeRelease(rs);
-        SafeRelease(lutSrv);
-        SafeRelease(linearClamp);
-        SafeRelease(cb0);
-        SafeRelease(ps);
-        SafeRelease(vs);
-    }
-
-    PipelineSnapshot() = default;
-    PipelineSnapshot(const PipelineSnapshot&) = delete;
-    PipelineSnapshot& operator=(const PipelineSnapshot&) = delete;
+    std::shared_ptr<const ResampleStaticResources> stat{};
+    std::shared_ptr<const ResampleLutResources>    lut{};
 };
 
 bool AcquirePipelineSnapshot(
@@ -564,27 +583,18 @@ bool AcquirePipelineSnapshot(
     uint32_t dstW,
     uint32_t dstH,
     PipelineSnapshot& out) noexcept {
+    std::shared_ptr<const ResampleStaticResources> staleStat;
+    std::shared_ptr<const ResampleLutResources>    staleLut;
     bool ok = false;
-    AcquireSRWLockExclusive(&g_d3dLock);
-    if (EnsureShadersAndStatesLocked(device) &&
-        EnsureLutLocked(device, srcW, srcH, dstW, dstH)) {
-        const bool use3x3 = (g_lutMaxTapsX <= 3U && g_lutMaxTapsY <= 3U);
-        out.use3x3      = use3x3;
-        out.vs          = g_vs;                               out.vs->AddRef();
-        out.ps          = use3x3 ? g_ps3x3 : g_ps4x4;         out.ps->AddRef();
-        out.cb0         = g_cb0;                              out.cb0->AddRef();
-        out.linearClamp = g_linearClamp;                      out.linearClamp->AddRef();
-        out.lutSrv      = g_lutSrv;                           out.lutSrv->AddRef();
-        out.rs          = g_passStates.rs;                    out.rs->AddRef();
-        out.ds          = g_passStates.dss;                   out.ds->AddRef();
-        out.bs          = g_passStates.bs;                    out.bs->AddRef();
-        out.scaleX      = g_lutScaleX;
-        out.scaleY      = g_lutScaleY;
-        out.powX        = g_lutPowX;
-        out.powY        = g_lutPowY;
-        ok = true;
+    {
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        if (EnsureStaticResourcesLocked(device, staleStat, staleLut) &&
+            EnsureLutLocked(device, srcW, srcH, dstW, dstH, staleLut)) {
+            out.stat = g_d3d->stat;
+            out.lut  = g_d3d->lut;
+            ok = true;
+        }
     }
-    ReleaseSRWLockExclusive(&g_d3dLock);
     return ok;
 }
 
@@ -718,9 +728,14 @@ bool RenderSignedBilinearSinc(
     cb.rcpSrcHeight = 1.0f / static_cast<float>(srcH);
     cb.srcPerDstX   = static_cast<float>(srcW) / static_cast<float>(dstW);
     cb.srcPerDstY   = static_cast<float>(srcH) / static_cast<float>(dstH);
-    if (!UpdateDynamicConstantBuffer(in.d3dCtx, snap.cb0, cb)) {
+    if (!UpdateDynamicConstantBuffer(in.d3dCtx, snap.stat->cb0, cb)) {
         return false;
     }
+
+    const bool use3x3 = (snap.lut->maxTapsX <= 3U && snap.lut->maxTapsY <= 3U);
+    ID3D11PixelShader*  ps          = use3x3 ? snap.stat->ps3x3 : snap.stat->ps4x4;
+    ID3D11Buffer*       cb0         = snap.stat->cb0;
+    ID3D11SamplerState* linearClamp = snap.stat->linearClamp;
 
     SavedGraphicsState<0u, 2u, 1u, 1u, 0u, 0u, 0u, false, false, false> savedState{};
     savedState.Save(in.d3dCtx);
@@ -730,16 +745,16 @@ bool RenderSignedBilinearSinc(
     in.d3dCtx->DSSetShader(nullptr, nullptr, 0);
     in.d3dCtx->IASetInputLayout(nullptr);
     in.d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    in.d3dCtx->RSSetState(snap.rs);
-    in.d3dCtx->OMSetDepthStencilState(snap.ds, 0);
+    in.d3dCtx->RSSetState(snap.stat->passStates.rs);
+    in.d3dCtx->OMSetDepthStencilState(snap.stat->passStates.dss, 0);
     constexpr float kBlendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    in.d3dCtx->OMSetBlendState(snap.bs, kBlendFactor, 0xFFFFFFFFU);
-    in.d3dCtx->VSSetShader(snap.vs, nullptr, 0);
-    in.d3dCtx->PSSetShader(snap.ps, nullptr, 0);
-    in.d3dCtx->PSSetConstantBuffers(0, 1, &snap.cb0);
-    in.d3dCtx->PSSetSamplers(0, 1, &snap.linearClamp);
+    in.d3dCtx->OMSetBlendState(snap.stat->passStates.bs, kBlendFactor, 0xFFFFFFFFU);
+    in.d3dCtx->VSSetShader(snap.stat->vs, nullptr, 0);
+    in.d3dCtx->PSSetShader(ps, nullptr, 0);
+    in.d3dCtx->PSSetConstantBuffers(0, 1, &cb0);
+    in.d3dCtx->PSSetSamplers(0, 1, &linearClamp);
 
-    ID3D11ShaderResourceView* srvs[2] = {in.srcSrv, snap.lutSrv};
+    ID3D11ShaderResourceView* srvs[2] = {in.srcSrv, snap.lut->srv};
     in.d3dCtx->PSSetShaderResources(0, 2, srvs);
     in.d3dCtx->Draw(3, 0);
 
@@ -752,10 +767,10 @@ bool RenderSignedBilinearSinc(
         g_lastLoggedDstW = dstW;
         g_lastLoggedDstH = dstH;
         log::Debug("ResampleFix: active 1-pass Same-Sign Bilinear %s (%ux%u -> %ux%u, scale=%.2fx%.2f, p=%.2fx%.2f).",
-                  snap.use3x3 ? "3x3" : "4x4",
+                  use3x3 ? "3x3" : "4x4",
                   srcW, srcH, dstW, dstH,
-                  snap.scaleX, snap.scaleY,
-                  snap.powX, snap.powY);
+                  snap.lut->scaleX, snap.lut->scaleY,
+                  snap.lut->powX, snap.lut->powY);
     }
     return true;
 }
@@ -957,14 +972,14 @@ void ReleaseResampleCache() noexcept {
     if (!g_hasCachedLut.load(std::memory_order_acquire)) {
         return;
     }
-    AcquireSRWLockExclusive(&g_d3dLock);
-    const uint32_t releasedW = g_lutSrcW;
-    const uint32_t releasedH = g_lutSrcH;
-    const bool releasedAny = (g_lutTex != nullptr || g_lutSrv != nullptr);
-    ReleaseLutLocked();
-    ReleaseSRWLockExclusive(&g_d3dLock);
-    if (releasedAny) {
-        log::Debug("ResampleFix: released cached bilinear LUT (%ux%u).", releasedW, releasedH);
+    std::shared_ptr<const ResampleLutResources> staleLut;
+    {
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        staleLut = std::move(g_d3d->lut);
+        g_hasCachedLut.store(false, std::memory_order_release);
+    }
+    if (staleLut) {
+        log::Debug("ResampleFix: released cached bilinear LUT (%ux%u).", staleLut->srcW, staleLut->srcH);
     }
 }
 
@@ -978,9 +993,16 @@ void ShutdownResampleFix() noexcept {
         g_drawLanczosHook->reset();
         ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
     }
-    AcquireSRWLockExclusive(&g_d3dLock);
-    ReleaseAllD3DResourcesLocked();
-    ReleaseSRWLockExclusive(&g_d3dLock);
+    std::shared_ptr<const ResampleLutResources>    staleLut;
+    std::shared_ptr<const ResampleStaticResources> staleStat;
+    {
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        staleLut  = std::move(g_d3d->lut);
+        staleStat = std::move(g_d3d->stat);
+        g_hasCachedLut.store(false, std::memory_order_release);
+        g_d3d->device        = nullptr;
+        g_d3d->compileFailed = false;
+    }
 }
 
 } // namespace
@@ -1052,12 +1074,12 @@ void InstallResampleFix() noexcept {
     ru::events::RegisterOnCleanExit(&ShutdownResampleFix);
 
     const bool resHighPrio = (std::fabs(GetEffectiveRenderScale(Config::Get()) - 1.0f) > 0.001f);
-    PrecompileHlslShaderAsync("ResampleFix", kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1,
-                              "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", "vs_5_0", nullptr, kD3dCompileOptLevel3, resHighPrio);
-    PrecompileHlslShaderAsync("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
-                              "ResampleFixSignedBilin.hlsl", "PS_Resample4x4", "ps_5_0", nullptr, kD3dCompileOptLevel3, resHighPrio);
-    PrecompileHlslShaderAsync("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
-                              "ResampleFixSignedBilin.hlsl", "PS_Resample3x3", "ps_5_0", nullptr, kD3dCompileOptLevel3, resHighPrio);
+    for (const auto& spec : kResampleShaders) {
+        PrecompileHlslShaderAsync(
+            "ResampleFix", spec.src, spec.srcLen,
+            spec.sourceName, spec.entryPoint, spec.profile,
+            nullptr, kD3dCompileOptLevel3, resHighPrio);
+    }
 
     log::Debug("ResampleFix: hooked PostProcessSystem::drawRenderScaleResampleLanczos @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawRenderScaleResampleLanczos));

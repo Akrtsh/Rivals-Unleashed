@@ -7,6 +7,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 
 #include <d3d11_1.h>
 #include <windows.h>
@@ -44,15 +45,15 @@ constexpr uint8_t kSigWorldRendererCtor[16]            = {
 constexpr uint8_t kExpectedWorldRendererRoDepth0[7]    = { 0xC6, 0x80, 0x15, 0x01, 0x00, 0x00, 0x00 };
 constexpr uint8_t kPatchedWorldRendererRoDepth1[7]     = { 0xC6, 0x80, 0x15, 0x01, 0x00, 0x00, 0x01 };
 
-constexpr uintptr_t kAddrWorldRendererPrepareView      = 0x1406CA210ULL;
-constexpr uintptr_t kAddrWorldRendererPrepareViewEnd   = 0x1406CD418ULL;
+constexpr uintptr_t kAddrWorldRendererPrepareView      = ru::frostbite::render::kAddrPrepareViewBegin;
+constexpr uintptr_t kAddrWorldRendererPrepareViewEnd   = ru::frostbite::render::kAddrPrepareViewEnd;
 constexpr uintptr_t kAddrPrepareViewDecalVolRoDepth    = 0x1406CBF55ULL;
 constexpr uint8_t kBytesPrepareViewDecalVolRoDepth[16] = {
     0x88, 0x85, 0x70, 0x02, 0x00, 0x00, // mov byte ptr [rbp + 0x270], al (readOnlyDepth)
     0x0F, 0xB6, 0x45, 0x21,             // movzx eax, byte ptr [rbp + 0x21]
     0x88, 0x85, 0x71, 0x02, 0x00, 0x00, // mov byte ptr [rbp + 0x271], al (readOnlyStencil)
 };
-constexpr size_t kOffWorldRendererSettings             = 0xC8ULL;
+constexpr size_t kOffWorldRendererSettings             = ru::frostbite::render::kOffWorldRendererSettings;
 constexpr size_t kOffWrsReadOnlyDepthEnable            = 0x115ULL;
 
 // Verified NFS14.exe v1.4.0.0 x64 WorldRenderer::prepareView (.pdata 0x1406CA210..0x1406CD418)
@@ -160,8 +161,8 @@ constexpr uintptr_t kAddrPrepareViewHdr1MotionBlurJne    = 0x1406CA429ULL;
 constexpr uintptr_t kAddrPrepareViewVelTargetsStart      = 0x1406CC344ULL;
 constexpr uintptr_t kAddrPrepareViewVelTargetsResume     = 0x1406CC508ULL;
 constexpr uintptr_t kAddrSetupViewMotionBlurFlagStore    = 0x1406D0757ULL;
-constexpr uintptr_t kAddrDrawRootViewStart               = 0x1406DF0C0ULL;
-constexpr uintptr_t kAddrDrawRootViewEnd                 = 0x1406E2B9CULL;
+constexpr uintptr_t kAddrDrawRootViewStart               = ru::frostbite::render::kAddrDrawRootViewBegin;
+constexpr uintptr_t kAddrDrawRootViewEnd                 = ru::frostbite::render::kAddrDrawRootViewEnd;
 constexpr uintptr_t kAddrDrawRootViewPreTransparent      = 0x1406E18FCULL;
 constexpr uintptr_t kAddrDrawRootViewSmaaVelRead         = 0x1406E24BDULL;
 constexpr uintptr_t kAddrDrawRootViewSmaaVelNull         = 0x1406E24E4ULL;
@@ -218,7 +219,7 @@ constexpr uint8_t kBytesGetPpsRadialBlurTex[5] = {
 };
 
 constexpr size_t kOffWrRacingFeatures              = 0x0168ULL;
-constexpr size_t kOffWrDeltaTime                   = 0x0204ULL;
+constexpr size_t kOffWrDeltaTime                   = ru::frostbite::render::kOffWorldRendererDeltaTime;
 constexpr size_t kOffWrsMotionBlurMaxFrameTime     = 0x0094ULL;
 constexpr size_t kOffWrsMotionBlurEnable           = 0x0106ULL;
 constexpr size_t kOffViewHdr0Tex                   = 0x0108ULL;
@@ -226,12 +227,12 @@ constexpr size_t kOffViewHdr1Tex                   = 0x0110ULL;
 constexpr size_t kOffViewVelocityTex               = 0x01B8ULL;
 constexpr size_t kOffViewVelocityRts               = 0x01C0ULL;
 constexpr size_t kOffViewVelocityRoDepthRts        = 0x01C8ULL;
-constexpr size_t kOffViewIndex                     = 0x0560ULL;
-constexpr size_t kOffViewCurrRenderView            = 0x05D0ULL;
-constexpr size_t kOffViewIsCameraCut               = 0x1810ULL;
+constexpr size_t kOffViewIndex                     = ru::frostbite::render::kOffViewIndex;
+constexpr size_t kOffViewCurrRenderView            = ru::frostbite::render::kOffViewCurrRenderView;
+constexpr size_t kOffViewIsCameraCut               = ru::frostbite::render::kOffViewIsCameraCut;
 constexpr size_t kOffViewVemMotionBlurEnable       = 0x324F4ULL;
-constexpr size_t kOffDx11TextureD3dTex             = 0x0098ULL;
-constexpr size_t kOffDx11TextureSrv                = 0x00B0ULL;
+constexpr size_t kOffDx11TextureD3dTex             = ru::frostbite::render::kOffDx11TextureD3dRes;
+constexpr size_t kOffDx11TextureSrv                = ru::frostbite::render::kOffDx11TextureSrv;
 constexpr size_t kOffRfViewStride                  = 0x37070ULL;
 constexpr size_t kOffRfRadialWheelBegin            = 0x23080ULL;
 constexpr size_t kOffRfRadialWheelEnd              = 0x23088ULL;
@@ -247,9 +248,6 @@ using FnDrawRadialMotionBlur = void(__fastcall*)(
     void* ppsRadialTex);
 
 ru::seh::FaultSite g_patchMemFault{"WorldRenderPatches::MemoryAccess"};
-
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookMid>    g_prepareViewDecalVolRoDepthHook{};
 ru::NoDestruct<SafetyHookMid>    g_prepareViewSsaoPingPongHook{};

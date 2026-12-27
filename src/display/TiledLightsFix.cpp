@@ -4,6 +4,7 @@
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -371,7 +372,16 @@ constexpr D3D_SHADER_MACRO kMacrosTwoUav[] = {
     {nullptr, nullptr},
 };
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
+struct TiledLightShaderSpec {
+    const char*             sourceName;
+    const D3D_SHADER_MACRO* defines;
+};
+
+constexpr TiledLightShaderSpec kTiledLightShaders[2] = {
+    {"CS_DeferredPointLight_1UAV", kMacrosOneUav},
+    {"CS_DeferredPointLight_2UAV", kMacrosTwoUav},
+};
+
 ru::NoDestruct<SafetyHookMid> g_dispatchMidHook{};
 std::atomic<uint32_t>         g_activeCalls{0u};
 std::atomic<bool>             g_installed{false};
@@ -402,9 +412,8 @@ bool EnsureShadersReady(ID3D11DeviceContext* d3dCtx, bool twoUav, ID3D11ComputeS
         return false;
     }
 
-    AcquireSRWLockExclusive(&g_shaderLock);
+    ru::SrwExclusiveLock lock(g_shaderLock);
     if (g_shuttingDown.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_shaderLock);
         dev->Release();
         return false;
     }
@@ -415,42 +424,24 @@ bool EnsureShadersReady(ID3D11DeviceContext* d3dCtx, bool twoUav, ID3D11ComputeS
     }
 
     if (!g_compileFailed && (g_csOneUav == nullptr || g_csTwoUav == nullptr)) {
-        ID3DBlob* blob1 = nullptr;
-        ID3DBlob* blob2 = nullptr;
-        const bool ok1 = CompileHlslShader(
-            "TiledLightsFix",
-            kDeferredPointLightCsHlsl,
-            sizeof(kDeferredPointLightCsHlsl) - 1u,
-            "CS_DeferredPointLight_1UAV",
-            "CS_DeferredPointLight",
-            "cs_5_0",
-            blob1,
-            kMacrosOneUav);
-        const bool ok2 = ok1 && CompileHlslShader(
-            "TiledLightsFix",
-            kDeferredPointLightCsHlsl,
-            sizeof(kDeferredPointLightCsHlsl) - 1u,
-            "CS_DeferredPointLight_2UAV",
-            "CS_DeferredPointLight",
-            "cs_5_0",
-            blob2,
-            kMacrosTwoUav);
+        ID3D11ComputeShader* targets[2] = {nullptr, nullptr};
+        const bool ok1 = CompileAndCreateComputeShader(
+            dev, "TiledLightsFix",
+            kDeferredPointLightCsHlsl, sizeof(kDeferredPointLightCsHlsl) - 1u,
+            kTiledLightShaders[0].sourceName, "CS_DeferredPointLight",
+            targets[0], kTiledLightShaders[0].defines);
+        const bool ok2 = ok1 && CompileAndCreateComputeShader(
+            dev, "TiledLightsFix",
+            kDeferredPointLightCsHlsl, sizeof(kDeferredPointLightCsHlsl) - 1u,
+            kTiledLightShaders[1].sourceName, "CS_DeferredPointLight",
+            targets[1], kTiledLightShaders[1].defines);
 
-        bool created = false;
-        if (ok1 && ok2 && blob1 && blob2) {
-            const HRESULT hr1 = dev->CreateComputeShader(
-                blob1->GetBufferPointer(), blob1->GetBufferSize(), nullptr, &g_csOneUav);
-            const HRESULT hr2 = SUCCEEDED(hr1)
-                ? dev->CreateComputeShader(blob2->GetBufferPointer(), blob2->GetBufferSize(), nullptr, &g_csTwoUav)
-                : E_FAIL;
-            created = SUCCEEDED(hr1) && SUCCEEDED(hr2) && g_csOneUav && g_csTwoUav;
-        }
-        SafeRelease(blob2);
-        SafeRelease(blob1);
-
-        if (!created) {
-            SafeRelease(g_csTwoUav);
-            SafeRelease(g_csOneUav);
+        if (ok1 && ok2) {
+            g_csOneUav = targets[0];
+            g_csTwoUav = targets[1];
+        } else {
+            SafeRelease(targets[1]);
+            SafeRelease(targets[0]);
             g_compileFailed = true;
             ru::log::Warn("TiledLightsFix: failed to compile/create replacement compute shaders; falling back to stock CS.");
         }
@@ -461,7 +452,6 @@ bool EnsureShadersReady(ID3D11DeviceContext* d3dCtx, bool twoUav, ID3D11ComputeS
         chosen->AddRef();
         outCs = chosen;
     }
-    ReleaseSRWLockExclusive(&g_shaderLock);
     dev->Release();
     return outCs != nullptr;
 }
@@ -547,10 +537,9 @@ void ShutdownTiledLightsFix() noexcept {
         ru::log::Warn("TiledLightsFix: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
         return;
     }
-    AcquireSRWLockExclusive(&g_shaderLock);
+    ru::SrwExclusiveLock lock(g_shaderLock);
     ReleaseShadersLocked();
     g_compileFailed = false;
-    ReleaseSRWLockExclusive(&g_shaderLock);
 }
 
 } // namespace
@@ -610,22 +599,16 @@ void InstallTiledLightsFix() noexcept {
             tx.Commit();
             ru::events::RegisterOnCleanExit(&ShutdownTiledLightsFix);
             anyInstalled = true;
-            PrecompileHlslShaderAsync(
-                "TiledLightsFix",
-                kDeferredPointLightCsHlsl,
-                sizeof(kDeferredPointLightCsHlsl) - 1u,
-                "CS_DeferredPointLight_1UAV",
-                "CS_DeferredPointLight",
-                "cs_5_0",
-                kMacrosOneUav);
-            PrecompileHlslShaderAsync(
-                "TiledLightsFix",
-                kDeferredPointLightCsHlsl,
-                sizeof(kDeferredPointLightCsHlsl) - 1u,
-                "CS_DeferredPointLight_2UAV",
-                "CS_DeferredPointLight",
-                "cs_5_0",
-                kMacrosTwoUav);
+            for (const auto& spec : kTiledLightShaders) {
+                PrecompileHlslShaderAsync(
+                    "TiledLightsFix",
+                    kDeferredPointLightCsHlsl,
+                    sizeof(kDeferredPointLightCsHlsl) - 1u,
+                    spec.sourceName,
+                    "CS_DeferredPointLight",
+                    "cs_5_0",
+                    spec.defines);
+            }
             ru::log::Debug("TiledLightsFix: armed DeferredPointLightCS replacement @ 0x%llX.",
                           static_cast<unsigned long long>(kAddrDrawTiledCsDispatchCall));
         } else {

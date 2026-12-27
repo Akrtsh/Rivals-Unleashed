@@ -30,8 +30,8 @@ using namespace ru::display::mb_detail;
 using ru::mem::SafeRelease;
 
 // Verified engine structure offsets.
-constexpr size_t kOffWorldRendererSettings      = 0x00C8ULL;
-constexpr size_t kOffWorldRendererGameDeltaTime = 0x0204ULL;
+constexpr size_t kOffWorldRendererSettings      = ru::frostbite::render::kOffWorldRendererSettings;
+constexpr size_t kOffWorldRendererGameDeltaTime = ru::frostbite::render::kOffWorldRendererDeltaTime;
 constexpr size_t kOffWorldRendererRealDeltaTime = 0x0210ULL;
 
 constexpr size_t kOffWrsMotionBlurScale         = 0x0078ULL;
@@ -40,7 +40,7 @@ constexpr size_t kOffWrsMotionBlurMaxFrameTime  = 0x0094ULL;
 constexpr size_t kOffWrsMotionBlurEnable        = 0x0106ULL;
 
 constexpr size_t kOffViewIndex                  = ru::frostbite::render::kOffViewIndex;
-constexpr size_t kOffViewIsCameraCut            = 0x1810ULL;
+constexpr size_t kOffViewIsCameraCut            = ru::frostbite::render::kOffViewIsCameraCut;
 constexpr size_t kOffViewVemMotionBlurScale     = 0x324D8ULL;
 constexpr size_t kOffViewVemMotionBlurMax       = 0x324DCULL;
 constexpr size_t kOffViewVemRadialBlurCenter    = 0x324E4ULL;
@@ -172,7 +172,6 @@ struct RuntimeState {
     PerViewResources views[kMaxViews]{};
 };
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<RuntimeState>>);
 ru::NoDestruct<RuntimeState> g_mb{};
 ru::seh::FaultSite           g_mbFault{"MotionBlur::MemoryAccess"};
 

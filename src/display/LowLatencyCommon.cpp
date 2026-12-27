@@ -57,7 +57,6 @@ std::atomic<size_t>     g_transitionCount{0u};
 std::atomic<bool>     g_hookInstalled{false};
 std::atomic<uint32_t> g_activeCalls{0u};
 ru::NoDestruct<SafetyHookInline> g_clientUpdateHook{};
-static_assert(std::is_trivially_destructible_v<decltype(g_clientUpdateHook)>);
 ru::seh::FaultSite g_dxgiAdapterFault{"LowLatencyCommon::DxgiAdapter"};
 
 void __fastcall Hooked_ClientUpdate(void* self, void* updateInfo) {

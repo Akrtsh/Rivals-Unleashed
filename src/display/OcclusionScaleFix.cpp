@@ -62,7 +62,6 @@ constexpr uintptr_t kAddrOcclusionIdleHook   = 0x1406F12E0ULL;
 constexpr uintptr_t kAddrOcclusionIdleRetire = 0x1406F12EDULL;
 constexpr uintptr_t kAddrOcclusionIdleKeep   = 0x1406F13DFULL;
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_lensFlareOccluderHook{};
 ru::NoDestruct<SafetyHookMid> g_skyVisHook{};
 ru::NoDestruct<SafetyHookMid> g_occlusionIdleRetireHook{};

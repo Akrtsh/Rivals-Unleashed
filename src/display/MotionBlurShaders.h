@@ -29,19 +29,6 @@ cbuffer MotionBlurCB : register(b0) {
 float ClampDepth(float d) {
     return (d > 0.001f && d < 1024.0f) ? d : 1024.0f;
 }
-)HLSL";
-
-inline constexpr char kHlslMotionBlurTileMinMaxCs[] = R"HLSL(
-Texture2D<float2>             g_mvTex           : register(t0);
-Texture2D<float>              g_linearDepthTex  : register(t1);
-RWTexture2D<float2>           g_tileMaxOut      : register(u0);
-RWTexture2D<float4>           g_tileBoundsOut   : register(u1);
-RWTexture2D<float4>           g_halfVelDepthOut : register(u2);
-SamplerState                  g_ptClamp         : register(s0);
-
-#ifndef MV_RES_MODE
-#define MV_RES_MODE 0
-#endif
 
 float2 ClampVelPx(float2 vPx) {
     float lenSq = dot(vPx, vPx);
@@ -60,11 +47,23 @@ float2 EvalClampedVelPxFromMv(float2 mv, float2 uv) {
 #if RADIAL_BLUR
     float2 d    = g_radialParams.xy - uv;
     float2 rMag = saturate(abs(d) * g_radialParams.zw + g_radialOffsetScaled);
-    float2 rVel = sign(d) * rMag * float2(g_frameDims);
-    vPx += rVel;
+    vPx += sign(d) * rMag * float2(g_frameDims);
 #endif
     return ClampVelPx(vPx);
 }
+)HLSL";
+
+inline constexpr char kHlslMotionBlurTileMinMaxCs[] = R"HLSL(
+Texture2D<float2>             g_mvTex           : register(t0);
+Texture2D<float>              g_linearDepthTex  : register(t1);
+RWTexture2D<float2>           g_tileMaxOut      : register(u0);
+RWTexture2D<float4>           g_tileBoundsOut   : register(u1);
+RWTexture2D<float4>           g_halfVelDepthOut : register(u2);
+SamplerState                  g_ptClamp         : register(s0);
+
+#ifndef MV_RES_MODE
+#define MV_RES_MODE 0
+#endif
 
 float2 EvalClampedVelPx(uint2 c) {
     float2 uv = (float2(c) + 0.5f) * g_rcpFrame;
@@ -498,24 +497,6 @@ float3 WriteColor(float3 c) {
 
 float InterleavedGradientNoise(float2 posPx) {
     return frac(52.9829189f * frac(dot(posPx, float2(0.06711056f, 0.00583715f))));
-}
-
-float2 EvalClampedVelPxFromMv(float2 mv, float2 uv) {
-    if (!all(isfinite(mv))) {
-        mv = float2(0.0f, 0.0f);
-    }
-    float2 vPx = mv * g_velScalePx;
-#if RADIAL_BLUR
-    float2 d    = g_radialParams.xy - uv;
-    float2 rMag = saturate(abs(d) * g_radialParams.zw + g_radialOffsetScaled);
-    vPx += sign(d) * rMag * float2(g_frameDims);
-#endif
-    float lenSq = dot(vPx, vPx);
-    float maxSq = g_maxBlurPx * g_maxBlurPx;
-    if (lenSq > maxSq) {
-        vPx *= (g_maxBlurPx * rsqrt(lenSq));
-    }
-    return vPx;
 }
 
 float SoftDepthCompare(float zFront, float zBack, float invSoftZ) {

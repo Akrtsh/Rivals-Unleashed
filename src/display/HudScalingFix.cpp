@@ -6,6 +6,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
 
 #include <windows.h>
 #pragma warning(push, 0)
@@ -35,8 +36,8 @@ constexpr uintptr_t kAddrUICppScreenSetupResume     = 0x14037CAD1ULL;
 // Allocates m_uiFullResOverlayRts (color-only RGBA8_UNORM, hasDepth=0) using scaled internal
 // dimensions ([rbx+0x329B0]/[rbx+0x329B4]) instead of native display dimensions, causing the
 // Scaleform HUD to scale with ResolutionScale.
-constexpr uintptr_t kAddrPrepareViewStart             = 0x1406CA210ULL;
-constexpr uintptr_t kAddrPrepareViewEnd               = 0x1406CD418ULL;
+constexpr uintptr_t kAddrPrepareViewStart             = ru::frostbite::render::kAddrPrepareViewBegin;
+constexpr uintptr_t kAddrPrepareViewEnd               = ru::frostbite::render::kAddrPrepareViewEnd;
 constexpr uintptr_t kAddrPrepareViewHudOverlayRtSite  = 0x1406CD2A6ULL;
 
 // PostProcessSystem::drawTonemap (.pdata 0x1405CE8B0..0x1405CF21A):
@@ -48,7 +49,6 @@ constexpr uintptr_t kAddrDrawTonemapEnd             = 0x1405CF21AULL;
 constexpr uintptr_t kAddrDrawTonemapCaSite          = 0x1405CEC36ULL;
 
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 std::atomic<uint32_t>         g_activeHudScaleCalls{0};
 ru::NoDestruct<SafetyHookMid> g_uiViewportScaleMidHook{};
 ru::NoDestruct<SafetyHookMid> g_prepareViewHudRtMidHook{};
