@@ -18,6 +18,7 @@ using FnDllUnregisterServer = HRESULT(WINAPI*)();
 using FnGetdfDIJoystick     = const void*(WINAPI*)();
 
 INIT_ONCE             g_loadRealOnce        = INIT_ONCE_STATIC_INIT;
+INIT_ONCE             g_loadAsiOnce         = INIT_ONCE_STATIC_INIT;
 HMODULE               g_realDInput8         = nullptr;
 FnDirectInput8Create  g_pDirectInput8Create = nullptr;
 FnDllCanUnloadNow     g_pDllCanUnloadNow    = nullptr;
@@ -28,14 +29,205 @@ FnGetdfDIJoystick     g_pGetdfDIJoystick    = nullptr;
 
 HANDLE        g_singleInstanceMutex = nullptr;
 volatile LONG g_loadedAnyAsi        = 0;
+volatile LONG g_isRootProcess       = 0;
+volatile LONG g_loadingTid          = 0;
+
+constexpr uintptr_t kRivalsExpectedBase      = 0x140000000ULL;
+constexpr uint32_t  kRivalsExpectedTimestamp = 0x52F0EC6FU;
+
+// IAT slots in NFS14.exe v1.4.0.0 x64 (.rdata).
+constexpr uintptr_t kIatMsvcrInitTerm     = 0x1413AA6B0ULL;
+constexpr uintptr_t kIatMsvcrGetMainArgs  = 0x1413AA670ULL;
+constexpr uintptr_t kIatKernelGetCmdLineA = 0x1413AA1F8ULL;
+
+using FnInitTerm        = void(__cdecl*)(void*, void*);
+using FnGetMainArgs     = int(__cdecl*)(int*, char***, char***, int, void*);
+using FnGetCommandLineA = LPSTR(WINAPI*)();
+
+SRWLOCK       g_iatLock               = SRWLOCK_INIT;
+volatile LONG g_iatHooksClosed        = 0;
+void* volatile g_origInitTerm         = nullptr;
+void* volatile g_origGetMainArgs      = nullptr;
+void* volatile g_origGetCommandLineA  = nullptr;
+bool          g_hookedInitTerm        = false;
+bool          g_hookedGetMainArgs     = false;
+bool          g_hookedGetCommandLineA = false;
 
 constexpr size_t kMaxPathCap  = MAX_PATH * 4;
 constexpr size_t kMaxAsiFiles = 128;
 
+wchar_t g_loaderDir[kMaxPathCap]{};
 wchar_t g_scriptsNames[kMaxAsiFiles][MAX_PATH]{};
 size_t  g_scriptsCount = 0;
 wchar_t g_rootNames[kMaxAsiFiles][MAX_PATH]{};
 size_t  g_rootCount    = 0;
+
+void* LoadPtrAtomic(void* volatile* slot) noexcept {
+    return InterlockedCompareExchangePointer(slot, nullptr, nullptr);
+}
+
+bool IsMbiReadable(const MEMORY_BASIC_INFORMATION& mbi) noexcept {
+    if (mbi.State != MEM_COMMIT) {
+        return false;
+    }
+    if ((mbi.Protect & PAGE_GUARD) != 0) {
+        return false;
+    }
+    const DWORD prot = mbi.Protect & 0xFFu;
+    return prot == PAGE_READONLY ||
+           prot == PAGE_READWRITE ||
+           prot == PAGE_WRITECOPY ||
+           prot == PAGE_EXECUTE_READ ||
+           prot == PAGE_EXECUTE_READWRITE ||
+           prot == PAGE_EXECUTE_WRITECOPY;
+}
+
+bool IsMemoryReadable(uintptr_t address, size_t size) noexcept {
+    if (address == 0u || size == 0u || address > UINTPTR_MAX - size) {
+        return false;
+    }
+
+    uintptr_t cur = address;
+    const uintptr_t end = address + size;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) {
+            return false;
+        }
+        if (!IsMbiReadable(mbi)) {
+            return false;
+        }
+        const auto regBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (mbi.RegionSize == 0u || regBase > UINTPTR_MAX - mbi.RegionSize) {
+            return false;
+        }
+        const uintptr_t regEnd = regBase + mbi.RegionSize;
+        if (regEnd <= cur) {
+            return false;
+        }
+        cur = regEnd;
+    }
+    return true;
+}
+
+bool IsPointerInsideModule(HMODULE mod, uintptr_t addr) noexcept {
+    if (!mod || addr == 0u) {
+        return false;
+    }
+    const auto base = reinterpret_cast<uintptr_t>(mod);
+    if (!IsMemoryReadable(base, sizeof(IMAGE_DOS_HEADER))) {
+        return false;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
+        return false;
+    }
+    const uintptr_t ntAddr = base + static_cast<uintptr_t>(dos->e_lfanew);
+    if (!IsMemoryReadable(ntAddr, sizeof(IMAGE_NT_HEADERS64))) {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(ntAddr);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return false;
+    }
+    const auto imageSize = static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
+    if (imageSize == 0u || base > UINTPTR_MAX - imageSize) {
+        return false;
+    }
+    return addr >= base && addr < base + imageSize;
+}
+
+bool IsMainExecutableRivalsX64() noexcept {
+    HMODULE exeMod = GetModuleHandleW(nullptr);
+    if (!exeMod) {
+        return false;
+    }
+    const auto base = reinterpret_cast<uintptr_t>(exeMod);
+    if (base != kRivalsExpectedBase) {
+        return false;
+    }
+    if (!IsMemoryReadable(base, sizeof(IMAGE_DOS_HEADER))) {
+        return false;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
+        return false;
+    }
+    const uintptr_t ntAddr = base + static_cast<uintptr_t>(dos->e_lfanew);
+    if (!IsMemoryReadable(ntAddr, sizeof(IMAGE_NT_HEADERS64))) {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(ntAddr);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) {
+        return false;
+    }
+    return nt->FileHeader.TimeDateStamp == kRivalsExpectedTimestamp;
+}
+
+bool ArmIatSlot(uintptr_t slotAddr, HMODULE expectedMod, void* newFunc, void* volatile* outOrig) noexcept {
+    if ((slotAddr & 0x7ULL) != 0u || !expectedMod || !newFunc || !outOrig) {
+        return false;
+    }
+    if (!IsMemoryReadable(slotAddr, sizeof(void*))) {
+        return false;
+    }
+    void* const cur = *reinterpret_cast<void* const*>(slotAddr);
+    if (!IsPointerInsideModule(expectedMod, reinterpret_cast<uintptr_t>(cur))) {
+        return false;
+    }
+
+    // Publish the original target before rewriting the IAT slot so concurrent callers see it.
+    InterlockedExchangePointer(outOrig, cur);
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_READWRITE, &oldProtect) &&
+        !VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        InterlockedExchangePointer(outOrig, nullptr);
+        return false;
+    }
+
+    void* const prev = InterlockedCompareExchangePointer(
+        reinterpret_cast<void* volatile*>(slotAddr),
+        newFunc,
+        cur);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(slotAddr), sizeof(void*));
+
+    DWORD dummyProtect = 0;
+    VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), oldProtect, &dummyProtect);
+
+    if (prev != cur) {
+        InterlockedExchangePointer(outOrig, nullptr);
+        return false;
+    }
+    return true;
+}
+
+void RestoreIatSlot(uintptr_t slotAddr, void* expectedHook, void* origFunc) noexcept {
+    if ((slotAddr & 0x7ULL) != 0u || !expectedHook || !origFunc) {
+        return;
+    }
+    if (!IsMemoryReadable(slotAddr, sizeof(void*))) {
+        return;
+    }
+    if (*reinterpret_cast<void* const*>(slotAddr) != expectedHook) {
+        return;
+    }
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_READWRITE, &oldProtect) &&
+        !VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        return;
+    }
+
+    InterlockedCompareExchangePointer(
+        reinterpret_cast<void* volatile*>(slotAddr),
+        origFunc,
+        expectedHook);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(slotAddr), sizeof(void*));
+
+    DWORD dummyProtect = 0;
+    VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), oldProtect, &dummyProtect);
+}
 
 bool CopyWide(wchar_t* dst, size_t dstCap, const wchar_t* src) noexcept {
     if (!dst || dstCap == 0 || !src) {
@@ -186,30 +378,144 @@ size_t CollectAsiFiles(const wchar_t* dirPath, wchar_t outNames[][MAX_PATH], siz
     return count;
 }
 
+void __cdecl Hooked_InitTerm(void* pfbegin, void* pfend);
+int __cdecl Hooked_GetMainArgs(int* argc, char*** argv, char*** env, int doWildCard, void* startInfo);
+LPSTR WINAPI Hooked_GetCommandLineA();
+
+void RestoreEarlyIatHooks() noexcept {
+    AcquireSRWLockExclusive(&g_iatLock);
+    g_iatHooksClosed = 1;
+    if (g_hookedInitTerm) {
+        RestoreIatSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(&Hooked_InitTerm), LoadPtrAtomic(&g_origInitTerm));
+        g_hookedInitTerm = false;
+    }
+    if (g_hookedGetMainArgs) {
+        RestoreIatSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(&Hooked_GetMainArgs), LoadPtrAtomic(&g_origGetMainArgs));
+        g_hookedGetMainArgs = false;
+    }
+    if (g_hookedGetCommandLineA) {
+        RestoreIatSlot(kIatKernelGetCmdLineA, reinterpret_cast<void*>(&Hooked_GetCommandLineA), LoadPtrAtomic(&g_origGetCommandLineA));
+        g_hookedGetCommandLineA = false;
+    }
+    ReleaseSRWLockExclusive(&g_iatLock);
+}
+
 void LoadAsiPlugin(const wchar_t* dirPath, const wchar_t* fileName) noexcept {
     wchar_t fullPath[kMaxPathCap]{};
     if (!BuildJoinedPath(fullPath, kMaxPathCap, dirPath, fileName)) {
         return;
     }
-    HMODULE mod = LoadLibraryExW(fullPath, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    constexpr DWORD kSearchFlags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+    HMODULE mod = LoadLibraryExW(fullPath, nullptr, kSearchFlags);
     if (!mod) {
-        mod = LoadLibraryW(fullPath);
+        mod = LoadLibraryExW(fullPath, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     }
     if (mod != nullptr) {
         InterlockedExchange(&g_loadedAnyAsi, 1);
     }
 }
 
+BOOL CALLBACK LoadAllAsiPluginsCallback(PINIT_ONCE, PVOID, PVOID*) noexcept {
+    InterlockedExchange(&g_loadingTid, static_cast<LONG>(GetCurrentThreadId()));
+
+    // Restore loader IAT slots before loading plugins so RivalsUnleashed.asi can install
+    // its own bootstrap IAT hooks without colliding with this loader.
+    RestoreEarlyIatHooks();
+
+    wchar_t scriptsDir[kMaxPathCap]{};
+    if (BuildJoinedPath(scriptsDir, kMaxPathCap, g_loaderDir, L"Scripts")) {
+        g_scriptsCount = CollectAsiFiles(scriptsDir, g_scriptsNames, kMaxAsiFiles);
+        for (size_t i = 0; i < g_scriptsCount; ++i) {
+            LoadAsiPlugin(scriptsDir, g_scriptsNames[i]);
+        }
+    }
+
+    g_rootCount = CollectAsiFiles(g_loaderDir, g_rootNames, kMaxAsiFiles);
+    for (size_t i = 0; i < g_rootCount; ++i) {
+        if (ContainsName(g_scriptsNames, g_scriptsCount, g_rootNames[i])) {
+            continue;
+        }
+        LoadAsiPlugin(g_loaderDir, g_rootNames[i]);
+    }
+
+    InterlockedExchange(&g_loadingTid, 0);
+    return TRUE;
+}
+
+void LoadAllAsiPluginsOnce() noexcept {
+    if (InterlockedCompareExchange(&g_isRootProcess, 0, 0) == 0) {
+        return;
+    }
+    const LONG selfTid = static_cast<LONG>(GetCurrentThreadId());
+    if (InterlockedCompareExchange(&g_loadingTid, 0, 0) == selfTid) {
+        return;
+    }
+    InitOnceExecuteOnce(&g_loadAsiOnce, &LoadAllAsiPluginsCallback, nullptr, nullptr);
+}
+
+void __cdecl Hooked_InitTerm(void* pfbegin, void* pfend) {
+    const auto orig = reinterpret_cast<FnInitTerm>(LoadPtrAtomic(&g_origInitTerm));
+    LoadAllAsiPluginsOnce();
+    if (orig) {
+        orig(pfbegin, pfend);
+    }
+}
+
+int __cdecl Hooked_GetMainArgs(int* argc, char*** argv, char*** env, int doWildCard, void* startInfo) {
+    const auto orig = reinterpret_cast<FnGetMainArgs>(LoadPtrAtomic(&g_origGetMainArgs));
+    LoadAllAsiPluginsOnce();
+    return orig ? orig(argc, argv, env, doWildCard, startInfo) : 0;
+}
+
+LPSTR WINAPI Hooked_GetCommandLineA() {
+    const auto orig = reinterpret_cast<FnGetCommandLineA>(LoadPtrAtomic(&g_origGetCommandLineA));
+    LoadAllAsiPluginsOnce();
+    return orig ? orig() : nullptr;
+}
+
+void TryArmEarlyIatHooks() noexcept {
+    AcquireSRWLockExclusive(&g_iatLock);
+    if (g_iatHooksClosed != 0) {
+        ReleaseSRWLockExclusive(&g_iatLock);
+        return;
+    }
+
+    HMODULE hMsvcr = GetModuleHandleW(L"MSVCR110.dll");
+    if (hMsvcr) {
+        if (!g_hookedInitTerm &&
+            ArmIatSlot(kIatMsvcrInitTerm, hMsvcr, reinterpret_cast<void*>(&Hooked_InitTerm), &g_origInitTerm)) {
+            g_hookedInitTerm = true;
+        }
+        if (!g_hookedGetMainArgs &&
+            ArmIatSlot(kIatMsvcrGetMainArgs, hMsvcr, reinterpret_cast<void*>(&Hooked_GetMainArgs), &g_origGetMainArgs)) {
+            g_hookedGetMainArgs = true;
+        }
+    }
+
+    HMODULE hKernel32 = GetModuleHandleW(L"KERNEL32.dll");
+    if (hKernel32 && !g_hookedGetCommandLineA &&
+        ArmIatSlot(kIatKernelGetCmdLineA, hKernel32, reinterpret_cast<void*>(&Hooked_GetCommandLineA), &g_origGetCommandLineA)) {
+        g_hookedGetCommandLineA = true;
+    }
+
+    ReleaseSRWLockExclusive(&g_iatLock);
+}
+
+DWORD WINAPI DeferredAsiLoadThread(LPVOID) noexcept {
+    LoadAllAsiPluginsOnce();
+    return 0;
+}
+
 BOOL CALLBACK LoadRealDInput8Callback(PINIT_ONCE, PVOID, PVOID*) noexcept {
     wchar_t sysDir[kMaxPathCap]{};
     const UINT len = GetSystemDirectoryW(sysDir, static_cast<UINT>(kMaxPathCap));
     if (len == 0 || len >= kMaxPathCap) {
-        return TRUE;
+        return FALSE;
     }
 
     wchar_t dllPath[kMaxPathCap]{};
     if (!BuildJoinedPath(dllPath, kMaxPathCap, sysDir, L"dinput8.dll")) {
-        return TRUE;
+        return FALSE;
     }
 
     g_realDInput8 = LoadLibraryExW(dllPath, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -217,7 +523,7 @@ BOOL CALLBACK LoadRealDInput8Callback(PINIT_ONCE, PVOID, PVOID*) noexcept {
         g_realDInput8 = LoadLibraryW(dllPath);
     }
     if (!g_realDInput8) {
-        return TRUE;
+        return FALSE;
     }
 
     g_pDirectInput8Create  = reinterpret_cast<FnDirectInput8Create>(GetProcAddress(g_realDInput8, "DirectInput8Create"));
@@ -270,20 +576,20 @@ void OnProcessAttach(HINSTANCE hinstDLL) noexcept {
         return;
     }
 
-    wchar_t scriptsDir[kMaxPathCap]{};
-    if (BuildJoinedPath(scriptsDir, kMaxPathCap, loaderDir, L"Scripts")) {
-        g_scriptsCount = CollectAsiFiles(scriptsDir, g_scriptsNames, kMaxAsiFiles);
-        for (size_t i = 0; i < g_scriptsCount; ++i) {
-            LoadAsiPlugin(scriptsDir, g_scriptsNames[i]);
-        }
+    if (!CopyWide(g_loaderDir, kMaxPathCap, loaderDir)) {
+        return;
+    }
+    InterlockedExchange(&g_isRootProcess, 1);
+
+    // Never enumerate or LoadLibrary plugins inside DllMain; arm early IAT triggers on
+    // NFS14.exe x64 and spawn a deferred loader thread outside the loader lock.
+    if (IsMainExecutableRivalsX64()) {
+        TryArmEarlyIatHooks();
     }
 
-    g_rootCount = CollectAsiFiles(loaderDir, g_rootNames, kMaxAsiFiles);
-    for (size_t i = 0; i < g_rootCount; ++i) {
-        if (ContainsName(g_scriptsNames, g_scriptsCount, g_rootNames[i])) {
-            continue;
-        }
-        LoadAsiPlugin(loaderDir, g_rootNames[i]);
+    HANDLE hThread = CreateThread(nullptr, 0, &DeferredAsiLoadThread, nullptr, 0, nullptr);
+    if (hThread != nullptr) {
+        CloseHandle(hThread);
     }
 }
 
@@ -307,6 +613,7 @@ HRESULT WINAPI Proxy_DirectInput8Create(
     REFIID riidltf,
     LPVOID* ppvOut,
     LPUNKNOWN punkOuter) {
+    LoadAllAsiPluginsOnce();
     EnsureRealDInput8Loaded();
     return g_pDirectInput8Create
         ? g_pDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter)
