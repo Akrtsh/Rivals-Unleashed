@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/EngineSettings.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -186,6 +187,11 @@ constexpr uint8_t kNop10[10] = {
     0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
 };
 
+constexpr uintptr_t kAddrMsmInitPoolBegin    = 0x1405DA3B0ULL;
+constexpr uintptr_t kAddrMsmInitPoolEnd      = 0x1405DA4E6ULL;
+constexpr size_t    kOffMsmSettingsPtr       = 0xC5378ULL;
+constexpr size_t    kOffMsmSettingsPoolSizeKiB = 0x14ULL;
+
 constexpr size_t   kOffMsmSlotsEnd           = 0x58ULL;
 constexpr size_t   kOffMsmSlotsCap           = 0x60ULL;
 constexpr size_t   kMsmSlotStride            = 0x150ULL;
@@ -224,6 +230,7 @@ ru::NoDestruct<SafetyHookMid>    g_tsmUploadsPostCreateHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmUploadsPostUpdateHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmMipStepHook{};
 ru::NoDestruct<SafetyHookInline> g_tsmResizePoolHook{};
+ru::NoDestruct<SafetyHookInline> g_msmInitPoolHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmPollEntryHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmPollCommitHook{};
 ru::NoDestruct<SafetyHookInline> g_msmFlushHook{};
@@ -252,6 +259,7 @@ std::atomic<uint32_t> g_msmFlushCommittedBytes{0u};
 std::atomic<bool>     g_msmFlushBudgetExceeded{false};
 std::atomic<uint32_t> g_lastLoggedPoolMiB{0u};
 std::atomic<uint32_t> g_lastLoggedHeadroomMiB{0u};
+std::atomic<uint32_t> g_lastLoggedMsmPoolMiB{0u};
 std::atomic<bool>     g_loggedOnDemandPoolResize{false};
 std::atomic<uint32_t> g_tsmCollisionSkipCount{0u};
 std::atomic<uint32_t> g_tsmPendingSkipCount{0u};
@@ -563,6 +571,30 @@ bool __fastcall hkTsmResizeBackendPool(
     }
 
     return g_tsmResizePoolHook->call<bool>(self, backendDesc, poolIndex, poolSizeBytes, headroomKiB);
+}
+
+uint32_t __fastcall hkMsmInitPool(void* self, void* allocator, uint32_t poolSizeBytes) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    if (self != nullptr) {
+        int32_t tier = 3;
+        const uint32_t desiredPoolKiB = ResolveDesiredMeshStreamingPoolSizeKiB(&tier);
+        uintptr_t settings = 0ULL;
+        if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(self) + kOffMsmSettingsPtr, settings) &&
+            ru::seh::IsPlausibleUserPtr(settings)) {
+            (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(settings + kOffMsmSettingsPoolSizeKiB, desiredPoolKiB);
+        }
+        if (poolSizeBytes != 0u) {
+            poolSizeBytes = desiredPoolKiB << 10u;
+        }
+        const uint32_t poolMiB = desiredPoolKiB >> 10u;
+        if (g_lastLoggedMsmPoolMiB.exchange(poolMiB, std::memory_order_relaxed) != poolMiB) {
+            static constexpr const char* kTierNames[4] = {"Low", "Medium", "High", "Ultra"};
+            log::Debug("StreamingPoolFix: initialized mesh streaming pool (%u MiB, MeshQuality=%s).",
+                       poolMiB,
+                       kTierNames[std::clamp(tier, 0, 3)]);
+        }
+    }
+    return g_msmInitPoolHook->call<uint32_t>(self, allocator, poolSizeBytes);
 }
 
 bool IsEngineLoadingGateActive() noexcept {
@@ -1220,6 +1252,31 @@ void InstallStreamingPoolFix() {
         } else {
             resizeTx.Rollback();
             log::Warn("StreamingPoolFix: resizeBackendPool verification failed; rolled back.");
+        }
+    }
+
+    // Apply MeshQuality-scaled MeshStreamingSettings.PoolSize (200/250/300/350 MiB) on pool init.
+    static constexpr uint8_t kSigMsmInitPool[16] = {
+        0x40, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC,
+        0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF,
+    };
+    if (ru::hooks::VerifyFunctionPdata(kAddrMsmInitPoolBegin, kAddrMsmInitPoolEnd, "MSM::initPool", true)) {
+        ru::hooks::HookTransaction msmInitTx;
+        msmInitTx.SetDrainCounter(&g_activePoolCalls, 200);
+        if (msmInitTx.AddInlineVerified(
+                g_msmInitPoolHook,
+                kAddrMsmInitPoolBegin,
+                kAddrMsmInitPoolEnd,
+                kSigMsmInitPool,
+                sizeof(kSigMsmInitPool),
+                reinterpret_cast<void*>(&hkMsmInitPool),
+                "MSM::initPool",
+                true)) {
+            msmInitTx.Commit();
+            log::Debug("StreamingPoolFix: MeshQuality-scaled mesh streaming pool sizing armed (200/250/300/350 MiB).");
+        } else {
+            msmInitTx.Rollback();
+            log::Warn("StreamingPoolFix: MSM::initPool verification failed; rolled back.");
         }
     }
 

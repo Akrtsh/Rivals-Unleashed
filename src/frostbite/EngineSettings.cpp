@@ -46,6 +46,7 @@ constexpr uintptr_t kClassInfoGameTimeSettings         = 0x141F6B540ULL;
 constexpr uintptr_t kClassInfoClientSettings           = 0x141F717F0ULL;
 constexpr uintptr_t kClassInfoDxDisplaySettings        = 0x141F8A060ULL;
 constexpr uintptr_t kClassInfoTerrainStreamingSettings = 0x141F90E30ULL;
+constexpr uintptr_t kClassInfoMeshStreamingSettings    = 0x141F8D4F0ULL;
 constexpr uintptr_t kClassInfoVisualTerrainSettings    = 0x141F92350ULL;
 constexpr uintptr_t kClassInfoWorldRenderSettings       = 0x141F9BBC0ULL;
 constexpr uintptr_t kClassInfoWorldRenderSettingsBase   = 0x141F9BC20ULL;
@@ -53,6 +54,8 @@ constexpr uintptr_t kClassInfoGlobalPostProcessSettings = 0x141F8D1F0ULL;
 constexpr uintptr_t kClassInfoAudioSettings             = 0x142022C60ULL;
 constexpr uintptr_t kGameRenderSettingsGlobalPtr        = 0x141A4A8E0ULL;
 constexpr uintptr_t kWorldRenderSettingsGlobalPtr       = 0x141D04600ULL;
+constexpr uintptr_t kMeshStreamingSettingsGlobalPtr     = 0x141D03670ULL;
+constexpr uintptr_t kGlobalMeshStreamingManagerPtr      = 0x141D36080ULL;
 constexpr uintptr_t kAudioSettingsGlobalPtr             = 0x141DF2BD0ULL;
 constexpr uintptr_t kPrimaryWindowHwndGlobalPtr        = ru::frostbite::kGlobalPrimaryWindowHwnd;
 constexpr uintptr_t kProfileOptionsMgrGlobalPtr        = ru::frostbite::kGlobalProfileOptionsManager;
@@ -71,6 +74,20 @@ constexpr uint8_t kPrologProfileCategorySetFloat[16]   = {
     0x48, 0xC7, 0x40, 0xB8, 0xFE, 0xFF, 0xFF, 0xFF,
 };
 constexpr size_t kOffProfileOptionsGstInput            = 0xD0ULL;
+constexpr size_t kOffProfileOptionsGstRender           = 0x70ULL;
+
+constexpr uintptr_t kAddrProfileCategoryGetInt         = 0x1402A1760ULL;
+constexpr uintptr_t kAddrProfileCategoryGetIntEnd      = 0x1402A1813ULL;
+constexpr uint8_t kPrologProfileCategoryGetInt[16]     = {
+    0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7,
+    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
+};
+constexpr size_t kFallbackOffMsPoolSize                = 0x14ULL;
+constexpr size_t kFallbackOffMsPoolHeadroomSize        = 0x18ULL;
+constexpr size_t kOffMsmLock                           = 0x10ULL;
+constexpr size_t kOffMsmPoolByteBudget0                = 0xC535CULL;
+constexpr size_t kOffMsmPoolHeadroomBytes0             = 0xC5364ULL;
+constexpr size_t kOffMsmStreamingPoolAllocator         = 0xC5620ULL;
 
 // Verified LuaOptionSetManager / SettingsManager / Console flush functions (.pdata + prologues):
 // - 0x14027D9D0..0x14027DB80: LuaOptionSetManager::flush (queues *.Enable CVars when [rcx+0x38] != 0)
@@ -296,6 +313,10 @@ struct SettingsReflectionCache {
     const fb::ClassInfo* ciAudioSettings     = nullptr;
     size_t offAudioDataMgrMaxReadIssue       = kFallbackOffAudioDataMgrMaxReadIssue;
     size_t offAudioDataMgrMaxReadActive      = kFallbackOffAudioDataMgrMaxReadActive;
+
+    const fb::ClassInfo* ciMeshStreamingSettings = nullptr;
+    size_t offMsPoolSize                         = kFallbackOffMsPoolSize;
+    size_t offMsPoolHeadroomSize                 = kFallbackOffMsPoolHeadroomSize;
 };
 
 SettingsReflectionCache g_settingsMeta{};
@@ -333,11 +354,15 @@ int     g_lastLoggedShadowMode      = -1; // -1=none, 0=stock, 1=unleashed
 int     g_lastLoggedReflectionMode  = -1; // -1=none, 0=stock, 1=unleashed
 bool    g_loggedEnvmapShadowResFix  = false;
 int     g_lastLoggedAoMode          = -1; // -1=none, 0=stock, 1=hbaofull, 2=gtao
+std::atomic<bool> g_profileGetIntChecked{false};
+std::atomic<bool> g_profileGetIntVerified{false};
+int32_t  g_lastLoggedMeshPoolTier   = -1;
+uint32_t g_lastLoggedMeshPoolKiB    = 0u;
 float g_lastPushedJitterRatio    = 1.0f;
 bool  g_lastPushedFidelityFxBias = false;
 bool  g_hasPushedBiasMode        = false;
 
-constexpr size_t kCachedContainerSlotCount = 11u;
+constexpr size_t kCachedContainerSlotCount = 12u;
 std::atomic<uintptr_t> g_cachedSettingsMgr{0};
 std::atomic<uintptr_t> g_cachedContainerPtrs[kCachedContainerSlotCount]{};
 std::atomic<uintptr_t> g_cachedContainerVfts[kCachedContainerSlotCount]{};
@@ -697,6 +722,7 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
     const auto* ciGpps      = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGlobalPostProcessSettings);
     const auto* ciVt     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoVisualTerrainSettings);
     const auto* ciTs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoTerrainStreamingSettings);
+    const auto* ciMs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoMeshStreamingSettings);
     const auto* ciAudio  = reinterpret_cast<const fb::ClassInfo*>(kClassInfoAudioSettings);
 
     g_settingsMeta.offMaxVariableFps         = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxVariableFps", "Float32");
@@ -809,6 +835,13 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
         g_settingsMeta.offTsMaskAtlasYFactor            = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "MaskAtlasSampleCountYFactor", kFallbackOffTsMaskAtlasYFactor);
         g_settingsMeta.offTsColorAtlasXFactor           = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "ColorAtlasSampleCountXFactor", kFallbackOffTsColorAtlasXFactor);
         g_settingsMeta.offTsColorAtlasYFactor           = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "ColorAtlasSampleCountYFactor", kFallbackOffTsColorAtlasYFactor);
+    }
+
+    const char* msName = SafeGetClassInfoName(*cache, ciMs);
+    if (msName && std::strcmp(msName, "MeshStreamingSettings") == 0 && ciMs->getSize() >= 0x60) {
+        g_settingsMeta.ciMeshStreamingSettings = ciMs;
+        g_settingsMeta.offMsPoolSize           = FindVerifiedInt32FieldOffset(*cache, ciMs, "MeshStreamingSettings", "PoolSize", kFallbackOffMsPoolSize);
+        g_settingsMeta.offMsPoolHeadroomSize   = FindVerifiedInt32FieldOffset(*cache, ciMs, "MeshStreamingSettings", "PoolHeadroomSize", kFallbackOffMsPoolHeadroomSize);
     }
 
     const char* audioName = SafeGetClassInfoName(*cache, ciAudio);
@@ -1030,6 +1063,79 @@ void ClampTerrainStreamingSettingsLocked(uint8_t* bytes) {
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsColorAtlasXFactor),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsColorAtlasYFactor));
     }
+}
+
+int32_t ReadGstRenderMeshQualityTier() noexcept {
+    if (!g_profileGetIntChecked.load(std::memory_order_acquire)) {
+        const bool verified =
+            ru::hooks::VerifyFunctionPdata(
+                kAddrProfileCategoryGetInt,
+                kAddrProfileCategoryGetIntEnd,
+                "ProfileOptions::getInt",
+                true) &&
+            ru::hooks::VerifyPrologueBytes(
+                kAddrProfileCategoryGetInt,
+                kPrologProfileCategoryGetInt,
+                sizeof(kPrologProfileCategoryGetInt),
+                "ProfileOptions::getInt");
+        g_profileGetIntVerified.store(verified, std::memory_order_release);
+        g_profileGetIntChecked.store(true, std::memory_order_release);
+    }
+    if (!g_profileGetIntVerified.load(std::memory_order_acquire)) {
+        return 3;
+    }
+
+    uintptr_t profileMgrAddr = 0;
+    if (!ru::seh::SafeReadPtr(kProfileOptionsMgrGlobalPtr, profileMgrAddr) ||
+        !ru::seh::IsPlausibleAlignedPtr(profileMgrAddr, 8u)) {
+        return 3;
+    }
+    const uintptr_t gstRenderAddr = profileMgrAddr + kOffProfileOptionsGstRender;
+    uintptr_t bucketsPtr = 0;
+    uint32_t bucketCount = 0;
+    if (!ru::seh::SafeReadPtr(gstRenderAddr + 0x38ULL, bucketsPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+        !ru::seh::SafeReadU32(gstRenderAddr + 0x40ULL, bucketCount) ||
+        bucketCount == 0u || bucketCount > 65536u) {
+        return 3;
+    }
+
+    using FnCatGetInt = int32_t(__fastcall*)(void* cat, const char* key, int32_t fallback);
+    const auto getInt = reinterpret_cast<FnCatGetInt>(kAddrProfileCategoryGetInt);
+    const int32_t tier = getInt(reinterpret_cast<void*>(gstRenderAddr), "MeshQuality", 3);
+    return std::clamp(tier, 0, 3);
+}
+
+void SyncLiveMeshStreamingManagerBudget(uint32_t desiredPoolKiB, uint32_t headroomKiB) noexcept {
+    uintptr_t msmAddr = 0ULL;
+    if (!ru::seh::SafeReadPtr(kGlobalMeshStreamingManagerPtr, msmAddr) ||
+        !ru::seh::IsPlausibleAlignedPtr(msmAddr, 8u)) {
+        return;
+    }
+    uintptr_t allocPtr = 0ULL;
+    if (!ru::seh::SafeReadPtr(msmAddr + kOffMsmStreamingPoolAllocator, allocPtr) ||
+        allocPtr == 0ULL) {
+        return;
+    }
+
+    const uint32_t poolBytes     = desiredPoolKiB << 10u;
+    const uint32_t headroomBytes = (headroomKiB << 10u) + poolBytes;
+    uint32_t curBudget   = 0u;
+    uint32_t curHeadroom = 0u;
+    if (ru::seh::SafeReadU32(msmAddr + kOffMsmPoolByteBudget0, curBudget) &&
+        ru::seh::SafeReadU32(msmAddr + kOffMsmPoolHeadroomBytes0, curHeadroom) &&
+        curBudget == poolBytes && curHeadroom == headroomBytes) {
+        return;
+    }
+
+    auto* cs = reinterpret_cast<CRITICAL_SECTION*>(msmAddr + kOffMsmLock);
+    EnterCriticalSection(cs);
+    if (ru::seh::SafeReadPtr(msmAddr + kOffMsmStreamingPoolAllocator, allocPtr) &&
+        allocPtr != 0ULL) {
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(msmAddr + kOffMsmPoolByteBudget0, poolBytes);
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(msmAddr + kOffMsmPoolHeadroomBytes0, headroomBytes);
+    }
+    LeaveCriticalSection(cs);
 }
 
 void ClampAudioSettingsLocked(uint8_t* bytes) {
@@ -1863,6 +1969,37 @@ void ApplySettingsToContainer(
         return;
     }
 
+    if (typeInfo == g_settingsMeta.ciMeshStreamingSettings) {
+        int32_t tier = 3;
+        const uint32_t desiredPoolKiB = ResolveDesiredMeshStreamingPoolSizeKiB(&tier);
+        uint32_t headroomKiB = 0u;
+        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        if (g_settingsMeta.offMsPoolSize != 0) {
+            auto* poolPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offMsPoolSize);
+            const uint32_t curPoolKiB = *poolPtr;
+            if (curPoolKiB != desiredPoolKiB) {
+                *poolPtr = desiredPoolKiB;
+            }
+            if (g_lastLoggedMeshPoolTier != tier || g_lastLoggedMeshPoolKiB != desiredPoolKiB) {
+                g_lastLoggedMeshPoolTier = tier;
+                g_lastLoggedMeshPoolKiB  = desiredPoolKiB;
+                static constexpr const char* kTierNames[4] = {"Low", "Medium", "High", "Ultra"};
+                log::Debug(
+                    "EngineSettings: set MeshStreamingSettings.PoolSize: %u -> %u KiB (%u MiB, MeshQuality=%s)",
+                    curPoolKiB,
+                    desiredPoolKiB,
+                    desiredPoolKiB >> 10u,
+                    kTierNames[std::clamp(tier, 0, 3)]);
+            }
+        }
+        if (g_settingsMeta.offMsPoolHeadroomSize != 0) {
+            headroomKiB = *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offMsPoolHeadroomSize);
+        }
+        ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        SyncLiveMeshStreamingManagerBudget(desiredPoolKiB, headroomKiB);
+        return;
+    }
+
     if (typeInfo == g_settingsMeta.ciAudioSettings) {
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         ClampAudioSettingsLocked(bytes);
@@ -1970,11 +2107,13 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         g_settingsMeta.ciVisualTerrainSettings,
         g_settingsMeta.ciTerrainStreamingSettings,
         g_settingsMeta.ciAudioSettings,
+        g_settingsMeta.ciMeshStreamingSettings,
     };
 
-    uintptr_t syncedGameRenderAddr  = 0;
-    uintptr_t syncedWorldRenderAddr = 0;
-    uintptr_t syncedAudioAddr       = 0;
+    uintptr_t syncedGameRenderAddr    = 0;
+    uintptr_t syncedWorldRenderAddr   = 0;
+    uintptr_t syncedAudioAddr         = 0;
+    uintptr_t syncedMeshStreamingAddr = 0;
     bool restoredResample           = false;
     bool restoredShadow             = false;
     bool restoredReflection         = false;
@@ -2000,6 +2139,8 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
                 syncedWorldRenderAddr = contAddr;
             } else if (ci == g_settingsMeta.ciAudioSettings) {
                 syncedAudioAddr = contAddr;
+            } else if (ci == g_settingsMeta.ciMeshStreamingSettings) {
+                syncedMeshStreamingAddr = contAddr;
             }
         }
     }
@@ -2068,6 +2209,27 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
                     cfg,
                     g_settingsMeta.ciAudioSettings,
                     reinterpret_cast<void*>(globalAudio),
+                    forceDisplayRequery,
+                    enforceFullscreenFlags);
+            }
+        }
+    }
+
+    if (g_settingsMeta.ciMeshStreamingSettings != nullptr) {
+        uintptr_t globalMs = 0;
+        __try {
+            globalMs = *reinterpret_cast<const uintptr_t*>(kMeshStreamingSettingsGlobalPtr);
+        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
+            globalMs = 0;
+        }
+        if (globalMs != 0 && globalMs != syncedMeshStreamingAddr) {
+            uintptr_t msVft = 0;
+            if (ValidateSettingsContainerSeh(globalMs, g_settingsMeta.ciMeshStreamingSettings->getSize(), msVft) &&
+                mem::IsRangeWithin(msVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+                ApplySettingsToContainer(
+                    cfg,
+                    g_settingsMeta.ciMeshStreamingSettings,
+                    reinterpret_cast<void*>(globalMs),
                     forceDisplayRequery,
                     enforceFullscreenFlags);
             }
@@ -2397,6 +2559,15 @@ void SetTemporaryResolutionScaleOverride(float scale) noexcept {
 
 float GetTemporaryResolutionScaleOverride() noexcept {
     return g_tempResolutionScaleOverride.load(std::memory_order_acquire);
+}
+
+uint32_t ResolveDesiredMeshStreamingPoolSizeKiB(int32_t* outMeshQualityTier) noexcept {
+    static constexpr uint32_t kMeshPoolMiBByTier[4] = { 200u, 250u, 300u, 350u };
+    const int32_t tier = ReadGstRenderMeshQualityTier();
+    if (outMeshQualityTier != nullptr) {
+        *outMeshQualityTier = tier;
+    }
+    return kMeshPoolMiBByTier[tier] * 1024u;
 }
 
 uint32_t GetTerrainVtSlotWaitFrames() noexcept {
