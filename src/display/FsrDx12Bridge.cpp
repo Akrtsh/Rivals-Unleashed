@@ -327,10 +327,19 @@ FsrDx12CapabilityReport MakeInitialCapabilityReport(const char* reason) noexcept
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<FsrBridgeState>          g_bridge{};
+// Leaf lock protecting *g_cachedCap; lock order is strictly g_bridge->lock -> g_capLock.
+SRWLOCK                                 g_capLock = SRWLOCK_INIT;
 ru::NoDestruct<FsrDx12CapabilityReport> g_cachedCap{ MakeInitialCapabilityReport("Not probed") };
 ru::NoDestruct<FsrDx12CapabilityReport> g_unprobedCap{ MakeInitialCapabilityReport("D3D11 device unavailable") };
 std::atomic<bool>                       g_capProbed{false};
 std::atomic<ID3D11Device*>              g_probedDevice{nullptr};
+
+FsrDx12CapabilityReport ReadCachedCapabilitySnapshot() noexcept {
+    AcquireSRWLockShared(&g_capLock);
+    const FsrDx12CapabilityReport snap = *g_cachedCap;
+    ReleaseSRWLockShared(&g_capLock);
+    return snap;
+}
 SRWLOCK                                 g_asyncProbeLock = SRWLOCK_INIT;
 HANDLE                                  g_asyncProbeThread = nullptr;
 HANDLE                                  g_asyncProbeDoneEvent = nullptr;
@@ -1611,11 +1620,15 @@ void ReleaseAllDeviceObjectsLocked(FsrBridgeState& b) noexcept {
 }
 
 void PublishFsrSupportStateLocked() noexcept {
+    AcquireSRWLockShared(&g_capLock);
+    const bool fsr3Cap = g_cachedCap->fsr3.supported;
+    const bool fsr4Cap = g_cachedCap->fsr4.supported;
+    ReleaseSRWLockShared(&g_capLock);
     const bool bridgeDead = g_bridgeFailed.load(std::memory_order_acquire);
     ru::state::SetFsr3Supported(
-        !bridgeDead && g_cachedCap->fsr3.supported && !g_fsr3Failed.load(std::memory_order_acquire));
+        !bridgeDead && fsr3Cap && !g_fsr3Failed.load(std::memory_order_acquire));
     ru::state::SetFsr4Supported(
-        !bridgeDead && g_cachedCap->fsr4.supported && !g_fsr4Failed.load(std::memory_order_acquire));
+        !bridgeDead && fsr4Cap && !g_fsr4Failed.load(std::memory_order_acquire));
 }
 
 void LatchBridgeFailureLocked(FsrBridgeState& b, const char* reason, HRESULT hr = S_OK) noexcept {
@@ -2171,13 +2184,15 @@ void TransitionSharedInputs(
 }
 
 uint64_t GetVersionIdForModeLocked(AntiAliasingMode mode) noexcept {
+    AcquireSRWLockShared(&g_capLock);
+    uint64_t versionId = 0ULL;
     if (mode == AntiAliasingMode::Fsr3 && g_cachedCap->fsr3.supported) {
-        return g_cachedCap->fsr3.versionId;
+        versionId = g_cachedCap->fsr3.versionId;
+    } else if (mode == AntiAliasingMode::Fsr4 && g_cachedCap->fsr4.supported) {
+        versionId = g_cachedCap->fsr4.versionId;
     }
-    if (mode == AntiAliasingMode::Fsr4 && g_cachedCap->fsr4.supported) {
-        return g_cachedCap->fsr4.versionId;
-    }
-    return 0ULL;
+    ReleaseSRWLockShared(&g_capLock);
+    return versionId;
 }
 
 } // namespace
@@ -2202,21 +2217,21 @@ void WaitForPendingAsyncProbe(DWORD timeoutMs) noexcept {
     }
 }
 
-const FsrDx12CapabilityReport& ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device) noexcept {
+FsrDx12CapabilityReport ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device) noexcept {
     if (dx11Device == nullptr) {
         return *g_unprobedCap;
     }
 
     if (g_capProbed.load(std::memory_order_acquire) &&
         g_probedDevice.load(std::memory_order_acquire) == dx11Device) {
-        return *g_cachedCap;
+        return ReadCachedCapabilitySnapshot();
     }
 
     AcquireSRWLockExclusive(&g_bridge->lock);
     if (g_capProbed.load(std::memory_order_relaxed) &&
         g_probedDevice.load(std::memory_order_relaxed) == dx11Device) {
         ReleaseSRWLockExclusive(&g_bridge->lock);
-        return *g_cachedCap;
+        return ReadCachedCapabilitySnapshot();
     }
 
     FsrBridgeState& b = *g_bridge;
@@ -2375,14 +2390,16 @@ const FsrDx12CapabilityReport& ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device)
     SafeRelease(matchedAdapter);
     SafeRelease(dxgiAdapter);
 
+    AcquireSRWLockExclusive(&g_capLock);
     *g_cachedCap = report;
+    ReleaseSRWLockExclusive(&g_capLock);
     PublishFsrSupportStateLocked();
     g_probedDevice.store(dx11Device, std::memory_order_release);
     g_capProbed.store(true, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_bridge->lock);
 
     log::Info("FsrDx12Bridge: probe complete (%s).", report.reason);
-    return *g_cachedCap;
+    return report;
 }
 
 DWORD WINAPI FsrProbeWorkerProc(LPVOID param) noexcept {
@@ -2406,7 +2423,7 @@ DWORD WINAPI FsrProbeWorkerProc(LPVOID param) noexcept {
     return 0u;
 }
 
-const FsrDx12CapabilityReport& ProbeFsrDx12Support(ID3D11Device* dx11Device) noexcept {
+FsrDx12CapabilityReport ProbeFsrDx12Support(ID3D11Device* dx11Device) noexcept {
     WaitForPendingAsyncProbe(5000u);
     return ProbeFsrDx12SupportImpl(dx11Device);
 }
@@ -2470,8 +2487,8 @@ bool ConsumeFsrProbeCompletionDirty() noexcept {
     return g_probeCompletionDirty.exchange(false, std::memory_order_acq_rel);
 }
 
-const FsrDx12CapabilityReport& GetCachedFsrDx12Capability() noexcept {
-    return *g_cachedCap;
+FsrDx12CapabilityReport GetCachedFsrDx12Capability() noexcept {
+    return ReadCachedCapabilitySnapshot();
 }
 
 bool IsFsrFamilySupported(AntiAliasingMode mode) noexcept {
@@ -2479,10 +2496,12 @@ bool IsFsrFamilySupported(AntiAliasingMode mode) noexcept {
         return false;
     }
     if (mode == AntiAliasingMode::Fsr3) {
-        return g_cachedCap->fsr3.supported && !g_fsr3Failed.load(std::memory_order_acquire);
+        return !g_fsr3Failed.load(std::memory_order_acquire) &&
+               GetCachedFsrDx12Capability().fsr3.supported;
     }
     if (mode == AntiAliasingMode::Fsr4) {
-        return g_cachedCap->fsr4.supported && !g_fsr4Failed.load(std::memory_order_acquire);
+        return !g_fsr4Failed.load(std::memory_order_acquire) &&
+               GetCachedFsrDx12Capability().fsr4.supported;
     }
     return false;
 }
@@ -2989,6 +3008,8 @@ void ShutdownFsrDx12Bridge() noexcept {
     g_bridgeFailed.store(false, std::memory_order_release);
     g_fsr3Failed.store(false, std::memory_order_release);
     g_fsr4Failed.store(false, std::memory_order_release);
+    g_capProbed.store(false, std::memory_order_release);
+    g_probedDevice.store(nullptr, std::memory_order_release);
     PublishFsrSupportStateLocked();
     ResetAmdxcVerifyBypassLocked();
     ReleaseSRWLockExclusive(&g_bridge->lock);

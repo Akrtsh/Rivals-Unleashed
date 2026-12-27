@@ -1318,11 +1318,16 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
     }
 
     if (!g_probedCapabilitiesInFinalPost.exchange(true, std::memory_order_acq_rel)) {
-        (void)ProbeFsrDx12Support(dev);
+        if (IsFidelityFxTemporalUpscaler(Config::Get().antiAliasing)) {
+            (void)ProbeFsrDx12Support(dev);
+        } else {
+            StartAsyncProbeFsrDx12Support(dev);
+        }
     }
 
     const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
-    const MotionVectorViewResources mvRes = GetMotionVectorViewResources(0u);
+    const ScopedMotionVectorViewResources mvGuard{ GetMotionVectorViewResources(0u) };
+    const MotionVectorViewResources& mvRes = mvGuard.res;
     const JitterViewState jit = GetJitterViewState(0u);
     float frameJxPx = jit.jitterPxX;
     float frameJyPx = jit.jitterPxY;

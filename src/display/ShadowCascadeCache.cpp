@@ -543,7 +543,8 @@ void OnBuildDrawPassesCsmMid(SafetyHookContext& ctx) {
     const TemporalAaKind taaKind = ru::display::GetActiveTemporalAaKind();
     const bool temporalAccum = ru::display::IsTemporalAccumulationActive();
     const int resScaleCfg = Config::Get().resolutionScale;
-    const MotionVectorViewResources mvRes = ru::display::GetMotionVectorViewResources(0u);
+    const ScopedMotionVectorViewResources mvGuard{ ru::display::GetMotionVectorViewResources(0u) };
+    const MotionVectorViewResources& mvRes = mvGuard.res;
 
     AcquireSRWLockExclusive(&g_cacheLock);
     if (g_forceInvalidate.exchange(false, std::memory_order_acq_rel) ||

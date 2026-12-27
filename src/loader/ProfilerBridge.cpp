@@ -179,7 +179,7 @@ void HostGetMotionVectorViewResources(uint32_t viewIndex, RuProfilerMvResources*
     if (!out) {
         return;
     }
-    const display::MotionVectorViewResources src = display::GetMotionVectorViewResources(viewIndex);
+    display::MotionVectorViewResources src = display::GetMotionVectorViewResources(viewIndex);
     out->mvSrv               = src.mvSrv;
     out->motionBlurMvSrv     = src.motionBlurMvSrv;
     out->linearDepthSrv      = src.linearDepthSrv;
@@ -191,6 +191,25 @@ void HostGetMotionVectorViewResources(uint32_t viewIndex, RuProfilerMvResources*
     out->pausedMbActive      = src.pausedMbActive;
     out->pausedMbCameraMoved = src.pausedMbCameraMoved;
     out->valid               = src.valid;
+    // Release fields not transferred across RuProfilerMvResources.
+    src.mvSrv           = nullptr;
+    src.motionBlurMvSrv = nullptr;
+    src.linearDepthSrv  = nullptr;
+    src.reactiveSrv     = nullptr;
+    display::ReleaseMotionVectorViewResources(src);
+}
+
+void HostReleaseMotionVectorViewResources(RuProfilerMvResources* res) noexcept {
+    if (!res) {
+        return;
+    }
+    display::MotionVectorViewResources tmp{};
+    tmp.mvSrv           = static_cast<ID3D11ShaderResourceView*>(res->mvSrv);
+    tmp.motionBlurMvSrv = static_cast<ID3D11ShaderResourceView*>(res->motionBlurMvSrv);
+    tmp.linearDepthSrv  = static_cast<ID3D11ShaderResourceView*>(res->linearDepthSrv);
+    tmp.reactiveSrv     = static_cast<ID3D11ShaderResourceView*>(res->reactiveSrv);
+    display::ReleaseMotionVectorViewResources(tmp);
+    *res = RuProfilerMvResources{};
 }
 
 void HostGetViewDebugSrvs(uint32_t viewIndex, RuProfilerDebugBuffers* out) noexcept {
@@ -206,6 +225,20 @@ void HostGetViewDebugSrvs(uint32_t viewIndex, RuProfilerDebugBuffers* out) noexc
     out->width  = src.width;
     out->height = src.height;
     out->valid  = src.valid;
+}
+
+void HostReleaseViewDebugSrvs(RuProfilerDebugBuffers* srvs) noexcept {
+    if (!srvs) {
+        return;
+    }
+    display::DebugBufferSrvs tmp{};
+    tmp.linearDepthSrv = static_cast<ID3D11ShaderResourceView*>(srvs->linearDepthSrv);
+    tmp.rawDepthSrv    = static_cast<ID3D11ShaderResourceView*>(srvs->rawDepthSrv);
+    for (int i = 0; i < 4; ++i) {
+        tmp.gbufferSrvs[i] = static_cast<ID3D11ShaderResourceView*>(srvs->gbufferSrvs[i]);
+    }
+    display::ReleaseViewDebugSrvs(tmp);
+    *srvs = RuProfilerDebugBuffers{};
 }
 
 void HostGetGtaoDebugSrv(RuProfilerGtaoDebug* out) noexcept {
@@ -380,6 +413,8 @@ constexpr RuProfilerHostApi kHostApi = {
     &HostGetUpscalerTelemetry,
     &HostGetFsrDisplayName,
     &HostSetEnvmapGpuPassHook,
+    &HostReleaseMotionVectorViewResources,
+    &HostReleaseViewDebugSrvs,
 };
 
 } // namespace

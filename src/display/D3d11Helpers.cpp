@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/D3d11Helpers.h"
 
+#include "core/Callbacks.h"
 #include "core/Logger.h"
 
 #include <windows.h>
@@ -221,36 +222,66 @@ uint64_t ComputeFnv1a64(const uint8_t* data, size_t len) noexcept {
 }
 
 uint64_t ComputeD3dCompilerStamp() noexcept {
-    wchar_t sysDir[MAX_PATH]{};
-    const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
-    if (sysLen == 0u || sysLen >= MAX_PATH) {
-        return 0ULL;
-    }
-
     static constexpr const wchar_t* kCompilerDlls[] = {
         L"d3dcompiler_47.dll",
         L"d3dcompiler_46.dll",
         L"d3dcompiler_43.dll",
     };
 
-    for (size_t idx = 0; idx < 3u; ++idx) {
-        std::wstring path(sysDir, sysLen);
-        if (!path.empty() && path.back() != L'\\' && path.back() != L'/') {
-            path.push_back(L'\\');
-        }
-        path.append(kCompilerDlls[idx]);
-
+    auto stampFromPath = [](const wchar_t* path, size_t idx) noexcept -> uint64_t {
         WIN32_FILE_ATTRIBUTE_DATA info{};
-        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) {
-            const uint64_t fileSize =
-                (static_cast<uint64_t>(info.nFileSizeHigh) << 32) |
-                static_cast<uint64_t>(info.nFileSizeLow);
-            const uint64_t writeTime =
-                (static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
-                static_cast<uint64_t>(info.ftLastWriteTime.dwLowDateTime);
-            uint64_t stamp = SplitMix64(fileSize ^ (static_cast<uint64_t>(idx) + 1ULL));
-            stamp ^= SplitMix64(writeTime + static_cast<uint64_t>(sizeof(void*)));
-            return (stamp != 0ULL) ? stamp : 1ULL;
+        if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info)) {
+            return 0ULL;
+        }
+        const uint64_t fileSize =
+            (static_cast<uint64_t>(info.nFileSizeHigh) << 32) |
+            static_cast<uint64_t>(info.nFileSizeLow);
+        const uint64_t writeTime =
+            (static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+            static_cast<uint64_t>(info.ftLastWriteTime.dwLowDateTime);
+        uint64_t stamp = SplitMix64(fileSize ^ (static_cast<uint64_t>(idx) + 1ULL));
+        stamp ^= SplitMix64(writeTime + static_cast<uint64_t>(sizeof(void*)));
+        return (stamp != 0ULL) ? stamp : 1ULL;
+    };
+
+    // Prefer the compiler module already loaded in the process over System32.
+    for (size_t idx = 0; idx < 3u; ++idx) {
+        HMODULE mod = GetModuleHandleW(kCompilerDlls[idx]);
+        if (mod == nullptr) {
+            continue;
+        }
+        wchar_t modPath[MAX_PATH * 4]{};
+        const DWORD len = GetModuleFileNameW(mod, modPath, static_cast<DWORD>(std::size(modPath)));
+        if (len > 0u && len < std::size(modPath)) {
+            const uint64_t stamp = stampFromPath(modPath, idx);
+            if (stamp != 0ULL) {
+                return stamp;
+            }
+        }
+    }
+
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (sysLen == 0u || sysLen >= MAX_PATH) {
+        return 0ULL;
+    }
+
+    for (size_t idx = 0; idx < 3u; ++idx) {
+        wchar_t path[MAX_PATH + 32]{};
+        std::memcpy(path, sysDir, static_cast<size_t>(sysLen) * sizeof(wchar_t));
+        size_t pos = sysLen;
+        if (pos > 0u && path[pos - 1u] != L'\\' && path[pos - 1u] != L'/') {
+            path[pos++] = L'\\';
+        }
+        const size_t dllLen = static_cast<size_t>(lstrlenW(kCompilerDlls[idx]));
+        if (pos + dllLen >= std::size(path)) {
+            continue;
+        }
+        std::memcpy(path + pos, kCompilerDlls[idx], (dllLen + 1u) * sizeof(wchar_t));
+
+        const uint64_t stamp = stampFromPath(path, idx);
+        if (stamp != 0ULL) {
+            return stamp;
         }
     }
     return 0ULL;
@@ -363,6 +394,7 @@ bool WriteFileExactBytes(HANDLE hFile, const void* src, size_t bytes) noexcept {
 struct ShaderCacheState {
     SRWLOCK            lock         = SRWLOCK_INIT;
     SRWLOCK            diskSaveLock = SRWLOCK_INIT;
+    SRWLOCK            saveWorkLock = SRWLOCK_INIT;
     CONDITION_VARIABLE cv           = CONDITION_VARIABLE_INIT;
     std::unordered_map<ShaderCacheKey, CacheEntry, ShaderCacheKeyHash> cache;
     std::unordered_set<ShaderCacheKey, ShaderCacheKeyHash>             queuedKeys;
@@ -374,6 +406,10 @@ struct ShaderCacheState {
     uint32_t                  batchWorkersPeak   = 0u;
     uint32_t                  batchCompiledCount = 0u;
     uint64_t                  compilerStamp      = 0ULL;
+    PTP_WORK                  saveWork           = nullptr;
+    std::atomic<bool>         savePending{false};
+    bool                      saveDirty          = false;
+    bool                      shuttingDown       = false;
     bool                      diskDirty          = false;
     bool                      saveWarned         = false;
     std::wstring              diskCachePath;
@@ -760,6 +796,82 @@ void SaveShaderCacheToDisk(ShaderCacheState* state) noexcept {
 SRWLOCK                         g_stateInitLock = SRWLOCK_INIT;
 std::atomic<ShaderCacheState*>  g_cacheState{nullptr};
 
+void CALLBACK ShaderCacheSaveWorkProc(PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK) noexcept {
+    auto* state = static_cast<ShaderCacheState*>(context);
+    if (state == nullptr) {
+        return;
+    }
+    for (;;) {
+        AcquireSRWLockExclusive(&state->saveWorkLock);
+        if (!state->saveDirty) {
+            state->savePending.store(false, std::memory_order_release);
+            ReleaseSRWLockExclusive(&state->saveWorkLock);
+            return;
+        }
+        state->saveDirty = false;
+        ReleaseSRWLockExclusive(&state->saveWorkLock);
+
+        AcquireSRWLockExclusive(&state->lock);
+        state->diskDirty = false;
+        ReleaseSRWLockExclusive(&state->lock);
+
+        SaveShaderCacheToDisk(state);
+    }
+}
+
+void ScheduleShaderCacheSave(ShaderCacheState* state) noexcept {
+    if (state == nullptr || state->compilerStamp == 0ULL) {
+        return;
+    }
+    AcquireSRWLockExclusive(&state->saveWorkLock);
+    state->saveDirty = true;
+    if (!state->shuttingDown &&
+        state->saveWork != nullptr &&
+        !state->savePending.exchange(true, std::memory_order_acq_rel)) {
+        SubmitThreadpoolWork(state->saveWork);
+    }
+    ReleaseSRWLockExclusive(&state->saveWorkLock);
+}
+
+void ShutdownShaderCache() noexcept {
+    ShaderCacheState* state = g_cacheState.load(std::memory_order_acquire);
+    if (state == nullptr) {
+        return;
+    }
+    PTP_WORK workToWait = nullptr;
+    AcquireSRWLockExclusive(&state->saveWorkLock);
+    state->shuttingDown = true;
+    workToWait          = state->saveWork;
+    state->saveWork     = nullptr;
+    ReleaseSRWLockExclusive(&state->saveWorkLock);
+
+    if (workToWait != nullptr) {
+        // Wait without cancelling so any queued or running save finishes before exit.
+        WaitForThreadpoolWorkCallbacks(workToWait, FALSE);
+        CloseThreadpoolWork(workToWait);
+    }
+
+    bool needFlush = false;
+    AcquireSRWLockExclusive(&state->lock);
+    if (state->diskDirty) {
+        state->diskDirty = false;
+        needFlush        = true;
+    }
+    ReleaseSRWLockExclusive(&state->lock);
+
+    AcquireSRWLockExclusive(&state->saveWorkLock);
+    if (state->saveDirty) {
+        state->saveDirty = false;
+        needFlush        = true;
+    }
+    state->savePending.store(false, std::memory_order_release);
+    ReleaseSRWLockExclusive(&state->saveWorkLock);
+
+    if (needFlush) {
+        SaveShaderCacheToDisk(state);
+    }
+}
+
 ShaderCacheState* GetOrCreateCacheState() noexcept {
     ShaderCacheState* state = g_cacheState.load(std::memory_order_acquire);
     if (state != nullptr) {
@@ -778,7 +890,17 @@ ShaderCacheState* GetOrCreateCacheState() noexcept {
                 kMaxPrecompileWorkers);
             state->compilerStamp = ComputeD3dCompilerStamp();
             LoadShaderCacheAtInit(state);
+            if (state->compilerStamp != 0ULL) {
+                state->saveWork = CreateThreadpoolWork(&ShaderCacheSaveWorkProc, state, nullptr);
+                if (state->saveWork == nullptr) {
+                    log::Warn("D3d11Helpers: failed to create threadpool work for shader cache saves (err=%lu).",
+                              GetLastError());
+                }
+            }
             g_cacheState.store(state, std::memory_order_release);
+            if (state->compilerStamp != 0ULL) {
+                ru::events::RegisterOnCleanExit(&ShutdownShaderCache);
+            }
         }
     }
     ReleaseSRWLockExclusive(&g_stateInitLock);
@@ -1095,8 +1217,7 @@ bool CompileHlslShader(
         entry.state      = CacheEntryState::Ready;
         state->diskDirty = true;
         if (state->activeWorkers == 0u) {
-            state->diskDirty = false;
-            shouldSave       = true;
+            shouldSave = true;
         }
         outBlob = compiledBlob;
     } else {
@@ -1106,7 +1227,7 @@ bool CompileHlslShader(
     WakeAllConditionVariable(&state->cv);
     ReleaseSRWLockExclusive(&state->lock);
     if (shouldSave) {
-        SaveShaderCacheToDisk(state);
+        ScheduleShaderCacheSave(state);
     }
     return ok;
 }

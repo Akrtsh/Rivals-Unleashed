@@ -1536,7 +1536,8 @@ void CaptureMotionBlurForView(
         return;
     }
 
-    const MotionVectorViewResources mvRes = GetMotionVectorViewResources(in.viewIdx);
+    const ScopedMotionVectorViewResources mvGuard{ GetMotionVectorViewResources(in.viewIdx) };
+    const MotionVectorViewResources& mvRes = mvGuard.res;
     ID3D11ShaderResourceView* activeMvSrv = nullptr;
     MotionBlurFrameParams eff{};
 

@@ -28,7 +28,7 @@ struct FsrDx12CapabilityReport {
 // amd_fidelityfx_upscaler_dx12.dll (and AMD DriverStore amdxcffx64.dll when on AMD GPUs).
 // Works on AMD, NVIDIA, and Intel DX12 adapters.
 // Idempotent per ID3D11Device pointer; safe to call during FinalPost initialization.
-const FsrDx12CapabilityReport& ProbeFsrDx12Support(ID3D11Device* dx11Device) noexcept;
+FsrDx12CapabilityReport ProbeFsrDx12Support(ID3D11Device* dx11Device) noexcept;
 
 // Starts ProbeFsrDx12Support asynchronously on a worker thread so swapchain creation
 // does not block on D3D12CreateDevice or provider enumeration.
@@ -37,8 +37,8 @@ void StartAsyncProbeFsrDx12Support(ID3D11Device* dx11Device) noexcept;
 // Returns true once after an async probe finishes so EngineSettings can refresh.
 bool ConsumeFsrProbeCompletionDirty() noexcept;
 
-// Returns the most recently cached DX12 FidelityFX capability report.
-const FsrDx12CapabilityReport& GetCachedFsrDx12Capability() noexcept;
+// Returns a copy of the most recently cached DX12 FidelityFX capability report.
+FsrDx12CapabilityReport GetCachedFsrDx12Capability() noexcept;
 
 // Returns true if the requested FSR family (Fsr3 or Fsr4) is supported on the current
 // adapter and has not latched a runtime failure.

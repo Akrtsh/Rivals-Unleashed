@@ -153,6 +153,7 @@ BOOL CALLBACK InitPoolOnce(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
+    HANDLE workerThreads[kMaxHelperWorkers]{};
     uint32_t started = 0u;
     for (uint32_t i = 0u; i < desired; ++i) {
         auto* const workerScratch = static_cast<uint8_t*>(
@@ -169,7 +170,7 @@ BOOL CALLBACK InitPoolOnce(PINIT_ONCE, PVOID, PVOID*) {
             break;
         }
         SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
-        g_workerThreads[started++] = h;
+        workerThreads[started++] = h;
     }
 
     if (started == 0u) {
@@ -177,8 +178,28 @@ BOOL CALLBACK InitPoolOnce(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
+    AcquireSRWLockExclusive(&g_workLock);
+    if (g_poolStop.load(std::memory_order_relaxed)) {
+        ReleaseSRWLockExclusive(&g_workLock);
+        WakeAllConditionVariable(&g_workCv);
+        const DWORD waitRes = WaitForMultipleObjects(started, workerThreads, TRUE, 2000u);
+        for (uint32_t i = 0u; i < started; ++i) {
+            CloseHandle(workerThreads[i]);
+            // Each worker frees its own scratch buffer on g_poolStop exit.
+            if (waitRes == WAIT_OBJECT_0) {
+                g_workerParams[i].scratch = nullptr;
+            }
+        }
+        VirtualFree(callerBuf, 0u, MEM_RELEASE);
+        return TRUE;
+    }
+
+    for (uint32_t i = 0u; i < started; ++i) {
+        g_workerThreads[i] = workerThreads[i];
+    }
     g_callerScratch = callerBuf;
     g_workerCount   = started;
+    ReleaseSRWLockExclusive(&g_workLock);
     log::Debug("Lz4FastDecoder: started %u CAS decompress worker thread(s) (%u-way parallel runSync).",
               started, started + 1u);
     return TRUE;

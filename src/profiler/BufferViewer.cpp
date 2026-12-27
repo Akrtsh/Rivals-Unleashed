@@ -863,6 +863,28 @@ struct UpscalerDebugSrvsGuard {
     }
 };
 
+struct MvResourcesGuard {
+    const ru::RuProfilerHostApi* api = nullptr;
+    ru::RuProfilerMvResources    res{};
+
+    ~MvResourcesGuard() noexcept {
+        if (api != nullptr && api->releaseMotionVectorViewResources != nullptr) {
+            api->releaseMotionVectorViewResources(&res);
+        }
+    }
+};
+
+struct DebugBuffersGuard {
+    const ru::RuProfilerHostApi* api = nullptr;
+    ru::RuProfilerDebugBuffers   srvs{};
+
+    ~DebugBuffersGuard() noexcept {
+        if (api != nullptr && api->releaseViewDebugSrvs != nullptr) {
+            api->releaseViewDebugSrvs(&srvs);
+        }
+    }
+};
+
 bool TryQuerySrvDimensions(ID3D11ShaderResourceView* srv, uint32_t& outW, uint32_t& outH) noexcept {
     outW = 0u;
     outH = 0u;
@@ -1129,6 +1151,8 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
     uint32_t subMode = 0u;
     uint32_t hasSrv1 = 0u;
     UpscalerDebugSrvsGuard upDbg{ api };
+    MvResourcesGuard       mvResGuard{ api };
+    DebugBuffersGuard      dbgResGuard{ api };
     if ((mode == BufferViewMode::ReactiveMask ||
          mode == BufferViewMode::UpscaledOutput ||
          mode == BufferViewMode::UpscalerDiff) &&
@@ -1137,7 +1161,7 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
     }
 
     if (modeIdx >= 1 && modeIdx <= 3) {
-        ru::RuProfilerMvResources res{};
+        ru::RuProfilerMvResources& res = mvResGuard.res;
         if (api->getMotionVectorViewResources != nullptr) {
             api->getMotionVectorViewResources(0u, &res);
         }
@@ -1272,7 +1296,7 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
     } else {
         constexpr int kGb0Idx = static_cast<int>(BufferViewMode::Gb0NormalsSmoothness);
         constexpr int kGb3Idx = static_cast<int>(BufferViewMode::Gb3GiEmissive);
-        ru::RuProfilerDebugBuffers dbg{};
+        ru::RuProfilerDebugBuffers& dbg = dbgResGuard.srvs;
         if (api->getViewDebugSrvs != nullptr) {
             api->getViewDebugSrvs(0u, &dbg);
         }

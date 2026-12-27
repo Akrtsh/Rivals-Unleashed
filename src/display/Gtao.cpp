@@ -1890,9 +1890,10 @@ bool RenderGtao(const GtaoDrawInputs& in) noexcept {
     }
 
     const bool multiFrameTaa = (in.viewIndex == 0u) && ru::display::IsMultiFrameTaaActive();
-    const MotionVectorViewResources mvRes = multiFrameTaa
-        ? ru::display::GetMotionVectorViewResources(0u)
-        : MotionVectorViewResources{};
+    const ScopedMotionVectorViewResources mvGuard{
+        multiFrameTaa ? ru::display::GetMotionVectorViewResources(0u) : MotionVectorViewResources{}
+    };
+    const MotionVectorViewResources& mvRes = mvGuard.res;
     const bool runTemporalPass =
         multiFrameTaa && mvRes.valid && (mvRes.mvSrv != nullptr) &&
         (mvRes.width == w) && (mvRes.height == h);

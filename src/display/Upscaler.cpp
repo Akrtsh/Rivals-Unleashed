@@ -1067,6 +1067,9 @@ bool DispatchFsr1Spatial(
 
     if (useRcas) {
         {
+            // Unbind OM RTVs before CS_Fsr1Easu so D3D11 hazard tracking cannot null srcSrv.
+            ID3D11RenderTargetView* nullRtv = nullptr;
+            d3dCtx->OMSetRenderTargets(1u, &nullRtv, nullptr);
             SavedCsState<1u, 1u, 0u, 1u> savedCs{};
             savedCs.Save(d3dCtx);
             d3dCtx->CSSetShader(csEasu, nullptr, 0u);

@@ -598,9 +598,10 @@ bool ComputeReprojectionMatrixFromViewsSeh(
     // For RH DX11 reversed Z [1,0]: proj[3][2] = near*far/(far-near) > 0.
     outFrame.reversedZ    = (currProj[3][2] > 0.0);
 
-    const MotionVectorViewResources mvRes = GetMotionVectorViewResources(viewIndex);
+    MotionVectorViewResources mvRes = GetMotionVectorViewResources(viewIndex);
     const bool mvReady = mvRes.valid && mvRes.mvSrv != nullptr &&
                          mvRes.width == width && mvRes.height == height;
+    ReleaseMotionVectorViewResources(mvRes);
 
     bool isCut = (nativeCut != 0) || isOrtho;
     if (mvReady && !isCut) {
@@ -1100,30 +1101,23 @@ bool ExecuteCustomTemporalReprojectionSeh(
         return false;
     }
 
-    const MotionVectorViewResources mvRes = GetMotionVectorViewResources(frame.viewIndex);
+    MotionVectorViewResources mvRes = GetMotionVectorViewResources(frame.viewIndex);
     const bool mvAvailable =
         mvRes.valid &&
         mvRes.mvSrv != nullptr &&
         mvRes.width == frame.width &&
         mvRes.height == frame.height;
+    const bool mvHistoryReset = mvRes.historyReset;
 
     ID3D11ShaderResourceView* mvSrvLocal       = nullptr;
     ID3D11ShaderResourceView* reactiveSrvLocal = nullptr;
     if (mvAvailable) {
-        __try {
-            mvSrvLocal = mvRes.mvSrv;
-            if (mvSrvLocal) {
-                mvSrvLocal->AddRef();
-            }
-            if (mvRes.reactiveSrv) {
-                reactiveSrvLocal = mvRes.reactiveSrv;
-                reactiveSrvLocal->AddRef();
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            SafeRelease(mvSrvLocal);
-            SafeRelease(reactiveSrvLocal);
-        }
+        mvSrvLocal        = mvRes.mvSrv;
+        mvRes.mvSrv       = nullptr;
+        reactiveSrvLocal  = mvRes.reactiveSrv;
+        mvRes.reactiveSrv = nullptr;
     }
+    ReleaseMotionVectorViewResources(mvRes);
     const bool useMvPath = (mvSrvLocal != nullptr);
 
     ID3D11Device* d3dDev = nullptr;
@@ -1144,7 +1138,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
     const bool ready = EnsureD3DResourcesLocked(d3dDev, deviceChanged);
     if (ready) {
         effectiveCut = (frame.isCameraCut || deviceChanged ||
-                        (useMvPath ? mvRes.historyReset : !frame.hasReprojMatrix));
+                        (useMvPath ? mvHistoryReset : !frame.hasReprojMatrix));
         if (useMvPath) {
             if (effectiveCut) {
                 psLocal = g_cutPS;

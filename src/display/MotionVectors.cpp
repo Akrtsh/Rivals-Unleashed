@@ -1549,6 +1549,7 @@ void NotifyDofPassthrough(uint32_t viewIndex, bool passthrough) noexcept {
     ReleaseSRWLockExclusive(&g_gpuLock);
 }
 
+// Caller must release every non-null returned SRV via ReleaseMotionVectorViewResources.
 MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex) noexcept {
     MotionVectorViewResources out{};
     if (viewIndex >= kMaxViews || !IsMotionVectorsActive()) {
@@ -1567,6 +1568,13 @@ MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex) noexc
             out.stage24ExpectedHdrSrv = v.stage24DeferredHdrSrv;
             out.stage24HalfRes        = v.stage24DeferredHalfRes;
         }
+        if (out.mvSrv != nullptr) out.mvSrv->AddRef();
+        if (out.motionBlurMvSrv != nullptr) out.motionBlurMvSrv->AddRef();
+        if (out.linearDepthSrv != nullptr) out.linearDepthSrv->AddRef();
+        if (out.rawDepthSrv != nullptr) out.rawDepthSrv->AddRef();
+        if (out.reactiveSrv != nullptr) out.reactiveSrv->AddRef();
+        if (out.stage24PreTmSrv != nullptr) out.stage24PreTmSrv->AddRef();
+        if (out.stage24ExpectedHdrSrv != nullptr) out.stage24ExpectedHdrSrv->AddRef();
         out.width               = v.width;
         out.height              = v.height;
         out.historyReset        = v.historyReset;
@@ -1579,6 +1587,18 @@ MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex) noexc
     return out;
 }
 
+void ReleaseMotionVectorViewResources(MotionVectorViewResources& res) noexcept {
+    SafeRelease(res.mvSrv);
+    SafeRelease(res.motionBlurMvSrv);
+    SafeRelease(res.linearDepthSrv);
+    SafeRelease(res.rawDepthSrv);
+    SafeRelease(res.reactiveSrv);
+    SafeRelease(res.stage24PreTmSrv);
+    SafeRelease(res.stage24ExpectedHdrSrv);
+    res = MotionVectorViewResources{};
+}
+
+// Caller must release every non-null returned SRV via ReleaseViewDebugSrvs.
 DebugBufferSrvs GetViewDebugSrvs(uint32_t viewIndex) noexcept {
     DebugBufferSrvs out{};
     if (viewIndex >= kMaxViews || !IsMotionVectorsActive() ||
@@ -1587,8 +1607,17 @@ DebugBufferSrvs GetViewDebugSrvs(uint32_t viewIndex) noexcept {
     }
     AcquireSRWLockShared(&g_gpuLock);
     out = g_viewPool->views[viewIndex].debugSrvs;
+    if (out.linearDepthSrv != nullptr) out.linearDepthSrv->AddRef();
+    if (out.rawDepthSrv != nullptr) out.rawDepthSrv->AddRef();
+    for (ID3D11ShaderResourceView* srv : out.gbufferSrvs) {
+        if (srv != nullptr) srv->AddRef();
+    }
     ReleaseSRWLockShared(&g_gpuLock);
     return out;
+}
+
+void ReleaseViewDebugSrvs(DebugBufferSrvs& srvs) noexcept {
+    ReleaseDebugSrvs(srvs);
 }
 
 void SetMvGpuPassHook(MvGpuPassHook hook) noexcept {

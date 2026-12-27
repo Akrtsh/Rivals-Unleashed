@@ -154,6 +154,8 @@ struct RuProfilerHostApi {
     void (*getUpscalerTelemetry)(RuProfilerUpscalerTelemetry* out) noexcept;
     const char* (*getFsrDisplayName)(uint8_t aaMode) noexcept;
     void (*setEnvmapGpuPassHook)(RuProfilerGpuPassHook hook) noexcept;
+    void (*releaseMotionVectorViewResources)(RuProfilerMvResources* res) noexcept;
+    void (*releaseViewDebugSrvs)(RuProfilerDebugBuffers* srvs) noexcept;
 };
 
 using FnRuProfilerAttachHost = bool(__cdecl*)(const RuProfilerHostApi* api, const wchar_t* exeDir) noexcept;
