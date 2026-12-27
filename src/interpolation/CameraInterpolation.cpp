@@ -1513,12 +1513,13 @@ void OnCamFovDivGuardMid(SafetyHookContext& ctx) {
 
 void OnCamCloudClampMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
-    // Fix vanilla 33.0f seconds clamp typo to 0.033f seconds (33 ms).
+    // Fix vanilla 33.0f seconds clamp typo to 1/30 s for 30 Hz parity.
     // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
     constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+    constexpr float kMaxDt30Hz = 1.0f / 30.0f;
     const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     const float dt          = ctx.xmm1.f32[0];
-    const float clampedDt   = (std::isfinite(dt) && dt < 0.033f) ? dt : 0.033f;
+    const float clampedDt   = (std::isfinite(dt) && dt < kMaxDt30Hz) ? dt : kMaxDt30Hz;
     (void)ru::seh::WriteFieldSafeNoProtect<float>(origRsp + 0x30ULL, dt);
     (void)ru::seh::WriteFieldSafeNoProtect<float>(origRsp + 0x34ULL, clampedDt);
     ctx.rip = kAddrCamCloudClampResume;

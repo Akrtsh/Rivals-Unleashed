@@ -330,7 +330,7 @@ void ApplyWheelNfsPatches() {
             kNop8,
             sizeof(kNop8),
             "WheelNFS::getFrameInterpolationState(nopContactCall)")) {
-        if (TryInstallVerifiedMidHook(
+        if (!TryInstallVerifiedMidHook(
                 0x1405794F8ULL,
                 0x1405790F0ULL,
                 0x140579562ULL,
@@ -1198,8 +1198,9 @@ void OnEmitterLifetimeFrameCountMid(SafetyHookContext& ctx) {
     if (!std::isfinite(mTime) || mTime < 0.0) {
         return;
     }
+    const double scaledTime = mTime / static_cast<double>(timeScale);
     const uint64_t frameEquiv30Hz =
-        std::max<uint64_t>(1u, static_cast<uint64_t>(std::floor(mTime * 30.0 + 1e-4)));
+        std::max<uint64_t>(1u, static_cast<uint64_t>(std::floor(scaledTime * 30.0 + 1e-4)));
     (void)ru::seh::WriteFieldSafeNoProtect<uint64_t>(ctx.rbx + 0xF0ULL, frameEquiv30Hz);
 }
 
