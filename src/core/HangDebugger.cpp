@@ -26,7 +26,7 @@ namespace ru::diag {
 namespace {
 
 constexpr uintptr_t kNfsExeBase            = 0x140000000ULL;
-constexpr uintptr_t kNfsExeEnd             = 0x1420BD000ULL;
+constexpr uintptr_t kNfsExeEnd             = 0x1420DD000ULL;
 constexpr size_t    kMaxUnwindFrames       = 24;
 constexpr size_t    kRawStackScanWords     = 1024;
 constexpr double    kStallSecondsThreshold = 4.0;
