@@ -300,6 +300,8 @@ add_library(ru_photomode STATIC
     src/photomode/PhotoModeUi.cpp
     src/photomode/PhotoModeUiBuilder.cpp
     src/photomode/PhotoModeWorld.cpp
+    src/photomode/PhotoModeWorldEnv.cpp
+    src/photomode/PhotoModeWorldVehicle.cpp
 )
 ru_configure_static_lib(ru_photomode)
 target_link_libraries(ru_photomode PUBLIC
