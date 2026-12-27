@@ -2,8 +2,10 @@
 #include "photomode/PhotoModeUiInternal.h"
 
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
+#include "frostbite/EbxBuilder.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -24,23 +26,7 @@ namespace ru::photomode::detail {
 namespace {
 
 SRWLOCK g_blueprintLock = SRWLOCK_INIT;
-struct ScopedBlueprintWriteLock {
-    ScopedBlueprintWriteLock() noexcept { AcquireSRWLockExclusive(&g_blueprintLock); }
-    ~ScopedBlueprintWriteLock() noexcept {
-        if (locked) {
-            ReleaseSRWLockExclusive(&g_blueprintLock);
-        }
-    }
-    void Unlock() noexcept {
-        if (locked) {
-            ReleaseSRWLockExclusive(&g_blueprintLock);
-            locked = false;
-        }
-    }
-    bool locked = true;
-};
 ru::NoDestruct<std::unordered_map<uintptr_t, uintptr_t>> g_patchedFadeBlueprints{};
-static_assert(std::is_trivially_destructible_v<decltype(g_patchedFadeBlueprints)>);
 void* g_cachedFrontEndTitleFont    = nullptr; // Harvested from permanently resident UI/StaticBundle if observed
 void* g_cachedFrontEndSubtitleFont = nullptr; // Harvested from permanently resident UI/StaticBundle if observed
 
@@ -490,58 +476,10 @@ bool EnsureElementArenaAllocated() noexcept {
 
 namespace {
 
-void InitUIElementBase(
-    uintptr_t addr,
-    uintptr_t vft,
-    const char* instName,
-    float x,
-    float y,
-    float w,
-    float h,
-    bool visible,
-    float anchorX = 0.0f,
-    float anchorY = 0.0f,
-    float rotZDeg = 0.0f) noexcept {
-    const char* const emptyStr = GetEmptyFbCString();
-    *reinterpret_cast<uintptr_t*>(addr + 0x00)   = vft;
-    PinDataContainerRefCount(reinterpret_cast<void*>(addr));
-    *reinterpret_cast<uint32_t*>(addr + 0x10)    = 0x02000000U; // EntityData::Flags
-    *reinterpret_cast<const char**>(addr + 0x18) = (instName && instName[0] != '\0') ? instName : emptyStr;
-    // UIElementTransform (+0x20): Rotation (+0x20), RotationPivot (+0x30 = {0.5, 0.5, 0.0} verified in vanilla EBX), Z (+0x40), PropertyName (+0x48)
-    *reinterpret_cast<float*>(addr + 0x28)       = rotZDeg;
-    *reinterpret_cast<float*>(addr + 0x30)       = 0.5f;
-    *reinterpret_cast<float*>(addr + 0x34)       = 0.5f;
-    *reinterpret_cast<float*>(addr + 0x38)       = 0.0f;
-    *reinterpret_cast<const char**>(addr + 0x48) = emptyStr;
-    // UIElementColor (+0x50): white (1,1,1,1), PropertyName=""
-    *reinterpret_cast<float*>(addr + 0x50)       = 1.0f;
-    *reinterpret_cast<float*>(addr + 0x54)       = 1.0f;
-    *reinterpret_cast<float*>(addr + 0x58)       = 1.0f;
-    *reinterpret_cast<float*>(addr + 0x60)       = 1.0f;
-    *reinterpret_cast<const char**>(addr + 0x68) = emptyStr;
-    // InstanceNameHash, Size, LayoutMode(AnchorOffset=0), Offset, Anchor
-    // Verified in 0x14034E564: pos = (parentSize - elemSize) * anchor + offset
-    *reinterpret_cast<uint32_t*>(addr + 0x90)    = Fnv1Hash32(instName);
-    *reinterpret_cast<float*>(addr + 0x94)       = w;
-    *reinterpret_cast<float*>(addr + 0x98)       = h;
-    *reinterpret_cast<int32_t*>(addr + 0x9C)     = 0; // UILayoutMode_AnchorOffset
-    *reinterpret_cast<float*>(addr + 0xA0)       = x;
-    *reinterpret_cast<float*>(addr + 0xA4)       = y;
-    *reinterpret_cast<float*>(addr + 0xA8)       = anchorX;
-    *reinterpret_cast<float*>(addr + 0xAC)       = anchorY;
-    *reinterpret_cast<uint8_t*>(addr + 0xC8)     = visible ? 1 : 0;
-}
+using ru::frostbite::InitUIElementBase;
 
-void InitRaceUIElementPart(uintptr_t addr, RgbColor tint, float alpha, int32_t blendMode = kBlendAlpha) noexcept {
-    // Tint (+0xD0), Scale (+0xE0 = {1,1,1}), Alpha (+0xF0), BlendMode (+0xF4)
-    *reinterpret_cast<float*>(addr + 0xD0)   = tint.r;
-    *reinterpret_cast<float*>(addr + 0xD4)   = tint.g;
-    *reinterpret_cast<float*>(addr + 0xD8)   = tint.b;
-    *reinterpret_cast<float*>(addr + 0xE0)   = 1.0f;
-    *reinterpret_cast<float*>(addr + 0xE4)   = 1.0f;
-    *reinterpret_cast<float*>(addr + 0xE8)   = 1.0f;
-    *reinterpret_cast<float*>(addr + 0xF0)   = alpha;
-    *reinterpret_cast<int32_t*>(addr + 0xF4) = blendMode;
+inline void InitRaceUIElementPart(uintptr_t addr, RgbColor tint, float alpha, int32_t blendMode = kBlendAlpha) noexcept {
+    ru::frostbite::InitRaceUIElementPart(addr, tint.r, tint.g, tint.b, alpha, blendMode);
 }
 
 int AllocSlot(ElementKind kind, void*& outDataPtr) noexcept {
@@ -561,6 +499,63 @@ int AllocSlot(ElementKind kind, void*& outDataPtr) noexcept {
     return static_cast<int>(idx);
 }
 
+int InitSlotElement(
+    std::vector<void*>& layerElems,
+    int idx,
+    void* ptr,
+    const char* name,
+    float x,
+    float y,
+    float w,
+    float h,
+    bool visible,
+    float anchorX,
+    float anchorY,
+    RgbColor tint,
+    float alpha) {
+    UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
+    s.lastVisible = visible;
+    s.lastOffsetX = x;
+    s.lastOffsetY = y;
+    s.lastSizeX   = w;
+    s.lastSizeY   = h;
+    s.lastAnchorX = anchorX;
+    s.lastAnchorY = anchorY;
+    s.lastTint    = tint;
+    s.lastAlpha   = alpha;
+    (void)name;
+    layerElems.push_back(ptr);
+    return idx;
+}
+
+int BeginRaceSlot(
+    ElementKind kind,
+    uintptr_t vft,
+    const char* name,
+    float x,
+    float y,
+    float w,
+    float h,
+    RgbColor tint,
+    float alpha,
+    bool visible,
+    float anchorX,
+    float anchorY,
+    float rotZDeg,
+    int32_t blendMode,
+    void*& outPtr) noexcept {
+    const int idx = AllocSlot(kind, outPtr);
+    if (idx < 0 || !outPtr) {
+        return -1;
+    }
+    const auto addr = reinterpret_cast<uintptr_t>(outPtr);
+    UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
+    std::snprintf(s.nameBuf, sizeof(s.nameBuf), "%s", name ? name : "");
+    InitUIElementBase(addr, vft, s.nameBuf, x, y, w, h, visible, anchorX, anchorY, rotZDeg);
+    InitRaceUIElementPart(addr, tint, alpha, blendMode);
+    return idx;
+}
+
 int CreateFillElement(
     std::vector<void*>& layerElems,
     const char* name,
@@ -575,29 +570,13 @@ int CreateFillElement(
     float anchorY = 0.0f,
     int32_t blendMode = kBlendAlpha) {
     void* ptr = nullptr;
-    const int idx = AllocSlot(ElementKind::Fill, ptr);
-    if (idx < 0 || !ptr) {
+    const int idx = BeginRaceSlot(
+        ElementKind::Fill, kVtableRaceUIFillEntityData, name,
+        x, y, w, h, tint, alpha, visible, anchorX, anchorY, 0.0f, blendMode, ptr);
+    if (idx < 0) {
         return -1;
     }
-    constexpr uintptr_t vft = kVtableRaceUIFillEntityData;
-
-    const auto addr = reinterpret_cast<uintptr_t>(ptr);
-    UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
-    std::snprintf(s.nameBuf, sizeof(s.nameBuf), "%s", name ? name : "");
-    InitUIElementBase(addr, vft, s.nameBuf, x, y, w, h, visible, anchorX, anchorY);
-    InitRaceUIElementPart(addr, tint, alpha, blendMode);
-
-    s.lastVisible = visible;
-    s.lastOffsetX = x;
-    s.lastOffsetY = y;
-    s.lastSizeX   = w;
-    s.lastSizeY   = h;
-    s.lastAnchorX = anchorX;
-    s.lastAnchorY = anchorY;
-    s.lastTint    = tint;
-    s.lastAlpha   = alpha;
-    layerElems.push_back(ptr);
-    return idx;
+    return InitSlotElement(layerElems, idx, ptr, name, x, y, w, h, visible, anchorX, anchorY, tint, alpha);
 }
 
 int CreateBitmapElement(
@@ -616,33 +595,18 @@ int CreateBitmapElement(
     float rotZDeg = 0.0f,
     int32_t blendMode = kBlendAlpha) {
     void* ptr = nullptr;
-    const int idx = AllocSlot(ElementKind::Bitmap, ptr);
-    if (idx < 0 || !ptr) {
+    const int idx = BeginRaceSlot(
+        ElementKind::Bitmap, kVtableRaceUIBitmapEntityData, name,
+        x, y, w, h, tint, alpha, visible, anchorX, anchorY, rotZDeg, blendMode, ptr);
+    if (idx < 0) {
         return -1;
     }
-    constexpr uintptr_t vft = kVtableRaceUIBitmapEntityData;
-
-    const auto addr = reinterpret_cast<uintptr_t>(ptr);
     UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
-    std::snprintf(s.nameBuf, sizeof(s.nameBuf), "%s", name ? name : "");
-    InitUIElementBase(addr, vft, s.nameBuf, x, y, w, h, visible, anchorX, anchorY, rotZDeg);
-    InitRaceUIElementPart(addr, tint, alpha, blendMode);
-
     std::snprintf(s.textBuf, sizeof(s.textBuf), "%s", textureId ? textureId : "");
     // RaceUIElementBitmapEntityData::TextureId (+0x100): read live by ClientRaceUIElementBitmapEntity::draw
-    *reinterpret_cast<const char**>(addr + 0x100) = (s.textBuf[0] != '\0') ? s.textBuf : GetEmptyFbCString();
-
-    s.lastVisible = visible;
-    s.lastOffsetX = x;
-    s.lastOffsetY = y;
-    s.lastSizeX   = w;
-    s.lastSizeY   = h;
-    s.lastAnchorX = anchorX;
-    s.lastAnchorY = anchorY;
-    s.lastTint    = tint;
-    s.lastAlpha   = alpha;
-    layerElems.push_back(ptr);
-    return idx;
+    *reinterpret_cast<const char**>(reinterpret_cast<uintptr_t>(ptr) + 0x100) =
+        (s.textBuf[0] != '\0') ? s.textBuf : GetEmptyFbCString();
+    return InitSlotElement(layerElems, idx, ptr, name, x, y, w, h, visible, anchorX, anchorY, tint, alpha);
 }
 
 // Native RaceUIElementHorizontalThreeSliceEntityData (vft 0x1415C4D88, sizeof 0x130)
@@ -668,19 +632,14 @@ int CreateHorizontalThreeSliceElement(
     float anchorX = 0.5f,
     float anchorY = 0.0f) {
     void* ptr = nullptr;
-    const int idx = AllocSlot(ElementKind::HorizThreeSlice, ptr);
-    if (idx < 0 || !ptr) {
+    const int idx = BeginRaceSlot(
+        ElementKind::HorizThreeSlice, kVtableRaceUIHThreeSliceData, name,
+        x, y, w, h, tint, alpha, visible, anchorX, anchorY, 0.0f, kBlendAlpha, ptr);
+    if (idx < 0) {
         return -1;
     }
-    constexpr uintptr_t vft = kVtableRaceUIHThreeSliceData;
-
     const char* const emptyStr = GetEmptyFbCString();
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
-    UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
-    std::snprintf(s.nameBuf, sizeof(s.nameBuf), "%s", name ? name : "");
-    InitUIElementBase(addr, vft, s.nameBuf, x, y, w, h, visible, anchorX, anchorY);
-    InitRaceUIElementPart(addr, tint, alpha);
-
     *reinterpret_cast<const char**>(addr + 0x100) = (centerTex && centerTex[0]) ? centerTex : emptyStr;
     *reinterpret_cast<int32_t*>(addr + 0x108)     = centerOrient;
     *reinterpret_cast<const char**>(addr + 0x110) = (leftTex && leftTex[0]) ? leftTex : emptyStr;
@@ -689,18 +648,7 @@ int CreateHorizontalThreeSliceElement(
     *reinterpret_cast<const char**>(addr + 0x120) = (rightTex && rightTex[0]) ? rightTex : emptyStr;
     *reinterpret_cast<float*>(addr + 0x128)       = rightW;
     *reinterpret_cast<int32_t*>(addr + 0x12C)     = rightOrient;
-
-    s.lastVisible = visible;
-    s.lastOffsetX = x;
-    s.lastOffsetY = y;
-    s.lastSizeX   = w;
-    s.lastSizeY   = h;
-    s.lastAnchorX = anchorX;
-    s.lastAnchorY = anchorY;
-    s.lastTint    = tint;
-    s.lastAlpha   = alpha;
-    layerElems.push_back(ptr);
-    return idx;
+    return InitSlotElement(layerElems, idx, ptr, name, x, y, w, h, visible, anchorX, anchorY, tint, alpha);
 }
 
 // Native RaceUIElementNineSliceEntityData (vft 0x1415C4DF8, sizeof 0x190)
@@ -736,23 +684,17 @@ int CreateNineSliceElement(
     float anchorY = 0.0f,
     int32_t blendMode = kBlendAlpha) {
     void* ptr = nullptr;
-    const int idx = AllocSlot(ElementKind::NineSlice, ptr);
-    if (idx < 0 || !ptr) {
+    const int idx = BeginRaceSlot(
+        ElementKind::NineSlice, kVtableRaceUINineSliceData, name,
+        x, y, w, h, tint, alpha, visible, anchorX, anchorY, 0.0f, blendMode, ptr);
+    if (idx < 0) {
         return -1;
     }
-    constexpr uintptr_t vft = kVtableRaceUINineSliceData;
-
     const char* const emptyStr = GetEmptyFbCString();
     auto texOrEmpty = [emptyStr](const char* t) noexcept -> const char* {
         return (t && t[0] != '\0') ? t : emptyStr;
     };
-
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
-    UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
-    std::snprintf(s.nameBuf, sizeof(s.nameBuf), "%s", name ? name : "");
-    InitUIElementBase(addr, vft, s.nameBuf, x, y, w, h, visible, anchorX, anchorY);
-    InitRaceUIElementPart(addr, tint, alpha, blendMode);
-
     *reinterpret_cast<const char**>(addr + 0x100) = texOrEmpty(spec.center);
     *reinterpret_cast<int32_t*>(addr + 0x108)     = kTexOrientNormal;
     *reinterpret_cast<const char**>(addr + 0x110) = texOrEmpty(spec.left);
@@ -775,18 +717,7 @@ int CreateNineSliceElement(
     *reinterpret_cast<int32_t*>(addr + 0x178)     = kTexOrientFlipVertical;
     *reinterpret_cast<const char**>(addr + 0x180) = texOrEmpty(spec.botRight);
     *reinterpret_cast<int32_t*>(addr + 0x188)     = kTexOrientFlipBoth;
-
-    s.lastVisible = visible;
-    s.lastOffsetX = x;
-    s.lastOffsetY = y;
-    s.lastSizeX   = w;
-    s.lastSizeY   = h;
-    s.lastAnchorX = anchorX;
-    s.lastAnchorY = anchorY;
-    s.lastTint    = tint;
-    s.lastAlpha   = alpha;
-    layerElems.push_back(ptr);
-    return idx;
+    return InitSlotElement(layerElems, idx, ptr, name, x, y, w, h, visible, anchorX, anchorY, tint, alpha);
 }
 
 // Preset NineSlice specs verified byte-for-byte from shipped NFS Rivals EBX
@@ -886,21 +817,18 @@ int CreateTextElement(
         return -1; // Never instantiate a TextField with a null FontStyle.
     }
     void* ptr = nullptr;
-    const int idx = AllocSlot(ElementKind::TextField, ptr);
-    if (idx < 0 || !ptr) {
+    const uintptr_t vft = squashable ? kVtableRaceUISquashTextData : kVtableRaceUITextFieldData;
+    const int idx = BeginRaceSlot(
+        ElementKind::TextField, vft, name,
+        x, y, w, h, tint, alpha, visible, anchorX, anchorY, 0.0f, kBlendAlpha, ptr);
+    if (idx < 0) {
         return -1;
     }
-    const uintptr_t vft = squashable ? kVtableRaceUISquashTextData : kVtableRaceUITextFieldData;
-
-    const auto addr = reinterpret_cast<uintptr_t>(ptr);
     UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
-    std::snprintf(s.nameBuf, sizeof(s.nameBuf), "%s", name ? name : "");
-    InitUIElementBase(addr, vft, s.nameBuf, x, y, w, h, visible, anchorX, anchorY);
-    InitRaceUIElementPart(addr, tint, alpha);
-
     s.fontTier = fontTier;
     std::snprintf(s.textBuf, sizeof(s.textBuf), "%s", initialText ? initialText : "");
 
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
     // RaceUIElementTextFieldBaseEntityData (+0x100..+0x112) & RaceUIElementTextFieldEntityData (+0x120)
     *reinterpret_cast<void**>(addr + 0x100)       = fontStyle;
     *reinterpret_cast<int32_t*>(addr + 0x108)     = kAlignCenter; // VerticalAlignment
@@ -909,18 +837,7 @@ int CreateTextElement(
     *reinterpret_cast<uint8_t*>(addr + 0x111)     = 0;            // Wordwrap
     *reinterpret_cast<uint8_t*>(addr + 0x112)     = 1;            // ApplyTintToEffects
     *reinterpret_cast<const char**>(addr + 0x120) = s.textBuf;
-
-    s.lastVisible = visible;
-    s.lastOffsetX = x;
-    s.lastOffsetY = y;
-    s.lastSizeX   = w;
-    s.lastSizeY   = h;
-    s.lastAnchorX = anchorX;
-    s.lastAnchorY = anchorY;
-    s.lastTint    = tint;
-    s.lastAlpha   = alpha;
-    layerElems.push_back(ptr);
-    return idx;
+    return InitSlotElement(layerElems, idx, ptr, name, x, y, w, h, visible, anchorX, anchorY, tint, alpha);
 }
 
 int CreateLetterBoxElement(
@@ -931,12 +848,10 @@ int CreateLetterBoxElement(
     if (idx < 0 || !ptr) {
         return -1;
     }
-    constexpr uintptr_t vft = kVtableRaceUILetterBoxData;
-
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
     UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
     std::snprintf(s.nameBuf, sizeof(s.nameBuf), "%s", name ? name : "");
-    InitUIElementBase(addr, vft, s.nameBuf, 0.0f, 0.0f, 1920.0f, 804.0f, false, 0.5f, 0.5f);
+    InitUIElementBase(addr, kVtableRaceUILetterBoxData, s.nameBuf, 0.0f, 0.0f, 1920.0f, 804.0f, false, 0.5f, 0.5f);
     // LetterBox reads UIElementEntityData::Color (+0x50..+0x60) directly -> dark cinema bars
     *reinterpret_cast<float*>(addr + 0x50)   = 0.0f;
     *reinterpret_cast<float*>(addr + 0x54)   = 0.0f;
@@ -944,16 +859,69 @@ int CreateLetterBoxElement(
     *reinterpret_cast<float*>(addr + 0x60)   = 0.94f;
     *reinterpret_cast<float*>(addr + 0xD0)   = 0.0f; // PortionToDraw
     *reinterpret_cast<uint8_t*>(addr + 0xD4) = 0;    // DrawSides
+    return InitSlotElement(layerElems, idx, ptr, name, 0.0f, 0.0f, 1920.0f, 804.0f, false, 0.5f, 0.5f, kColorBlack, 1.0f);
+}
 
-    s.lastVisible = false;
-    s.lastOffsetX = 0.0f;
-    s.lastOffsetY = 0.0f;
-    s.lastSizeX   = 1920.0f;
-    s.lastSizeY   = 804.0f;
-    s.lastAnchorX = 0.5f;
-    s.lastAnchorY = 0.5f;
-    layerElems.push_back(ptr);
-    return idx;
+struct FillDesc {
+    int*        slot;
+    const char* name;
+    float       x, y, w, h;
+    RgbColor    tint;
+    float       alpha;
+    bool        visible = true;
+    float       ax = 0.0f;
+    float       ay = 0.0f;
+    int32_t     blend = kBlendAlpha;
+};
+
+struct BitmapDesc {
+    int*        slot;
+    const char* name;
+    const char* tex;
+    float       x, y, w, h;
+    RgbColor    tint;
+    float       alpha;
+    bool        visible = true;
+    float       ax = 0.0f;
+    float       ay = 0.0f;
+    float       rot = 0.0f;
+    int32_t     blend = kBlendAlpha;
+};
+
+struct TextDesc {
+    int*        slot;
+    uint8_t     tier;
+    const char* name;
+    const char* text;
+    float       x, y, w, h;
+    int32_t     align;
+    RgbColor    tint;
+    float       alpha;
+    bool        visible = true;
+    float       ax = 0.0f;
+    float       ay = 0.0f;
+    bool        squash = false;
+};
+
+void EmitFills(std::vector<void*>& elems, const FillDesc* descs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const auto& d = descs[i];
+        *d.slot = CreateFillElement(elems, d.name, d.x, d.y, d.w, d.h, d.tint, d.alpha, d.visible, d.ax, d.ay, d.blend);
+    }
+}
+
+void EmitBitmaps(std::vector<void*>& elems, const BitmapDesc* descs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const auto& d = descs[i];
+        *d.slot = CreateBitmapElement(elems, d.name, d.tex, d.x, d.y, d.w, d.h, d.tint, d.alpha, d.visible, d.ax, d.ay, d.rot, d.blend);
+    }
+}
+
+void EmitTexts(std::vector<void*>& elems, const HarvestedHudResources& res, const TextDesc* descs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const auto& d = descs[i];
+        *d.slot = CreateTextElement(elems, res, d.tier, d.name, d.text, d.x, d.y, d.w, d.h, d.align, d.tint, d.alpha, d.visible, d.ax, d.ay, d.squash);
+    }
 }
 
 void* CreateLayerData(const char* layerName, const std::vector<void*>& elems) noexcept {
@@ -1019,39 +987,27 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     g_layout.has360ButtonIcons    = res.has360ButtonIcons;
     g_layout.hasPcButtonIcons     = res.hasPcButtonIcons;
 
-    // ------------------------------------------------------------------------
-    // Layer 1: Composition Guides + ALL Background Scrims
-    // CRITICAL (MenuDrivingWidget OBJ[29] parity): ALL scrims (headerFade, footerFade,
-    // drawerLeftFade) MUST live in Layer 1 BEHIND Header/Paginator/Compass/Drawer/Footer
-    // so pure white {1,1,1} text & paginator are NEVER veiled by a 50% black scrim.
-    // ------------------------------------------------------------------------
+    // Layer 1: Composition Guides + ALL Background Scrims (behind Layers 2-4)
     std::vector<void*> layer1Elems;
-    g_layout.letterBox    = CreateLetterBoxElement(layer1Elems, "pm_letterbox");
-    g_layout.gridLines[0] = CreateFillElement(layer1Elems, "pm_grid_v1", 0.0f, 0.0f, 2.0f, 1080.0f, kColorWhite, 0.34f, false, 1.0f / 3.0f, 0.5f);
-    g_layout.gridLines[1] = CreateFillElement(layer1Elems, "pm_grid_v2", 0.0f, 0.0f, 2.0f, 1080.0f, kColorWhite, 0.34f, false, 2.0f / 3.0f, 0.5f);
-    g_layout.gridLines[2] = CreateFillElement(layer1Elems, "pm_grid_h1", 0.0f, 0.0f, 1920.0f, 2.0f, kColorWhite, 0.34f, false, 0.5f, 1.0f / 3.0f);
-    g_layout.gridLines[3] = CreateFillElement(layer1Elems, "pm_grid_h2", 0.0f, 0.0f, 1920.0f, 2.0f, kColorWhite, 0.34f, false, 0.5f, 2.0f / 3.0f);
+    g_layout.letterBox = CreateLetterBoxElement(layer1Elems, "pm_letterbox");
+    const FillDesc kLayer1Fills[] = {
+        {&g_layout.gridLines[0], "pm_grid_v1", 0.0f, 0.0f,    2.0f, 1080.0f, kColorWhite, 0.34f, false, 1.0f / 3.0f, 0.5f},
+        {&g_layout.gridLines[1], "pm_grid_v2", 0.0f, 0.0f,    2.0f, 1080.0f, kColorWhite, 0.34f, false, 2.0f / 3.0f, 0.5f},
+        {&g_layout.gridLines[2], "pm_grid_h1", 0.0f, 0.0f, 1920.0f,    2.0f, kColorWhite, 0.34f, false, 0.5f, 1.0f / 3.0f},
+        {&g_layout.gridLines[3], "pm_grid_h2", 0.0f, 0.0f, 1920.0f,    2.0f, kColorWhite, 0.34f, false, 0.5f, 2.0f / 3.0f},
+    };
+    EmitFills(layer1Elems, kLayer1Fills, std::size(kLayer1Fills));
 
-    // Feathered edge dark gradient scrims behind Layers 2, 3, and 4.
-    g_layout.headerFade = CreateBitmapElement(
-        layer1Elems, "pm_hdr_fade", "fader",
-        0.0f, 0.0f, 3840.0f, 196.0f, kColorBlack, 0.50f, true, 0.5f, 0.0f, 0.0f);
-    g_layout.footerFade = CreateBitmapElement(
-        layer1Elems, "pm_ftr_fade", "fader",
-        0.0f, 0.0f, 3840.0f, 168.0f, kColorBlack, 0.50f, true, 0.5f, 1.0f, 180.0f);
-    g_layout.drawerLeftFade = CreateBitmapElement(
-        layer1Elems, "pm_drw_lfade", "frontend_fill_center_fade",
-        0.0f, 0.0f, 1040.0f, 1080.0f, kColorBlack, 0.50f, true, 0.0f, 0.0f, 0.0f);
+    const BitmapDesc kLayer1Scrims[] = {
+        {&g_layout.headerFade,     "pm_hdr_fade",  "fader",                     0.0f, 0.0f, 3840.0f,  196.0f, kColorBlack, 0.50f, true, 0.5f, 0.0f,   0.0f},
+        {&g_layout.footerFade,     "pm_ftr_fade",  "fader",                     0.0f, 0.0f, 3840.0f,  168.0f, kColorBlack, 0.50f, true, 0.5f, 1.0f, 180.0f},
+        {&g_layout.drawerLeftFade, "pm_drw_lfade", "frontend_fill_center_fade", 0.0f, 0.0f, 1040.0f, 1080.0f, kColorBlack, 0.50f, true, 0.0f, 0.0f,   0.0f},
+    };
+    EmitBitmaps(layer1Elems, kLayer1Scrims, std::size(kLayer1Scrims));
     void* layer1 = CreateLayerData("PM_Layer_Guides_Scrims", layer1Elems);
 
-    // ------------------------------------------------------------------------
-    // Layer 2: Exact MenuOverlayBaseWidget / MenuOverlayWidget Header & Paginator,
-    //          Unified Ghost Games Dual-Axis Visual Optical Compass (Focal Length + Aperture),
-    //          Borderless PersistentProfileInfo-Styled Top-Right Status & Viewfinder Reticle
-    // ------------------------------------------------------------------------
+    // Layer 2: Header, Paginator, Dual-Axis Optical Compass, Status & Reticle
     std::vector<void*> layer2Elems;
-
-    // Exact MenuOverlayBaseWidget header 3-slice rule (Offset=(0, 68), Size=(1784, 104), Alpha=0.50)
     g_layout.headerRule = CreateHorizontalThreeSliceElement(
         layer2Elems, "pm_hdr_rule",
         "HeaderSection", kTexOrientNormal,
@@ -1060,23 +1016,16 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         0.0f, 68.0f, 1784.0f, 104.0f, kColorWhite, 0.50f, true, 0.5f, 0.0f);
     g_layout.headerRuleFall = CreateFillElement(
         layer2Elems, "pm_hdr_divf", 0.0f, 158.0f, 1728.0f, 1.0f, kColorWhite, 0.50f, false, 0.5f, 0.0f);
-
-    // Top-Left: Exact MenuOverlayBaseWidget OBJ[3] breadcrumb, pure white {1,1,1} @ 1.0, Y=72, X=192.
-    // Uses RaceUIElementSquashableTextFieldEntityData (0x1415C5030, W=420 -> X=[192..612]) so it clears top-center compass cleanly.
     g_layout.headerTitle = CreateTextElement(
         layer2Elems, res, 4, "pm_hdr_title", kTabBreadcrumbTitles[0],
-        kMarginX, 72.0f, 420.0f, 48.0f, kAlignLeft, kColorWhite, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
+        kMarginX, 72.0f, 420.0f, 48.0f, kAlignLeft, kColorWhite, 1.00f, true, 0.0f, 0.0f, true);
 
-    // Exact MenuOverlayWidget Tab Paginator (ZERO animation, Color.Alpha = 1.00):
-    // ButtonText uses Tier 1 FrontEndButtons (24pt), 42px NineSlice (Y=114), 32px text (Y=118),
-    // matching vanilla MAP widths: "Page Up" = 78px, "Page Down" = 100px;
-    // LB/RB use 70x40 -> 40x22.86 proportional fit inside LeftAlignButton 40x40 box centered at Y=134.
     g_layout.headerLbBg = CreateNineSliceElement(
         layer2Elems, "pm_hdr_lb_bg", kSpecPillFill,
         kMarginX - kNineSliceBleed, 114.0f, 78.0f + 2.0f * kNineSliceBleed, 42.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
     g_layout.headerLbText = CreateTextElement(
         layer2Elems, res, 1, "pm_hdr_lb_tx", "Page Up",
-        kMarginX + 2.0f, 118.0f, 74.0f, 32.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
+        kMarginX + 2.0f, 118.0f, 74.0f, 32.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, true);
     g_layout.headerLbIcon = CreateBitmapElement(
         layer2Elems, "pm_hdr_lb_ic", "ID_CONTROL_ID_BUTTON_LEFT_1",
         kMarginX, 122.57f, 40.0f, 22.86f, kColorWhite, 1.00f, false, 0.0f, 0.0f);
@@ -1089,79 +1038,52 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
             238.0f + static_cast<float>(t) * 30.0f, 122.0f, 24.0f, 24.0f,
             kColorWhite, 0.50f, true, 0.0f, 0.0f);
     }
-    // Instant-snap solid pure white "TabBox" active tab square (MenuOverlayWidget OBJ[6])
     g_layout.headerTabHi = CreateBitmapElement(
         layer2Elems, "pm_tpip_hi", "TabBox",
         238.0f, 122.0f, 24.0f, 24.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
-
     g_layout.headerRbBg = CreateNineSliceElement(
         layer2Elems, "pm_hdr_rb_bg", kSpecPillFill,
         378.0f - kNineSliceBleed, 114.0f, 100.0f + 2.0f * kNineSliceBleed, 42.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
     g_layout.headerRbText = CreateTextElement(
         layer2Elems, res, 1, "pm_hdr_rb_tx", "Page Down",
-        378.0f + 2.0f, 118.0f, 96.0f, 32.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
+        378.0f + 2.0f, 118.0f, 96.0f, 32.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, true);
     g_layout.headerRbIcon = CreateBitmapElement(
         layer2Elems, "pm_hdr_rb_ic", "ID_CONTROL_ID_BUTTON_RIGHT_1",
         328.0f, 122.57f, 40.0f, 22.86f, kColorWhite, 1.00f, false, 0.0f, 0.0f);
 
-    // ------------------------------------------------------------------------
-    // Top-Center: Unified Ghost Games Dual-Axis Visual Optical Compass
-    // Centered cleanly between headerTitle (X<=612) & status (X>=1394), above HeaderSection (Y=158).
-    // Soft bilateral-fading reward_line housing (ZERO boxy card, ZERO "28mm | f/5.6" text line):
-    //   Upper Scale (Y=58..99):  11 real 35mm primes (14..200mm) + ticks + downward arrow needle (-90 deg)
-    //   Center Spine (Y=100):    reward_line optical horizon + symmetric DoF-aperture iris bar (wide f/1.4 -> narrow f/22)
-    //   Lower Scale (Y=103..144): 9 physical f-stops (1.4..22) + ticks + upward arrow needle (+90 deg)
-    // ------------------------------------------------------------------------
-    g_layout.compassBackdrop = CreateBitmapElement(
-        layer2Elems, "pm_cmp_bg", "reward_line",
-        0.0f, kCompassTopY, 740.0f, 90.0f, kColorBlack, 0.44f, true, 0.5f, 0.0f, 0.0f);
-    g_layout.compassTopRule = CreateBitmapElement(
-        layer2Elems, "pm_cmp_tr", "reward_line",
-        0.0f, kCompassTopY, 640.0f, 1.0f, kColorWhite, 0.22f, true, 0.5f, 0.0f, 0.0f);
-    g_layout.compassBotRule = CreateBitmapElement(
-        layer2Elems, "pm_cmp_br", "reward_line",
-        0.0f, kCompassTopY + 89.0f, 640.0f, 1.0f, kColorWhite, 0.22f, true, 0.5f, 0.0f, 0.0f);
-    g_layout.compassFocalFlash = CreateBitmapElement(
-        layer2Elems, "pm_cmp_ffl", "reward_line",
-        0.0f, kCompassTopY + 2.0f, 560.0f, 41.0f, kColorIceFrost, 0.0f, false, 0.5f, 0.0f, 0.0f, kBlendAdditive);
-    g_layout.compassApertureFlash = CreateBitmapElement(
-        layer2Elems, "pm_cmp_afl", "reward_line",
-        0.0f, kCompassSpineY + 2.0f, 560.0f, 41.0f, kColorIceFrost, 0.0f, false, 0.5f, 0.0f, 0.0f, kBlendAdditive);
+    const BitmapDesc kCompassBgs[] = {
+        {&g_layout.compassBackdrop,      "pm_cmp_bg",  "reward_line", 0.0f, kCompassTopY,           740.0f, 90.0f, kColorBlack,    0.44f, true,  0.5f, 0.0f, 0.0f, kBlendAlpha},
+        {&g_layout.compassTopRule,       "pm_cmp_tr",  "reward_line", 0.0f, kCompassTopY,           640.0f,  1.0f, kColorWhite,    0.22f, true,  0.5f, 0.0f, 0.0f, kBlendAlpha},
+        {&g_layout.compassBotRule,       "pm_cmp_br",  "reward_line", 0.0f, kCompassTopY + 89.0f,   640.0f,  1.0f, kColorWhite,    0.22f, true,  0.5f, 0.0f, 0.0f, kBlendAlpha},
+        {&g_layout.compassFocalFlash,    "pm_cmp_ffl", "reward_line", 0.0f, kCompassTopY + 2.0f,    560.0f, 41.0f, kColorIceFrost, 0.0f,  false, 0.5f, 0.0f, 0.0f, kBlendAdditive},
+        {&g_layout.compassApertureFlash, "pm_cmp_afl", "reward_line", 0.0f, kCompassSpineY + 2.0f,  560.0f, 41.0f, kColorIceFrost, 0.0f,  false, 0.5f, 0.0f, 0.0f, kBlendAdditive},
+    };
+    EmitBitmaps(layer2Elems, kCompassBgs, std::size(kCompassBgs));
 
-    // Subtle frosted highlight pills behind active prime & active f-stop numerals (gliding smoothly)
-    g_layout.compassFocalGlow = CreateFillElement(
-        layer2Elems, "pm_cmp_fgl", 0.0f, kCompassTopY + 5.0f, 38.0f, 22.0f, kColorIceFrost, 0.24f, true, 0.5f, 0.0f);
-    g_layout.compassApertureGlow = CreateFillElement(
-        layer2Elems, "pm_cmp_agl", 0.0f, kCompassSpineY + 18.0f, 40.0f, 22.0f, kColorIceFrost, 0.24f, true, 0.5f, 0.0f);
+    const FillDesc kCompassGlows[] = {
+        {&g_layout.compassFocalGlow,    "pm_cmp_fgl", 0.0f, kCompassTopY + 5.0f,    38.0f, 22.0f, kColorIceFrost, 0.24f, true, 0.5f, 0.0f},
+        {&g_layout.compassApertureGlow, "pm_cmp_agl", 0.0f, kCompassSpineY + 18.0f, 40.0f, 22.0f, kColorIceFrost, 0.24f, true, 0.5f, 0.0f},
+    };
+    EmitFills(layer2Elems, kCompassGlows, std::size(kCompassGlows));
 
-    // Central optical horizon spine (508px -> [-254..+254], cleanly clearing left Focus & right EV flanks)
     g_layout.compassSpine = CreateBitmapElement(
         layer2Elems, "pm_cmp_spn", "reward_line",
         0.0f, kCompassSpineY, 508.0f, 2.0f, kColorWhite, 0.55f, true, 0.5f, 0.0f, 0.0f);
-    g_layout.compassIrisBar = CreateFillElement(
-        layer2Elems, "pm_cmp_irs", 0.0f, kCompassSpineY, 240.0f, 3.0f, kColorIceFrost, 0.88f, true, 0.5f, 0.0f);
-    g_layout.compassIrisLeftCap = CreateFillElement(
-        layer2Elems, "pm_cmp_ilc", 0.0f, kCompassSpineY - 3.0f, 2.0f, 9.0f, kColorWhite, 0.90f, true, 0.5f, 0.0f);
-    g_layout.compassIrisRightCap = CreateFillElement(
-        layer2Elems, "pm_cmp_irc", 0.0f, kCompassSpineY - 3.0f, 2.0f, 9.0f, kColorWhite, 0.90f, true, 0.5f, 0.0f);
 
-    // Tiny crisp optical scale unit caps ("mm" upper-left, "f/" lower-left) right-aligned cleanly at relX=-260 (X=700)
-    g_layout.compassFocalUnit = CreateTextElement(
-        layer2Elems, res, 0, "pm_cmp_fu", "mm",
-        -278.0f, kCompassTopY + 5.0f, 36.0f, 22.0f, kAlignRight, kColorSoftWhite, 0.45f, true, 0.5f, 0.0f);
-    g_layout.compassApertureUnit = CreateTextElement(
-        layer2Elems, res, 0, "pm_cmp_au", "f/",
-        -278.0f, kCompassSpineY + 18.0f, 36.0f, 22.0f, kAlignRight, kColorSoftWhite, 0.45f, true, 0.5f, 0.0f);
+    const FillDesc kCompassIris[] = {
+        {&g_layout.compassIrisBar,      "pm_cmp_irs", 0.0f, kCompassSpineY,        240.0f, 3.0f, kColorIceFrost, 0.88f, true, 0.5f, 0.0f},
+        {&g_layout.compassIrisLeftCap,  "pm_cmp_ilc", 0.0f, kCompassSpineY - 3.0f,   2.0f, 9.0f, kColorWhite,    0.90f, true, 0.5f, 0.0f},
+        {&g_layout.compassIrisRightCap, "pm_cmp_irc", 0.0f, kCompassSpineY - 3.0f,   2.0f, 9.0f, kColorWhite,    0.90f, true, 0.5f, 0.0f},
+    };
+    EmitFills(layer2Elems, kCompassIris, std::size(kCompassIris));
 
-    // Symmetrical compass horizon-spine flanks (Y=89..111, centered at Y=100, ZERO overlap with headerTitle X<=612 or status X>=1394):
-    //   Left flank  (Focus): relX=-302, W=84 -> X=[616..700], right-aligned flush with "mm" & "f/" at X=700
-    //   Right flank (EV):    relX=+302, W=84 -> X=[1220..1304], left-aligned symmetrically at X=1220
-    g_layout.compassFocusText = CreateTextElement(
-        layer2Elems, res, 0, "pm_cmp_foc", "AF 4.2m",
-        -302.0f, kCompassSpineY - 11.0f, 84.0f, 22.0f, kAlignRight, kColorSoftWhite, 0.62f, true, 0.5f, 0.0f, /*squashable=*/true);
-    g_layout.compassEvText = CreateTextElement(
-        layer2Elems, res, 0, "pm_cmp_ev", "0.0 EV",
-        302.0f, kCompassSpineY - 11.0f, 84.0f, 22.0f, kAlignLeft, kColorSoftWhite, 0.52f, true, 0.5f, 0.0f, /*squashable=*/true);
+    const TextDesc kCompassLabels[] = {
+        {&g_layout.compassFocalUnit,    0, "pm_cmp_fu",  "mm",     -278.0f, kCompassTopY + 5.0f,    36.0f, 22.0f, kAlignRight, kColorSoftWhite, 0.45f, true, 0.5f, 0.0f, false},
+        {&g_layout.compassApertureUnit, 0, "pm_cmp_au",  "f/",     -278.0f, kCompassSpineY + 18.0f, 36.0f, 22.0f, kAlignRight, kColorSoftWhite, 0.45f, true, 0.5f, 0.0f, false},
+        {&g_layout.compassFocusText,    0, "pm_cmp_foc", "AF 4.2m",-302.0f, kCompassSpineY - 11.0f, 84.0f, 22.0f, kAlignRight, kColorSoftWhite, 0.62f, true, 0.5f, 0.0f, true},
+        {&g_layout.compassEvText,       0, "pm_cmp_ev",  "0.0 EV",  302.0f, kCompassSpineY - 11.0f, 84.0f, 22.0f, kAlignLeft,  kColorSoftWhite, 0.52f, true, 0.5f, 0.0f, true},
+    };
+    EmitTexts(layer2Elems, res, kCompassLabels, std::size(kCompassLabels));
 
     // Upper Scale: 11 real 35mm prime ticks & numerals
     for (int i = 0; i < PhotoModeUiViewModel::kPrimeCount; ++i) {
@@ -1197,103 +1119,79 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
             relX, kCompassSpineY + 18.0f, 48.0f, 22.0f, kAlignCenter, kColorWhite, 0.40f, true, 0.5f, 0.0f);
     }
 
-    // Crisp dual pointer needles: downward ("arrow" Rot=-90 deg) for Focal Length, upward ("arrow" Rot=+90 deg) for Aperture.
-    g_layout.compassFocalNeedle = CreateBitmapElement(
-        layer2Elems, "pm_cmp_fnd", "arrow",
-        0.0f, kCompassSpineY - 14.0f, 12.0f, 12.0f, kColorWhite, 1.00f, true, 0.5f, 0.0f, -90.0f);
-    g_layout.compassApertureNeedle = CreateBitmapElement(
-        layer2Elems, "pm_cmp_and", "arrow",
-        0.0f, kCompassSpineY + 4.0f, 12.0f, 12.0f, kColorWhite, 1.00f, true, 0.5f, 0.0f, 90.0f);
+    const BitmapDesc kCompassNeedles[] = {
+        {&g_layout.compassFocalNeedle,    "pm_cmp_fnd", "arrow", 0.0f, kCompassSpineY - 14.0f, 12.0f, 12.0f, kColorWhite, 1.00f, true, 0.5f, 0.0f, -90.0f},
+        {&g_layout.compassApertureNeedle, "pm_cmp_and", "arrow", 0.0f, kCompassSpineY + 4.0f,  12.0f, 12.0f, kColorWhite, 1.00f, true, 0.5f, 0.0f,  90.0f},
+    };
+    EmitBitmaps(layer2Elems, kCompassNeedles, std::size(kCompassNeedles));
 
-    // Top-Right: Clean Borderless PersistentProfileInfoWidget-styled Status (exact MenuOverlayWidget OBJ[9] Offset=(-166, 74))
-    g_layout.statusModeText = CreateTextElement(
-        layer2Elems, res, 3, "pm_st_md", "ORBIT CAMERA",
-        -kProfileRightMarginX, 74.0f, 360.0f, 36.0f, kAlignRight, kColorWhite, 1.00f, true, 1.0f, 0.0f);
-    g_layout.statusStateText = CreateTextElement(
-        layer2Elems, res, 1, "pm_st_tx", "PAUSED",
-        -kProfileRightMarginX, 112.0f, 360.0f, 28.0f, kAlignRight, kColorGoldSp, 1.00f, true, 1.0f, 0.0f);
+    const TextDesc kStatusTexts[] = {
+        {&g_layout.statusModeText,  3, "pm_st_md", "ORBIT CAMERA", -kProfileRightMarginX,  74.0f, 360.0f, 36.0f, kAlignRight, kColorWhite,  1.00f, true, 1.0f, 0.0f, false},
+        {&g_layout.statusStateText, 1, "pm_st_tx", "PAUSED",       -kProfileRightMarginX, 112.0f, 360.0f, 28.0f, kAlignRight, kColorGoldSp, 1.00f, true, 1.0f, 0.0f, false},
+    };
+    EmitTexts(layer2Elems, res, kStatusTexts, std::size(kStatusTexts));
 
-    // Ultra-Minimal Leica/Sony Center Frame + Working Split Artificial Horizon (13 slots, Anchor=(0.5, 0.5) -> exact 960x540)
-    //   1. 4 delicate 1.5px corner L-brackets (zero-overlap corners, 11px outer legs framing clean 72x48px 3:2 box)
-    //   2. 1 pinpoint 2x2px center focus dot at exact (960, 540)
-    //   3. 2 static horizontal level reference ticks flanking left/right at (-50, 0) & (+50, 0) (12x1.5px)
-    //   4. 2 live rotating collinear horizon wings (20x1.5px, Offset=(0,0), orbit radius +/-26px -> open +/-16px center gap)
-    g_layout.reticleCorners[0] = CreateFillElement(layer2Elems, "pm_ret_tl_h", -30.50f, -23.25f, 11.0f, 1.5f, kColorWhite, 0.40f, true, 0.5f, 0.5f);
-    g_layout.reticleCorners[1] = CreateFillElement(layer2Elems, "pm_ret_tl_v", -35.25f, -17.75f,  1.5f, 9.5f, kColorWhite, 0.40f, true, 0.5f, 0.5f);
-    g_layout.reticleCorners[2] = CreateFillElement(layer2Elems, "pm_ret_tr_h",  30.50f, -23.25f, 11.0f, 1.5f, kColorWhite, 0.40f, true, 0.5f, 0.5f);
-    g_layout.reticleCorners[3] = CreateFillElement(layer2Elems, "pm_ret_tr_v",  35.25f, -17.75f,  1.5f, 9.5f, kColorWhite, 0.40f, true, 0.5f, 0.5f);
-    g_layout.reticleCorners[4] = CreateFillElement(layer2Elems, "pm_ret_bl_h", -30.50f,  23.25f, 11.0f, 1.5f, kColorWhite, 0.40f, true, 0.5f, 0.5f);
-    g_layout.reticleCorners[5] = CreateFillElement(layer2Elems, "pm_ret_bl_v", -35.25f,  17.75f,  1.5f, 9.5f, kColorWhite, 0.40f, true, 0.5f, 0.5f);
-    g_layout.reticleCorners[6] = CreateFillElement(layer2Elems, "pm_ret_br_h",  30.50f,  23.25f, 11.0f, 1.5f, kColorWhite, 0.40f, true, 0.5f, 0.5f);
-    g_layout.reticleCorners[7] = CreateFillElement(layer2Elems, "pm_ret_br_v",  35.25f,  17.75f,  1.5f, 9.5f, kColorWhite, 0.40f, true, 0.5f, 0.5f);
-    g_layout.reticleCenterDot  = CreateFillElement(layer2Elems, "pm_ret_dot",    0.00f,   0.00f,  2.0f, 2.0f, kColorWhite, 0.55f, true, 0.5f, 0.5f);
-
-    g_layout.horizonRef[0]  = CreateFillElement(layer2Elems, "pm_hor_rl", -50.0f, 0.0f, 12.0f, 1.5f, kColorWhite,     0.34f, true, 0.5f, 0.5f);
-    g_layout.horizonRef[1]  = CreateFillElement(layer2Elems, "pm_hor_rr",  50.0f, 0.0f, 12.0f, 1.5f, kColorWhite,     0.34f, true, 0.5f, 0.5f);
-    g_layout.horizonBars[0] = CreateFillElement(layer2Elems, "pm_hor_bl",   0.0f, 0.0f, 20.0f, 1.5f, kColorLevelLock, 0.78f, true, 0.5f, 0.5f);
-    g_layout.horizonBars[1] = CreateFillElement(layer2Elems, "pm_hor_br",   0.0f, 0.0f, 20.0f, 1.5f, kColorLevelLock, 0.78f, true, 0.5f, 0.5f);
+    const FillDesc kReticleFills[] = {
+        {&g_layout.reticleCorners[0], "pm_ret_tl_h", -30.50f, -23.25f, 11.0f, 1.5f, kColorWhite,     0.40f, true, 0.5f, 0.5f},
+        {&g_layout.reticleCorners[1], "pm_ret_tl_v", -35.25f, -17.75f,  1.5f, 9.5f, kColorWhite,     0.40f, true, 0.5f, 0.5f},
+        {&g_layout.reticleCorners[2], "pm_ret_tr_h",  30.50f, -23.25f, 11.0f, 1.5f, kColorWhite,     0.40f, true, 0.5f, 0.5f},
+        {&g_layout.reticleCorners[3], "pm_ret_tr_v",  35.25f, -17.75f,  1.5f, 9.5f, kColorWhite,     0.40f, true, 0.5f, 0.5f},
+        {&g_layout.reticleCorners[4], "pm_ret_bl_h", -30.50f,  23.25f, 11.0f, 1.5f, kColorWhite,     0.40f, true, 0.5f, 0.5f},
+        {&g_layout.reticleCorners[5], "pm_ret_bl_v", -35.25f,  17.75f,  1.5f, 9.5f, kColorWhite,     0.40f, true, 0.5f, 0.5f},
+        {&g_layout.reticleCorners[6], "pm_ret_br_h",  30.50f,  23.25f, 11.0f, 1.5f, kColorWhite,     0.40f, true, 0.5f, 0.5f},
+        {&g_layout.reticleCorners[7], "pm_ret_br_v",  35.25f,  17.75f,  1.5f, 9.5f, kColorWhite,     0.40f, true, 0.5f, 0.5f},
+        {&g_layout.reticleCenterDot,  "pm_ret_dot",    0.00f,   0.00f,  2.0f, 2.0f, kColorWhite,     0.55f, true, 0.5f, 0.5f},
+        {&g_layout.horizonRef[0],     "pm_hor_rl",   -50.0f,    0.0f,  12.0f, 1.5f, kColorWhite,     0.34f, true, 0.5f, 0.5f},
+        {&g_layout.horizonRef[1],     "pm_hor_rr",    50.0f,    0.0f,  12.0f, 1.5f, kColorWhite,     0.34f, true, 0.5f, 0.5f},
+        {&g_layout.horizonBars[0],    "pm_hor_bl",     0.0f,    0.0f,  20.0f, 1.5f, kColorLevelLock, 0.78f, true, 0.5f, 0.5f},
+        {&g_layout.horizonBars[1],    "pm_hor_br",     0.0f,    0.0f,  20.0f, 1.5f, kColorLevelLock, 0.78f, true, 0.5f, 0.5f},
+    };
+    EmitFills(layer2Elems, kReticleFills, std::size(kReticleFills));
 
     void* layer2 = CreateLayerData("PM_Layer_Header_Compass", layer2Elems);
 
-    // ------------------------------------------------------------------------
-    // Layer 3: Borderless Left Settings List (100% Shipped Vanilla ALL DRIVE / PC SETTINGS Parity)
-    // Exact UIMenuButtonBackground (6 layers, center-pivoted Scale.y unfold + 0.95 recoil, ZERO sliding)
-    // + UIMenuSelectorButton / UIMenuSliderButton (32pt Idle @ 0.50 -> 45/40pt Selected @ 1.00)
-    // ------------------------------------------------------------------------
+    // Layer 3: Borderless Left Settings List
     std::vector<void*> layer3Elems;
-
-    // Exact UIMenuButtonBackground right-fading frosted highlight + RGB additive chromatic outline (778x64 -> 792x78 at -7,-7)
     g_layout.drawerSel = CreateRivalsChromaticPanel(
         layer3Elems, "pm_dsel",
         kListX, kListFirstRowY, kListW, kListRowH,
         kColorIceFrost, 0.50f, 1.00f, 0.75f, true, 0.0f, 0.0f);
-
-    // Exact UIMenuButtonBackground OBJ[2] Flash sweep overlay (AlphaBlend, {1,1,1}, 792x78 at -7,-7, RightWidth=0)
     g_layout.drawerSelFlash = CreateNineSliceElement(
         layer3Elems, "pm_dsel_fl", kSpecFadeFill,
         kListX - kNineSliceBleed, kListFirstRowY - kNineSliceBleed,
         kListW + 2.0f * kNineSliceBleed, kListRowH + 2.0f * kNineSliceBleed,
         kColorWhite, 0.0f, false, 0.0f, 0.0f, kBlendAlpha);
-
-    // Exact UIMenuSelectorButton/SliderButton Selected label (Tier 4 45pt/40pt, Offset=(24, -2), Alpha=1.00, 0ms snap)
     g_layout.drawerSelLabel = CreateTextElement(
         layer3Elems, res, 4, "pm_dsel_lbl", "",
         kListLabelX, kListFirstRowY - 2.0f, kListLabelW, kListRowH,
-        kAlignLeft, kColorWhite, 1.00f, false, 0.0f, 0.0f, /*squashable=*/true);
+        kAlignLeft, kColorWhite, 1.00f, false, 0.0f, 0.0f, true);
 
-    // Exact UIMenuSelectorButton & UIMenuSliderButton flanking "arrow" chevrons (24x24, ry+20, Rot=0 / 180 deg)
-    g_layout.drawerSelLeftArrow = CreateBitmapElement(
-        layer3Elems, "pm_sarr_l", "arrow",
-        kListLeftArrowX, kListFirstRowY + 20.0f, 24.0f, 24.0f, kColorWhite, 1.00f, false, 0.0f, 0.0f, 0.0f);
-    g_layout.drawerSelRightArrow = CreateBitmapElement(
-        layer3Elems, "pm_sarr_r", "arrow",
-        kListRightArrowX, kListFirstRowY + 20.0f, 24.0f, 24.0f, kColorWhite, 1.00f, false, 0.0f, 0.0f, 180.0f);
+    const BitmapDesc kSelArrows[] = {
+        {&g_layout.drawerSelLeftArrow,  "pm_sarr_l", "arrow", kListLeftArrowX,  kListFirstRowY + 20.0f, 24.0f, 24.0f, kColorWhite, 1.00f, false, 0.0f, 0.0f,   0.0f},
+        {&g_layout.drawerSelRightArrow, "pm_sarr_r", "arrow", kListRightArrowX, kListFirstRowY + 20.0f, 24.0f, 24.0f, kColorWhite, 1.00f, false, 0.0f, 0.0f, 180.0f},
+    };
+    EmitBitmaps(layer3Elems, kSelArrows, std::size(kSelArrows));
 
-    // Selected-row-only exact vanilla UIMenuSliderButton barBG (224x8 @ 0.25) + bar (224x8 @ 1.00) at ry + 28,
-    // plus subtle bipolar zeroTick (2x12) and crisp live value readout cleanly outside right arrow (X=936, zero overlap)
-    g_layout.drawerSelSliderTrack = CreateFillElement(
-        layer3Elems, "pm_strk", kListValueX, kListFirstRowY + 28.0f, kListValueW, 8.0f, kColorWhite, 0.25f, false, 0.0f, 0.0f);
-    g_layout.drawerSelSliderFill = CreateFillElement(
-        layer3Elems, "pm_sfil", kListValueX, kListFirstRowY + 28.0f, 112.0f, 8.0f, kColorWhite, 1.00f, false, 0.0f, 0.0f);
-    g_layout.drawerSelSliderZeroTick = CreateFillElement(
-        layer3Elems, "pm_szro", kListValueX + kListValueW * 0.5f - 1.0f, kListFirstRowY + 26.0f, 2.0f, 12.0f, kColorWhite, 0.72f, false, 0.0f, 0.0f);
+    const FillDesc kSelSliderFills[] = {
+        {&g_layout.drawerSelSliderTrack,    "pm_strk", kListValueX,                       kListFirstRowY + 28.0f, kListValueW, 8.0f,  kColorWhite, 0.25f, false, 0.0f, 0.0f},
+        {&g_layout.drawerSelSliderFill,     "pm_sfil", kListValueX,                       kListFirstRowY + 28.0f, 112.0f,      8.0f,  kColorWhite, 1.00f, false, 0.0f, 0.0f},
+        {&g_layout.drawerSelSliderZeroTick, "pm_szro", kListValueX + kListValueW * 0.5f - 1.0f, kListFirstRowY + 26.0f, 2.0f, 12.0f, kColorWhite, 0.72f, false, 0.0f, 0.0f},
+    };
+    EmitFills(layer3Elems, kSelSliderFills, std::size(kSelSliderFills));
+
     g_layout.drawerSelSliderVal = CreateTextElement(
         layer3Elems, res, 1, "pm_sval", "",
         kListSliderValX, kListFirstRowY, kListSliderValW, kListRowH,
-        kAlignLeft, kColorWhite, 0.96f, false, 0.0f, 0.0f, /*squashable=*/true);
+        kAlignLeft, kColorWhite, 0.96f, false, 0.0f, 0.0f, true);
 
-    // Exact SubMenuSettingsDisplayWidget OBJ[2,3] scroll arrows: "WhiteArrow" (32x32, Alpha=1.0, Rot=-90 Up / +90 Down), fallback "NavArrow"
     const char* scrollTex = res.hasEasyDriveTextures ? "WhiteArrow" : "NavArrow";
     const float scrollW   = res.hasEasyDriveTextures ? 32.0f : 12.0f;
     const float scrollH   = res.hasEasyDriveTextures ? 32.0f : 24.0f;
-    g_layout.drawerScrollUp = CreateBitmapElement(
-        layer3Elems, "pm_scr_up", scrollTex,
-        kListX + kListW * 0.5f - scrollW * 0.5f, kListFirstRowY - scrollH - 4.0f, scrollW, scrollH,
-        kColorWhite, 1.00f, false, 0.0f, 0.0f, -90.0f);
-    g_layout.drawerScrollDown = CreateBitmapElement(
-        layer3Elems, "pm_scr_dn", scrollTex,
-        kListX + kListW * 0.5f - scrollW * 0.5f, kListFirstRowY + 8.0f * kListRowPitch + kListRowH + 8.0f, scrollW, scrollH,
-        kColorWhite, 1.00f, false, 0.0f, 0.0f, 90.0f);
+    const BitmapDesc kScrollArrows[] = {
+        {&g_layout.drawerScrollUp,   "pm_scr_up", scrollTex, kListX + kListW * 0.5f - scrollW * 0.5f, kListFirstRowY - scrollH - 4.0f,                      scrollW, scrollH, kColorWhite, 1.00f, false, 0.0f, 0.0f, -90.0f},
+        {&g_layout.drawerScrollDown, "pm_scr_dn", scrollTex, kListX + kListW * 0.5f - scrollW * 0.5f, kListFirstRowY + 8.0f * kListRowPitch + kListRowH + 8.0f, scrollW, scrollH, kColorWhite, 1.00f, false, 0.0f, 0.0f,  90.0f},
+    };
+    EmitBitmaps(layer3Elems, kScrollArrows, std::size(kScrollArrows));
 
     for (int r = 0; r < PhotoModeUiViewModel::kMaxVisibleRows; ++r) {
         const float ry = kListFirstRowY + static_cast<float>(r) * kListRowPitch;
@@ -1303,22 +1201,15 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         std::snprintf(nLck, sizeof(nLck), "pm_rlck_%d", r);
 
         auto& slot    = g_layout.drawerRows[r];
-        // Tier 3 (32pt FrontEndSubtitle / NotificationMessage): exact Idle label (Alpha=0.50)
-        slot.label    = CreateTextElement(layer3Elems, res, 3, nLbl, "", kListLabelX, ry, kListLabelW, kListRowH, kAlignLeft, kColorWhite, 0.50f, false, 0.0f, 0.0f, /*squashable=*/true);
-        // Tier 3 (32pt squashable): exact UIMenuSquashableSelectorButton & Idle Slider percent value (Alpha=0.50 idle / 1.00 selected)
-        slot.value    = CreateTextElement(layer3Elems, res, 3, nVal, "", kListValueX, ry, kListValueW, kListRowH, kAlignCenter, kColorWhite, 0.50f, false, 0.0f, 0.0f, /*squashable=*/true);
+        slot.label    = CreateTextElement(layer3Elems, res, 3, nLbl, "", kListLabelX, ry, kListLabelW, kListRowH, kAlignLeft, kColorWhite, 0.50f, false, 0.0f, 0.0f, true);
+        slot.value    = CreateTextElement(layer3Elems, res, 3, nVal, "", kListValueX, ry, kListValueW, kListRowH, kAlignCenter, kColorWhite, 0.50f, false, 0.0f, 0.0f, true);
         slot.lockIcon = CreateBitmapElement(layer3Elems, nLck, "item_locked", kListValueX - 32.0f, ry + 21.0f, 22.0f, 22.0f, kColorWhite, 0.30f, false, 0.0f, 0.0f);
     }
 
     void* layer3 = CreateLayerData("PM_Layer_Drawer", layer3Elems);
 
-    // ------------------------------------------------------------------------
-    // Layer 4: Exact MenuOverlayBaseWidget Footer (CenterOrientation = FlipVertical, Alpha=0.50),
-    //          7 Context-Aware Uncrowded Vanilla Prompts (Y=958, Alpha=0.75, 8px/24px gaps),
-    //          Exact SharedTier1NotificationOneLineWidget Toast & Shutter Flash
-    // ------------------------------------------------------------------------
+    // Layer 4: Footer, Prompts, Toast Banner & Shutter Flash
     std::vector<void*> layer4Elems;
-    // Exact MenuOverlayBaseWidget footer (Offset=(0, -68), Center=HeaderSection FlipVertical, Ends=HeaderEnd FlipV/FlipBoth, Alpha=0.50)
     g_layout.footerRule = CreateHorizontalThreeSliceElement(
         layer4Elems, "pm_ftr_rule",
         "HeaderSection", kTexOrientFlipVertical,
@@ -1328,7 +1219,6 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     g_layout.footerRuleFall = CreateFillElement(
         layer4Elems, "pm_ftr_divf", 0.0f, -158.0f, 1728.0f, 1.0f, kColorWhite, 0.50f, false, 0.5f, 1.0f);
 
-    // 8 dynamically positioned prompt slots (Anchor=(0, 1), centerline exact Y=958 / -122 from bottom, Alpha=0.75)
     for (int i = 0; i < PhotoModeUiLayout::kPromptCount; ++i) {
         char nKBg[32]{}, nKTxt[32]{}, nKIco[32]{}, nLbl[32]{};
         std::snprintf(nKBg,  sizeof(nKBg),  "pm_pkbg_%d", i);
@@ -1336,48 +1226,34 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         std::snprintf(nKIco, sizeof(nKIco), "pm_pkic_%d", i);
         std::snprintf(nLbl,  sizeof(nLbl),  "pm_plb_%d",  i);
 
-        // Exact UI/Core/Input/ButtonText (16px NineSlice H=42 @ Y=-100, Tier 1 FrontEndButtons 24pt H=32 @ Y=-106)
-        // and MenuOverlayWidget exit/prompt1..5 Color.Alpha = 0.75 across icon, pill bg, pill text, and label.
         g_layout.promptKeyBg[i] = CreateNineSliceElement(
             layer4Elems, nKBg, kSpecPillFill,
             kMarginX - kNineSliceBleed, -100.0f, 42.0f, 42.0f, kColorWhite, 0.75f, false, 0.0f, 1.0f);
         g_layout.promptKeyText[i] = CreateTextElement(
             layer4Elems, res, 1, nKTxt, "",
-            kMarginX + 2.0f, -106.0f, 24.0f, 32.0f, kAlignCenter, kColorBlack, 0.75f, false, 0.0f, 1.0f, /*squashable=*/true);
+            kMarginX + 2.0f, -106.0f, 24.0f, 32.0f, kAlignCenter, kColorBlack, 0.75f, false, 0.0f, 1.0f, true);
         g_layout.promptKeyIcon[i] = CreateBitmapElement(
             layer4Elems, nKIco, "ID_CONTROL_ID_BUTTON_PRIMARY",
             kMarginX, -102.0f, 40.0f, 40.0f, kColorWhite, 0.75f, false, 0.0f, 1.0f);
-        // Tier 1 (24pt FrontEndButtons + DropShadow): exact shipped MenuOverlayWidget prompt font (Alpha=0.75).
         g_layout.promptLabelText[i] = CreateTextElement(
             layer4Elems, res, 1, nLbl, "",
             kMarginX + 48.0f, -106.0f, 150.0f, 32.0f, kAlignLeft, kColorWhite, 0.75f, false, 0.0f, 1.0f);
     }
 
-    // Exact SharedTier1NotificationOneLineWidget Toast Banner (top-center below header rule, works while driving too)
     constexpr float kToastY = 176.0f;
-    g_layout.toastBg = CreateBitmapElement(
-        layer4Elems, "pm_tst_bg", "reward_line",
-        0.0f, kToastY, 820.0f, 56.0f, kColorBlack, 0.52f, false, 0.5f, 0.0f, 0.0f);
-    g_layout.toastTopShadow = CreateBitmapElement(
-        layer4Elems, "pm_tst_tsh", "reward_line_blur",
-        0.0f, kToastY - 4.0f, 820.0f, 8.0f, kColorBlack, 0.28f, false, 0.5f, 0.0f, 0.0f);
-    g_layout.toastBotShadow = CreateBitmapElement(
-        layer4Elems, "pm_tst_bsh", "reward_line_blur",
-        0.0f, kToastY + 52.0f, 820.0f, 8.0f, kColorBlack, 0.28f, false, 0.5f, 0.0f, 0.0f);
-    g_layout.toastTopLine = CreateBitmapElement(
-        layer4Elems, "pm_tst_tln", "reward_line",
-        0.0f, kToastY, 860.0f, 2.0f, kColorWhite, 0.45f, false, 0.5f, 0.0f, 0.0f);
-    g_layout.toastBotLine = CreateBitmapElement(
-        layer4Elems, "pm_tst_bln", "reward_line",
-        0.0f, kToastY + 54.0f, 860.0f, 2.0f, kColorWhite, 0.45f, false, 0.5f, 0.0f, 0.0f);
-    g_layout.toastFlash = CreateBitmapElement(
-        layer4Elems, "pm_tst_fl", "reward_line",
-        0.0f, kToastY, 920.0f, 56.0f, kColorWhite, 0.0f, false, 0.5f, 0.0f, 0.0f, kBlendAdditive);
+    const BitmapDesc kToastBitmaps[] = {
+        {&g_layout.toastBg,        "pm_tst_bg",  "reward_line",      0.0f, kToastY,         820.0f, 56.0f, kColorBlack, 0.52f, false, 0.5f, 0.0f, 0.0f, kBlendAlpha},
+        {&g_layout.toastTopShadow, "pm_tst_tsh", "reward_line_blur", 0.0f, kToastY - 4.0f,  820.0f,  8.0f, kColorBlack, 0.28f, false, 0.5f, 0.0f, 0.0f, kBlendAlpha},
+        {&g_layout.toastBotShadow, "pm_tst_bsh", "reward_line_blur", 0.0f, kToastY + 52.0f, 820.0f,  8.0f, kColorBlack, 0.28f, false, 0.5f, 0.0f, 0.0f, kBlendAlpha},
+        {&g_layout.toastTopLine,   "pm_tst_tln", "reward_line",      0.0f, kToastY,         860.0f,  2.0f, kColorWhite, 0.45f, false, 0.5f, 0.0f, 0.0f, kBlendAlpha},
+        {&g_layout.toastBotLine,   "pm_tst_bln", "reward_line",      0.0f, kToastY + 54.0f, 860.0f,  2.0f, kColorWhite, 0.45f, false, 0.5f, 0.0f, 0.0f, kBlendAlpha},
+        {&g_layout.toastFlash,     "pm_tst_fl",  "reward_line",      0.0f, kToastY,         920.0f, 56.0f, kColorWhite, 0.0f,  false, 0.5f, 0.0f, 0.0f, kBlendAdditive},
+    };
+    EmitBitmaps(layer4Elems, kToastBitmaps, std::size(kToastBitmaps));
+
     g_layout.toastText = CreateTextElement(
         layer4Elems, res, 3, "pm_tst_tx", "",
         0.0f, kToastY + 2.0f, 780.0f, 52.0f, kAlignCenter, kColorWhite, 1.00f, false, 0.5f, 0.0f);
-
-    // Full-screen Camera Shutter White Flash Overlay (drawn last, decays smoothly AFTER capture)
     g_layout.shutterFlash = CreateFillElement(
         layer4Elems, "pm_shutter", 0.0f, 0.0f, 3840.0f, 2160.0f, kColorWhite, 0.0f, false, 0.5f, 0.5f);
 
@@ -1489,154 +1365,149 @@ void ReflectObjectTypeInfoSeh(
 }
 
 void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
-    ScopedBlueprintWriteLock bpLock;
+    {
+        ru::SrwExclusiveLock bpLock(g_blueprintLock);
 
-    uintptr_t liveObjectsArr = 0;
-    (void)SafeReadPtr(bpAddr + 0x40, liveObjectsArr);
+        uintptr_t liveObjectsArr = 0;
+        (void)SafeReadPtr(bpAddr + 0x40, liveObjectsArr);
 
-    const auto it = g_patchedFadeBlueprints->find(bpAddr);
-    const bool alreadyPatched =
-        (it != g_patchedFadeBlueprints->end() && liveObjectsArr != 0 && it->second == liveObjectsArr);
+        const auto it = g_patchedFadeBlueprints->find(bpAddr);
+        const bool alreadyPatched =
+            (it != g_patchedFadeBlueprints->end() && liveObjectsArr != 0 && it->second == liveObjectsArr);
 
-    void* const* origObjects = nullptr;
-    const size_t objCount = ReadFbArraySpan<void*>(bpAddr + 0x40, origObjects);
-    if (objCount == 0 || !origObjects) {
-        return;
-    }
-
-    constexpr uintptr_t screenRenderVft = kVtableUIScreenRenderEntityData;
-
-    const void* fadeScreenData = nullptr;
-    const void* existingPhotoScreen = g_photoModeScreenDataPersistent.load(std::memory_order_acquire);
-    bool alreadyHasPhotoScreen = false;
-    for (size_t i = 0; i < objCount; ++i) {
-        if (!origObjects[i]) {
-            continue;
+        void* const* origObjects = nullptr;
+        const size_t objCount = ReadFbArraySpan<void*>(bpAddr + 0x40, origObjects);
+        if (objCount == 0 || !origObjects) {
+            return;
         }
-        if (origObjects[i] == existingPhotoScreen) {
-            alreadyHasPhotoScreen = true;
-            continue;
-        }
-        const auto objAddr = reinterpret_cast<uintptr_t>(origObjects[i]);
-        uintptr_t vft = 0;
-        uintptr_t childBp = 0;
-        const char* childName = nullptr;
-        if (SafeReadPtr(objAddr, vft) && vft == screenRenderVft &&
-            SafeReadPtr(objAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
-            SafeReadCStr(childBp + 0x10, childName) && childName) {
-            if (std::strcmp(childName, kPhotoModeBlueprintName) == 0) {
+
+        constexpr uintptr_t screenRenderVft = kVtableUIScreenRenderEntityData;
+
+        const void* fadeScreenData = nullptr;
+        const void* existingPhotoScreen = g_photoModeScreenDataPersistent.load(std::memory_order_acquire);
+        bool alreadyHasPhotoScreen = false;
+        for (size_t i = 0; i < objCount; ++i) {
+            if (!origObjects[i]) {
+                continue;
+            }
+            if (origObjects[i] == existingPhotoScreen) {
                 alreadyHasPhotoScreen = true;
-                g_photoModeScreenDataPersistent.store(origObjects[i], std::memory_order_release);
-            } else if (!fadeScreenData) {
-                fadeScreenData = origObjects[i];
+                continue;
+            }
+            const auto objAddr = reinterpret_cast<uintptr_t>(origObjects[i]);
+            uintptr_t vft = 0;
+            uintptr_t childBp = 0;
+            const char* childName = nullptr;
+            if (SafeReadPtr(objAddr, vft) && vft == screenRenderVft &&
+                SafeReadPtr(objAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
+                SafeReadCStr(childBp + 0x10, childName) && childName) {
+                if (std::strcmp(childName, kPhotoModeBlueprintName) == 0) {
+                    alreadyHasPhotoScreen = true;
+                    g_photoModeScreenDataPersistent.store(origObjects[i], std::memory_order_release);
+                } else if (!fadeScreenData) {
+                    fadeScreenData = origObjects[i];
+                }
             }
         }
-    }
 
-    if (alreadyPatched || alreadyHasPhotoScreen) {
-        (*g_patchedFadeBlueprints)[bpAddr] = liveObjectsArr;
-        return;
-    }
-    if (!fadeScreenData) {
-        return;
-    }
-
-    // Clone UIScreenRenderEntityData (0x100) + ScreenData (RaceUIScreenData 0x40 / UICppScreenData 0x28,
-    // LayoutWithSafeZone = 0) with ZERO EventConnections targeting it: stays dormant (m_enabled=0,
-    // mScreen=nullptr) during Freedrive load and is enabled once RacerHUD/CopHUD finishes harvesting
-    // fonts & texture mappings, then persists untouched across crashes, wrecks, busts, and Hideout visits.
-    void* photoScreenData = CloneDataContainer(fadeScreenData, 0x100);
-    if (!photoScreenData) {
-        return;
-    }
-    const auto psAddr = reinterpret_cast<uintptr_t>(photoScreenData);
-    uintptr_t origCppScreenData = 0;
-    size_t clonedScreenDataSize = 0;
-    bool clonedIsRaceScreenData = false;
-    if (SafeReadPtr(psAddr + 0x90, origCppScreenData) && IsPlausibleUserPtr(origCppScreenData)) {
-        uintptr_t screenDataVft = 0;
-        (void)SafeReadPtr(origCppScreenData, screenDataVft);
-
-        // Read actual TypeInfo::totalSize directly from origCppScreenData's ITypedObject::getType()
-        // so RaceUIScreenData (0x40) or any larger UICppScreenData subclass is never truncated.
-        size_t reflectedSize = 0;
-        const char* reflectedName = nullptr;
-        ReflectObjectTypeInfoSeh(origCppScreenData, screenDataVft, reflectedSize, reflectedName);
-
-        const bool isRaceScreenData =
-            (screenDataVft == kVtableRaceUIScreenData) ||
-            (reflectedName != nullptr && std::strcmp(reflectedName, "RaceUIScreenData") == 0);
-        size_t screenDataSize = reflectedSize;
-        if (screenDataSize < 0x28U) {
-            screenDataSize = isRaceScreenData ? 0x40U : 0x28U;
+        if (alreadyPatched || alreadyHasPhotoScreen) {
+            (*g_patchedFadeBlueprints)[bpAddr] = liveObjectsArr;
+            return;
         }
-        if (isRaceScreenData && screenDataSize < 0x40U) {
-            screenDataSize = 0x40U;
+        if (!fadeScreenData) {
+            return;
         }
-        clonedScreenDataSize   = screenDataSize;
-        clonedIsRaceScreenData = isRaceScreenData;
 
-        if (void* clonedCppScreen = CloneDataContainer(reinterpret_cast<const void*>(origCppScreenData), screenDataSize)) {
-            const auto csAddr = reinterpret_cast<uintptr_t>(clonedCppScreen);
-            const char* screenName = nullptr;
-            (void)SafeReadCStr(origCppScreenData + 0x10, screenName);
-            *reinterpret_cast<const char**>(csAddr + 0x10) = CloneCStringPermanent(screenName);
-            *reinterpret_cast<uint8_t*>(csAddr + 0x27) = 0; // LayoutWithSafeZone = false
-            if (isRaceScreenData) {
-                // RaceUIScreen::vt[8] (0x1407AF220) reads Vec3 Pivot at ScreenData+0x30 every frame;
-                // truncating to 0x28 caused an OOB read into the adjacent Windows heap header (NaN matrix).
-                *reinterpret_cast<float*>(csAddr + 0x30) = 0.5f;
-                *reinterpret_cast<float*>(csAddr + 0x34) = 0.5f;
-                *reinterpret_cast<float*>(csAddr + 0x38) = 0.0f;
-                *reinterpret_cast<float*>(csAddr + 0x3C) = 0.0f;
+        // Clone UIScreenRenderEntityData (0x100) + ScreenData (RaceUIScreenData 0x40 / UICppScreenData 0x28,
+        // LayoutWithSafeZone = 0) with ZERO EventConnections targeting it: stays dormant (m_enabled=0,
+        // mScreen=nullptr) during Freedrive load and is enabled once RacerHUD/CopHUD finishes harvesting
+        // fonts & texture mappings, then persists untouched across crashes, wrecks, busts, and Hideout visits.
+        void* photoScreenData = CloneDataContainer(fadeScreenData, 0x100);
+        if (!photoScreenData) {
+            return;
+        }
+        const auto psAddr = reinterpret_cast<uintptr_t>(photoScreenData);
+        uintptr_t origCppScreenData = 0;
+        size_t clonedScreenDataSize = 0;
+        bool clonedIsRaceScreenData = false;
+        if (SafeReadPtr(psAddr + 0x90, origCppScreenData) && IsPlausibleUserPtr(origCppScreenData)) {
+            uintptr_t screenDataVft = 0;
+            (void)SafeReadPtr(origCppScreenData, screenDataVft);
+
+            size_t reflectedSize = 0;
+            const char* reflectedName = nullptr;
+            ReflectObjectTypeInfoSeh(origCppScreenData, screenDataVft, reflectedSize, reflectedName);
+
+            const bool isRaceScreenData =
+                (screenDataVft == kVtableRaceUIScreenData) ||
+                (reflectedName != nullptr && std::strcmp(reflectedName, "RaceUIScreenData") == 0);
+            size_t screenDataSize = reflectedSize;
+            if (screenDataSize < 0x28U) {
+                screenDataSize = isRaceScreenData ? 0x40U : 0x28U;
             }
-            *reinterpret_cast<void**>(psAddr + 0x90) = clonedCppScreen;
+            if (isRaceScreenData && screenDataSize < 0x40U) {
+                screenDataSize = 0x40U;
+            }
+            clonedScreenDataSize   = screenDataSize;
+            clonedIsRaceScreenData = isRaceScreenData;
+
+            if (void* clonedCppScreen = CloneDataContainer(reinterpret_cast<const void*>(origCppScreenData), screenDataSize)) {
+                const auto csAddr = reinterpret_cast<uintptr_t>(clonedCppScreen);
+                const char* screenName = nullptr;
+                (void)SafeReadCStr(origCppScreenData + 0x10, screenName);
+                *reinterpret_cast<const char**>(csAddr + 0x10) = CloneCStringPermanent(screenName);
+                *reinterpret_cast<uint8_t*>(csAddr + 0x27) = 0; // LayoutWithSafeZone = false
+                if (isRaceScreenData) {
+                    *reinterpret_cast<float*>(csAddr + 0x30) = 0.5f;
+                    *reinterpret_cast<float*>(csAddr + 0x34) = 0.5f;
+                    *reinterpret_cast<float*>(csAddr + 0x38) = 0.0f;
+                    *reinterpret_cast<float*>(csAddr + 0x3C) = 0.0f;
+                }
+                *reinterpret_cast<void**>(psAddr + 0x90) = clonedCppScreen;
+            }
         }
+        if (g_layout.built && g_layout.rootBlueprint != nullptr) {
+            *reinterpret_cast<void**>(psAddr + 0x18) = g_layout.rootBlueprint;
+        }
+
+        *reinterpret_cast<uint8_t*>(psAddr + 0x74) = 0;               // Excluded = false
+        *reinterpret_cast<float*>(psAddr + 0x98)   = 1.0f;            // Scale = 1.0
+        *reinterpret_cast<int32_t*>(psAddr + 0x9C) = kProjDefault;    // ProjectionMode = Default (2D)
+        *reinterpret_cast<int32_t*>(psAddr + 0xA0) = kPassAboveFlash; // RenderPass = AboveFlash
+        *reinterpret_cast<int32_t*>(psAddr + 0xA8) = 0;               // RenderToRootView = 0
+        *reinterpret_cast<uint8_t*>(psAddr + 0xF8) = 0;               // UseGameViewProjection = false
+        *reinterpret_cast<uint8_t*>(psAddr + 0xF9) = 0;               // EnableDepthCulling = false
+        *reinterpret_cast<uint8_t*>(psAddr + 0xFA) = 0;               // CenterScreen = false
+
+        void* const emptyArr = GetEmptyFbArray();
+        *reinterpret_cast<void**>(psAddr + 0xB0) = emptyArr;
+        *reinterpret_cast<void**>(psAddr + 0xB8) = emptyArr;
+        *reinterpret_cast<void**>(psAddr + 0xC0) = emptyArr;
+        *reinterpret_cast<void**>(psAddr + 0xC8) = emptyArr;
+        *reinterpret_cast<void**>(psAddr + 0xD0) = emptyArr;
+        *reinterpret_cast<void**>(psAddr + 0xD8) = emptyArr;
+        *reinterpret_cast<void**>(psAddr + 0xE0) = emptyArr;
+        *reinterpret_cast<void**>(psAddr + 0xE8) = emptyArr;
+        *reinterpret_cast<void**>(psAddr + 0xF0) = emptyArr;
+
+        std::vector<void*> newObjects(origObjects, origObjects + objCount);
+        newObjects.push_back(photoScreenData);
+        if (void** newObjArr = AllocFbArray(newObjects.data(), newObjects.size())) {
+            WriteFieldSafe<void**>(bpAddr + 0x40, newObjArr);
+        }
+
+        g_photoModeScreenDataPersistent.store(photoScreenData, std::memory_order_release);
+
+        uintptr_t postObjectsArr = 0;
+        if (SafeReadPtr(bpAddr + 0x40, postObjectsArr) && postObjectsArr != 0) {
+            (*g_patchedFadeBlueprints)[bpAddr] = postObjectsArr;
+        }
+
+        log::Debug(
+            "PhotoModeUi: injected PhotoModeRootWidget into UI/Flow/Logic/FadePrefab (screenData=0x%zX, raceScreen=%d).",
+            clonedScreenDataSize,
+            clonedIsRaceScreenData ? 1 : 0);
     }
-    // Keep FadeWidget as temporary valid non-null Blueprint until RacerHUD/CopHUD builds PhotoModeRootWidget.
-    if (g_layout.built && g_layout.rootBlueprint != nullptr) {
-        *reinterpret_cast<void**>(psAddr + 0x18) = g_layout.rootBlueprint;
-    }
-
-    *reinterpret_cast<uint8_t*>(psAddr + 0x74) = 0;               // Excluded = false
-    *reinterpret_cast<float*>(psAddr + 0x98)   = 1.0f;            // Scale = 1.0
-    *reinterpret_cast<int32_t*>(psAddr + 0x9C) = kProjDefault;    // ProjectionMode = Default (2D)
-    *reinterpret_cast<int32_t*>(psAddr + 0xA0) = kPassAboveFlash; // RenderPass = AboveFlash
-    *reinterpret_cast<int32_t*>(psAddr + 0xA8) = 0;               // RenderToRootView = 0
-    *reinterpret_cast<uint8_t*>(psAddr + 0xF8) = 0;               // UseGameViewProjection = false
-    *reinterpret_cast<uint8_t*>(psAddr + 0xF9) = 0;               // EnableDepthCulling = false
-    *reinterpret_cast<uint8_t*>(psAddr + 0xFA) = 0;               // CenterScreen = false
-
-    void* const emptyArr = GetEmptyFbArray();
-    *reinterpret_cast<void**>(psAddr + 0xB0) = emptyArr; // InputEvents
-    *reinterpret_cast<void**>(psAddr + 0xB8) = emptyArr; // OutputEvents
-    *reinterpret_cast<void**>(psAddr + 0xC0) = emptyArr; // InputFloatProperties
-    *reinterpret_cast<void**>(psAddr + 0xC8) = emptyArr; // InputIntProperties
-    *reinterpret_cast<void**>(psAddr + 0xD0) = emptyArr; // InputBoolProperties
-    *reinterpret_cast<void**>(psAddr + 0xD8) = emptyArr; // InputStringProperties
-    *reinterpret_cast<void**>(psAddr + 0xE0) = emptyArr; // InputTransformProperties
-    *reinterpret_cast<void**>(psAddr + 0xE8) = emptyArr; // InputVec3Properties
-    *reinterpret_cast<void**>(psAddr + 0xF0) = emptyArr; // InputVec4Properties
-
-    std::vector<void*> newObjects(origObjects, origObjects + objCount);
-    newObjects.push_back(photoScreenData);
-    if (void** newObjArr = AllocFbArray(newObjects.data(), newObjects.size())) {
-        WriteFieldSafe<void**>(bpAddr + 0x40, newObjArr);
-    }
-
-    g_photoModeScreenDataPersistent.store(photoScreenData, std::memory_order_release);
-
-    uintptr_t postObjectsArr = 0;
-    if (SafeReadPtr(bpAddr + 0x40, postObjectsArr) && postObjectsArr != 0) {
-        (*g_patchedFadeBlueprints)[bpAddr] = postObjectsArr;
-    }
-
-    bpLock.Unlock();
-
-    log::Debug(
-        "PhotoModeUi: injected PhotoModeRootWidget into UI/Flow/Logic/FadePrefab (screenData=0x%zX, raceScreen=%d).",
-        clonedScreenDataSize,
-        clonedIsRaceScreenData ? 1 : 0);
 }
 
 void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
@@ -1699,10 +1570,13 @@ void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
 
     HarvestedHudResources res{};
     // Feed permanently resident UI/StaticBundle FrontEndTitle (45pt) & FrontEndSubtitle (32pt) if harvested
-    AcquireSRWLockShared(&g_blueprintLock);
-    void* staticTitleFont    = g_cachedFrontEndTitleFont;
-    void* staticSubtitleFont = g_cachedFrontEndSubtitleFont;
-    ReleaseSRWLockShared(&g_blueprintLock);
+    void* staticTitleFont    = nullptr;
+    void* staticSubtitleFont = nullptr;
+    {
+        ru::SrwSharedLock lock(g_blueprintLock);
+        staticTitleFont    = g_cachedFrontEndTitleFont;
+        staticSubtitleFont = g_cachedFrontEndSubtitleFont;
+    }
     auto isCachedFontLive = [](void* fontPtr, const char* expectedSubstr) noexcept -> bool {
         const uintptr_t addr = reinterpret_cast<uintptr_t>(fontPtr);
         if (!IsPlausibleUserPtr(addr)) {
@@ -1719,22 +1593,20 @@ void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
         if (isCachedFontLive(staticTitleFont, "FrontEndTitle")) {
             ConsiderHarvestedFont(staticTitleFont, "FrontEndTitle", res);
         } else {
-            AcquireSRWLockExclusive(&g_blueprintLock);
+            ru::SrwExclusiveLock lock(g_blueprintLock);
             if (g_cachedFrontEndTitleFont == staticTitleFont) {
                 g_cachedFrontEndTitleFont = nullptr;
             }
-            ReleaseSRWLockExclusive(&g_blueprintLock);
         }
     }
     if (staticSubtitleFont) {
         if (isCachedFontLive(staticSubtitleFont, "FrontEndSubtitle")) {
             ConsiderHarvestedFont(staticSubtitleFont, "FrontEndSubtitle", res);
         } else {
-            AcquireSRWLockExclusive(&g_blueprintLock);
+            ru::SrwExclusiveLock lock(g_blueprintLock);
             if (g_cachedFrontEndSubtitleFont == staticSubtitleFont) {
                 g_cachedFrontEndSubtitleFont = nullptr;
             }
-            ReleaseSRWLockExclusive(&g_blueprintLock);
         }
     }
 
@@ -1743,11 +1615,13 @@ void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     HarvestHudResourcesRecursive(hudWidgetBp, vfts, 0, visited, seenMappings, res);
     FinalizeHarvestedResources(res);
 
-    AcquireSRWLockExclusive(&g_blueprintLock);
-    LockScreenState();
-    void* photoModeBp = BuildOrUpdatePhotoModeRootBlueprint(res);
-    UnlockScreenState();
-    ReleaseSRWLockExclusive(&g_blueprintLock);
+    void* photoModeBp = nullptr;
+    {
+        ru::SrwExclusiveLock lock(g_blueprintLock);
+        LockScreenState();
+        photoModeBp = BuildOrUpdatePhotoModeRootBlueprint(res);
+        UnlockScreenState();
+    }
     if (!photoModeBp) {
         return;
     }
@@ -1823,14 +1697,13 @@ void TryHarvestStaticBundleFonts(uintptr_t bpAddr) noexcept {
     }
 
     if (foundTitle || foundSubtitle) {
-        AcquireSRWLockExclusive(&g_blueprintLock);
+        ru::SrwExclusiveLock lock(g_blueprintLock);
         if (foundTitle && !g_cachedFrontEndTitleFont) {
             g_cachedFrontEndTitleFont = foundTitle;
         }
         if (foundSubtitle && !g_cachedFrontEndSubtitleFont) {
             g_cachedFrontEndSubtitleFont = foundSubtitle;
         }
-        ReleaseSRWLockExclusive(&g_blueprintLock);
     }
 }
 
@@ -1859,9 +1732,11 @@ void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName) {
         ContainsIgnoreCase(rawAssetName, "MenuOverlay") ||
         ContainsIgnoreCase(rawAssetName, "UIMenuSelector") ||
         ContainsIgnoreCase(rawAssetName, "UIMenuSlider")) {
-        AcquireSRWLockShared(&g_blueprintLock);
-        const bool needFonts = (!g_cachedFrontEndTitleFont || !g_cachedFrontEndSubtitleFont);
-        ReleaseSRWLockShared(&g_blueprintLock);
+        bool needFonts = false;
+        {
+            ru::SrwSharedLock lock(g_blueprintLock);
+            needFonts = (!g_cachedFrontEndTitleFont || !g_cachedFrontEndSubtitleFont);
+        }
         if (needFonts) {
             TryHarvestStaticBundleFonts(reinterpret_cast<uintptr_t>(dataBusPtr));
         }

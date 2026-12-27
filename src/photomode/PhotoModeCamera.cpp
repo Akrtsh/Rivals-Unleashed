@@ -433,13 +433,26 @@ void ExtractYawPitchRollFromFrostbiteTransform(
     outRollDeg            = fb::clamp(rollRad * kRad2Deg, -PhotoModeCamera::kMaxRollDegrees, PhotoModeCamera::kMaxRollDegrees);
 }
 
-} // namespace
-
-float PhotoModeCamera::FocalLengthMmToVerticalFovDeg(float focalLengthMm) noexcept {
+float FocalLengthMmToVerticalFovDeg(float focalLengthMm) noexcept {
     const float f = std::max(focalLengthMm, 1.0f);
-    const float vFovRad = 2.0f * std::atan(kSensorHeightMm / (2.0f * f));
+    const float vFovRad = 2.0f * std::atan(PhotoModeCamera::kSensorHeightMm / (2.0f * f));
     return fb::clamp(vFovRad * kRad2Deg, 1.0f, 150.0f);
 }
+
+int FindNearestPrimeIndex(float focalLengthMm) noexcept {
+    int bestIdx    = PhotoModeCamera::kDefaultPrimeIndex;
+    float bestDiff = 1e9f;
+    for (int i = 0; i < PhotoModeCamera::kPrimeCount; ++i) {
+        const float diff = std::fabs(PhotoModeCamera::kPrimeFocalLengthsMm[i] - focalLengthMm);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIdx  = i;
+        }
+    }
+    return bestIdx;
+}
+
+} // namespace
 
 float PhotoModeCamera::VerticalFovDegToFocalLengthMm(float vFovDeg) noexcept {
     const float clampedDeg = fb::clamp(vFovDeg, 1.0f, 150.0f);
@@ -449,19 +462,6 @@ float PhotoModeCamera::VerticalFovDegToFocalLengthMm(float vFovDeg) noexcept {
         return kPrimeFocalLengthsMm[kDefaultPrimeIndex];
     }
     return kSensorHeightMm / (2.0f * t);
-}
-
-int PhotoModeCamera::FindNearestPrimeIndex(float focalLengthMm) noexcept {
-    int bestIdx    = kDefaultPrimeIndex;
-    float bestDiff = 1e9f;
-    for (int i = 0; i < kPrimeCount; ++i) {
-        const float diff = std::fabs(kPrimeFocalLengthsMm[i] - focalLengthMm);
-        if (diff < bestDiff) {
-            bestDiff = diff;
-            bestIdx  = i;
-        }
-    }
-    return bestIdx;
 }
 
 bool PhotoModeCamera::TryReadPlayerCarTransform(fb::LinearTransform& outTransform) noexcept {

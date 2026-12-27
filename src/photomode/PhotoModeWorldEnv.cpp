@@ -154,8 +154,6 @@ struct TodRepairSlot {
     uint64_t  triedMask  = 0;
 };
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-
 ru::NoDestruct<SafetyHookInline> g_todEntityUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_todEntityBlendVeHook{};
 ru::NoDestruct<SafetyHookInline> g_weatherOnPropChangedHook{};
@@ -1335,7 +1333,7 @@ EnvHookInstallResult InstallEnvHooks() noexcept {
         const uint8_t prologue[16],
         void* detour,
         const char* label) -> bool {
-        if (!VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, label)) {
+        if (!ru::hooks::VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, 16, label, false)) {
             return false;
         }
         return ru::hooks::InstallInlineHook(slot, addr, detour, label);
@@ -1357,9 +1355,9 @@ EnvHookInstallResult InstallEnvHooks() noexcept {
 }
 
 bool VerifyEnvFloatTrackHelper() noexcept {
-    const bool okFloatTrack = VerifyFunctionPdataAndPrologue(
+    const bool okFloatTrack = ru::hooks::VerifyFunctionPdataAndPrologue(
         kAddrFloatTrackEvaluate, kAddrFloatTrackEvaluateEnd, kPrologueFloatTrackEvaluate,
-        "FloatTrack::evaluate");
+        16, "FloatTrack::evaluate", false);
     g_floatTrackEvalVerified.store(okFloatTrack, std::memory_order_release);
     return okFloatTrack;
 }

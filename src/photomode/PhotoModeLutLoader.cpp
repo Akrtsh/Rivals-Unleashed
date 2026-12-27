@@ -2,6 +2,7 @@
 #include "photomode/PhotoModeLutLoader.h"
 
 #include "core/Logger.h"
+#include "core/Memory.h"
 
 #include <windows.h>
 
@@ -276,39 +277,6 @@ inline uint32_t ReadBE32(const uint8_t* p) noexcept {
 
 inline uint16_t ReadBE16(const uint8_t* p) noexcept {
     return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]));
-}
-
-bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool ContainsIgnoreCaseAscii(std::string_view haystack, std::string_view needle) noexcept {
-    if (needle.empty() || needle.size() > haystack.size()) {
-        return false;
-    }
-    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-        bool match = true;
-        for (size_t j = 0; j < needle.size(); ++j) {
-            if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
-                std::tolower(static_cast<unsigned char>(needle[j]))) {
-                match = false;
-                break;
-            }
-        }
-        if (match) {
-            return true;
-        }
-    }
-    return false;
 }
 
 // ============================================================================
@@ -657,8 +625,9 @@ bool ParseHp2TocBundles(const std::wstring& tocPath, std::vector<TocBundleEntry>
 }
 
 int MatchShippedLutIndex(std::string_view assetName) noexcept {
+    std::string key(assetName);
     for (int i = 0; i < kShippedLutCount; ++i) {
-        if (EqualsIgnoreCaseAscii(assetName, kShippedLuts[static_cast<size_t>(i)].assetPath)) {
+        if (ru::mem::AsciiEqualsIgnoreCase(key.c_str(), kShippedLuts[static_cast<size_t>(i)].assetPath)) {
             return i;
         }
     }
@@ -957,7 +926,8 @@ int LoadShippedLutsInternal() noexcept {
 
             // Walk only ves_* / costal_* biome lighting bundles (~44 of 337 bundles).
             for (const TocBundleEntry& b : bundles) {
-                if (!ContainsIgnoreCaseAscii(b.id, "ves_") && !ContainsIgnoreCaseAscii(b.id, "costal_")) {
+                if (!ru::mem::AsciiContainsIgnoreCase(b.id.c_str(), "ves_") &&
+                    !ru::mem::AsciiContainsIgnoreCase(b.id.c_str(), "costal_")) {
                     continue;
                 }
                 if (b.size == 0 || b.size > (4u * 1024u * 1024u)) {

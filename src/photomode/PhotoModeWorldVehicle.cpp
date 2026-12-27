@@ -165,8 +165,6 @@ constexpr size_t kOffSeqCurrentTime            = 0x06CULL; // float m_currentTim
 constexpr size_t kOffValTrackCurrentVal        = 0x030ULL; // float m_currentValue
 constexpr size_t kOffValTrackOutCache          = 0x038ULL; // CacheData* Output (0xAC996E7A)
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-
 ru::NoDestruct<SafetyHookInline> g_driverPostPhysSyncHook{};
 ru::NoDestruct<SafetyHookInline> g_lightPostPhysSyncHook{};
 
@@ -1543,7 +1541,7 @@ VehicleHookInstallResult InstallVehicleHooks() noexcept {
         const uint8_t prologue[16],
         void* detour,
         const char* label) -> bool {
-        if (!VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, label)) {
+        if (!ru::hooks::VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, 16, label, false)) {
             return false;
         }
         return ru::hooks::InstallInlineHook(slot, addr, detour, label);
@@ -1561,21 +1559,21 @@ VehicleHookInstallResult InstallVehicleHooks() noexcept {
 }
 
 bool VerifyVehicleSeqHelper() noexcept {
-    const bool okSeq = VerifyFunctionPdataAndPrologue(
+    const bool okSeq = ru::hooks::VerifyFunctionPdataAndPrologue(
         kAddrSeqUpdateSingle, kAddrSeqUpdateSingleEnd, kPrologueSeqUpdateSingle,
-        "SequenceEntity::updateSingle");
+        16, "SequenceEntity::updateSingle", false);
     g_seqUpdateSingleVerified.store(okSeq, std::memory_order_release);
     return okSeq;
 }
 
 bool VerifyVehicleValTrackHelpers() noexcept {
     const bool okValTrack =
-        VerifyFunctionPdataAndPrologue(
+        ru::hooks::VerifyFunctionPdataAndPrologue(
             kAddrGetBusInfo, kAddrGetBusInfoEnd, kPrologueGetBusInfo,
-            "EntityBus::getBusInfo") &&
-        VerifyFunctionPdataAndPrologue(
+            16, "EntityBus::getBusInfo", false) &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(
             kAddrValTrackGetTargetProp, kAddrValTrackGetTargetPropEnd, kPrologueValTrackGetTargetProp,
-            "ValueTrackingEntityData::getTargetProp") &&
+            16, "ValueTrackingEntityData::getTargetProp", false) &&
         ru::hooks::VerifyPrologueBytes(
             kAddrPropGetPtr, kProloguePropGetPtr, sizeof(kProloguePropGetPtr),
             "PropGetPtr");

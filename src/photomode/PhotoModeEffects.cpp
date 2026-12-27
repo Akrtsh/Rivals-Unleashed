@@ -2,6 +2,7 @@
 #include "photomode/PhotoModeEffects.h"
 
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -15,6 +16,7 @@
 #include "photomode/PhotoModeCapture.h"
 #include "photomode/PhotoModeLutLoader.h"
 #include "photomode/PhotoModeWorld.h"
+#include "photomode/PhotoModeWorldInternal.h"
 
 #include <windows.h>
 #pragma warning(push, 0)
@@ -37,12 +39,9 @@ namespace {
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Offsets & Prologues
 // ============================================================================
 
-constexpr uintptr_t kGlobalSettingsManagerPtr    = ru::frostbite::kGlobalSettingsManager;
-constexpr uintptr_t kAddrSettingsGetContainer    = ru::frostbite::kAddrSettingsGetContainer; // acquires +0x40 mutex
 constexpr uintptr_t kClassInfoGlobalPostProc     = 0x141F8D1F0ULL; // GlobalPostProcessSettings TI (size 0x220)
 constexpr uintptr_t kGlobalWorldRenderSettings   = 0x141D04600ULL; // WorldRenderSettings*
 constexpr uintptr_t kGlobalVemPtr                = 0x141D3BA10ULL; // VisualEnvironmentManager*
-constexpr uintptr_t kAddrVemSetDirty             = 0x1406D2DA0ULL; // leaf: mov byte [rcx+0x2750], 1; ret
 
 // Inline hook targets (.pdata verified against unpacked NFS14.exe v1.4.0.0):
 constexpr uintptr_t kAddrColorGradingUpdate        = 0x1406F3C10ULL;
@@ -202,49 +201,85 @@ struct MappedTexture {
 };
 static_assert(sizeof(MappedTexture) == 0x10, "Wrong MappedTexture size!");
 
+struct FieldSpan {
+    size_t offset;
+    size_t size;
+};
+
+constexpr FieldSpan kGppsFields[] = {
+    {kOffGppsForceBloomScale, 16},
+    {kOffGppsForceVignetteColor, 16},
+    {kOffGppsFilmGrainColorScale, 16},
+    {kOffGppsBrightness, 16},
+    {kOffGppsContrast, 16},
+    {kOffGppsSaturation, 16},
+    {kOffGppsForceMiddleGray, 4},
+    {kOffGppsForceExposure, 4},
+    {kOffGppsForceDofEnable, 4},
+    {kOffGppsForceDofBlurFactor, 4},
+    {kOffGppsForceDofBlurAdd, 4},
+    {kOffGppsForceDofFocusDistance, 4},
+    {kOffGppsForceSimpleDofNearStart, 20},
+    {kOffGppsForceSpriteDofFarStart, 12},
+    {kOffGppsForceVignetteScale, 8},
+    {kOffGppsForceVignetteExponent, 4},
+    {kOffGppsForceTonemapMethod, 4},
+    {kOffGppsForceChromoEnable, 4},
+    {kOffGppsForceChromoOffset, 4},
+    {kOffGppsForceChromoScale, 4},
+    {kOffGppsFilmGrainTextureScale, 8},
+    {kOffGppsLensScopeColorScale, 4},
+    {kOffGppsHue, 4},
+    {kOffGppsDofMethod, 4},
+    {kOffGppsExposureClampEnable, 1},
+    {kOffGppsDirectExposureEnable, 1},
+    {kOffGppsBlurEnable, 1},
+    {kOffGppsDownsampleBeforeBlurEnable, 1},
+    {kOffGppsVignetteEnable, 1},
+    {kOffGppsColorGradingEnable, 1},
+    {kOffGppsColorTransformEnable, 1},
+    {kOffGppsFilmGrainEnable, 1},
+    {kOffGppsFilmGrainLinearFilter, 1},
+    {kOffGppsFilmGrainRandomEnable, 1},
+    {kOffGppsLensScopeEnable, 1},
+    {kOffGppsSpriteDofEnable, 1},
+    {kOffGppsSpriteDofMergeEnable, 1},
+    {kOffGppsSpriteDofDepthFilterEnable, 1},
+    {kOffGppsSpriteDofBuffer32bit, 1},
+    {kOffGppsSpriteDofHalfRes, 1},
+    {kOffGppsForceLensScopeActive, 1},
+};
+
+constexpr size_t ComputeTotalBytes(const FieldSpan* fields, size_t count) noexcept {
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        total += fields[i].size;
+    }
+    return total;
+}
+
+constexpr size_t GppsSnapshotOffsetOf(size_t gppsOffset) noexcept {
+    size_t pos = 0;
+    for (const auto& f : kGppsFields) {
+        if (f.offset == gppsOffset) {
+            return pos;
+        }
+        pos += f.size;
+    }
+    return ComputeTotalBytes(kGppsFields, std::size(kGppsFields));
+}
+
+constexpr size_t kGppsSnapshotBytes = ComputeTotalBytes(kGppsFields, std::size(kGppsFields));
+constexpr size_t kSnapOffLensScopeColorScale = GppsSnapshotOffsetOf(kOffGppsLensScopeColorScale);
+constexpr size_t kSnapOffExposureClampEnable = GppsSnapshotOffsetOf(kOffGppsExposureClampEnable);
+constexpr size_t kSnapOffDirectExposureEnable = GppsSnapshotOffsetOf(kOffGppsDirectExposureEnable);
+static_assert(kSnapOffLensScopeColorScale + 4 <= kGppsSnapshotBytes);
+static_assert(kSnapOffExposureClampEnable + 1 <= kGppsSnapshotBytes);
+static_assert(kSnapOffDirectExposureEnable + 1 <= kGppsSnapshotBytes);
+
 struct GppsSnapshot {
     bool    valid = false;
-    float   forceBloomScale[4]{};
-    float   forceVignetteColor[4]{};
-    float   filmGrainColorScale[4]{};
-    float   brightness[4]{};
-    float   contrast[4]{};
-    float   saturation[4]{};
-    float   forceMiddleGray = -1.0f;
-    float   forceExposure = -1.0f;
-    int32_t forceDofEnable = -1;
-    float   forceDofBlurFactor = -1.0f;
-    float   forceDofBlurAdd = -1.0f;
-    float   forceDofFocusDistance = -1.0f;
-    float   forceSimpleDof[5]{};
-    float   forceSpriteDofFar[3]{};
-    float   forceVignetteScale[2]{};
-    float   forceVignetteExponent = -1.0f;
-    int32_t forceTonemapMethod = -1;
-    int32_t forceChromoEnable = -1;
-    int32_t forceChromoOffset = -1;
-    float   forceChromoScale = -1.0f;
-    float   filmGrainTextureScale[2]{};
-    float   lensScopeColorScale = 6.0f;
-    float   hue = 0.0f;
-    int32_t dofMethod = 0;
-    uint8_t exposureClampEnable = 1;
-    uint8_t directExposureEnable = 0;
-    uint8_t blurEnable = 1;
-    uint8_t downsampleBeforeBlurEnable = 1;
-    uint8_t vignetteEnable = 1;
-    uint8_t colorGradingEnable = 1;
-    uint8_t colorTransformEnable = 1;
-    uint8_t filmGrainEnable = 1;
-    uint8_t filmGrainLinearFilter = 0;
-    uint8_t filmGrainRandomEnable = 0;
-    uint8_t lensScopeEnable = 1;
-    uint8_t spriteDofEnable = 0;
-    uint8_t spriteDofMergeEnable = 1;
-    uint8_t spriteDofDepthFilterEnable = 1;
-    uint8_t spriteDofBuffer32bit = 0;
-    uint8_t spriteDofHalfRes = 1;
-    uint8_t forceLensScopeActive = 0;
+    uint8_t data[kGppsSnapshotBytes]{};
 };
 
 struct GlobalSpriteDofSnapshot {
@@ -283,9 +318,6 @@ struct TonemapBaseline {
 // Persistent Hook & Synchronization State (Zero thread_local, NoDestruct hooks)
 // ============================================================================
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-
 ru::NoDestruct<SafetyHookInline> g_colorGradingUpdateHook{};
 ru::NoDestruct<SafetyHookMid>    g_colorGradingLutCapHook{};
 ru::NoDestruct<SafetyHookMid>    g_colorGradingLutCopyCapHook{};
@@ -323,20 +355,9 @@ bool                    g_lastCapBusy = false;
 using ActiveHookCallGuard = ru::hooks::ScopedActiveCall<int>;
 ru::seh::FaultSite g_postProcessFault{"PhotoModeEffects::PostProcess"};
 
-bool VerifyFunctionPdataAndPrologue(
-    uintptr_t fnStart,
-    uintptr_t expectedMinEnd,
-    const uint8_t expectedPrologue[16],
-    const char* name) noexcept {
-    return ru::hooks::VerifyFunctionPdataAndPrologue(fnStart, expectedMinEnd, expectedPrologue, 16, name, false);
-}
-
 // ============================================================================
 // SEH-Guarded Leaf Engine Accessors (Trivially Destructible Locals Only)
 // ============================================================================
-
-using FnSettingsGetContainer = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* ti);
-using FnVemSetDirty          = void(__fastcall*)(void* vem);
 
 std::atomic<uintptr_t> g_cachedGppsPtr{0};
 std::atomic<uintptr_t> g_cachedGppsVft{0};
@@ -354,23 +375,8 @@ uint8_t* TryGetGlobalPostProcessSettingsSeh() noexcept {
         g_cachedGppsVft.store(0ULL, std::memory_order_relaxed);
     }
 
-    // Validate SettingsManager and its hash-table header (+0xA8 buckets, +0xB0 bucketCount)
-    // BEFORE calling SettingsManager::getContainer (acquires +0x40 CS; SEH unwind skips unlock under /EHs).
-    uintptr_t settingsMgr = 0;
-    uintptr_t bucketsPtr = 0;
-    uint32_t bucketCount = 0;
-    if (!ru::seh::SafeReadPtr(kGlobalSettingsManagerPtr, settingsMgr) ||
-        !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
-        !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
-        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
-        !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
-        bucketCount == 0u || bucketCount > 65536u) {
-        return nullptr;
-    }
-    auto getContainer = reinterpret_cast<FnSettingsGetContainer>(kAddrSettingsGetContainer);
-    void* obj = getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoGlobalPostProc));
-    const auto objAddr = reinterpret_cast<uintptr_t>(obj);
-    if (!ru::seh::IsPlausibleUserPtr(objAddr)) {
+    const uintptr_t objAddr = ru::frostbite::QuerySettingsContainerSafe(kClassInfoGlobalPostProc);
+    if (objAddr == 0u) {
         return nullptr;
     }
     uintptr_t vft = 0ULL;
@@ -378,7 +384,7 @@ uint8_t* TryGetGlobalPostProcessSettingsSeh() noexcept {
         g_cachedGppsVft.store(vft, std::memory_order_relaxed);
         g_cachedGppsPtr.store(objAddr, std::memory_order_release);
     }
-    return static_cast<uint8_t*>(obj);
+    return reinterpret_cast<uint8_t*>(objAddr);
 }
 
 uint8_t* TryGetWorldRenderSettingsSeh() noexcept {
@@ -402,17 +408,6 @@ uint8_t* TryGetVisualEnvironmentManagerSeh() noexcept {
         return reinterpret_cast<uint8_t*>(vem);
     } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
         return nullptr;
-    }
-}
-
-void TryMarkVemDirtySeh(uint8_t* vem) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vem))) {
-        return;
-    }
-    __try {
-        auto setDirty = reinterpret_cast<FnVemSetDirty>(kAddrVemSetDirty);
-        setDirty(vem);
-    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
 }
 
@@ -488,28 +483,29 @@ void ApplyGlobalSpriteDofPerfFix() noexcept {
     bool  shouldLog = false;
     float logOrigR1 = 33.0f;
     float logOrigR2 = 33.0f;
-    AcquireSRWLockExclusive(&g_effectsLock);
-    bool  didWrite = false;
-    float prevR1   = 33.0f;
-    float prevR2   = 33.0f;
-    if (TryApplyGlobalSpriteDofPerfFixSeh(gpps, &didWrite, &prevR1, &prevR2)) {
-        if (!g_globalSpriteDofSnapshot.captured) {
-            g_globalSpriteDofSnapshot.origMinRadiusLayer1 = prevR1;
-            g_globalSpriteDofSnapshot.origMinRadiusLayer2 = prevR2;
-            g_globalSpriteDofSnapshot.captured            = true;
-        }
-        if (didWrite && !g_globalSpriteDofSnapshot.loggedOnce) {
-            g_globalSpriteDofSnapshot.loggedOnce = true;
-            g_globalSpriteDofLogged.store(true, std::memory_order_release);
-            shouldLog = true;
-            logOrigR1 = g_globalSpriteDofSnapshot.origMinRadiusLayer1;
-            logOrigR2 = g_globalSpriteDofSnapshot.origMinRadiusLayer2;
-        } else if (!didWrite && g_globalSpriteDofSnapshot.captured && !g_globalSpriteDofSnapshot.loggedOnce) {
-            g_globalSpriteDofSnapshot.loggedOnce = true;
-            g_globalSpriteDofLogged.store(true, std::memory_order_release);
+    {
+        ru::SrwExclusiveLock lock(g_effectsLock);
+        bool  didWrite = false;
+        float prevR1   = 33.0f;
+        float prevR2   = 33.0f;
+        if (TryApplyGlobalSpriteDofPerfFixSeh(gpps, &didWrite, &prevR1, &prevR2)) {
+            if (!g_globalSpriteDofSnapshot.captured) {
+                g_globalSpriteDofSnapshot.origMinRadiusLayer1 = prevR1;
+                g_globalSpriteDofSnapshot.origMinRadiusLayer2 = prevR2;
+                g_globalSpriteDofSnapshot.captured            = true;
+            }
+            if (didWrite && !g_globalSpriteDofSnapshot.loggedOnce) {
+                g_globalSpriteDofSnapshot.loggedOnce = true;
+                g_globalSpriteDofLogged.store(true, std::memory_order_release);
+                shouldLog = true;
+                logOrigR1 = g_globalSpriteDofSnapshot.origMinRadiusLayer1;
+                logOrigR2 = g_globalSpriteDofSnapshot.origMinRadiusLayer2;
+            } else if (!didWrite && g_globalSpriteDofSnapshot.captured && !g_globalSpriteDofSnapshot.loggedOnce) {
+                g_globalSpriteDofSnapshot.loggedOnce = true;
+                g_globalSpriteDofLogged.store(true, std::memory_order_release);
+            }
         }
     }
-    ReleaseSRWLockExclusive(&g_effectsLock);
 
     if (shouldLog) {
         ru::log::Debug(
@@ -519,107 +515,32 @@ void ApplyGlobalSpriteDofPerfFix() noexcept {
     }
 }
 
-bool SnapshotGppsSeh(uint8_t* gpps, GppsSnapshot* out) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps)) || out == nullptr) {
+bool CopyGppsFieldsSeh(uint8_t* gpps, GppsSnapshot* snap, bool toSnapshot) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps)) || snap == nullptr) {
+        return false;
+    }
+    if (!toSnapshot && !snap->valid) {
         return false;
     }
     __try {
-        std::memcpy(out->forceBloomScale,     gpps + kOffGppsForceBloomScale,     16);
-        std::memcpy(out->forceVignetteColor,  gpps + kOffGppsForceVignetteColor,  16);
-        std::memcpy(out->filmGrainColorScale, gpps + kOffGppsFilmGrainColorScale, 16);
-        std::memcpy(out->brightness,          gpps + kOffGppsBrightness,          16);
-        std::memcpy(out->contrast,            gpps + kOffGppsContrast,            16);
-        std::memcpy(out->saturation,          gpps + kOffGppsSaturation,          16);
-        std::memcpy(&out->forceMiddleGray,       gpps + kOffGppsForceMiddleGray,       4);
-        std::memcpy(&out->forceExposure,         gpps + kOffGppsForceExposure,         4);
-        std::memcpy(&out->forceDofEnable,        gpps + kOffGppsForceDofEnable,        4);
-        std::memcpy(&out->forceDofBlurFactor,    gpps + kOffGppsForceDofBlurFactor,    4);
-        std::memcpy(&out->forceDofBlurAdd,       gpps + kOffGppsForceDofBlurAdd,       4);
-        std::memcpy(&out->forceDofFocusDistance, gpps + kOffGppsForceDofFocusDistance, 4);
-        std::memcpy(out->forceSimpleDof,         gpps + kOffGppsForceSimpleDofNearStart, 20);
-        std::memcpy(out->forceSpriteDofFar,      gpps + kOffGppsForceSpriteDofFarStart,  12);
-        std::memcpy(out->forceVignetteScale,     gpps + kOffGppsForceVignetteScale,       8);
-        std::memcpy(&out->forceVignetteExponent, gpps + kOffGppsForceVignetteExponent,    4);
-        std::memcpy(&out->forceTonemapMethod,    gpps + kOffGppsForceTonemapMethod,       4);
-        std::memcpy(&out->forceChromoEnable,     gpps + kOffGppsForceChromoEnable,        4);
-        std::memcpy(&out->forceChromoOffset,     gpps + kOffGppsForceChromoOffset,        4);
-        std::memcpy(&out->forceChromoScale,      gpps + kOffGppsForceChromoScale,         4);
-        std::memcpy(out->filmGrainTextureScale,  gpps + kOffGppsFilmGrainTextureScale,    8);
-        std::memcpy(&out->lensScopeColorScale,   gpps + kOffGppsLensScopeColorScale,      4);
-        std::memcpy(&out->hue,                   gpps + kOffGppsHue,                      4);
-        std::memcpy(&out->dofMethod,             gpps + kOffGppsDofMethod,                4);
-        out->exposureClampEnable        = gpps[kOffGppsExposureClampEnable];
-        out->directExposureEnable       = gpps[kOffGppsDirectExposureEnable];
-        out->blurEnable                 = gpps[kOffGppsBlurEnable];
-        out->downsampleBeforeBlurEnable = gpps[kOffGppsDownsampleBeforeBlurEnable];
-        out->vignetteEnable             = gpps[kOffGppsVignetteEnable];
-        out->colorGradingEnable    = gpps[kOffGppsColorGradingEnable];
-        out->colorTransformEnable  = gpps[kOffGppsColorTransformEnable];
-        out->filmGrainEnable       = gpps[kOffGppsFilmGrainEnable];
-        out->filmGrainLinearFilter = gpps[kOffGppsFilmGrainLinearFilter];
-        out->filmGrainRandomEnable = gpps[kOffGppsFilmGrainRandomEnable];
-        out->lensScopeEnable            = gpps[kOffGppsLensScopeEnable];
-        out->spriteDofEnable            = gpps[kOffGppsSpriteDofEnable];
-        out->spriteDofMergeEnable       = gpps[kOffGppsSpriteDofMergeEnable];
-        out->spriteDofDepthFilterEnable = gpps[kOffGppsSpriteDofDepthFilterEnable];
-        out->spriteDofBuffer32bit       = gpps[kOffGppsSpriteDofBuffer32bit];
-        out->spriteDofHalfRes           = gpps[kOffGppsSpriteDofHalfRes];
-        out->forceLensScopeActive       = gpps[kOffGppsForceLensScopeActive];
-        out->valid = true;
+        size_t pos = 0;
+        for (const auto& f : kGppsFields) {
+            if (toSnapshot) {
+                std::memcpy(snap->data + pos, gpps + f.offset, f.size);
+            } else {
+                std::memcpy(gpps + f.offset, snap->data + pos, f.size);
+            }
+            pos += f.size;
+        }
+        if (toSnapshot) {
+            snap->valid = true;
+        }
         return true;
     } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
-        out->valid = false;
+        if (toSnapshot) {
+            snap->valid = false;
+        }
         return false;
-    }
-}
-
-void RestoreGppsSeh(uint8_t* gpps, const GppsSnapshot* snap) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps)) || snap == nullptr || !snap->valid) {
-        return;
-    }
-    __try {
-        std::memcpy(gpps + kOffGppsForceBloomScale,        snap->forceBloomScale,     16);
-        std::memcpy(gpps + kOffGppsForceVignetteColor,     snap->forceVignetteColor,  16);
-        std::memcpy(gpps + kOffGppsFilmGrainColorScale,    snap->filmGrainColorScale, 16);
-        std::memcpy(gpps + kOffGppsBrightness,             snap->brightness,          16);
-        std::memcpy(gpps + kOffGppsContrast,               snap->contrast,            16);
-        std::memcpy(gpps + kOffGppsSaturation,             snap->saturation,          16);
-        std::memcpy(gpps + kOffGppsForceMiddleGray,        &snap->forceMiddleGray,       4);
-        std::memcpy(gpps + kOffGppsForceExposure,          &snap->forceExposure,         4);
-        std::memcpy(gpps + kOffGppsForceDofEnable,         &snap->forceDofEnable,        4);
-        std::memcpy(gpps + kOffGppsForceDofBlurFactor,     &snap->forceDofBlurFactor,    4);
-        std::memcpy(gpps + kOffGppsForceDofBlurAdd,        &snap->forceDofBlurAdd,       4);
-        std::memcpy(gpps + kOffGppsForceDofFocusDistance,  &snap->forceDofFocusDistance, 4);
-        std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, snap->forceSimpleDof,       20);
-        std::memcpy(gpps + kOffGppsForceSpriteDofFarStart,  snap->forceSpriteDofFar,    12);
-        std::memcpy(gpps + kOffGppsForceVignetteScale,      snap->forceVignetteScale,    8);
-        std::memcpy(gpps + kOffGppsForceVignetteExponent,  &snap->forceVignetteExponent, 4);
-        std::memcpy(gpps + kOffGppsForceTonemapMethod,     &snap->forceTonemapMethod,    4);
-        std::memcpy(gpps + kOffGppsForceChromoEnable,      &snap->forceChromoEnable,     4);
-        std::memcpy(gpps + kOffGppsForceChromoOffset,      &snap->forceChromoOffset,     4);
-        std::memcpy(gpps + kOffGppsForceChromoScale,       &snap->forceChromoScale,      4);
-        std::memcpy(gpps + kOffGppsFilmGrainTextureScale,   snap->filmGrainTextureScale, 8);
-        std::memcpy(gpps + kOffGppsLensScopeColorScale,    &snap->lensScopeColorScale,   4);
-        std::memcpy(gpps + kOffGppsHue,                    &snap->hue,                   4);
-        std::memcpy(gpps + kOffGppsDofMethod,              &snap->dofMethod,             4);
-        gpps[kOffGppsExposureClampEnable]        = snap->exposureClampEnable;
-        gpps[kOffGppsDirectExposureEnable]       = snap->directExposureEnable;
-        gpps[kOffGppsBlurEnable]                 = snap->blurEnable;
-        gpps[kOffGppsDownsampleBeforeBlurEnable] = snap->downsampleBeforeBlurEnable;
-        gpps[kOffGppsVignetteEnable]             = snap->vignetteEnable;
-        gpps[kOffGppsColorGradingEnable]    = snap->colorGradingEnable;
-        gpps[kOffGppsColorTransformEnable]  = snap->colorTransformEnable;
-        gpps[kOffGppsFilmGrainEnable]       = snap->filmGrainEnable;
-        gpps[kOffGppsFilmGrainLinearFilter] = snap->filmGrainLinearFilter;
-        gpps[kOffGppsFilmGrainRandomEnable] = snap->filmGrainRandomEnable;
-        gpps[kOffGppsLensScopeEnable]            = snap->lensScopeEnable;
-        gpps[kOffGppsSpriteDofEnable]            = snap->spriteDofEnable;
-        gpps[kOffGppsSpriteDofMergeEnable]       = snap->spriteDofMergeEnable;
-        gpps[kOffGppsSpriteDofDepthFilterEnable] = snap->spriteDofDepthFilterEnable;
-        gpps[kOffGppsSpriteDofBuffer32bit]       = snap->spriteDofBuffer32bit;
-        gpps[kOffGppsSpriteDofHalfRes]           = snap->spriteDofHalfRes;
-        gpps[kOffGppsForceLensScopeActive]       = snap->forceLensScopeActive;
-    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
 }
 
@@ -918,7 +839,10 @@ void WriteGppsAndWrsApplySeh(
             gpps[kOffGppsForceLensScopeActive] = 0u;
             gpps[kOffGppsLensScopeEnable]      = 0u;
             if (origGpps != nullptr && origGpps->valid) {
-                std::memcpy(gpps + kOffGppsLensScopeColorScale, &origGpps->lensScopeColorScale, 4);
+                std::memcpy(
+                    gpps + kOffGppsLensScopeColorScale,
+                    origGpps->data + kSnapOffLensScopeColorScale,
+                    4);
             }
 
             const float ca = (std::clamp)(fb::SanitizeFinite(s->chromaticAberration, 0.0f), 0.0f, 1.0f);
@@ -951,11 +875,11 @@ void WriteGppsAndWrsApplySeh(
             const float disabledExposure = -1.0f;
             std::memcpy(gpps + kOffGppsForceExposure, &disabledExposure, 4);
             gpps[kOffGppsExposureClampEnable] = (origGpps != nullptr && origGpps->valid)
-                ? origGpps->exposureClampEnable
+                ? origGpps->data[kSnapOffExposureClampEnable]
                 : 1u;
             gpps[kOffGppsDirectExposureEnable] = snapExposureNow
                 ? 1u
-                : ((origGpps != nullptr && origGpps->valid) ? origGpps->directExposureEnable : 0u);
+                : ((origGpps != nullptr && origGpps->valid) ? origGpps->data[kSnapOffDirectExposureEnable] : 0u);
 
             if (evIdx != kDefaultExposureEvIndex) {
                 const float exactEv = GetExposureEvFromIndex(evIdx);
@@ -1163,7 +1087,7 @@ void __fastcall Hooked_Vem_UpdateStates(void* vem, const void* renderViewState) 
     ApplyGlobalSpriteDofPerfFix();
 
     if (vem != nullptr && g_effectsActive.load(std::memory_order_acquire)) {
-        AcquireSRWLockExclusive(&g_effectsLock);
+        ru::SrwExclusiveLock lock(g_effectsLock);
         if (g_effectsActive.load(std::memory_order_acquire)) {
             auto* vemBytes = static_cast<uint8_t*>(vem);
             // Capture freshly merged clean VE Tonemap baseline (handles Time-of-Day & biome transitions)
@@ -1181,7 +1105,6 @@ void __fastcall Hooked_Vem_UpdateStates(void* vem, const void* renderViewState) 
             }
             ApplyVemOverridesSeh(vemBytes, &ov);
         }
-        ReleaseSRWLockExclusive(&g_effectsLock);
     }
 }
 
@@ -1312,7 +1235,7 @@ void InstallPhotoModeEffects() noexcept {
         const uint8_t prologue[16],
         void* detour,
         const char* label) -> bool {
-        if (!VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, label)) {
+        if (!ru::hooks::VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, 16, label, false)) {
             return false;
         }
         return ru::hooks::InstallInlineHook(slot, addr, detour, label);
@@ -1430,22 +1353,23 @@ void OnPhotoModeEnterEffects() noexcept {
 
     const bool alreadyActive = g_effectsActive.load(std::memory_order_acquire);
 
-    AcquireSRWLockExclusive(&g_effectsLock);
-    if (!g_gppsSnapshot.valid && gpps != nullptr) {
-        SnapshotGppsSeh(gpps, &g_gppsSnapshot);
+    {
+        ru::SrwExclusiveLock lock(g_effectsLock);
+        if (!g_gppsSnapshot.valid && gpps != nullptr) {
+            CopyGppsFieldsSeh(gpps, &g_gppsSnapshot, true);
+        }
+        if (!g_wrsSnapshot.valid && wrs != nullptr) {
+            SnapshotWrsSeh(wrs, &g_wrsSnapshot);
+        }
+        if (!alreadyActive && vem != nullptr) {
+            g_tonemapBaseline = TonemapBaseline{};
+            ReadVemTonemapBaselineSeh(vem, &g_tonemapBaseline);
+        }
+        g_vemOverrides       = ActiveVemOverrides{};
+        g_lastAppliedEvIndex = kDefaultExposureEvIndex;
+        g_exposureSnapFrames = 0;
+        g_hasLastFx          = false;
     }
-    if (!g_wrsSnapshot.valid && wrs != nullptr) {
-        SnapshotWrsSeh(wrs, &g_wrsSnapshot);
-    }
-    if (!alreadyActive && vem != nullptr) {
-        g_tonemapBaseline = TonemapBaseline{};
-        ReadVemTonemapBaselineSeh(vem, &g_tonemapBaseline);
-    }
-    g_vemOverrides       = ActiveVemOverrides{};
-    g_lastAppliedEvIndex = kDefaultExposureEvIndex;
-    g_exposureSnapFrames = 0;
-    g_hasLastFx          = false;
-    ReleaseSRWLockExclusive(&g_effectsLock);
 
     g_activeLutIndex.store(0, std::memory_order_release);
     g_activeLutStrength.store(1.0f, std::memory_order_release);
@@ -1469,28 +1393,29 @@ void OnPhotoModeExitEffects() noexcept {
 
     GppsSnapshot    gppsCopy{};
     WrsSnapshot     wrsCopy{};
-    AcquireSRWLockExclusive(&g_effectsLock);
-    gppsCopy               = g_gppsSnapshot;
-    wrsCopy                = g_wrsSnapshot;
-    const TonemapBaseline baseTmCopy             = g_tonemapBaseline;
-    const bool            wasOverridingExpLimits = g_vemOverrides.overrideExposureLimits;
-    g_gppsSnapshot.valid = false;
-    g_wrsSnapshot.valid  = false;
-    g_vemOverrides       = ActiveVemOverrides{};
-    g_lastAppliedEvIndex = kDefaultExposureEvIndex;
-    g_exposureSnapFrames = 0;
-    g_hasLastFx          = false;
-    // Force VisualEnvironmentManager to immediately rebuild clean vanilla merged states under g_effectsLock.
-    if (vem != nullptr) {
-        if (wasOverridingExpLimits) {
-            RestoreVemTonemapExposureLimitsSeh(vem, &baseTmCopy);
+    {
+        ru::SrwExclusiveLock lock(g_effectsLock);
+        gppsCopy               = g_gppsSnapshot;
+        wrsCopy                = g_wrsSnapshot;
+        const TonemapBaseline baseTmCopy             = g_tonemapBaseline;
+        const bool            wasOverridingExpLimits = g_vemOverrides.overrideExposureLimits;
+        g_gppsSnapshot.valid = false;
+        g_wrsSnapshot.valid  = false;
+        g_vemOverrides       = ActiveVemOverrides{};
+        g_lastAppliedEvIndex = kDefaultExposureEvIndex;
+        g_exposureSnapFrames = 0;
+        g_hasLastFx          = false;
+        // Force VisualEnvironmentManager to immediately rebuild clean vanilla merged states under g_effectsLock.
+        if (vem != nullptr) {
+            if (wasOverridingExpLimits) {
+                RestoreVemTonemapExposureLimitsSeh(vem, &baseTmCopy);
+            }
+            world_detail::MarkVemDirtySeh(vem);
         }
-        TryMarkVemDirtySeh(vem);
     }
-    ReleaseSRWLockExclusive(&g_effectsLock);
 
     if (gppsCopy.valid && gpps != nullptr) {
-        RestoreGppsSeh(gpps, &gppsCopy);
+        CopyGppsFieldsSeh(gpps, &gppsCopy, false);
     }
     if (wrsCopy.valid && wrs != nullptr) {
         RestoreWrsSeh(wrs, &wrsCopy);
@@ -1547,68 +1472,69 @@ void ApplyPhotoModeEffects(
     const bool      capBusy = IsCaptureBusy();
     bool            fxDirty = false;
 
-    AcquireSRWLockExclusive(&g_effectsLock);
-    // Lazily capture baseline snapshots if settings managers became live after Photo Mode entry.
-    if (!g_gppsSnapshot.valid && gpps != nullptr) {
-        SnapshotGppsSeh(gpps, &g_gppsSnapshot);
-    }
-    if (!g_wrsSnapshot.valid && wrs != nullptr) {
-        SnapshotWrsSeh(wrs, &g_wrsSnapshot);
-    }
-
-    bool needVemRebuild       = false;
-    bool restoreCleanExpLimit = false;
-    if (g_vemOverrides.suppressSunFlare && !nextOv.suppressSunFlare) {
-        needVemRebuild = true;
-    }
-    if (g_vemOverrides.overrideExposureLimits && !nextOv.overrideExposureLimits) {
-        restoreCleanExpLimit = true;
-        needVemRebuild       = true;
-    }
-    if (evIdx != g_lastAppliedEvIndex) {
-        g_lastAppliedEvIndex = evIdx;
-        g_exposureSnapFrames = 4; // Instant mechanical 1/3 EV dial snap across render-thread latency
-    }
-    if (g_exposureSnapFrames > 0) {
-        snapExposureNow = true;
-        --g_exposureSnapFrames;
-    }
-    baseTm = g_tonemapBaseline;
-    if (nextOv.overrideExposureLimits) {
-        const float evScale = std::pow(2.0f, GetExposureEvFromIndex(evIdx));
-        nextOv.targetMinExposure = (std::clamp)(baseTm.minExposure * evScale, 1e-4f, 64.0f);
-        nextOv.targetMaxExposure = (std::clamp)(baseTm.maxExposure * evScale, nextOv.targetMinExposure, 128.0f);
-    }
-    g_vemOverrides = nextOv;
-    gppsSnap       = g_gppsSnapshot;
-
-    fxDirty =
-        !g_hasLastFx ||
-        (std::memcmp(&g_lastFx, &state, sizeof(state)) != 0) ||
-        (std::fabs(g_lastFocalMm - fMm) > 1e-3f) ||
-        (std::fabs(g_lastFocusDist - S) > 1e-3f) ||
-        (g_lastAfLocked != afLocked) ||
-        (g_lastCapBusy != capBusy);
-    if (fxDirty) {
-        g_hasLastFx     = true;
-        g_lastFx        = state;
-        g_lastFocalMm   = fMm;
-        g_lastFocusDist = S;
-        g_lastAfLocked  = afLocked;
-        g_lastCapBusy   = capBusy;
-    }
-
-    // Apply merged VEM overrides under g_effectsLock to serialize against Hooked_Vem_UpdateStates.
-    if (vem != nullptr) {
-        if (restoreCleanExpLimit) {
-            RestoreVemTonemapExposureLimitsSeh(vem, &baseTm);
+    {
+        ru::SrwExclusiveLock lock(g_effectsLock);
+        // Lazily capture baseline snapshots if settings managers became live after Photo Mode entry.
+        if (!g_gppsSnapshot.valid && gpps != nullptr) {
+            CopyGppsFieldsSeh(gpps, &g_gppsSnapshot, true);
         }
-        ApplyVemOverridesSeh(vem, &nextOv);
-        if (needVemRebuild) {
-            TryMarkVemDirtySeh(vem);
+        if (!g_wrsSnapshot.valid && wrs != nullptr) {
+            SnapshotWrsSeh(wrs, &g_wrsSnapshot);
+        }
+
+        bool needVemRebuild       = false;
+        bool restoreCleanExpLimit = false;
+        if (g_vemOverrides.suppressSunFlare && !nextOv.suppressSunFlare) {
+            needVemRebuild = true;
+        }
+        if (g_vemOverrides.overrideExposureLimits && !nextOv.overrideExposureLimits) {
+            restoreCleanExpLimit = true;
+            needVemRebuild       = true;
+        }
+        if (evIdx != g_lastAppliedEvIndex) {
+            g_lastAppliedEvIndex = evIdx;
+            g_exposureSnapFrames = 4; // Instant mechanical 1/3 EV dial snap across render-thread latency
+        }
+        if (g_exposureSnapFrames > 0) {
+            snapExposureNow = true;
+            --g_exposureSnapFrames;
+        }
+        baseTm = g_tonemapBaseline;
+        if (nextOv.overrideExposureLimits) {
+            const float evScale = std::pow(2.0f, GetExposureEvFromIndex(evIdx));
+            nextOv.targetMinExposure = (std::clamp)(baseTm.minExposure * evScale, 1e-4f, 64.0f);
+            nextOv.targetMaxExposure = (std::clamp)(baseTm.maxExposure * evScale, nextOv.targetMinExposure, 128.0f);
+        }
+        g_vemOverrides = nextOv;
+        gppsSnap       = g_gppsSnapshot;
+
+        fxDirty =
+            !g_hasLastFx ||
+            (std::memcmp(&g_lastFx, &state, sizeof(state)) != 0) ||
+            (std::fabs(g_lastFocalMm - fMm) > 1e-3f) ||
+            (std::fabs(g_lastFocusDist - S) > 1e-3f) ||
+            (g_lastAfLocked != afLocked) ||
+            (g_lastCapBusy != capBusy);
+        if (fxDirty) {
+            g_hasLastFx     = true;
+            g_lastFx        = state;
+            g_lastFocalMm   = fMm;
+            g_lastFocusDist = S;
+            g_lastAfLocked  = afLocked;
+            g_lastCapBusy   = capBusy;
+        }
+
+        // Apply merged VEM overrides under g_effectsLock to serialize against Hooked_Vem_UpdateStates.
+        if (vem != nullptr) {
+            if (restoreCleanExpLimit) {
+                RestoreVemTonemapExposureLimitsSeh(vem, &baseTm);
+            }
+            ApplyVemOverridesSeh(vem, &nextOv);
+            if (needVemRebuild) {
+                world_detail::MarkVemDirtySeh(vem);
+            }
         }
     }
-    ReleaseSRWLockExclusive(&g_effectsLock);
 
     WriteGppsAndWrsApplySeh(
         gpps, wrs, &gppsSnap, &state,

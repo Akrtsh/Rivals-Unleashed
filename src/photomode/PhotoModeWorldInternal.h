@@ -135,14 +135,6 @@ struct VehicleHookInstallResult {
 
 using WorldHookCallGuard = ru::hooks::ScopedActiveCall<int>;
 
-inline bool VerifyFunctionPdataAndPrologue(
-    uintptr_t fnStart,
-    uintptr_t expectedMinEnd,
-    const uint8_t expectedPrologue[16],
-    const char* name) noexcept {
-    return ru::hooks::VerifyFunctionPdataAndPrologue(fnStart, expectedMinEnd, expectedPrologue, 16, name, false);
-}
-
 // ============================================================================
 // Shared Coordinator State & Helpers (Defined in PhotoModeWorld.cpp)
 // Lock ordering: g_worldLock, g_todRestoreLock, and g_todRepairLock are never
@@ -156,6 +148,7 @@ extern std::atomic<int>   g_worldActiveHookCalls;
 extern ru::seh::FaultSite g_entityWalkFault;
 
 void  MarkVemDirtySeh() noexcept;
+void  MarkVemDirtySeh(uint8_t* vem) noexcept;
 void  PublishFloatCacheData(void* cacheDataPtr, float val) noexcept;
 void* FindComponentByVtableSeh(void* entity, uintptr_t expectedVtable) noexcept;
 void* GetLocalPlayerVehicleSeh() noexcept;

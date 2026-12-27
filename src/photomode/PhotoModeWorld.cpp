@@ -61,9 +61,6 @@ constexpr uint8_t   kSigVehicleExtractMainVis[16] = {
 // Player-car LOD0 lock runs via ru::display::SetVehicleSelectLodPostCallback registered
 // against VehicleRenderFix's hook on VehicleRenderHandler::selectLod (0x1407C8860).
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-
 ru::NoDestruct<SafetyHookInline> g_bucketEntitiesByTypeHook{};
 ru::NoDestruct<SafetyHookMid>    g_vehicleExtractMainVisHook{};
 
@@ -382,14 +379,21 @@ std::atomic<bool> g_worldActive{false};
 std::atomic<int>  g_worldActiveHookCalls{0};
 ru::seh::FaultSite g_entityWalkFault{"PhotoModeWorld::EntityWalk"};
 
-void MarkVemDirtySeh() noexcept {
+void MarkVemDirtySeh(uint8_t* vem) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vem))) {
+        return;
+    }
     __try {
-        const uintptr_t vem = *reinterpret_cast<const uintptr_t*>(kGlobalVemPtr);
-        if (ru::seh::IsPlausibleUserPtr(vem)) {
-            auto setDirty = reinterpret_cast<FnVemSetDirty>(kAddrVemSetDirty);
-            setDirty(reinterpret_cast<void*>(vem));
-        }
+        auto setDirty = reinterpret_cast<FnVemSetDirty>(kAddrVemSetDirty);
+        setDirty(vem);
     } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
+    }
+}
+
+void MarkVemDirtySeh() noexcept {
+    uintptr_t vem = 0;
+    if (ru::seh::SafeReadPtr(kGlobalVemPtr, vem)) {
+        MarkVemDirtySeh(reinterpret_cast<uint8_t*>(vem));
     }
 }
 
@@ -522,9 +526,9 @@ void InstallPhotoModeWorld() noexcept {
     const VehicleHookInstallResult vehHooks = InstallVehicleHooks();
 
     bool okBucketCull = false;
-    if (VerifyFunctionPdataAndPrologue(
+    if (ru::hooks::VerifyFunctionPdataAndPrologue(
             kAddrBucketEntitiesByType, kAddrBucketEntitiesByTypeEnd,
-            kPrologueBucketEntitiesByType, "GenericEntityRenderer::bucketEntitiesByType")) {
+            kPrologueBucketEntitiesByType, 16, "GenericEntityRenderer::bucketEntitiesByType", false)) {
         okBucketCull = ru::hooks::InstallInlineHook(
             g_bucketEntitiesByTypeHook, kAddrBucketEntitiesByType,
             reinterpret_cast<void*>(&Hooked_BucketEntitiesByType),

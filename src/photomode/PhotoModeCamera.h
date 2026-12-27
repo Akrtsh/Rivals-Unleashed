@@ -60,9 +60,7 @@ public:
     PhotoModeCamera() noexcept = default;
 
     // Exact 35mm full-frame vertical FoV conversion: vFoV = 2 * atan(24 / (2 * f)).
-    static float FocalLengthMmToVerticalFovDeg(float focalLengthMm) noexcept;
     static float VerticalFovDegToFocalLengthMm(float vFovDeg) noexcept;
-    static int   FindNearestPrimeIndex(float focalLengthMm) noexcept;
 
     // SEH-guarded player car transform reader (*0x141D89B58 -> +0x618 -> +0x13F0 / +0x1360).
     static bool TryReadPlayerCarTransform(fb::LinearTransform& outTransform) noexcept;
