@@ -1844,9 +1844,10 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
         return;
     }
 
-    // 1. Transition Inactive & arm ReleaseLatch immediately so exit keys/buttons never bleed into gameplay
+    // 1. Transition local state Inactive and arm ReleaseLatch immediately so exit keys/buttons never bleed into gameplay.
+    // Keep ru::state::IsPhotoModeActive() true until world/effects snapshots are restored so render hooks
+    // do not observe half-restored state.
     g_state.store(static_cast<uint8_t>(State::Inactive), std::memory_order_release);
-    ru::state::SetPhotoModeActive(false);
     g_uiHiddenByUser.store(false, std::memory_order_release);
     g_padActiveTriggerDown    = false;
     g_padActiveTriggerHandled = false;
@@ -1864,20 +1865,15 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
 
     ArmReleaseLatch();
 
-    // 2. Cancel any in-flight multi-frame shutter capture cleanly before restoring world/UI
+    // 2. Cancel any in-flight multi-frame shutter capture cleanly before restoring world/UI.
     CancelCapture();
 
-    // 3. Release mouse capture & mark CinebotCamera discontinuity + restore RenderView near plane
+    // 3. Release mouse capture, mark CinebotCamera discontinuity, and restore RenderView near plane.
     ru::input::SetMouseInputSuppressed(false);
     ru::interp::NotifyPhotoModeCameraExit();
 
-    // 4. Release simulation pause & restore Slow-Mo time scale cleanly
-    g_simPausedInPhotoMode.store(false, std::memory_order_release);
-    g_slowMoScale.store(1.0f, std::memory_order_release);
-    ru::gameplay::SetPhotoModeTimeScale(1.0f);
-    ru::gameplay::SetPhotoModePauseRequested(false);
-
-    // 5. Restore UI, World, and Effects bit-identically in reverse order under g_lifecycleLock
+    // 4. Restore UI, World, and Effects in reverse order under g_lifecycleLock before releasing pause
+    // so the resumed simulation cannot tick before ToD/Weather/Lights/Aero/GPPS snapshots are restored.
     PhotoModeUiViewModel inactiveVm{};
     inactiveVm.active = false;
     const bool allowExitAudio =
@@ -1887,6 +1883,13 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
 
     OnPhotoModeExitWorld();
     OnPhotoModeExitEffects();
+
+    // 5. Publish global inactive state and release simulation pause and Slow-Mo time scale.
+    ru::state::SetPhotoModeActive(false);
+    g_simPausedInPhotoMode.store(false, std::memory_order_release);
+    g_slowMoScale.store(1.0f, std::memory_order_release);
+    ru::gameplay::SetPhotoModeTimeScale(1.0f);
+    ru::gameplay::SetPhotoModePauseRequested(false);
 
     ru::log::Info("PhotoMode: exited (%s).", reason ? reason : "user");
 }

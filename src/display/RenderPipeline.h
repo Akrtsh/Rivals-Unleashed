@@ -14,6 +14,7 @@ namespace ru::display {
 //   Stage 21 (before radial blur) -> CaptureMotionBlurForView
 //   Stage 21 (after radial blur)  -> OnPreMainTransparent
 //   Stage 23 (DoF passthrough)    -> NotifyDofPassthrough
+//   Stage 28.5 (pre-resample)     -> DispatchPreResampleCapture
 //   Stage 29 (post-AA / resample) -> ExecuteDeferredPostAaOnLdr / ConsumePostAaResampleSrcSrv
 //
 // WorldRenderer::drawRootView (0x1406DF0C0..0x1406E2B9C) hook map in execution order:
@@ -28,9 +29,7 @@ namespace ru::display {
 //   0x1406E20EE  display/TemporalAa.cpp         mid (world overlay)
 //   0x1406E246A  display/SmaaT2xFix.cpp         mid (SMAA T2x check/intercept)
 //   0x1406E24BD  frostbite/EnginePatches.cpp    mid (SMAA velocity null guard)
-//   0x1406E254F  display/ResampleFix.cpp        mid (Stage 28.5 SMAA)
-//   0x1406E255F  display/ResampleFix.cpp        mid (Stage 28.5 non-SMAA)
-//   0x1406E2565  photomode/PhotoModeCapture.cpp mid (pre-resample shutter capture)
+//   0x1406E2565  display/ResampleFix.cpp        mid (Stage 28.5 converged pre-resample -> RenderPipeline)
 //   0x1406E258E  display/ResampleFix.cpp        mid (Stage 29 resample entry)
 //   (also inspected read-only by profiler/GpuProfiler.cpp)
 void InstallRenderPipeline() noexcept;
@@ -47,5 +46,18 @@ void ExecuteDeferredPostAa(
 ID3D11ShaderResourceView* ConsumeDeferredPostAaResampleSrv(
     uint32_t expectedW,
     uint32_t expectedH) noexcept;
+
+using PreResampleCaptureCallback = void (*)(
+    uintptr_t viewAddr,
+    uintptr_t worldRendererAddr,
+    uintptr_t renderCtxAddr,
+    uint32_t  ldrIdx) noexcept;
+
+void RegisterPreResampleCaptureCallback(PreResampleCaptureCallback fn) noexcept;
+void DispatchPreResampleCapture(
+    uintptr_t viewAddr,
+    uintptr_t worldRendererAddr,
+    uintptr_t renderCtxAddr,
+    uint32_t  ldrIdx) noexcept;
 
 } // namespace ru::display

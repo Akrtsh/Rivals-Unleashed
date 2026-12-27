@@ -695,6 +695,9 @@ void OnBeginRootView(
                 }
                 sourceTag = "FSR formula fallback";
             }
+            SetUpscalerJitterPeriodOverride(explicitPeriod);
+        } else {
+            ClearUpscalerJitterPeriodOverride();
         }
 
         SetUpscaleRatioForJitter(targetRatio, biasMode, explicitPeriod);
@@ -822,10 +825,17 @@ bool TryRunTemporalUpscale(
     return true;
 }
 
+void ProbeSupport(ID3D11Device* d3dDev) noexcept {
+    (void)ProbeFsrDx12Support(d3dDev);
+}
+
 constexpr UpscalerDelegate kUpscalerDelegate = {
     &OnBeginRootView,
     &TryRunTemporalUpscale,
     &ShutdownUpscaler,
+    &ProbeSupport,
+    &StartAsyncProbeFsrDx12Support,
+    &IsFsrDebugViewActive,
 };
 
 } // namespace
@@ -865,6 +875,7 @@ void ShutdownUpscaler() noexcept {
     }
 
     RegisterUpscalerDelegate(nullptr);
+    ClearUpscalerJitterPeriodOverride();
     SetMvConsumerActive(MvConsumer::Upscaler, false);
     ShutdownFsrDx12Bridge();
 

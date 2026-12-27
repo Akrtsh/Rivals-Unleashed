@@ -49,6 +49,10 @@ void SetUpscaleRatioForJitter(
     float ratio,
     MipBiasMode biasMode = MipBiasMode::NonTemporal,
     uint32_t explicitPeriod = 0u) noexcept;
+// Sets or clears the upscaler-owned Halton period override so
+// WorldRenderSettingsSync preserves it in FidelityFX mode.
+void SetUpscalerJitterPeriodOverride(uint32_t period) noexcept;
+void ClearUpscalerJitterPeriodOverride() noexcept;
 uint32_t GetConfiguredHaltonPeriod() noexcept;
 float GetAppliedMipmapBias() noexcept;
 

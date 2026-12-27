@@ -76,6 +76,7 @@ std::atomic<bool>             g_loggedFirstJitter{false};
 std::atomic<bool>             g_overrideActive{false};
 std::atomic<uint8_t>          g_overrideMode{static_cast<uint8_t>(JitterMode::Off)};
 std::atomic<uint32_t>         g_haltonPeriod{kMinHaltonPeriod};
+std::atomic<uint32_t>         g_upscalerJitterPeriodOverride{0u};
 std::atomic<float>            g_appliedMipmapBias{0.0f};
 
 SRWLOCK         g_stateLock = SRWLOCK_INIT;
@@ -385,16 +386,21 @@ JitterMode GetEffectiveJitterMode(uint32_t worldRendererAaMode) noexcept {
 
 void SetUpscaleRatioForJitter(float ratio, MipBiasMode biasMode, uint32_t explicitPeriod) noexcept {
     const double ratioD = (std::isfinite(ratio) && ratio > 1.0f) ? static_cast<double>(ratio) : 1.0;
+    const uint32_t overridePeriod = g_upscalerJitterPeriodOverride.load(std::memory_order_acquire);
+    bool updateHaltonPeriod = true;
     uint32_t period = kMinHaltonPeriod;
     if (explicitPeriod > 0u) {
         period = (std::clamp)(explicitPeriod, 1u, kMaxHaltonPeriod);
-    } else if (biasMode == MipBiasMode::FidelityFx) {
-        const double rawPeriod = std::floor(8.0 * ratioD * ratioD + 1e-6);
-        period = (rawPeriod >= static_cast<double>(kMaxHaltonPeriod))
-            ? kMaxHaltonPeriod
-            : (std::clamp)(static_cast<uint32_t>(rawPeriod), kMinHaltonPeriod, kMaxHaltonPeriod);
+    } else if (biasMode == MipBiasMode::FidelityFx && overridePeriod > 0u) {
+        // Keep the upscaler-owned Halton period; only refresh MipmapBias.
+        updateHaltonPeriod = false;
     } else {
-        const double rawPeriod = std::ceil(8.0 * ratioD * ratioD);
+        if (biasMode != MipBiasMode::FidelityFx && overridePeriod > 0u) {
+            g_upscalerJitterPeriodOverride.store(0u, std::memory_order_release);
+        }
+        const double rawPeriod = (biasMode == MipBiasMode::FidelityFx)
+            ? std::floor(8.0 * ratioD * ratioD + 1e-6)
+            : std::ceil(8.0 * ratioD * ratioD);
         period = (rawPeriod >= static_cast<double>(kMaxHaltonPeriod))
             ? kMaxHaltonPeriod
             : (std::clamp)(static_cast<uint32_t>(rawPeriod), kMinHaltonPeriod, kMaxHaltonPeriod);
@@ -414,12 +420,28 @@ void SetUpscaleRatioForJitter(float ratio, MipBiasMode biasMode, uint32_t explic
     }
     const float mipBias = static_cast<float>(biasD);
 
-    g_haltonPeriod.store(period, std::memory_order_release);
+    if (updateHaltonPeriod) {
+        g_haltonPeriod.store(period, std::memory_order_release);
+    }
     g_appliedMipmapBias.store(mipBias, std::memory_order_release);
 
     if (mem::IsMainExecutableRivalsX64()) {
         WriteLiveShaderSystemMipmapBiasSeh(mipBias);
     }
+}
+
+void SetUpscalerJitterPeriodOverride(uint32_t period) noexcept {
+    if (period == 0u) {
+        ClearUpscalerJitterPeriodOverride();
+        return;
+    }
+    const uint32_t clamped = (std::clamp)(period, 1u, kMaxHaltonPeriod);
+    g_upscalerJitterPeriodOverride.store(clamped, std::memory_order_release);
+    g_haltonPeriod.store(clamped, std::memory_order_release);
+}
+
+void ClearUpscalerJitterPeriodOverride() noexcept {
+    g_upscalerJitterPeriodOverride.store(0u, std::memory_order_release);
 }
 
 uint32_t GetConfiguredHaltonPeriod() noexcept {

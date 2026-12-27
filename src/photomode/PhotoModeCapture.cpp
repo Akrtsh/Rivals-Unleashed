@@ -10,6 +10,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "display/RenderPipeline.h"
 #include "display/SmaaT2xFix.h"
 #include "display/TemporalAa.h"
 #include "core/Version.h"
@@ -20,10 +21,6 @@
 #include <objbase.h>
 #include <shlobj.h>
 #include <wincodec.h>
-
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
 #include <array>
@@ -40,23 +37,6 @@
 
 namespace ru::photomode {
 namespace {
-
-// Verified NFS14.exe v1.4.0.0 retail x64 (ImageBase = 0x140000000) WorldRenderer::drawView bounds & pre-resample site:
-constexpr uintptr_t kAddrDrawViewStart       = 0x1406DF0C0ULL;
-constexpr uintptr_t kAddrDrawViewMinEnd      = 0x1406E2B9CULL;
-constexpr uintptr_t kAddrDrawViewPreResample = 0x1406E2565ULL;
-
-// Verified 23-byte instruction signature at 0x1406E2565 (pre-resample / post-AA convergence point):
-//   0x1406E2565: 80 BE A5 27 03 00 00   cmp byte ptr [rsi + 0x327A5], 0
-//   0x1406E256C: 0F 84 D8 00 00 00      je  0x1406E264A
-//   0x1406E2572: 49 8B 06               mov rax, qword ptr [r14]
-//   0x1406E2575: 48 8B 96 C0 29 03 00   mov rdx, qword ptr [rsi + 0x329C0]
-constexpr uint8_t kSigDrawViewPreResample[23] = {
-    0x80, 0xBE, 0xA5, 0x27, 0x03, 0x00, 0x00,
-    0x0F, 0x84, 0xD8, 0x00, 0x00, 0x00,
-    0x49, 0x8B, 0x06,
-    0x48, 0x8B, 0x96, 0xC0, 0x29, 0x03, 0x00,
-};
 
 // Verified Frostbite 3 WorldRenderer / WorldRendererView / Dx11RenderContext / Dx11RenderTarget / Dx11Texture offsets:
 constexpr uintptr_t kOffWorldRendererSettings      = 0x00C8ULL;  // WorldRenderSettings*
@@ -129,10 +109,8 @@ struct EncodeJob {
     void (*onComplete)(bool ok, const wchar_t* path, uint32_t w, uint32_t h) = nullptr;
 };
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<std::deque<EncodeJob>>>);
 
-ru::NoDestruct<SafetyHookMid> g_drawViewPreResampleMidHook{};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_shuttingDown{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
@@ -191,7 +169,7 @@ bool ReadDrawViewContextSeh(
     uintptr_t rsi,
     uintptr_t r15,
     uintptr_t r14,
-    uintptr_t rbx,
+    uint32_t ldrIdxIn,
     DrawViewFrameInfo& outInfo) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(rsi) || !ru::seh::IsPlausibleUserPtr(r15) || !ru::seh::IsPlausibleUserPtr(r14)) {
         return false;
@@ -219,7 +197,7 @@ bool ReadDrawViewContextSeh(
         }
 
         if (outInfo.useResample != 0U) {
-            const uintptr_t ldrIdx = static_cast<uintptr_t>(rbx & 1ULL);
+            const uintptr_t ldrIdx = static_cast<uintptr_t>(ldrIdxIn & 1U);
             outInfo.fbTexAddr = *reinterpret_cast<const uintptr_t*>(rsi + ldrIdx * sizeof(uintptr_t) + kOffViewLdrTextureArray);
         } else {
             outInfo.fbTexAddr = 0;
@@ -1735,7 +1713,11 @@ DWORD WINAPI CaptureWorkerThreadProc(LPVOID /*param*/) {
     return 0;
 }
 
-void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
+void OnPreResampleCapture(
+    uintptr_t viewAddr,
+    uintptr_t worldRendererAddr,
+    uintptr_t renderCtxAddr,
+    uint32_t  ldrIdx) noexcept {
     ActiveHookCallGuard activeGuard;
     if (g_shuttingDown.load(std::memory_order_acquire)) {
         return;
@@ -1747,7 +1729,7 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
     }
 
     DrawViewFrameInfo info{};
-    if (!ReadDrawViewContextSeh(ctx.rsi, ctx.r15, ctx.r14, ctx.rbx, info)) {
+    if (!ReadDrawViewContextSeh(viewAddr, worldRendererAddr, renderCtxAddr, ldrIdx, info)) {
         return;
     }
 
@@ -1979,6 +1961,8 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
 
 void ShutdownPhotoModeCapture() noexcept {
     g_shuttingDown.store(true, std::memory_order_release);
+    ru::display::RegisterPreResampleCaptureCallback(nullptr);
+    ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
     g_workerStop.store(true, std::memory_order_release);
 
     HANDLE workerThread = nullptr;
@@ -2038,23 +2022,6 @@ void InstallPhotoModeCapture() noexcept {
         return;
     }
 
-    if (!ru::hooks::VerifyFunctionPdataContaining(
-            kAddrDrawViewPreResample,
-            kAddrDrawViewStart,
-            kAddrDrawViewMinEnd,
-            "WorldRenderer::drawView",
-            false) ||
-        !mem::IsMemoryReadable(kAddrDrawViewPreResample, sizeof(kSigDrawViewPreResample)) ||
-        std::memcmp(
-            reinterpret_cast<const void*>(kAddrDrawViewPreResample),
-            kSigDrawViewPreResample,
-            sizeof(kSigDrawViewPreResample)) != 0) {
-        log::Warn("PhotoModeCapture: WorldRenderer::drawView .pdata or 23B signature mismatch at 0x%llX; skipping.",
-                  static_cast<unsigned long long>(kAddrDrawViewPreResample));
-        g_installed.store(false, std::memory_order_release);
-        return;
-    }
-
     g_workerStop.store(false, std::memory_order_release);
     HANDLE wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!wakeEvent) {
@@ -2077,41 +2044,10 @@ void InstallPhotoModeCapture() noexcept {
         return;
     }
 
-    ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activeHookCalls, 200);
-    if (!tx.AddMid(
-            g_drawViewPreResampleMidHook,
-            kAddrDrawViewPreResample,
-            &OnDrawViewPreResampleMid,
-            "WorldRenderer::drawView (PhotoModeCapture)")) {
-        AcquireSRWLockExclusive(&g_queueLock);
-        g_workerStop.store(true, std::memory_order_release);
-        HANDLE rollbackWake = g_workerWakeEvent;
-        ReleaseSRWLockExclusive(&g_queueLock);
-        if (rollbackWake) {
-            SetEvent(rollbackWake);
-        }
-        const bool threadExited = (WaitForSingleObject(g_workerThread, 1000U) == WAIT_OBJECT_0);
-        CloseHandle(g_workerThread);
-        g_workerThread = nullptr;
-        if (threadExited) {
-            AcquireSRWLockExclusive(&g_queueLock);
-            if (g_workerWakeEvent) {
-                CloseHandle(g_workerWakeEvent);
-                g_workerWakeEvent = nullptr;
-            }
-            ReleaseSRWLockExclusive(&g_queueLock);
-        } else {
-            log::Warn("PhotoModeCapture: worker thread did not exit during install rollback; retaining wake event.");
-        }
-        g_installed.store(false, std::memory_order_release);
-        return;
-    }
-    tx.Commit();
+    ru::display::RegisterPreResampleCaptureCallback(&OnPreResampleCapture);
     ru::events::RegisterOnCleanExit(&ShutdownPhotoModeCapture);
 
-    log::Debug("PhotoModeCapture: armed WorldRenderer::drawView pre-resample mid-hook @ 0x%llX + WIC lossless PNG worker.",
-              static_cast<unsigned long long>(kAddrDrawViewPreResample));
+    log::Debug("PhotoModeCapture: registered Stage 28.5 pre-resample callback + WIC lossless PNG worker.");
 }
 
 bool RequestCapture(const CaptureRequest& req) noexcept {

@@ -3,7 +3,6 @@
 
 #include "display/D3d11Helpers.h"
 #include "display/DiaphragmDof.h"
-#include "display/FsrDx12Bridge.h"
 #include "display/JitterController.h"
 #include "display/MotionBlur.h"
 #include "display/MotionVectors.h"
@@ -1317,11 +1316,14 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
         return;
     }
 
-    if (!g_probedCapabilitiesInFinalPost.exchange(true, std::memory_order_acq_rel)) {
+    const UpscalerDelegate* del = g_upscalerDelegate.load(std::memory_order_acquire);
+    if (del != nullptr && !g_probedCapabilitiesInFinalPost.exchange(true, std::memory_order_acq_rel)) {
         if (IsFidelityFxTemporalUpscaler(Config::Get().antiAliasing)) {
-            (void)ProbeFsrDx12Support(dev);
-        } else {
-            StartAsyncProbeFsrDx12Support(dev);
+            if (del->probeSupport != nullptr) {
+                del->probeSupport(dev);
+            }
+        } else if (del->startAsyncProbe != nullptr) {
+            del->startAsyncProbe(dev);
         }
     }
 
@@ -1378,7 +1380,6 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
     ReleaseSRWLockExclusive(&g_state->lock);
 
     // Path: Registered DX12 FidelityFX Upscaler Delegate (FSR 3.x / FSR 4.x).
-    const UpscalerDelegate* del = g_upscalerDelegate.load(std::memory_order_acquire);
     const bool useTemporalUpscalerPath =
         (del != nullptr && del->tryRunTemporalUpscale != nullptr &&
          IsFidelityFxTemporalUpscaler(aa.effectiveAa) && aa.effectiveScale <= 1.001f);
@@ -1408,7 +1409,8 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
                 ID3D11Resource*           finalRes   = cleanTex;
                 ID3D11ShaderResourceView* finalSrv   = cleanSrv;
                 bool                      finalOwned = false;
-                if (!IsFsrDebugViewActive()) {
+                const bool fsrDebugView = (del->isDebugViewActive != nullptr) && del->isDebugViewActive();
+                if (!fsrDebugView) {
                     (void)RunPostAaDofAndMotionBlurHdr(
                         dev, fpIn.d3dCtx, cleanTex, cleanSrv, dspW, dspH,
                         finalRes, finalSrv, finalOwned);
@@ -1490,7 +1492,8 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
             ID3D11Resource*           finalRes   = upRes;
             ID3D11ShaderResourceView* finalSrv   = upOut.upscaledHdrSrv;
             bool                      finalOwned = false;
-            if (!IsFsrDebugViewActive() && upRes != nullptr) {
+            const bool fsrDebugView = (del->isDebugViewActive != nullptr) && del->isDebugViewActive();
+            if (!fsrDebugView && upRes != nullptr) {
                 (void)RunPostAaDofAndMotionBlurHdr(
                     dev, fpIn.d3dCtx, upRes, upOut.upscaledHdrSrv, dspW, dspH,
                     finalRes, finalSrv, finalOwned);

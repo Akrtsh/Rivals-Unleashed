@@ -54,6 +54,12 @@ struct UpscalerDelegate {
         UpscalerFinalPostOutput& output) noexcept = nullptr;
 
     void (*onShutdown)() noexcept = nullptr;
+
+    void (*probeSupport)(ID3D11Device* d3dDev) noexcept = nullptr;
+
+    void (*startAsyncProbe)(ID3D11Device* d3dDev) noexcept = nullptr;
+
+    bool (*isDebugViewActive)() noexcept = nullptr;
 };
 
 } // namespace ru::display
