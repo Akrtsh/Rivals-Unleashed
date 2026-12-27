@@ -2,8 +2,10 @@
 #include "profiler/BootLoadProfiler.h"
 #include "profiler/ProfilerCommon.h"
 
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
+#include "core/Time.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -43,31 +45,6 @@ constexpr std::array<const char*, kPhaseCount> kPhaseNames = {{
     "Hp2LevelLoad",
     "Hp2PostFinalize",
     "PostHideout",
-}};
-
-constexpr std::array<const char*, static_cast<size_t>(SubsystemId::Count)> kSubsystemLabels = {{
-    "Main",
-    "ServerJob",
-    "GameTime",
-    "Client",
-    "RenderJob",
-    "Gpu",
-    "Havok",
-    "HavokPrimary",
-    "HavokEffect",
-    "HavokToi",
-    "Streaming",
-    "TerrainChunk",
-    "VisualTerrain",
-    "TexUpload",
-    "MeshRead",
-    "AsyncIo",
-    "DeferredCreate",
-    "DeferredDestroy",
-    "Enlighten",
-    "Audio",
-    "Ui",
-    "LockWait",
 }};
 
 enum class BootProbeId : size_t {
@@ -407,7 +384,7 @@ void RecordSleepCaller(uintptr_t retAddr, uint32_t reqMs, int64_t dt, size_t pha
 template <BootProbeId Id>
 uint64_t BootProbeDetour(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     constexpr size_t kIdx = static_cast<size_t>(Id);
-    const int64_t t0 = QueryQpcNow();
+    const int64_t t0 = ru::time::NowQpc();
     if constexpr (Id == BootProbeId::MainInit) {
         AdvanceBootPhase(BootPhase::MainInit, t0);
     } else if constexpr (Id == BootProbeId::ServerCtor) {
@@ -415,7 +392,7 @@ uint64_t BootProbeDetour(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     }
 
     const uint64_t ret = g_stdHooks[kIdx]->call<uint64_t>(a1, a2, a3, a4);
-    const int64_t t1 = QueryQpcNow();
+    const int64_t t1 = ru::time::NowQpc();
     const int64_t dt = (t1 >= t0) ? (t1 - t0) : 0;
 
     RecordSampleStats(kIdx, t0, t1);
@@ -467,9 +444,9 @@ constexpr auto kStandardDetours = MakeDetourTable(std::make_index_sequence<kStan
 // Custom-ABI detours preserving exact register/XMM/stack layouts.
 void Detour_ClientEnterState(void* self, int32_t state) {
     constexpr size_t kCustomIdx = static_cast<size_t>(CustomProbeId::ClientEnterState);
-    const int64_t t0 = QueryQpcNow();
+    const int64_t t0 = ru::time::NowQpc();
     g_customHooks[kCustomIdx]->call<void>(self, state);
-    const int64_t t1 = QueryQpcNow();
+    const int64_t t1 = ru::time::NowQpc();
     RecordSampleStats(CustomStatIdx(CustomProbeId::ClientEnterState), t0, t1);
     RecordMilestone(kCustomProbes[kCustomIdx].label, t0, t1, GetCurrentThreadId(), true, state);
 }
@@ -486,9 +463,9 @@ void* Detour_LuaOptionSetCtor(
     uint64_t a9,
     uint64_t a10) {
     constexpr size_t kCustomIdx = static_cast<size_t>(CustomProbeId::LuaOptionSetCtor);
-    const int64_t t0 = QueryQpcNow();
+    const int64_t t0 = ru::time::NowQpc();
     void* ret = g_customHooks[kCustomIdx]->call<void*>(self, a2, a3, a4, a5, a6, a7, a8, a9, a10);
-    const int64_t t1 = QueryQpcNow();
+    const int64_t t1 = ru::time::NowQpc();
     RecordSampleStats(CustomStatIdx(CustomProbeId::LuaOptionSetCtor), t0, t1);
     RecordMilestone(kCustomProbes[kCustomIdx].label, t0, t1, GetCurrentThreadId());
     return ret;
@@ -496,9 +473,9 @@ void* Detour_LuaOptionSetCtor(
 
 uint64_t Detour_DxFindClosestMode(uint64_t a1, uint64_t a2, uint64_t a3, float a4, uint64_t a5, uint64_t a6) {
     constexpr size_t kCustomIdx = static_cast<size_t>(CustomProbeId::DxFindClosestMode);
-    const int64_t t0 = QueryQpcNow();
+    const int64_t t0 = ru::time::NowQpc();
     const uint64_t ret = g_customHooks[kCustomIdx]->call<uint64_t>(a1, a2, a3, a4, a5, a6);
-    const int64_t t1 = QueryQpcNow();
+    const int64_t t1 = ru::time::NowQpc();
     RecordSampleStats(CustomStatIdx(CustomProbeId::DxFindClosestMode), t0, t1);
     RecordMilestone(kCustomProbes[kCustomIdx].label, t0, t1, GetCurrentThreadId());
     return ret;
@@ -508,9 +485,9 @@ uint64_t Detour_MountBundlesAsync(
     uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     uint64_t a5, uint64_t a6, uint64_t a7) {
     constexpr size_t kCustomIdx = static_cast<size_t>(CustomProbeId::MountBundlesAsync);
-    const int64_t t0 = QueryQpcNow();
+    const int64_t t0 = ru::time::NowQpc();
     const uint64_t ret = g_customHooks[kCustomIdx]->call<uint64_t>(a1, a2, a3, a4, a5, a6, a7);
-    const int64_t t1 = QueryQpcNow();
+    const int64_t t1 = ru::time::NowQpc();
     RecordSampleStats(CustomStatIdx(CustomProbeId::MountBundlesAsync), t0, t1);
     return ret;
 }
@@ -535,10 +512,10 @@ void Detour_ThreadSleep(const int64_t* timeRelative) {
     const uintptr_t retAddr = reinterpret_cast<uintptr_t>(_ReturnAddress());
     const int64_t relMs = SafeReadSleepMsSeh(timeRelative);
     const size_t phaseIdx = CurrentPhaseIdx();
-    const int64_t t0 = QueryQpcNow();
+    const int64_t t0 = ru::time::NowQpc();
     g_customHooks[kCustomIdx]->call<void>(timeRelative);
     if (relMs > 0) {
-        const int64_t t1 = QueryQpcNow();
+        const int64_t t1 = ru::time::NowQpc();
         const int64_t dt = (t1 >= t0) ? (t1 - t0) : 0;
         const uint32_t reqMs = (relMs > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : static_cast<uint32_t>(relMs);
         RecordSampleStats(CustomStatIdx(CustomProbeId::ThreadSleep), t0, t1);
@@ -551,27 +528,27 @@ void Detour_ThreadSleep(const int64_t* timeRelative) {
 
 uint64_t Detour_ClientSubLevelSpawn(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
     constexpr size_t kCustomIdx = static_cast<size_t>(CustomProbeId::ClientSubLevelSpawn);
-    const int64_t t0 = QueryQpcNow();
+    const int64_t t0 = ru::time::NowQpc();
     const uint64_t ret = g_customHooks[kCustomIdx]->call<uint64_t>(a1, a2, a3, a4, a5);
-    const int64_t t1 = QueryQpcNow();
+    const int64_t t1 = ru::time::NowQpc();
     RecordSampleStats(CustomStatIdx(CustomProbeId::ClientSubLevelSpawn), t0, t1);
     return ret;
 }
 
 uint64_t Detour_SwfMovieInit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
     constexpr size_t kCustomIdx = static_cast<size_t>(CustomProbeId::SwfMovieInit);
-    const int64_t t0 = QueryQpcNow();
+    const int64_t t0 = ru::time::NowQpc();
     const uint64_t ret = g_customHooks[kCustomIdx]->call<uint64_t>(a1, a2, a3, a4, a5);
-    const int64_t t1 = QueryQpcNow();
+    const int64_t t1 = ru::time::NowQpc();
     RecordSampleStats(CustomStatIdx(CustomProbeId::SwfMovieInit), t0, t1);
     return ret;
 }
 
 void Detour_SubLevelMgrUpdate(void* self, float dt) {
     constexpr size_t kCustomIdx = static_cast<size_t>(CustomProbeId::SubLevelMgrUpdate);
-    const int64_t t0 = QueryQpcNow();
+    const int64_t t0 = ru::time::NowQpc();
     g_customHooks[kCustomIdx]->call<void>(self, dt);
-    const int64_t t1 = QueryQpcNow();
+    const int64_t t1 = ru::time::NowQpc();
     RecordSampleStats(CustomStatIdx(CustomProbeId::SubLevelMgrUpdate), t0, t1);
     g_phaseStats[CurrentPhaseIdx()].subLevelUpdates.fetch_add(1u, std::memory_order_relaxed);
 }
@@ -641,13 +618,13 @@ struct SnapshotStats {
 
 void BuildSnapshot(SnapshotStats& out) noexcept {
     out = SnapshotStats{};
-    out.qpcToMs   = QueryQpcFrequencyInvMs();
+    out.qpcToMs   = QpcInvFreqMs();
     out.originQpc = g_originQpc.load(std::memory_order_acquire);
     if (out.originQpc <= 0 || out.qpcToMs <= 0.0) {
         return;
     }
 
-    const int64_t nowQpc = QueryQpcNow();
+    const int64_t nowQpc = ru::time::NowQpc();
     out.elapsedMs = static_cast<double>(nowQpc - out.originQpc) * out.qpcToMs;
 
     const int64_t fpQpc = g_firstPresentQpc.load(std::memory_order_acquire);
@@ -773,6 +750,130 @@ void FormatPhaseSubsystems(const PhaseSnapshot& ps, char* buf, size_t bufSize) n
     }
 }
 
+template <typename EmitFn>
+void EmitBootLoadSummary(const SnapshotStats& snap, bool logMode, EmitFn&& emit) noexcept {
+    char line[768]{};
+    auto formatCadence = [](const PhaseSnapshot& ps, char* buf, size_t bufSize) noexcept {
+        buf[0] = '\0';
+        if (ps.presentDtSamples > 0u) {
+            std::snprintf(
+                buf, bufSize,
+                " presDt=%.2f/%.2f/%.2f ms drop50=%llu",
+                ps.presentDtAvgMs,
+                ps.presentDtMinMs,
+                ps.presentDtMaxMs,
+                static_cast<unsigned long long>(ps.presentDropsOver50ms));
+        }
+    };
+
+    if (!logMode) {
+        emit("");
+        emit("BootLoad Phases:");
+    }
+    for (size_t p = 0; p < kPhaseCount; ++p) {
+        const PhaseSnapshot& ps = snap.phases[p];
+        if (!ps.active) {
+            continue;
+        }
+        const double invSec = (ps.wallMs > 0.001) ? (1000.0 / ps.wallMs) : 0.0;
+        char subBuf[512]{};
+        FormatPhaseSubsystems(ps, subBuf, sizeof(subBuf));
+        char cadenceBuf[128]{};
+        formatCadence(ps, cadenceBuf, sizeof(cadenceBuf));
+        std::snprintf(
+            line, sizeof(line),
+            logMode
+                ? "  BootLoad phase: %-16s [%.1f..%.1f] wall=%.1f ms | present=%llu (%.1f FPS)%s main=%llu (%.1f Hz) sim=%llu (%.1f Hz) subLvlUpd=%llu casDecomp=%.2f ms sleep=%llu/%.2f ms"
+                : "  %s [%.1f..%.1f] wall=%.1f ms | present=%llu (%.1f FPS)%s main=%llu (%.1f Hz) sim=%llu (%.1f Hz) subLvlUpd=%llu casDecomp=%.2f ms sleep=%llu/%.2f ms",
+            ps.name,
+            ps.startMs,
+            ps.endMs,
+            ps.wallMs,
+            static_cast<unsigned long long>(ps.presentFrames),
+            static_cast<double>(ps.presentFrames) * invSec,
+            cadenceBuf,
+            static_cast<unsigned long long>(ps.mainTicks),
+            static_cast<double>(ps.mainTicks) * invSec,
+            static_cast<unsigned long long>(ps.simSteps),
+            static_cast<double>(ps.simSteps) * invSec,
+            static_cast<unsigned long long>(ps.subLevelUpdates),
+            ps.casDecompMs,
+            static_cast<unsigned long long>(ps.sleepCalls),
+            ps.sleepMs);
+        emit(line);
+        if (subBuf[0] != '\0') {
+            std::snprintf(line, sizeof(line), "    subsystems: %s", subBuf);
+            emit(line);
+        }
+    }
+
+    if (!logMode && snap.sleepCount > 0u) {
+        emit("");
+        emit("BootLoad Thread::sleep Callers:");
+    }
+    for (size_t i = 0; i < snap.sleepCount; ++i) {
+        const SortedSleepRow& sr = snap.sleepRows[i];
+        std::snprintf(
+            line, sizeof(line),
+            logMode
+                ? "  BootLoad sleep: ret=0x%llX calls=%llu reqMs=%llu actualMs=%.2f ms phases=0x%X"
+                : "  ret=0x%llX calls=%llu reqMs=%llu actualMs=%.2f ms phases=0x%X",
+            static_cast<unsigned long long>(sr.addr),
+            static_cast<unsigned long long>(sr.calls),
+            static_cast<unsigned long long>(sr.reqMs),
+            sr.actualMs,
+            sr.phaseMask);
+        emit(line);
+    }
+
+    if (!logMode) {
+        emit("");
+        emit("BootLoad Probes:");
+    }
+    for (size_t i = 0; i < snap.rowCount; ++i) {
+        const SortedProbeRow& r = snap.rows[i];
+        std::snprintf(
+            line, sizeof(line),
+            logMode
+                ? "  BootLoad probe: %-54s calls=%6llu cum=%9.2f ms max=%8.2f ms window=[%8.1f..%8.1f]"
+                : "  %s | calls=%llu | cum=%.2f ms | max=%.2f ms | window=[%.1f..%.1f]",
+            r.label,
+            static_cast<unsigned long long>(r.calls),
+            r.totalMs,
+            r.maxMs,
+            r.firstMs,
+            r.lastMs);
+        emit(line);
+    }
+
+    if (!logMode && snap.milestoneCount > 0u) {
+        emit("");
+        emit("BootLoad Milestones:");
+    }
+    for (size_t i = 0; i < snap.milestoneCount; ++i) {
+        const MilestoneRecord& m = g_milestones[snap.milestoneIdx[i]];
+        const double startMs = static_cast<double>(m.startQpc - snap.originQpc) * snap.qpcToMs;
+        const double endMs   = static_cast<double>(m.endQpc - snap.originQpc) * snap.qpcToMs;
+        const double durMs   = static_cast<double>(m.endQpc - m.startQpc) * snap.qpcToMs;
+        if (m.hasDetail) {
+            std::snprintf(
+                line, sizeof(line),
+                logMode
+                    ? "  BootLoad ms: [%8.1f..%8.1f] (+%8.2f ms) tid=%5lu %s (arg=%d)"
+                    : "  [%.1f..%.1f] (+%.2f ms) tid=%lu %s (arg=%d)",
+                startMs, endMs, durMs, static_cast<unsigned long>(m.tid), m.label, m.detail);
+        } else {
+            std::snprintf(
+                line, sizeof(line),
+                logMode
+                    ? "  BootLoad ms: [%8.1f..%8.1f] (+%8.2f ms) tid=%5lu %s"
+                    : "  [%.1f..%.1f] (+%.2f ms) tid=%lu %s",
+                startMs, endMs, durMs, static_cast<unsigned long>(m.tid), m.label);
+        }
+        emit(line);
+    }
+}
+
 } // namespace
 
 void InstallBootLoadProbes() noexcept {
@@ -780,7 +881,7 @@ void InstallBootLoadProbes() noexcept {
         return;
     }
 
-    const int64_t tStart = QueryQpcNow();
+    const int64_t tStart = ru::time::NowQpc();
     g_originQpc.store(tStart, std::memory_order_release);
     g_phaseStats[0].startQpc.store(tStart, std::memory_order_release);
 
@@ -794,26 +895,9 @@ void InstallBootLoadProbes() noexcept {
     for (size_t i = 0; i < kCustomProbeCount; ++i) {
         const BootProbeDesc& p = kCustomProbes[i];
         if (i == static_cast<size_t>(CustomProbeId::ThreadSleep)) {
-            if (ru::mem::IsMemoryReadable(p.start, sizeof(kSigEaThreadSleep)) &&
-                std::memcmp(reinterpret_cast<const void*>(p.start), kSigEaThreadSleep, sizeof(kSigEaThreadSleep)) == 0) {
-                auto res = safetyhook::InlineHook::create(
-                    reinterpret_cast<void*>(p.start), kCustomDetours[i], safetyhook::InlineHook::StartDisabled);
-                if (res) {
-                    g_customHooks[i] = std::move(*res);
-                    if (const auto enableRes = g_customHooks[i]->enable(); enableRes) {
-                        ++ok;
-                    } else {
-                        g_customHooks[i]->reset();
-                        ru::log::Warn("Profiler: InlineHook enable failed for %s @ 0x%llX.",
-                                      p.label, static_cast<unsigned long long>(p.start));
-                    }
-                } else {
-                    ru::log::Warn("Profiler: InlineHook create failed for %s @ 0x%llX.",
-                                  p.label, static_cast<unsigned long long>(p.start));
-                }
-            } else {
-                ru::log::Warn("Profiler: prologue mismatch for %s @ 0x%llX.",
-                              p.label, static_cast<unsigned long long>(p.start));
+            if (ru::hooks::VerifyPrologueBytes(p.start, kSigEaThreadSleep, sizeof(kSigEaThreadSleep), p.label) &&
+                CreateAndEnableProfilerInlineHook(g_customHooks[i], p.start, kCustomDetours[i], p.label)) {
+                ++ok;
             }
             continue;
         }
@@ -822,7 +906,7 @@ void InstallBootLoadProbes() noexcept {
         }
     }
 
-    const double installMs = static_cast<double>(QueryQpcNow() - tStart) * QueryQpcFrequencyInvMs();
+    const double installMs = ru::time::QpcToMs(ru::time::NowQpc() - tStart);
     ru::log::Debug("Profiler: installed %d/%zu boot/load probes (install took %.1f ms).", ok, kTotalProbeCount, installMs);
 }
 
@@ -830,7 +914,7 @@ void MarkBootLoadFirstPresent() noexcept {
     if (g_firstPresentRecorded.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    const int64_t now = QueryQpcNow();
+    const int64_t now = ru::time::NowQpc();
     g_firstPresentQpc.store(now, std::memory_order_release);
     RecordMilestone("FirstPresent", now, now, GetCurrentThreadId());
 }
@@ -863,7 +947,7 @@ void RecordBootLoadPresent() noexcept {
     if (!g_installed.load(std::memory_order_relaxed)) {
         return;
     }
-    const int64_t nowQpc = QueryQpcNow();
+    const int64_t nowQpc = ru::time::NowQpc();
     PhaseStats& ps = g_phaseStats[CurrentPhaseIdx()];
     ps.presentFrames.fetch_add(1u, std::memory_order_relaxed);
     const int64_t prevQpc = ps.lastPresentQpc.exchange(nowQpc, std::memory_order_acq_rel);
@@ -873,7 +957,7 @@ void RecordBootLoadPresent() noexcept {
         ps.presentDtSumTicks.fetch_add(dt, std::memory_order_relaxed);
         AtomicStoreMinNonZero(ps.presentDtMinTicks, dt);
         AtomicStoreMax(ps.presentDtMaxTicks, dt);
-        if (static_cast<double>(dt) * QueryQpcFrequencyInvMs() > 50.0) {
+        if (ru::time::QpcToMs(dt) > 50.0) {
             ps.presentDropsOver50ms.fetch_add(1u, std::memory_order_relaxed);
         }
     }
@@ -898,95 +982,9 @@ void LogBootLoadSummary(const char* reason) noexcept {
         snap.sleepCount,
         snap.milestoneCount);
 
-    for (size_t p = 0; p < kPhaseCount; ++p) {
-        const PhaseSnapshot& ps = snap.phases[p];
-        if (!ps.active) {
-            continue;
-        }
-        const double invSec = (ps.wallMs > 0.001) ? (1000.0 / ps.wallMs) : 0.0;
-        char subBuf[512]{};
-        FormatPhaseSubsystems(ps, subBuf, sizeof(subBuf));
-        char cadenceBuf[128]{};
-        if (ps.presentDtSamples > 0u) {
-            std::snprintf(
-                cadenceBuf,
-                sizeof(cadenceBuf),
-                " presDt=%.2f/%.2f/%.2f ms drop50=%llu",
-                ps.presentDtAvgMs,
-                ps.presentDtMinMs,
-                ps.presentDtMaxMs,
-                static_cast<unsigned long long>(ps.presentDropsOver50ms));
-        }
-        ru::log::Debug(
-            "  BootLoad phase: %-16s [%.1f..%.1f] wall=%.1f ms | present=%llu (%.1f FPS)%s main=%llu (%.1f Hz) sim=%llu (%.1f Hz) subLvlUpd=%llu casDecomp=%.2f ms sleep=%llu/%.2f ms",
-            ps.name,
-            ps.startMs,
-            ps.endMs,
-            ps.wallMs,
-            static_cast<unsigned long long>(ps.presentFrames),
-            static_cast<double>(ps.presentFrames) * invSec,
-            cadenceBuf,
-            static_cast<unsigned long long>(ps.mainTicks),
-            static_cast<double>(ps.mainTicks) * invSec,
-            static_cast<unsigned long long>(ps.simSteps),
-            static_cast<double>(ps.simSteps) * invSec,
-            static_cast<unsigned long long>(ps.subLevelUpdates),
-            ps.casDecompMs,
-            static_cast<unsigned long long>(ps.sleepCalls),
-            ps.sleepMs);
-        if (subBuf[0] != '\0') {
-            ru::log::Debug("    subsystems: %s", subBuf);
-        }
-    }
-
-    for (size_t i = 0; i < snap.sleepCount; ++i) {
-        const SortedSleepRow& sr = snap.sleepRows[i];
-        ru::log::Debug(
-            "  BootLoad sleep: ret=0x%llX calls=%llu reqMs=%llu actualMs=%.2f ms phases=0x%X",
-            static_cast<unsigned long long>(sr.addr),
-            static_cast<unsigned long long>(sr.calls),
-            static_cast<unsigned long long>(sr.reqMs),
-            sr.actualMs,
-            sr.phaseMask);
-    }
-
-    for (size_t i = 0; i < snap.rowCount; ++i) {
-        const SortedProbeRow& r = snap.rows[i];
-        ru::log::Debug(
-            "  BootLoad probe: %-54s calls=%6llu cum=%9.2f ms max=%8.2f ms window=[%8.1f..%8.1f]",
-            r.label,
-            static_cast<unsigned long long>(r.calls),
-            r.totalMs,
-            r.maxMs,
-            r.firstMs,
-            r.lastMs);
-    }
-
-    for (size_t i = 0; i < snap.milestoneCount; ++i) {
-        const MilestoneRecord& m = g_milestones[snap.milestoneIdx[i]];
-        const double startMs = static_cast<double>(m.startQpc - snap.originQpc) * snap.qpcToMs;
-        const double endMs   = static_cast<double>(m.endQpc - snap.originQpc) * snap.qpcToMs;
-        const double durMs   = static_cast<double>(m.endQpc - m.startQpc) * snap.qpcToMs;
-        if (m.hasDetail) {
-            ru::log::Debug(
-                "  BootLoad ms: [%8.1f..%8.1f] (+%8.2f ms) tid=%5lu %s (arg=%d)",
-                startMs,
-                endMs,
-                durMs,
-                static_cast<unsigned long>(m.tid),
-                m.label,
-                m.detail);
-        } else {
-            ru::log::Debug(
-                "  BootLoad ms: [%8.1f..%8.1f] (+%8.2f ms) tid=%5lu %s",
-                startMs,
-                endMs,
-                durMs,
-                static_cast<unsigned long>(m.tid),
-                m.label);
-        }
-    }
-
+    EmitBootLoadSummary(snap, true, [](const char* line) noexcept {
+        ru::log::Debug("%s", line);
+    });
     ru::log::Flush();
 }
 
@@ -1006,70 +1004,10 @@ void AppendBootLoadReport(std::ostream& os) noexcept {
        << ", sleepCallers=" << snap.sleepCount
        << ", milestones=" << snap.milestoneCount << "):\n";
 
-    os << "\nBootLoad Phases:\n";
-    for (size_t p = 0; p < kPhaseCount; ++p) {
-        const PhaseSnapshot& ps = snap.phases[p];
-        if (!ps.active) {
-            continue;
-        }
-        const double invSec = (ps.wallMs > 0.001) ? (1000.0 / ps.wallMs) : 0.0;
-        char subBuf[512]{};
-        FormatPhaseSubsystems(ps, subBuf, sizeof(subBuf));
-        os << "  " << ps.name
-           << " [" << ps.startMs << ".." << ps.endMs << "] wall=" << ps.wallMs << " ms"
-           << " | present=" << ps.presentFrames << " (" << (static_cast<double>(ps.presentFrames) * invSec) << " FPS)";
-        if (ps.presentDtSamples > 0u) {
-            os << " presDt=" << ps.presentDtAvgMs << "/" << ps.presentDtMinMs << "/" << ps.presentDtMaxMs
-               << " ms drop50=" << ps.presentDropsOver50ms;
-        }
-        os << " main=" << ps.mainTicks << " (" << (static_cast<double>(ps.mainTicks) * invSec) << " Hz)"
-           << " sim=" << ps.simSteps << " (" << (static_cast<double>(ps.simSteps) * invSec) << " Hz)"
-           << " subLvlUpd=" << ps.subLevelUpdates
-           << " casDecomp=" << ps.casDecompMs << " ms"
-           << " sleep=" << ps.sleepCalls << "/" << ps.sleepMs << " ms\n";
-        if (subBuf[0] != '\0') {
-            os << "    subsystems: " << subBuf << "\n";
-        }
-    }
-
-    if (snap.sleepCount > 0u) {
-        os << "\nBootLoad Thread::sleep Callers:\n";
-        for (size_t i = 0; i < snap.sleepCount; ++i) {
-            const SortedSleepRow& sr = snap.sleepRows[i];
-            os << "  ret=0x" << std::hex << sr.addr << std::dec
-               << " calls=" << sr.calls
-               << " reqMs=" << sr.reqMs
-               << " actualMs=" << sr.actualMs << " ms"
-               << " phases=0x" << std::hex << sr.phaseMask << std::dec << "\n";
-        }
-    }
-
-    os << "\nBootLoad Probes:\n";
-    for (size_t i = 0; i < snap.rowCount; ++i) {
-        const SortedProbeRow& r = snap.rows[i];
-        os << "  " << r.label
-           << " | calls=" << r.calls
-           << " | cum=" << r.totalMs << " ms"
-           << " | max=" << r.maxMs << " ms"
-           << " | window=[" << r.firstMs << ".." << r.lastMs << "]\n";
-    }
-
-    if (snap.milestoneCount > 0u) {
-        os << "\nBootLoad Milestones:\n";
-        for (size_t i = 0; i < snap.milestoneCount; ++i) {
-            const MilestoneRecord& m = g_milestones[snap.milestoneIdx[i]];
-            const double startMs = static_cast<double>(m.startQpc - snap.originQpc) * snap.qpcToMs;
-            const double endMs   = static_cast<double>(m.endQpc - snap.originQpc) * snap.qpcToMs;
-            const double durMs   = static_cast<double>(m.endQpc - m.startQpc) * snap.qpcToMs;
-            os << "  [" << startMs << ".." << endMs << "] (+" << durMs
-               << " ms) tid=" << m.tid << " " << m.label;
-            if (m.hasDetail) {
-                os << " (arg=" << m.detail << ")";
-            }
-            os << "\n";
-        }
-    }
-    os << "\n";
+    EmitBootLoadSummary(snap, false, [&os](const char* line) {
+        os << line << '\n';
+    });
+    os << '\n';
 }
 
 } // namespace ru::profiler

@@ -67,9 +67,9 @@ void SetLastGpuFrame(
     double        envReprojMs = 0.0,
     const double* gpuPassMs   = nullptr) noexcept;
 
-using UpscalerHudTelemetryProviderFn = bool(*)(UpscalerHudTelemetry& out) noexcept;
+using UpscalerHudTelemetryProviderFn = bool(*)(ru::RuProfilerUpscalerTelemetry& out) noexcept;
 void SetUpscalerHudTelemetryProvider(UpscalerHudTelemetryProviderFn fn) noexcept;
-bool GetUpscalerHudTelemetry(UpscalerHudTelemetry& out) noexcept;
+bool GetUpscalerHudTelemetry(ru::RuProfilerUpscalerTelemetry& out) noexcept;
 
 // Called once per Present on the render thread.
 void BeginPresentFrame(void* swapChain) noexcept;

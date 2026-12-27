@@ -4,8 +4,10 @@
 #include "profiler/HookProfiler.h"
 #include "profiler/ProfilerHostClient.h"
 
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
+#include "core/Time.h"
 
 #include <windows.h>
 
@@ -91,32 +93,9 @@ std::atomic<bool>     g_dumpInProgress{false};
 char     g_toastText[160]{};
 int64_t  g_toastExpireQpc = 0;
 
-const char* SubsystemName(SubsystemId id) noexcept {
-    switch (id) {
-        case SubsystemId::Main:          return "Main";
-        case SubsystemId::ServerJob:     return "ServerJob";
-        case SubsystemId::GameTime:      return "GameTime";
-        case SubsystemId::Client:        return "Client";
-        case SubsystemId::RenderJob:     return "RenderJob";
-        case SubsystemId::Gpu:           return "GPU";
-        case SubsystemId::Havok:         return "Havok";
-        case SubsystemId::HavokPrimary:  return "HavokPrimary";
-        case SubsystemId::HavokEffect:   return "HavokEffect";
-        case SubsystemId::HavokToi:      return "HavokTOI";
-        case SubsystemId::Streaming:     return "Streaming";
-        case SubsystemId::Enlighten:     return "Enlighten";
-        case SubsystemId::Audio:         return "Audio";
-        case SubsystemId::Ui:            return "UI";
-        case SubsystemId::LockWait:      return "LockWait";
-        default:                         return "Other";
-    }
-}
-
 void SetToastLocked(const char* text, double durationSec) noexcept {
     std::snprintf(g_toastText, sizeof(g_toastText), "%s", text ? text : "");
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    g_toastExpireQpc = QueryQpcNow() + static_cast<int64_t>(durationSec * static_cast<double>(freq.QuadPart));
+    g_toastExpireQpc = ru::time::NowQpc() + static_cast<int64_t>(durationSec * static_cast<double>(ru::time::QpcFreq()));
 }
 
 double ComputeMedianMsLocked(size_t window, size_t& outValidCount) noexcept {
@@ -387,9 +366,10 @@ void ExecuteDumpPayload(const DumpPayload& payload) noexcept {
 
     char toast[160]{};
     std::snprintf(toast, sizeof(toast), "Saved %s.csv (%zu frames)", stem, samples.size());
-    AcquireSRWLockExclusive(&g_stateLock);
-    SetToastLocked(toast, 2.5);
-    ReleaseSRWLockExclusive(&g_stateLock);
+    {
+        ru::SrwExclusiveLock lock(g_stateLock);
+        SetToastLocked(toast, 2.5);
+    }
     ru::log::Info("Profiler: dumped %zu frames to %s", samples.size(), csvPath.string().c_str());
 }
 
@@ -414,20 +394,21 @@ void WriteDumpFiles() noexcept {
         return;
     }
 
-    AcquireSRWLockShared(&g_stateLock);
-    payload->dir       = *g_outputDir;
-    payload->isVanilla = g_isVanilla;
-    payload->samples.reserve(g_ringCount);
-    for (size_t i = 0; i < g_ringCount; ++i) {
-        const size_t idx = (g_ringWrite + kRingCapacity - g_ringCount + i) % kRingCapacity;
-        payload->samples.push_back(g_ring[idx]);
+    {
+        ru::SrwSharedLock lock(g_stateLock);
+        payload->dir       = *g_outputDir;
+        payload->isVanilla = g_isVanilla;
+        payload->samples.reserve(g_ringCount);
+        for (size_t i = 0; i < g_ringCount; ++i) {
+            const size_t idx = (g_ringWrite + kRingCapacity - g_ringCount + i) % kRingCapacity;
+            payload->samples.push_back(g_ring[idx]);
+        }
+        payload->hitches.reserve(g_hitchCount);
+        for (size_t i = 0; i < g_hitchCount; ++i) {
+            const size_t idx = (g_hitchWrite + kHitchCapacity - g_hitchCount + i) % kHitchCapacity;
+            payload->hitches.push_back(g_hitches[idx]);
+        }
     }
-    payload->hitches.reserve(g_hitchCount);
-    for (size_t i = 0; i < g_hitchCount; ++i) {
-        const size_t idx = (g_hitchWrite + kHitchCapacity - g_hitchCount + i) % kHitchCapacity;
-        payload->hitches.push_back(g_hitches[idx]);
-    }
-    ReleaseSRWLockShared(&g_stateLock);
 
     payload->hooks.resize(kMaxDumpHooks);
     const size_t hookCount = CopyInstalledHooks(payload->hooks.data(), kMaxDumpHooks);
@@ -482,11 +463,10 @@ bool IsOverlayEnabled() noexcept {
 } // namespace
 
 void InitProfilerCore(const std::filesystem::path& outputDir, bool isVanillaMode) noexcept {
-    AcquireSRWLockExclusive(&g_stateLock);
+    ru::SrwExclusiveLock lock(g_stateLock);
     *g_outputDir  = outputDir;
     g_isVanilla   = isVanillaMode;
-    g_qpcToMs     = QueryQpcFrequencyInvMs();
-    ReleaseSRWLockExclusive(&g_stateLock);
+    g_qpcToMs     = QpcInvFreqMs();
 }
 
 void AddSubsystemTicks(SubsystemId id, int64_t ticks) noexcept {
@@ -522,11 +502,10 @@ void AddLockWaitTicks(int64_t ticks) noexcept {
 }
 
 void SetMemoryStats(double vramUsedMb, double vramBudgetMb, double workingSetMb) noexcept {
-    AcquireSRWLockExclusive(&g_stateLock);
+    ru::SrwExclusiveLock lock(g_stateLock);
     g_vramUsedMb   = vramUsedMb;
     g_vramBudgetMb = vramBudgetMb;
     g_workingSetMb = workingSetMb;
-    ReleaseSRWLockExclusive(&g_stateLock);
 }
 
 void SetLastGpuFrame(
@@ -542,7 +521,7 @@ void SetLastGpuFrame(
     double        envCopyMs,
     double        envReprojMs,
     const double* gpuPassMs) noexcept {
-    AcquireSRWLockExclusive(&g_stateLock);
+    ru::SrwExclusiveLock lock(g_stateLock);
     g_lastGpuMs      = gpuMs;
     g_lastGpuValid   = valid;
     g_lastMvCamMs    = mvCamMs;
@@ -559,15 +538,14 @@ void SetLastGpuFrame(
     } else {
         std::memset(g_lastGpuPassMs, 0, sizeof(g_lastGpuPassMs));
     }
-    ReleaseSRWLockExclusive(&g_stateLock);
 }
 
 void SetUpscalerHudTelemetryProvider(UpscalerHudTelemetryProviderFn fn) noexcept {
     g_upscalerTelemetryProvider.store(fn, std::memory_order_release);
 }
 
-bool GetUpscalerHudTelemetry(UpscalerHudTelemetry& out) noexcept {
-    out = UpscalerHudTelemetry{};
+bool GetUpscalerHudTelemetry(ru::RuProfilerUpscalerTelemetry& out) noexcept {
+    out = ru::RuProfilerUpscalerTelemetry{};
     const UpscalerHudTelemetryProviderFn fn =
         g_upscalerTelemetryProvider.load(std::memory_order_acquire);
     if (fn == nullptr) {
@@ -577,13 +555,13 @@ bool GetUpscalerHudTelemetry(UpscalerHudTelemetry& out) noexcept {
 }
 
 void BeginPresentFrame(void*) noexcept {
-    g_presentStartQpc = QueryQpcNow();
+    g_presentStartQpc = ru::time::NowQpc();
 }
 
 void EndPresentFrame(void*) noexcept {
-    const int64_t endQpc = QueryQpcNow();
+    const int64_t endQpc = ru::time::NowQpc();
     if (g_qpcToMs <= 0.0) {
-        g_qpcToMs = QueryQpcFrequencyInvMs();
+        g_qpcToMs = QpcInvFreqMs();
     }
     const double presentMs = (g_presentStartQpc > 0 && endQpc >= g_presentStartQpc)
                                  ? (static_cast<double>(endQpc - g_presentStartQpc) * g_qpcToMs)
@@ -671,74 +649,75 @@ void EndPresentFrame(void*) noexcept {
 
     bool   isHitch  = false;
     double medianMs = 0.0;
-    AcquireSRWLockExclusive(&g_stateLock);
-    s.frameIndex   = ++g_frameSeq;
-    s.gpuMs        = g_lastGpuMs;
-    s.mvCameraMs     = g_lastMvCamMs;
-    s.mvDynamicMs    = g_lastMvDynMs;
-    s.mvReactiveMs   = g_lastMvReactMs;
-    s.mvMotionBlurMs = g_lastMvBlurMs;
-    s.fsr1EasuMs     = g_lastFsr1EasuMs;
-    s.fsr3Ms         = g_lastFsr3Ms;
-    s.fsr4Ms         = g_lastFsr4Ms;
-    s.envCopyMs      = g_lastEnvCopyMs;
-    s.envReprojMs    = g_lastEnvReprojMs;
-    std::memcpy(s.gpuPassMs, g_lastGpuPassMs, sizeof(s.gpuPassMs));
-    if (g_lastGpuValid) {
-        s.flags |= kFrameFlagGpuValid;
-    }
-
-    if ((s.flags & kFrameFlagBgThrottled) == 0u && s.frameMs > 0.0) {
-        size_t validMedianCount = 0u;
-        medianMs = ComputeMedianMsLocked(kRollingWindow, validMedianCount);
-        if (validMedianCount >= 16u && (s.frameMs > 25.0 || (medianMs > 1.0 && s.frameMs > 2.5 * medianMs))) {
-            isHitch = true;
-            s.flags |= kFrameFlagHitch;
+    {
+        ru::SrwExclusiveLock lock(g_stateLock);
+        s.frameIndex     = ++g_frameSeq;
+        s.gpuMs          = g_lastGpuMs;
+        s.mvCameraMs     = g_lastMvCamMs;
+        s.mvDynamicMs    = g_lastMvDynMs;
+        s.mvReactiveMs   = g_lastMvReactMs;
+        s.mvMotionBlurMs = g_lastMvBlurMs;
+        s.fsr1EasuMs     = g_lastFsr1EasuMs;
+        s.fsr3Ms         = g_lastFsr3Ms;
+        s.fsr4Ms         = g_lastFsr4Ms;
+        s.envCopyMs      = g_lastEnvCopyMs;
+        s.envReprojMs    = g_lastEnvReprojMs;
+        std::memcpy(s.gpuPassMs, g_lastGpuPassMs, sizeof(s.gpuPassMs));
+        if (g_lastGpuValid) {
+            s.flags |= kFrameFlagGpuValid;
         }
-    }
 
-    g_ring[g_ringWrite] = s;
-    g_ringWrite = (g_ringWrite + 1u) % kRingCapacity;
-    if (g_ringCount < kRingCapacity) {
-        ++g_ringCount;
-    }
-
-    if (isHitch) {
-        HitchRecord h{};
-        h.frameIndex = s.frameIndex;
-        h.frameMs    = s.frameMs;
-        h.medianMs   = medianMs;
-        struct Candidate { SubsystemId id; double ms; };
-        const Candidate cands[] = {
-            { SubsystemId::Main, s.mainMs },
-            { SubsystemId::ServerJob, s.serverJobMs },
-            { SubsystemId::RenderJob, s.renderJobMs },
-            { SubsystemId::Gpu, s.gpuMs },
-            { SubsystemId::Havok, s.havokMs },
-            { SubsystemId::Streaming, s.streamingMs },
-            { SubsystemId::Enlighten, s.enlightenMs },
-            { SubsystemId::Audio, s.audioMs },
-            { SubsystemId::Ui, s.uiMs },
-            { SubsystemId::LockWait, s.lockWaitMs },
-        };
-        for (const Candidate& c : cands) {
-            if (c.ms > h.topSubMs) {
-                h.topSubMs  = c.ms;
-                h.topSubsys = SubsystemName(c.id);
+        if ((s.flags & kFrameFlagBgThrottled) == 0u && s.frameMs > 0.0) {
+            size_t validMedianCount = 0u;
+            medianMs = ComputeMedianMsLocked(kRollingWindow, validMedianCount);
+            if (validMedianCount >= 16u && (s.frameMs > 25.0 || (medianMs > 1.0 && s.frameMs > 2.5 * medianMs))) {
+                isHitch = true;
+                s.flags |= kFrameFlagHitch;
             }
         }
-        if (topHookCount > 0) {
-            std::snprintf(h.topHook, sizeof(h.topHook), "%s", topHooks[0].label);
-            h.topHookMs = topHooks[0].frameMs;
+
+        g_ring[g_ringWrite] = s;
+        g_ringWrite = (g_ringWrite + 1u) % kRingCapacity;
+        if (g_ringCount < kRingCapacity) {
+            ++g_ringCount;
         }
-        g_hitches[g_hitchWrite] = h;
-        g_hitchWrite = (g_hitchWrite + 1u) % kHitchCapacity;
-        if (g_hitchCount < kHitchCapacity) {
-            ++g_hitchCount;
+
+        if (isHitch) {
+            HitchRecord h{};
+            h.frameIndex = s.frameIndex;
+            h.frameMs    = s.frameMs;
+            h.medianMs   = medianMs;
+            struct Candidate { SubsystemId id; double ms; };
+            const Candidate cands[] = {
+                { SubsystemId::Main, s.mainMs },
+                { SubsystemId::ServerJob, s.serverJobMs },
+                { SubsystemId::RenderJob, s.renderJobMs },
+                { SubsystemId::Gpu, s.gpuMs },
+                { SubsystemId::Havok, s.havokMs },
+                { SubsystemId::Streaming, s.streamingMs },
+                { SubsystemId::Enlighten, s.enlightenMs },
+                { SubsystemId::Audio, s.audioMs },
+                { SubsystemId::Ui, s.uiMs },
+                { SubsystemId::LockWait, s.lockWaitMs },
+            };
+            for (const Candidate& c : cands) {
+                if (c.ms > h.topSubMs) {
+                    h.topSubMs  = c.ms;
+                    h.topSubsys = SubsystemName(c.id);
+                }
+            }
+            if (topHookCount > 0) {
+                std::snprintf(h.topHook, sizeof(h.topHook), "%s", topHooks[0].label);
+                h.topHookMs = topHooks[0].frameMs;
+            }
+            g_hitches[g_hitchWrite] = h;
+            g_hitchWrite = (g_hitchWrite + 1u) % kHitchCapacity;
+            if (g_hitchCount < kHitchCapacity) {
+                ++g_hitchCount;
+            }
+            ++g_totalHitches;
         }
-        ++g_totalHitches;
     }
-    ReleaseSRWLockExclusive(&g_stateLock);
 
     if (tracy::IsProfilerStarted()) {
         if (isHitch) {
@@ -772,7 +751,7 @@ void GetHudSnapshot(HudSnapshot& out) noexcept {
     out.overlayEnabled = IsOverlayEnabled();
     out.tracyConnected = tracy::IsProfilerStarted() && TracyIsConnected;
 
-    AcquireSRWLockShared(&g_stateLock);
+    ru::SrwSharedLock lock(g_stateLock);
     out.hitchCount = g_totalHitches;
     out.fsr1EasuMs = g_lastFsr1EasuMs;
     out.fsr3Ms     = g_lastFsr3Ms;
@@ -834,11 +813,10 @@ void GetHudSnapshot(HudSnapshot& out) noexcept {
         out.sparklineCount = sparkN;
     }
 
-    if (g_toastExpireQpc > 0 && QueryQpcNow() < g_toastExpireQpc && g_toastText[0] != '\0') {
+    if (g_toastExpireQpc > 0 && ru::time::NowQpc() < g_toastExpireQpc && g_toastText[0] != '\0') {
         std::snprintf(out.toastText, sizeof(out.toastText), "%s", g_toastText);
         out.showToast = true;
     }
-    ReleaseSRWLockShared(&g_stateLock);
 }
 
 } // namespace ru::profiler

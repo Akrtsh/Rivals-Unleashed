@@ -5,9 +5,11 @@
 #include "profiler/GpuProfiler.h"
 #include "profiler/HookProfiler.h"
 #include "profiler/HudOverlay.h"
+#include "profiler/ProfilerCommon.h"
 #include "profiler/ProfilerCore.h"
 #include "profiler/ProfilerHostClient.h"
 
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -47,34 +49,14 @@ std::atomic<bool>                    g_refreshJitterToast{false};
 // Modded Host-Attached Mode (RivalsUnleashed.asi present)
 // ============================================================================
 
-bool ProvideUpscalerHudTelemetry(UpscalerHudTelemetry& out) noexcept {
-    out = UpscalerHudTelemetry{};
+bool ProvideUpscalerHudTelemetry(ru::RuProfilerUpscalerTelemetry& out) noexcept {
+    out = ru::RuProfilerUpscalerTelemetry{};
     const auto* api = GetActiveProfilerHostApi();
     if (api == nullptr || api->getUpscalerTelemetry == nullptr) {
         return false;
     }
-    ru::RuProfilerUpscalerTelemetry src{};
-    api->getUpscalerTelemetry(&src);
-
-    out.valid                   = src.valid;
-    out.requestedAa             = src.requestedAa;
-    out.effectiveAa             = src.effectiveAa;
-    out.preset                  = src.preset;
-    out.temporalKind            = src.temporalKind;
-    out.fsr3Supported           = src.fsr3Supported;
-    out.fsr4Supported           = src.fsr4Supported;
-    out.fsr1ConditionalActive   = src.fsr1ConditionalActive;
-    out.renderWidth             = src.renderWidth;
-    out.renderHeight            = src.renderHeight;
-    out.displayWidth            = src.displayWidth;
-    out.displayHeight           = src.displayHeight;
-    out.effectiveScaleFactor    = src.effectiveScaleFactor;
-    out.mipBiasApplied          = src.mipBiasApplied;
-    out.builtInSharpeningActive = src.builtInSharpeningActive;
-    out.userSharpness           = src.userSharpness;
-    std::snprintf(out.fsr3DisplayName, sizeof(out.fsr3DisplayName), "%s", src.fsr3DisplayName);
-    std::snprintf(out.fsr4DisplayName, sizeof(out.fsr4DisplayName), "%s", src.fsr4DisplayName);
-    return src.valid;
+    api->getUpscalerTelemetry(&out);
+    return out.valid;
 }
 
 const char* JitterModeDisplayName(uint8_t mode) noexcept {
@@ -297,17 +279,13 @@ using FnGetMainArgs     = int(__cdecl*)(int*, char***, char***, int, void*);
 using FnInitTerm        = void(__cdecl*)(void*, void*);
 using FnGetCommandLineA = LPSTR(WINAPI*)();
 
-INIT_ONCE                      g_vanillaInitOnce = INIT_ONCE_STATIC_INIT;
-std::atomic<bool>              g_vanillaReady{false};
-std::atomic<bool>              g_iatClosed{false};
-std::atomic<int>               g_armedIatCount{0};
-SRWLOCK                        g_iatLock = SRWLOCK_INIT;
-std::atomic<FnGetMainArgs>     g_origGetMainArgs{nullptr};
-std::atomic<FnInitTerm>        g_origInitTerm{nullptr};
-std::atomic<FnGetCommandLineA> g_origGetCmdLineA{nullptr};
-bool                           g_hookedMainArgs = false;
-bool                           g_hookedInitTerm = false;
-bool                           g_hookedCmdLine  = false;
+INIT_ONCE           g_vanillaInitOnce = INIT_ONCE_STATIC_INIT;
+std::atomic<bool>   g_vanillaReady{false};
+std::atomic<bool>   g_iatClosed{false};
+std::atomic<int>    g_armedIatCount{0};
+SRWLOCK             g_iatLock = SRWLOCK_INIT;
+std::atomic<void*>  g_iatOrig[3]{};
+bool                g_iatHooked[3]{};
 
 ru::NoDestruct<SafetyHookInline> g_presentHook{};
 std::atomic<IDXGISwapChain*>     g_primarySwapChain{nullptr};
@@ -482,51 +460,49 @@ bool InstallDummySwapChainPresentHook() noexcept {
     if (SUCCEEDED(hr) && sc != nullptr) {
         auto** vtbl = *reinterpret_cast<void***>(sc);
         if (vtbl != nullptr && vtbl[8] != nullptr) {
-            auto res = safetyhook::InlineHook::create(
-                vtbl[8],
+            ok = CreateAndEnableProfilerInlineHook(
+                g_presentHook,
+                reinterpret_cast<uintptr_t>(vtbl[8]),
                 reinterpret_cast<void*>(&Hooked_VanillaPresent),
-                safetyhook::InlineHook::StartDisabled);
-            if (res) {
-                g_presentHook = std::move(*res);
-                if (const auto enableRes = g_presentHook->enable(); enableRes) {
-                    ok = true;
-                } else {
-                    g_presentHook->reset();
-                }
-            }
+                "DXGI::Present");
         }
     }
-    if (sc != nullptr) { sc->Release(); }
-    if (ctx != nullptr) { ctx->Release(); }
-    if (dev != nullptr) { dev->Release(); }
+    ru::mem::SafeRelease(sc);
+    ru::mem::SafeRelease(ctx);
+    ru::mem::SafeRelease(dev);
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
     return ok;
 }
 
+void __cdecl Hooked_InitTerm(void* pfbegin, void* pfend);
+int __cdecl Hooked_GetMainArgs(int* argc, char*** argv, char*** env, int doWildCard, void* startInfo);
+LPSTR WINAPI Hooked_GetCommandLineA();
+
+struct IatHookSpec {
+    const wchar_t* moduleName;
+    uintptr_t      slotAddr;
+    void*          detour;
+};
+
+const IatHookSpec kIatHooks[3] = {
+    { L"MSVCR110.dll", kIatMsvcrInitTerm,     reinterpret_cast<void*>(&Hooked_InitTerm)        },
+    { L"MSVCR110.dll", kIatMsvcrGetMainArgs,  reinterpret_cast<void*>(&Hooked_GetMainArgs)     },
+    { L"KERNEL32.dll", kIatKernelGetCmdLineA, reinterpret_cast<void*>(&Hooked_GetCommandLineA) },
+};
+
 void RestoreIatHooks() noexcept {
-    AcquireSRWLockExclusive(&g_iatLock);
+    ru::SrwExclusiveLock lock(g_iatLock);
     g_iatClosed.store(true, std::memory_order_release);
-    if (g_hookedMainArgs) {
-        if (auto orig = g_origGetMainArgs.load(std::memory_order_acquire)) {
-            ru::mem::PatchVtableSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(orig), nullptr);
+    for (size_t i = 0; i < std::size(kIatHooks); ++i) {
+        if (g_iatHooked[i]) {
+            if (void* orig = g_iatOrig[i].load(std::memory_order_acquire)) {
+                ru::mem::PatchVtableSlot(kIatHooks[i].slotAddr, orig, nullptr);
+            }
+            g_iatHooked[i] = false;
         }
-        g_hookedMainArgs = false;
-    }
-    if (g_hookedInitTerm) {
-        if (auto orig = g_origInitTerm.load(std::memory_order_acquire)) {
-            ru::mem::PatchVtableSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(orig), nullptr);
-        }
-        g_hookedInitTerm = false;
-    }
-    if (g_hookedCmdLine) {
-        if (auto orig = g_origGetCmdLineA.load(std::memory_order_acquire)) {
-            ru::mem::PatchVtableSlot(kIatKernelGetCmdLineA, reinterpret_cast<void*>(orig), nullptr);
-        }
-        g_hookedCmdLine = false;
     }
     g_armedIatCount.store(0, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_iatLock);
 }
 
 BOOL CALLBACK VanillaInitOnceCallback(PINIT_ONCE, PVOID param, PVOID*) noexcept {
@@ -553,7 +529,7 @@ void FireVanillaProfilerInit(const char* src) noexcept {
 }
 
 void __cdecl Hooked_InitTerm(void* pfbegin, void* pfend) {
-    const auto orig = g_origInitTerm.load(std::memory_order_acquire);
+    const auto orig = reinterpret_cast<FnInitTerm>(g_iatOrig[0].load(std::memory_order_acquire));
     if (orig) {
         orig(pfbegin, pfend);
     }
@@ -569,12 +545,12 @@ int __cdecl Hooked_GetMainArgs(int* argc, char*** argv, char*** env, int doWildC
     if (!g_vanillaReady.load(std::memory_order_acquire) && ru::mem::IsExecutableUnpacked()) {
         FireVanillaProfilerInit("MSVCR110!__getmainargs");
     }
-    const auto orig = g_origGetMainArgs.load(std::memory_order_acquire);
+    const auto orig = reinterpret_cast<FnGetMainArgs>(g_iatOrig[1].load(std::memory_order_acquire));
     return orig ? orig(argc, argv, env, doWildCard, startInfo) : 0;
 }
 
 LPSTR WINAPI Hooked_GetCommandLineA() {
-    const auto orig = g_origGetCmdLineA.load(std::memory_order_acquire);
+    const auto orig = reinterpret_cast<FnGetCommandLineA>(g_iatOrig[2].load(std::memory_order_acquire));
     LPSTR cmd = orig ? orig() : nullptr;
     if (!g_vanillaReady.load(std::memory_order_acquire) && ru::mem::IsExecutableUnpacked()) {
         FireVanillaProfilerInit("KERNEL32!GetCommandLineA");
@@ -582,73 +558,37 @@ LPSTR WINAPI Hooked_GetCommandLineA() {
     return cmd;
 }
 
-bool IsPtrInModule(HMODULE mod, const void* ptr) noexcept {
-    if (!mod || !ptr) {
-        return false;
-    }
-    const auto base = reinterpret_cast<uintptr_t>(mod);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
-        return false;
-    }
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<uintptr_t>(dos->e_lfanew));
-    if (nt->Signature != IMAGE_NT_SIGNATURE) {
-        return false;
-    }
-    return ru::mem::IsRangeWithin(
-        reinterpret_cast<uintptr_t>(ptr), 1, base, base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage));
-}
-
 void TryArmIatHooks() noexcept {
     if (g_vanillaReady.load(std::memory_order_acquire) || g_iatClosed.load(std::memory_order_acquire)) {
         return;
     }
-    AcquireSRWLockExclusive(&g_iatLock);
+    ru::SrwExclusiveLock lock(g_iatLock);
     if (g_vanillaReady.load(std::memory_order_acquire) || g_iatClosed.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_iatLock);
         return;
     }
-    if (HMODULE msvcr = GetModuleHandleW(L"MSVCR110.dll")) {
-        if (!g_hookedInitTerm && ru::mem::IsMemoryReadable(kIatMsvcrInitTerm, sizeof(void*))) {
-            void* cur = *reinterpret_cast<void* const*>(kIatMsvcrInitTerm);
-            if (IsPtrInModule(msvcr, cur)) {
-                g_origInitTerm.store(reinterpret_cast<FnInitTerm>(cur), std::memory_order_release);
-                void* orig = nullptr;
-                if (ru::mem::PatchVtableSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(&Hooked_InitTerm), &orig)) {
-                    if (orig) { g_origInitTerm.store(reinterpret_cast<FnInitTerm>(orig), std::memory_order_release); }
-                    g_hookedInitTerm = true;
+    int armed = 0;
+    for (size_t i = 0; i < std::size(kIatHooks); ++i) {
+        if (!g_iatHooked[i]) {
+            HMODULE mod = GetModuleHandleW(kIatHooks[i].moduleName);
+            if (mod != nullptr && ru::mem::IsMemoryReadable(kIatHooks[i].slotAddr, sizeof(void*))) {
+                void* cur = *reinterpret_cast<void* const*>(kIatHooks[i].slotAddr);
+                if (ru::mem::IsPointerInsideModule(mod, cur)) {
+                    g_iatOrig[i].store(cur, std::memory_order_release);
+                    void* orig = nullptr;
+                    if (ru::mem::PatchVtableSlot(kIatHooks[i].slotAddr, kIatHooks[i].detour, &orig)) {
+                        if (orig != nullptr) {
+                            g_iatOrig[i].store(orig, std::memory_order_release);
+                        }
+                        g_iatHooked[i] = true;
+                    }
                 }
             }
         }
-        if (!g_hookedMainArgs && ru::mem::IsMemoryReadable(kIatMsvcrGetMainArgs, sizeof(void*))) {
-            void* cur = *reinterpret_cast<void* const*>(kIatMsvcrGetMainArgs);
-            if (IsPtrInModule(msvcr, cur)) {
-                g_origGetMainArgs.store(reinterpret_cast<FnGetMainArgs>(cur), std::memory_order_release);
-                void* orig = nullptr;
-                if (ru::mem::PatchVtableSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(&Hooked_GetMainArgs), &orig)) {
-                    if (orig) { g_origGetMainArgs.store(reinterpret_cast<FnGetMainArgs>(orig), std::memory_order_release); }
-                    g_hookedMainArgs = true;
-                }
-            }
+        if (g_iatHooked[i]) {
+            ++armed;
         }
     }
-    if (HMODULE k32 = GetModuleHandleW(L"KERNEL32.dll")) {
-        if (!g_hookedCmdLine && ru::mem::IsMemoryReadable(kIatKernelGetCmdLineA, sizeof(void*))) {
-            void* cur = *reinterpret_cast<void* const*>(kIatKernelGetCmdLineA);
-            if (IsPtrInModule(k32, cur)) {
-                g_origGetCmdLineA.store(reinterpret_cast<FnGetCommandLineA>(cur), std::memory_order_release);
-                void* orig = nullptr;
-                if (ru::mem::PatchVtableSlot(kIatKernelGetCmdLineA, reinterpret_cast<void*>(&Hooked_GetCommandLineA), &orig)) {
-                    if (orig) { g_origGetCmdLineA.store(reinterpret_cast<FnGetCommandLineA>(orig), std::memory_order_release); }
-                    g_hookedCmdLine = true;
-                }
-            }
-        }
-    }
-    g_armedIatCount.store(
-        (g_hookedInitTerm ? 1 : 0) + (g_hookedMainArgs ? 1 : 0) + (g_hookedCmdLine ? 1 : 0),
-        std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_iatLock);
+    g_armedIatCount.store(armed, std::memory_order_release);
 }
 
 bool FileExistsW(const std::filesystem::path& path) noexcept {

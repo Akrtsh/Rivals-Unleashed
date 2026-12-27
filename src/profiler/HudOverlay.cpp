@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "profiler/HudOverlay.h"
 #include "profiler/GpuProfiler.h"
+#include "profiler/ProfilerCommon.h"
 #include "profiler/ProfilerCore.h"
 #include "profiler/ProfilerHostClient.h"
 
+#include "core/Locks.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/Time.h"
 #include "display/D3d11Helpers.h"
 
 #include <windows.h>
@@ -13,13 +16,11 @@
 #include <dxgi.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
-#include <type_traits>
 #include <vector>
 
 namespace ru::profiler {
@@ -124,9 +125,7 @@ struct FontTier {
     bool      valid      = false;
 };
 
-std::atomic<bool>         g_hudShuttingDown{false};
-std::atomic<uint32_t>     g_hudActiveCalls{0};
-SRWLOCK                   g_hudLock     = SRWLOCK_INIT;
+ShutdownGate              g_hudGate{};
 ID3D11Device*             g_device      = nullptr;
 ID3D11VertexShader*       g_vs          = nullptr;
 ID3D11PixelShader*        g_ps          = nullptr;
@@ -141,35 +140,7 @@ bool                      g_initFailed  = false;
 int                       g_bakedScaleQ = -1;
 FontTier                  g_fonts[FontCount]{};
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<std::vector<HudVertex>>>);
 ru::NoDestruct<std::vector<HudVertex>> g_verts{};
-
-struct HudCallGuard {
-    bool entered = false;
-
-    HudCallGuard() noexcept {
-        if (g_hudShuttingDown.load(std::memory_order_acquire)) {
-            return;
-        }
-        AcquireSRWLockShared(&g_hudLock);
-        if (g_hudShuttingDown.load(std::memory_order_acquire)) {
-            ReleaseSRWLockShared(&g_hudLock);
-            return;
-        }
-        g_hudActiveCalls.fetch_add(1u, std::memory_order_acq_rel);
-        entered = true;
-    }
-
-    ~HudCallGuard() noexcept {
-        if (entered) {
-            g_hudActiveCalls.fetch_sub(1u, std::memory_order_acq_rel);
-            ReleaseSRWLockShared(&g_hudLock);
-        }
-    }
-
-    HudCallGuard(const HudCallGuard&) = delete;
-    HudCallGuard& operator=(const HudCallGuard&) = delete;
-};
 
 void ReleasePipelineResourcesLocked() noexcept {
     SafeRelease(g_depth);
@@ -191,12 +162,12 @@ void ReleaseHudResourcesLocked() noexcept {
 }
 
 // 500 ms sample-and-hold latch for numeric text (graph stays live every frame).
-HudSnapshot          g_latchedSnap{};
-MvGpuTimings         g_latchedMv{};
-TemporalGpuTimings   g_latchedTemp{};
-UpscalerHudTelemetry g_latchedUp{};
-bool                 g_latchInit    = false;
-int64_t              g_lastLatchQpc = 0;
+HudSnapshot                     g_latchedSnap{};
+MvGpuTimings                    g_latchedMv{};
+TemporalGpuTimings              g_latchedTemp{};
+ru::RuProfilerUpscalerTelemetry g_latchedUp{};
+bool                            g_latchInit    = false;
+int64_t                         g_lastLatchQpc = 0;
 
 SRWLOCK g_extraUiLock = SRWLOCK_INIT;
 char    g_bufferBanner[160]{};
@@ -207,22 +178,21 @@ void GetExtraUiSnapshot(char (&outBanner)[160], char (&outToast)[160], bool& out
     outBanner[0] = '\0';
     outToast[0]  = '\0';
     outHasToast  = false;
-    const int64_t now = QueryQpcNow();
-    AcquireSRWLockShared(&g_extraUiLock);
+    const int64_t now = ru::time::NowQpc();
+    ru::SrwSharedLock lock(g_extraUiLock);
     std::snprintf(outBanner, sizeof(outBanner), "%s", g_bufferBanner);
     if (g_customToastExpireQpc > 0 && now < g_customToastExpireQpc && g_customToastText[0] != '\0') {
         std::snprintf(outToast, sizeof(outToast), "%s", g_customToastText);
         outHasToast = true;
     }
-    ReleaseSRWLockShared(&g_extraUiLock);
 }
 
 void UpdateLatchedSnapshot(
     const HudSnapshot& live,
     const MvGpuTimings& liveMv,
     const TemporalGpuTimings& liveTemp,
-    const UpscalerHudTelemetry& liveUp) noexcept {
-    const int64_t now = QueryQpcNow();
+    const ru::RuProfilerUpscalerTelemetry& liveUp) noexcept {
+    const int64_t now = ru::time::NowQpc();
     const bool uiChanged = !g_latchInit ||
                            live.overlayEnabled != g_latchedSnap.overlayEnabled ||
                            live.showToast != g_latchedSnap.showToast ||
@@ -245,7 +215,7 @@ void UpdateLatchedSnapshot(
                            std::strcmp(liveUp.fsr3DisplayName, g_latchedUp.fsr3DisplayName) != 0 ||
                            std::strcmp(liveUp.fsr4DisplayName, g_latchedUp.fsr4DisplayName) != 0;
     const double elapsedMs = (g_lastLatchQpc > 0 && now >= g_lastLatchQpc)
-                                 ? (static_cast<double>(now - g_lastLatchQpc) * QueryQpcFrequencyInvMs())
+                                 ? ru::time::QpcToMs(now - g_lastLatchQpc)
                                  : 1000.0;
     if (uiChanged || elapsedMs >= 500.0) {
         g_latchedSnap  = live;
@@ -257,44 +227,18 @@ void UpdateLatchedSnapshot(
     }
 }
 
-const char* AaModeShortName(uint8_t mode, const char* fsr3Name = nullptr, const char* fsr4Name = nullptr) noexcept {
-    switch (mode) {
-        case 0u: return "OFF";
-        case 1u: return "FXAA-L";
-        case 2u: return "FXAA-M";
-        case 3u: return "FXAA";
-        case 4u: return "SMAA";
-        case 5u: return "SMAA T2x";
-        case 6u: return (fsr3Name != nullptr && fsr3Name[0] != '\0') ? fsr3Name : "FSR 3.1";
-        case 7u: return (fsr4Name != nullptr && fsr4Name[0] != '\0') ? fsr4Name : "FSR 4";
-        default: return "Unknown";
-    }
-}
-
-const char* PresetShortName(uint8_t preset) noexcept {
-    switch (preset) {
-        case 0u: return "NativeAA";
-        case 1u: return "Quality";
-        case 2u: return "Balanced";
-        case 3u: return "Perf";
-        case 4u: return "UltraPerf";
-        default: return "Custom";
-    }
-}
-
-void FormatAaStatusLine(const UpscalerHudTelemetry& up, char (&outBuf)[80]) noexcept {
+void FormatAaStatusLine(const ru::RuProfilerUpscalerTelemetry& up, char (&outBuf)[80]) noexcept {
     char modePart[32]{};
+    const char* aaName = AaModeShortName(up.effectiveAa, up.fsr3DisplayName, up.fsr4DisplayName);
     if (up.fsr1ConditionalActive) {
-        std::snprintf(modePart, sizeof(modePart), "%s+FSR1",
-                      AaModeShortName(up.effectiveAa, up.fsr3DisplayName, up.fsr4DisplayName));
+        std::snprintf(modePart, sizeof(modePart), "%s+FSR1", aaName);
     } else {
-        std::snprintf(modePart, sizeof(modePart), "%s",
-                      AaModeShortName(up.effectiveAa, up.fsr3DisplayName, up.fsr4DisplayName));
+        std::snprintf(modePart, sizeof(modePart), "%s", aaName);
     }
 
     char scalePart[24]{};
-    if (up.effectiveAa == 6u || up.effectiveAa == 7u) {
-        std::snprintf(scalePart, sizeof(scalePart), "%s", PresetShortName(up.preset));
+    if (IsTemporalUpscalerMode(up.effectiveAa)) {
+        std::snprintf(scalePart, sizeof(scalePart), "%s", UpscalerPresetShortName(up.preset));
     } else {
         const int pct = static_cast<int>(std::lround(up.effectiveScaleFactor * 100.0f));
         std::snprintf(scalePart, sizeof(scalePart), "%d%%", pct);
@@ -316,7 +260,7 @@ void FormatAaStatusLine(const UpscalerHudTelemetry& up, char (&outBuf)[80]) noex
     }
 }
 
-void FormatSharpnessLine(const UpscalerHudTelemetry& up, char (&outBuf)[64], Color& outCol) noexcept {
+void FormatSharpnessLine(const ru::RuProfilerUpscalerTelemetry& up, char (&outBuf)[64], Color& outCol) noexcept {
     if (up.userSharpness > 0.001f && up.builtInSharpeningActive) {
         if (up.fsr1ConditionalActive) {
             std::snprintf(outBuf, sizeof(outBuf), "Sharp: %.2f (FSR1 RCAS)",
@@ -508,32 +452,23 @@ bool EnsureResources(ID3D11Device* dev, float uiScale) noexcept {
     g_device->AddRef();
 
     ID3DBlob* vsBlob = nullptr;
-    ID3DBlob* psBlob = nullptr;
     const size_t srcLen = sizeof(kHudShaderSource) - 1u;
-    if (!ru::display::CompileHlslShader("ProfilerHud", kHudShaderSource, srcLen, "HudOverlay.hlsl", "HudVS", "vs_4_0", vsBlob) ||
-        !ru::display::CompileHlslShader("ProfilerHud", kHudShaderSource, srcLen, "HudOverlay.hlsl", "HudPS", "ps_4_0", psBlob)) {
+    if (!ru::display::CompileAndCreateVertexShader(dev, "ProfilerHud", kHudShaderSource, srcLen, "HudOverlay.hlsl", "HudVS", g_vs, &vsBlob) ||
+        !ru::display::CompileAndCreatePixelShader(dev, "ProfilerHud", kHudShaderSource, srcLen, "HudOverlay.hlsl", "HudPS", g_ps)) {
         SafeRelease(vsBlob);
-        SafeRelease(psBlob);
         ReleasePipelineResourcesLocked();
         g_initFailed = true;
         return false;
     }
 
-    HRESULT hr = dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &g_vs);
-    if (SUCCEEDED(hr)) {
-        hr = dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &g_ps);
-    }
-    if (SUCCEEDED(hr)) {
-        const D3D11_INPUT_ELEMENT_DESC desc[] = {
-            { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
-            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0,  8, D3D11_INPUT_PER_VERTEX_DATA, 0 },
-            { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 },
-            { "TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT,       0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0 },
-        };
-        hr = dev->CreateInputLayout(desc, 4, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &g_layout);
-    }
+    const D3D11_INPUT_ELEMENT_DESC desc[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0,  8, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT,       0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+    };
+    const HRESULT hr = dev->CreateInputLayout(desc, 4, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &g_layout);
     SafeRelease(vsBlob);
-    SafeRelease(psBlob);
     if (FAILED(hr) || !BakeFontAtlas(dev, uiScale)) {
         ReleasePipelineResourcesLocked();
         g_initFailed = true;
@@ -545,20 +480,8 @@ bool EnsureResources(ID3D11Device* dev, float uiScale) noexcept {
     bd.Usage          = D3D11_USAGE_DYNAMIC;
     bd.BindFlags      = D3D11_BIND_VERTEX_BUFFER;
     bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(dev->CreateBuffer(&bd, nullptr, &g_vb))) {
-        ReleasePipelineResourcesLocked();
-        g_initFailed = true;
-        return false;
-    }
-
-    D3D11_SAMPLER_DESC sd{};
-    sd.Filter         = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sd.MaxLOD         = D3D11_FLOAT32_MAX;
-    if (FAILED(dev->CreateSamplerState(&sd, &g_sampler))) {
+    if (FAILED(dev->CreateBuffer(&bd, nullptr, &g_vb)) ||
+        !ru::display::CreateClampSampler(dev, true, g_sampler)) {
         ReleasePipelineResourcesLocked();
         g_initFailed = true;
         return false;
@@ -573,26 +496,9 @@ bool EnsureResources(ID3D11Device* dev, float uiScale) noexcept {
     blend.RenderTarget[0].DestBlendAlpha        = D3D11_BLEND_INV_SRC_ALPHA;
     blend.RenderTarget[0].BlendOpAlpha          = D3D11_BLEND_OP_ADD;
     blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(dev->CreateBlendState(&blend, &g_blend))) {
-        ReleasePipelineResourcesLocked();
-        g_initFailed = true;
-        return false;
-    }
-
-    D3D11_RASTERIZER_DESC rd{};
-    rd.FillMode        = D3D11_FILL_SOLID;
-    rd.CullMode        = D3D11_CULL_NONE;
-    rd.DepthClipEnable = TRUE;
-    if (FAILED(dev->CreateRasterizerState(&rd, &g_rast))) {
-        ReleasePipelineResourcesLocked();
-        g_initFailed = true;
-        return false;
-    }
-
-    D3D11_DEPTH_STENCIL_DESC dsd{};
-    dsd.DepthEnable    = FALSE;
-    dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-    if (FAILED(dev->CreateDepthStencilState(&dsd, &g_depth))) {
+    if (FAILED(dev->CreateBlendState(&blend, &g_blend)) ||
+        !ru::display::CreateCullNoneRasterizerState(dev, true, g_rast) ||
+        !ru::display::CreateDepthStencilState(dev, false, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_ALWAYS, g_depth)) {
         ReleasePipelineResourcesLocked();
         g_initFailed = true;
         return false;
@@ -754,7 +660,7 @@ void BuildOverlayGeometry(
     const HudSnapshot& live,
     const MvGpuTimings& liveMv,
     const TemporalGpuTimings& liveTemp,
-    const UpscalerHudTelemetry& liveUp,
+    const ru::RuProfilerUpscalerTelemetry& liveUp,
     const char* banner,
     const char* customToast,
     bool hasCustomToast,
@@ -763,10 +669,10 @@ void BuildOverlayGeometry(
     float sh) noexcept {
     g_verts->clear();
     UpdateLatchedSnapshot(live, liveMv, liveTemp, liveUp);
-    const HudSnapshot& num         = g_latchedSnap;
-    const MvGpuTimings& mv         = g_latchedMv;
-    const TemporalGpuTimings& temp = g_latchedTemp;
-    const UpscalerHudTelemetry& up = g_latchedUp;
+    const HudSnapshot& num                     = g_latchedSnap;
+    const MvGpuTimings& mv                     = g_latchedMv;
+    const TemporalGpuTimings& temp             = g_latchedTemp;
+    const ru::RuProfilerUpscalerTelemetry& up  = g_latchedUp;
     const bool showAaBlock         = up.valid;
 
     const float margin = 12.0f * s;
@@ -924,104 +830,27 @@ void BuildOverlayGeometry(
     }
 }
 
-struct SavedD3dState {
-    ID3D11RasterizerState*    rast       = nullptr;
-    ID3D11BlendState*         blend      = nullptr;
-    FLOAT                     blendFac[4]{};
-    UINT                      sampleMask = 0;
-    ID3D11DepthStencilState*  depth      = nullptr;
-    UINT                      stencilRef = 0;
-    UINT                      vpCount    = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    D3D11_VIEWPORT            vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-    ID3D11RenderTargetView*   rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    ID3D11DepthStencilView*   dsv        = nullptr;
-    ID3D11InputLayout*        layout     = nullptr;
-    D3D11_PRIMITIVE_TOPOLOGY  topo       = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    ID3D11Buffer*             vb         = nullptr;
-    UINT                      vbStride   = 0;
-    UINT                      vbOffset   = 0;
-    ID3D11VertexShader*       vs         = nullptr;
-    ID3D11PixelShader*        ps         = nullptr;
-    ID3D11GeometryShader*     gs         = nullptr;
-    ID3D11HullShader*         hs         = nullptr;
-    ID3D11DomainShader*       ds         = nullptr;
-    ID3D11ShaderResourceView* psSrv      = nullptr;
-    ID3D11SamplerState*       psSamp     = nullptr;
-
-    void Save(ID3D11DeviceContext* ctx) noexcept {
-        ctx->RSGetState(&rast);
-        ctx->OMGetBlendState(&blend, blendFac, &sampleMask);
-        ctx->OMGetDepthStencilState(&depth, &stencilRef);
-        ctx->RSGetViewports(&vpCount, vps);
-        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
-        ctx->IAGetInputLayout(&layout);
-        ctx->IAGetPrimitiveTopology(&topo);
-        ctx->IAGetVertexBuffers(0, 1, &vb, &vbStride, &vbOffset);
-        ctx->VSGetShader(&vs, nullptr, nullptr);
-        ctx->PSGetShader(&ps, nullptr, nullptr);
-        ctx->GSGetShader(&gs, nullptr, nullptr);
-        ctx->HSGetShader(&hs, nullptr, nullptr);
-        ctx->DSGetShader(&ds, nullptr, nullptr);
-        ctx->PSGetShaderResources(0, 1, &psSrv);
-        ctx->PSGetSamplers(0, 1, &psSamp);
-    }
-
-    void Restore(ID3D11DeviceContext* ctx) noexcept {
-        ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
-        ctx->RSSetViewports(vpCount, vps);
-        ctx->RSSetState(rast);
-        ctx->OMSetBlendState(blend, blendFac, sampleMask);
-        ctx->OMSetDepthStencilState(depth, stencilRef);
-        ctx->IASetInputLayout(layout);
-        ctx->IASetPrimitiveTopology(topo);
-        ctx->IASetVertexBuffers(0, 1, &vb, &vbStride, &vbOffset);
-        ctx->VSSetShader(vs, nullptr, 0);
-        ctx->PSSetShader(ps, nullptr, 0);
-        ctx->GSSetShader(gs, nullptr, 0);
-        ctx->HSSetShader(hs, nullptr, 0);
-        ctx->DSSetShader(ds, nullptr, 0);
-        ctx->PSSetShaderResources(0, 1, &psSrv);
-        ctx->PSSetSamplers(0, 1, &psSamp);
-
-        for (auto*& rtv : rtvs) { SafeRelease(rtv); }
-        SafeRelease(dsv);
-        SafeRelease(rast);
-        SafeRelease(blend);
-        SafeRelease(depth);
-        SafeRelease(layout);
-        SafeRelease(vb);
-        SafeRelease(vs);
-        SafeRelease(ps);
-        SafeRelease(gs);
-        SafeRelease(hs);
-        SafeRelease(ds);
-        SafeRelease(psSrv);
-        SafeRelease(psSamp);
-    }
-};
+using SavedHudState = ru::display::SavedGraphicsState<
+    D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, 1u, 1u, 0u, 0u, 0u, 0u, true, true, true>;
 
 } // namespace
 
 void SetHudBufferBanner(const char* text) noexcept {
-    AcquireSRWLockExclusive(&g_extraUiLock);
+    ru::SrwExclusiveLock lock(g_extraUiLock);
     std::snprintf(g_bufferBanner, sizeof(g_bufferBanner), "%s", text ? text : "");
-    ReleaseSRWLockExclusive(&g_extraUiLock);
 }
 
 void ShowHudToast(const char* text, double durationSec) noexcept {
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
     const int64_t expire = (durationSec > 0.0)
-        ? (QueryQpcNow() + static_cast<int64_t>(durationSec * static_cast<double>(freq.QuadPart)))
+        ? (ru::time::NowQpc() + static_cast<int64_t>(durationSec * static_cast<double>(ru::time::QpcFreq())))
         : 0;
-    AcquireSRWLockExclusive(&g_extraUiLock);
+    ru::SrwExclusiveLock lock(g_extraUiLock);
     std::snprintf(g_customToastText, sizeof(g_customToastText), "%s", text ? text : "");
     g_customToastExpireQpc = expire;
-    ReleaseSRWLockExclusive(&g_extraUiLock);
 }
 
 void RenderHudOverlay(void* swapChainPtr) noexcept {
-    HudCallGuard guard;
+    ShutdownGate::Guard guard(g_hudGate);
     if (!guard.entered || swapChainPtr == nullptr || HostIsPhotoModeActive()) {
         return;
     }
@@ -1035,113 +864,63 @@ void RenderHudOverlay(void* swapChainPtr) noexcept {
         return;
     }
 
-    auto* swapChain = static_cast<IDXGISwapChain*>(swapChainPtr);
-    ID3D11Device* dev = nullptr;
-    if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) || dev == nullptr) {
+    AcquiredBackBuffer bb{};
+    if (!bb.Acquire(swapChainPtr)) {
         return;
     }
-    ID3D11DeviceContext* ctx = nullptr;
-    dev->GetImmediateContext(&ctx);
-    if (ctx == nullptr) {
-        SafeRelease(dev);
-        return;
-    }
-
-    ID3D11Texture2D* backbuf = nullptr;
-    if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backbuf))) || backbuf == nullptr) {
-        SafeRelease(ctx);
-        SafeRelease(dev);
-        return;
-    }
-
-    D3D11_TEXTURE2D_DESC bbDesc{};
-    backbuf->GetDesc(&bbDesc);
-    if (bbDesc.Width == 0u || bbDesc.Height == 0u) {
-        SafeRelease(backbuf);
-        SafeRelease(ctx);
-        SafeRelease(dev);
-        return;
-    }
-    const float sw = static_cast<float>(bbDesc.Width);
-    const float sh = static_cast<float>(bbDesc.Height);
+    const float sw = static_cast<float>(bb.desc.Width);
+    const float sh = static_cast<float>(bb.desc.Height);
     const float uiScale = std::clamp(sh / 1080.0f, 0.85f, 1.85f);
-
-    if (!EnsureResources(dev, uiScale)) {
-        SafeRelease(backbuf);
-        SafeRelease(ctx);
-        SafeRelease(dev);
-        return;
-    }
-
-    ID3D11RenderTargetView* rtv = nullptr;
-    const HRESULT rtvHr = dev->CreateRenderTargetView(backbuf, nullptr, &rtv);
-    SafeRelease(backbuf);
-    if (FAILED(rtvHr) || rtv == nullptr) {
-        SafeRelease(ctx);
-        SafeRelease(dev);
+    if (!EnsureResources(bb.dev, uiScale) || !bb.CreateRtv()) {
         return;
     }
 
     const MvGpuTimings liveMv         = GetMvGpuTimings();
     const TemporalGpuTimings liveTemp = GetTemporalGpuTimings();
-    UpscalerHudTelemetry liveUp{};
+    ru::RuProfilerUpscalerTelemetry liveUp{};
     (void)GetUpscalerHudTelemetry(liveUp);
     BuildOverlayGeometry(snap, liveMv, liveTemp, liveUp, banner, customToast, hasCustomToast, uiScale, sw, sh);
 
     if (!g_verts->empty()) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(ctx->Map(g_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        if (SUCCEEDED(bb.ctx->Map(g_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
             std::memcpy(mapped.pData, g_verts->data(), g_verts->size() * sizeof(HudVertex));
-            ctx->Unmap(g_vb, 0);
+            bb.ctx->Unmap(g_vb, 0);
 
-            SavedD3dState saved{};
-            saved.Save(ctx);
+            ru::display::ScopedD3dState<SavedHudState> saved(bb.ctx);
 
-            D3D11_VIEWPORT vp{ 0.0f, 0.0f, sw, sh, 0.0f, 1.0f };
-            ctx->RSSetViewports(1, &vp);
-            ctx->OMSetRenderTargets(1, &rtv, nullptr);
-            ctx->RSSetState(g_rast);
+            D3D11_VIEWPORT vp = ru::display::MakeViewport(bb.desc.Width, bb.desc.Height);
+            bb.ctx->RSSetViewports(1, &vp);
+            bb.ctx->OMSetRenderTargets(1, &bb.rtv, nullptr);
+            bb.ctx->RSSetState(g_rast);
             const FLOAT zeroFactor[4]{ 0, 0, 0, 0 };
-            ctx->OMSetBlendState(g_blend, zeroFactor, 0xFFFFFFFFu);
-            ctx->OMSetDepthStencilState(g_depth, 0);
-            ctx->IASetInputLayout(g_layout);
-            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            bb.ctx->OMSetBlendState(g_blend, zeroFactor, 0xFFFFFFFFu);
+            bb.ctx->OMSetDepthStencilState(g_depth, 0);
+            bb.ctx->IASetInputLayout(g_layout);
+            bb.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             const UINT stride = sizeof(HudVertex);
             const UINT offset = 0;
-            ctx->IASetVertexBuffers(0, 1, &g_vb, &stride, &offset);
-            ctx->VSSetShader(g_vs, nullptr, 0);
-            ctx->PSSetShader(g_ps, nullptr, 0);
-            ctx->GSSetShader(nullptr, nullptr, 0);
-            ctx->HSSetShader(nullptr, nullptr, 0);
-            ctx->DSSetShader(nullptr, nullptr, 0);
-            ctx->PSSetShaderResources(0, 1, &g_fontSrv);
-            ctx->PSSetSamplers(0, 1, &g_sampler);
-            ctx->Draw(static_cast<UINT>(g_verts->size()), 0);
-
-            saved.Restore(ctx);
+            bb.ctx->IASetVertexBuffers(0, 1, &g_vb, &stride, &offset);
+            bb.ctx->VSSetShader(g_vs, nullptr, 0);
+            bb.ctx->PSSetShader(g_ps, nullptr, 0);
+            bb.ctx->GSSetShader(nullptr, nullptr, 0);
+            bb.ctx->HSSetShader(nullptr, nullptr, 0);
+            bb.ctx->DSSetShader(nullptr, nullptr, 0);
+            bb.ctx->PSSetShaderResources(0, 1, &g_fontSrv);
+            bb.ctx->PSSetSamplers(0, 1, &g_sampler);
+            bb.ctx->Draw(static_cast<UINT>(g_verts->size()), 0);
         }
     }
-
-    SafeRelease(rtv);
-    SafeRelease(ctx);
-    SafeRelease(dev);
 }
 
 void ShutdownHudOverlay() noexcept {
-    g_hudShuttingDown.store(true, std::memory_order_seq_cst);
-    AcquireSRWLockExclusive(&g_hudLock);
-    while (g_hudActiveCalls.load(std::memory_order_acquire) != 0u) {
-        ReleaseSRWLockExclusive(&g_hudLock);
-        SwitchToThread();
-        AcquireSRWLockExclusive(&g_hudLock);
-    }
-    ReleaseHudResourcesLocked();
-    ReleaseSRWLockExclusive(&g_hudLock);
-    AcquireSRWLockExclusive(&g_extraUiLock);
+    g_hudGate.Shutdown([]() noexcept {
+        ReleaseHudResourcesLocked();
+    });
+    ru::SrwExclusiveLock lock(g_extraUiLock);
     g_bufferBanner[0]      = '\0';
     g_customToastText[0]   = '\0';
     g_customToastExpireQpc = 0;
-    ReleaseSRWLockExclusive(&g_extraUiLock);
 }
 
 } // namespace ru::profiler

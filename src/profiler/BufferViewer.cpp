@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "profiler/BufferViewer.h"
 #include "profiler/HudOverlay.h"
+#include "profiler/ProfilerCommon.h"
+#include "profiler/ProfilerHostClient.h"
 
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "display/D3d11Helpers.h"
-#include "profiler/ProfilerHostClient.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -40,11 +42,6 @@ enum class BufferViewMode : int {
     Count                = 14,
 };
 
-bool IsFidelityFxTemporalUpscalerMode(uint8_t mode) noexcept {
-    const auto aa = static_cast<ru::RuProfilerAaMode>(mode);
-    return aa == ru::RuProfilerAaMode::Fsr3 || aa == ru::RuProfilerAaMode::Fsr4;
-}
-
 constexpr char kBufferViewerHlsl[] = R"(
 cbuffer BufferViewerCB : register(b0) {
     uint   gMode;
@@ -60,18 +57,10 @@ Texture2D<float4> gTex1 : register(t1);
 SamplerState      gPointClamp  : register(s0);
 SamplerState      gLinearClamp : register(s1);
 
-struct VSOut {
+struct VSIn {
     float4 pos : SV_Position;
     float2 uv  : TEXCOORD0;
 };
-
-VSOut VS_BufferViewer(uint vid : SV_VertexID) {
-    VSOut o;
-    float2 uv = float2((vid << 1) & 2u, vid & 2u);
-    o.uv  = uv;
-    o.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
-    return o;
-}
 
 float3 HsvToRgb(float3 hsv) {
     float4 K = float4(1.0f, 2.0f / 3.0f, 1.0f / 3.0f, 3.0f);
@@ -124,7 +113,7 @@ bool IsSkyDepth(float2 uv) {
     return asuint(rawD) >= 0x3F7FFFEFu;
 }
 
-float4 PS_BufferViewer(VSOut input) : SV_Target {
+float4 PS_BufferViewer(VSIn input) : SV_Target {
     float4 s0 = gTex0.SampleLevel(gPointClamp, input.uv, 0.0f);
     float3 rgb = float3(0.0f, 0.0f, 0.0f);
     float alpha = 1.0f;
@@ -366,9 +355,7 @@ const char* GetBufferViewModeName(BufferViewMode mode) noexcept {
     }
 }
 
-std::atomic<bool>         g_shuttingDown{false};
-std::atomic<uint32_t>     g_activeCalls{0u};
-SRWLOCK                   g_viewerLock = SRWLOCK_INIT;
+ShutdownGate              g_viewerGate{};
 
 ID3D11Device*             g_dev        = nullptr;
 ID3D11VertexShader*       g_vs         = nullptr;
@@ -415,17 +402,16 @@ void ReleaseTagDebugResourcesLocked() noexcept {
 
 ru::RuProfilerStageBTagTargets StageBTagDebugCallback(void* devPtr, uint32_t width, uint32_t height) noexcept {
     ru::RuProfilerStageBTagTargets out{};
-    if (g_shuttingDown.load(std::memory_order_acquire) ||
+    if (g_viewerGate.IsShuttingDown() ||
         GetBufferViewMode() != BufferViewMode::MvDynamicVsCam ||
         devPtr == nullptr || width == 0u || height == 0u) {
         return out;
     }
 
     auto* dev = static_cast<ID3D11Device*>(devPtr);
-    AcquireSRWLockExclusive(&g_tagDebugLock);
-    if (g_shuttingDown.load(std::memory_order_acquire) ||
+    ru::SrwExclusiveLock lock(g_tagDebugLock);
+    if (g_viewerGate.IsShuttingDown() ||
         GetBufferViewMode() != BufferViewMode::MvDynamicVsCam) {
-        ReleaseSRWLockExclusive(&g_tagDebugLock);
         return out;
     }
 
@@ -435,7 +421,6 @@ ru::RuProfilerStageBTagTargets StageBTagDebugCallback(void* devPtr, uint32_t wid
         g_dynTagDev->AddRef();
     }
     if (g_tagInitFailed) {
-        ReleaseSRWLockExclusive(&g_tagDebugLock);
         return out;
     }
 
@@ -448,20 +433,14 @@ ru::RuProfilerStageBTagTargets StageBTagDebugCallback(void* devPtr, uint32_t wid
                 {"DEPTH_SHELL", (t != 0u) ? "1" : "0"},
                 {nullptr, nullptr},
             };
-            ID3DBlob* blob = nullptr;
-            ok = ru::display::CompileHlslShader(
-                "BufferViewer", kHlslVelocityTagPs, sizeof(kHlslVelocityTagPs) - 1u,
-                "VelocityTagPs.hlsl", "PS_VelocityTagOut", "ps_5_0", blob, m);
-            if (ok) {
-                ok = SUCCEEDED(dev->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &g_psVelTag[t]));
-                SafeRelease(blob);
-            }
+            ok = ru::display::CompileAndCreatePixelShader(
+                dev, "BufferViewer", kHlslVelocityTagPs, sizeof(kHlslVelocityTagPs) - 1u,
+                "VelocityTagPs.hlsl", "PS_VelocityTagOut", g_psVelTag[t], m);
         }
         if (!ok || g_psVelTag[0] == nullptr || g_psVelTag[1] == nullptr) {
             SafeRelease(g_psVelTag[0]);
             SafeRelease(g_psVelTag[1]);
             g_tagInitFailed = true;
-            ReleaseSRWLockExclusive(&g_tagDebugLock);
             return out;
         }
     }
@@ -474,22 +453,9 @@ ru::RuProfilerStageBTagTargets StageBTagDebugCallback(void* devPtr, uint32_t wid
         g_dynTagW = 0u;
         g_dynTagH = 0u;
 
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width            = width;
-        td.Height           = height;
-        td.MipLevels        = 1u;
-        td.ArraySize        = 1u;
-        td.Format           = DXGI_FORMAT_R8_UNORM;
-        td.SampleDesc.Count = 1u;
-        td.Usage            = D3D11_USAGE_DEFAULT;
-        td.BindFlags        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(dev->CreateTexture2D(&td, nullptr, &g_dynTagTex)) ||
-            FAILED(dev->CreateRenderTargetView(g_dynTagTex, nullptr, &g_dynTagRtv)) ||
-            FAILED(dev->CreateShaderResourceView(g_dynTagTex, nullptr, &g_dynTagSrv))) {
-            SafeRelease(g_dynTagSrv);
-            SafeRelease(g_dynTagRtv);
-            SafeRelease(g_dynTagTex);
-            ReleaseSRWLockExclusive(&g_tagDebugLock);
+        if (!ru::display::CreateTex2dRtSrv(
+                dev, width, height, DXGI_FORMAT_R8_UNORM,
+                g_dynTagTex, g_dynTagRtv, g_dynTagSrv)) {
             return out;
         }
         g_dynTagW = width;
@@ -503,36 +469,8 @@ ru::RuProfilerStageBTagTargets StageBTagDebugCallback(void* devPtr, uint32_t wid
     out.psOpaque = g_psVelTag[0];
     out.psShell  = g_psVelTag[1];
     out.active   = true;
-    ReleaseSRWLockExclusive(&g_tagDebugLock);
     return out;
 }
-
-struct ViewerCallGuard {
-    bool entered = false;
-
-    ViewerCallGuard() noexcept {
-        if (g_shuttingDown.load(std::memory_order_acquire)) {
-            return;
-        }
-        AcquireSRWLockShared(&g_viewerLock);
-        if (g_shuttingDown.load(std::memory_order_acquire)) {
-            ReleaseSRWLockShared(&g_viewerLock);
-            return;
-        }
-        g_activeCalls.fetch_add(1u, std::memory_order_acq_rel);
-        entered = true;
-    }
-
-    ~ViewerCallGuard() noexcept {
-        if (entered) {
-            g_activeCalls.fetch_sub(1u, std::memory_order_acq_rel);
-            ReleaseSRWLockShared(&g_viewerLock);
-        }
-    }
-
-    ViewerCallGuard(const ViewerCallGuard&) = delete;
-    ViewerCallGuard& operator=(const ViewerCallGuard&) = delete;
-};
 
 void ResetMbReadbackStateLocked() noexcept {
     g_mbArgsPending[0] = false;
@@ -574,58 +512,23 @@ bool EnsureResources(ID3D11Device* dev) noexcept {
     g_dev = dev;
     g_dev->AddRef();
 
-    ID3DBlob* vsBlob = nullptr;
-    ID3DBlob* psBlob = nullptr;
-    ID3DBlob* mbVsBlob = nullptr;
-    ID3DBlob* mbPsBlob = nullptr;
     const size_t srcLen = sizeof(kBufferViewerHlsl) - 1u;
     const size_t mbLen  = sizeof(kMbTileOverlayHlsl) - 1u;
-    if (!ru::display::CompileHlslShader("BufferViewer", kBufferViewerHlsl, srcLen, "BufferViewer.hlsl", "VS_BufferViewer", "vs_5_0", vsBlob) ||
-        !ru::display::CompileHlslShader("BufferViewer", kBufferViewerHlsl, srcLen, "BufferViewer.hlsl", "PS_BufferViewer", "ps_5_0", psBlob) ||
-        !ru::display::CompileHlslShader("BufferViewer", kMbTileOverlayHlsl, mbLen, "MbTileOverlay.hlsl", "VS_MbTileOverlay", "vs_5_0", mbVsBlob) ||
-        !ru::display::CompileHlslShader("BufferViewer", kMbTileOverlayHlsl, mbLen, "MbTileOverlay.hlsl", "PS_MbTileOverlay", "ps_5_0", mbPsBlob)) {
-        SafeRelease(vsBlob);
-        SafeRelease(psBlob);
-        SafeRelease(mbVsBlob);
-        SafeRelease(mbPsBlob);
-        ReleaseResourcesLocked();
-        g_initFailed = true;
-        return false;
-    }
-
-    HRESULT hr = dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &g_vs);
-    if (SUCCEEDED(hr)) {
-        hr = dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &g_ps);
-    }
-    if (SUCCEEDED(hr)) {
-        hr = dev->CreateVertexShader(mbVsBlob->GetBufferPointer(), mbVsBlob->GetBufferSize(), nullptr, &g_vsMbTile);
-    }
-    if (SUCCEEDED(hr)) {
-        hr = dev->CreatePixelShader(mbPsBlob->GetBufferPointer(), mbPsBlob->GetBufferSize(), nullptr, &g_psMbTile);
-    }
-    SafeRelease(vsBlob);
-    SafeRelease(psBlob);
-    SafeRelease(mbVsBlob);
-    SafeRelease(mbPsBlob);
-    if (FAILED(hr) || g_vs == nullptr || g_ps == nullptr || g_vsMbTile == nullptr || g_psMbTile == nullptr) {
-        ReleaseResourcesLocked();
-        g_initFailed = true;
-        return false;
-    }
-
-    D3D11_BUFFER_DESC cbd{};
-    cbd.ByteWidth      = sizeof(BufferViewerCB);
-    cbd.Usage          = D3D11_USAGE_DYNAMIC;
-    cbd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
-    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(dev->CreateBuffer(&cbd, nullptr, &g_cb))) {
-        ReleaseResourcesLocked();
-        g_initFailed = true;
-        return false;
-    }
-
-    cbd.ByteWidth = sizeof(MbTileOverlayCB);
-    if (FAILED(dev->CreateBuffer(&cbd, nullptr, &g_cbMbTile))) {
+    const size_t fsVsLen = sizeof(ru::display::kHlslFullscreenTriangleUvVs) - 1u;
+    if (!ru::display::CompileAndCreateVertexShader(
+            dev, "BufferViewer", ru::display::kHlslFullscreenTriangleUvVs, fsVsLen,
+            "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", g_vs) ||
+        !ru::display::CompileAndCreatePixelShader(
+            dev, "BufferViewer", kBufferViewerHlsl, srcLen,
+            "BufferViewer.hlsl", "PS_BufferViewer", g_ps) ||
+        !ru::display::CompileAndCreateVertexShader(
+            dev, "BufferViewer", kMbTileOverlayHlsl, mbLen,
+            "MbTileOverlay.hlsl", "VS_MbTileOverlay", g_vsMbTile) ||
+        !ru::display::CompileAndCreatePixelShader(
+            dev, "BufferViewer", kMbTileOverlayHlsl, mbLen,
+            "MbTileOverlay.hlsl", "PS_MbTileOverlay", g_psMbTile) ||
+        !ru::display::CreateDynamicConstantBuffer(dev, sizeof(BufferViewerCB), g_cb) ||
+        !ru::display::CreateDynamicConstantBuffer(dev, sizeof(MbTileOverlayCB), g_cbMbTile)) {
         ReleaseResourcesLocked();
         g_initFailed = true;
         return false;
@@ -643,30 +546,9 @@ bool EnsureResources(ID3D11Device* dev) noexcept {
         }
     }
 
-    D3D11_SAMPLER_DESC sd{};
-    sd.Filter         = D3D11_FILTER_MIN_MAG_MIP_POINT;
-    sd.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sd.MaxLOD         = D3D11_FLOAT32_MAX;
-    if (FAILED(dev->CreateSamplerState(&sd, &g_sampler))) {
-        ReleaseResourcesLocked();
-        g_initFailed = true;
-        return false;
-    }
-
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    if (FAILED(dev->CreateSamplerState(&sd, &g_linearSampler))) {
-        ReleaseResourcesLocked();
-        g_initFailed = true;
-        return false;
-    }
-
-    D3D11_BLEND_DESC bd{};
-    bd.RenderTarget[0].BlendEnable           = FALSE;
-    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(dev->CreateBlendState(&bd, &g_blend))) {
+    if (!ru::display::CreateClampSampler(dev, false, g_sampler) ||
+        !ru::display::CreateClampSampler(dev, true, g_linearSampler) ||
+        !ru::display::CreateOpaqueBlendState(dev, g_blend, 1u)) {
         ReleaseResourcesLocked();
         g_initFailed = true;
         return false;
@@ -681,26 +563,9 @@ bool EnsureResources(ID3D11Device* dev) noexcept {
     abd.RenderTarget[0].DestBlendAlpha        = D3D11_BLEND_ZERO;
     abd.RenderTarget[0].BlendOpAlpha          = D3D11_BLEND_OP_ADD;
     abd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(dev->CreateBlendState(&abd, &g_alphaBlend))) {
-        ReleaseResourcesLocked();
-        g_initFailed = true;
-        return false;
-    }
-
-    D3D11_RASTERIZER_DESC rd{};
-    rd.FillMode        = D3D11_FILL_SOLID;
-    rd.CullMode        = D3D11_CULL_NONE;
-    rd.DepthClipEnable = TRUE;
-    if (FAILED(dev->CreateRasterizerState(&rd, &g_rast))) {
-        ReleaseResourcesLocked();
-        g_initFailed = true;
-        return false;
-    }
-
-    D3D11_DEPTH_STENCIL_DESC dsd{};
-    dsd.DepthEnable    = FALSE;
-    dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-    if (FAILED(dev->CreateDepthStencilState(&dsd, &g_depth))) {
+    if (FAILED(dev->CreateBlendState(&abd, &g_alphaBlend)) ||
+        !ru::display::CreateCullNoneRasterizerState(dev, true, g_rast) ||
+        !ru::display::CreateDepthStencilState(dev, false, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_ALWAYS, g_depth)) {
         ReleaseResourcesLocked();
         g_initFailed = true;
         return false;
@@ -709,89 +574,8 @@ bool EnsureResources(ID3D11Device* dev) noexcept {
     return true;
 }
 
-struct SavedViewerState {
-    ID3D11RasterizerState*    rast       = nullptr;
-    ID3D11BlendState*         blend      = nullptr;
-    FLOAT                     blendFac[4]{};
-    UINT                      sampleMask = 0u;
-    ID3D11DepthStencilState*  depth      = nullptr;
-    UINT                      stencilRef = 0u;
-    UINT                      vpCount    = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    D3D11_VIEWPORT            vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-    ID3D11RenderTargetView*   rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    ID3D11DepthStencilView*   dsv        = nullptr;
-    ID3D11InputLayout*        layout     = nullptr;
-    D3D11_PRIMITIVE_TOPOLOGY  topo       = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    ID3D11VertexShader*       vs         = nullptr;
-    ID3D11PixelShader*        ps         = nullptr;
-    ID3D11GeometryShader*     gs         = nullptr;
-    ID3D11HullShader*         hs         = nullptr;
-    ID3D11DomainShader*       ds         = nullptr;
-    ID3D11ShaderResourceView* vsSrvs[1]{};
-    ID3D11ShaderResourceView* psSrvs[2]{};
-    ID3D11SamplerState*       psSamps[2]{};
-    ru::display::SavedConstantBuffers<1> vsCbs{};
-    ru::display::SavedConstantBuffers<1> psCbs{};
-
-    void Save(ID3D11DeviceContext* ctx) noexcept {
-        ctx->RSGetState(&rast);
-        ctx->OMGetBlendState(&blend, blendFac, &sampleMask);
-        ctx->OMGetDepthStencilState(&depth, &stencilRef);
-        ctx->RSGetViewports(&vpCount, vps);
-        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
-        ctx->IAGetInputLayout(&layout);
-        ctx->IAGetPrimitiveTopology(&topo);
-        ctx->VSGetShader(&vs, nullptr, nullptr);
-        ctx->PSGetShader(&ps, nullptr, nullptr);
-        ctx->GSGetShader(&gs, nullptr, nullptr);
-        ctx->HSGetShader(&hs, nullptr, nullptr);
-        ctx->DSGetShader(&ds, nullptr, nullptr);
-        ctx->VSGetShaderResources(0, 1, vsSrvs);
-        ctx->PSGetShaderResources(0, 2, psSrvs);
-        ctx->PSGetSamplers(0, 2, psSamps);
-        vsCbs.SaveVS(ctx, 0);
-        psCbs.SavePS(ctx, 0);
-    }
-
-    void Restore(ID3D11DeviceContext* ctx) noexcept {
-        ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
-        ctx->RSSetViewports(vpCount, vps);
-        ctx->RSSetState(rast);
-        ctx->OMSetBlendState(blend, blendFac, sampleMask);
-        ctx->OMSetDepthStencilState(depth, stencilRef);
-        ctx->IASetInputLayout(layout);
-        ctx->IASetPrimitiveTopology(topo);
-        ctx->VSSetShader(vs, nullptr, 0);
-        ctx->PSSetShader(ps, nullptr, 0);
-        ctx->GSSetShader(gs, nullptr, 0);
-        ctx->HSSetShader(hs, nullptr, 0);
-        ctx->DSSetShader(ds, nullptr, 0);
-        ctx->VSSetShaderResources(0, 1, vsSrvs);
-        ctx->PSSetShaderResources(0, 2, psSrvs);
-        ctx->PSSetSamplers(0, 2, psSamps);
-        vsCbs.RestoreVS(ctx, 0);
-        psCbs.RestorePS(ctx, 0);
-        vsCbs.Release();
-        psCbs.Release();
-
-        for (auto*& rtv : rtvs) { SafeRelease(rtv); }
-        SafeRelease(dsv);
-        SafeRelease(rast);
-        SafeRelease(blend);
-        SafeRelease(depth);
-        SafeRelease(layout);
-        SafeRelease(vs);
-        SafeRelease(ps);
-        SafeRelease(gs);
-        SafeRelease(hs);
-        SafeRelease(ds);
-        SafeRelease(vsSrvs[0]);
-        SafeRelease(psSrvs[0]);
-        SafeRelease(psSrvs[1]);
-        SafeRelease(psSamps[0]);
-        SafeRelease(psSamps[1]);
-    }
-};
+using SavedViewerState = ru::display::SavedGraphicsState<
+    D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, 2u, 2u, 1u, 1u, 1u, 0u, false, true, true>;
 
 void ApplyConsumerFlagsForMode(BufferViewMode mode) noexcept {
     const int idx = static_cast<int>(mode);
@@ -819,9 +603,8 @@ void ApplyConsumerFlagsForMode(BufferViewMode mode) noexcept {
         if (api != nullptr && api->setStageBTagDebugHook != nullptr) {
             api->setStageBTagDebugHook(nullptr);
         }
-        AcquireSRWLockExclusive(&g_tagDebugLock);
+        ru::SrwExclusiveLock lock(g_tagDebugLock);
         ReleaseTagDebugResourcesLocked();
-        ReleaseSRWLockExclusive(&g_tagDebugLock);
     }
     if (mode != BufferViewMode::MotionBlurTiles) {
         g_mbOverlayReset.store(true, std::memory_order_release);
@@ -842,51 +625,28 @@ void ApplyConsumerFlagsForMode(BufferViewMode mode) noexcept {
     }
 }
 
-const char* AaNameForBanner(uint8_t mode, const ru::RuProfilerHostApi* api) noexcept {
-    switch (static_cast<ru::RuProfilerAaMode>(mode)) {
-        case ru::RuProfilerAaMode::None:       return "OFF";
-        case ru::RuProfilerAaMode::FxaaLow:    return "FXAA-L";
-        case ru::RuProfilerAaMode::FxaaMedium: return "FXAA-M";
-        case ru::RuProfilerAaMode::Fxaa:       return "FXAA";
-        case ru::RuProfilerAaMode::Smaa:       return "SMAA";
-        case ru::RuProfilerAaMode::SmaaT2x:    return "SMAA T2x";
-        case ru::RuProfilerAaMode::Fsr3:
-            return (api != nullptr && api->getFsrDisplayName != nullptr)
-                ? api->getFsrDisplayName(static_cast<uint8_t>(ru::RuProfilerAaMode::Fsr3))
-                : "FSR 3";
-        case ru::RuProfilerAaMode::Fsr4:
-            return (api != nullptr && api->getFsrDisplayName != nullptr)
-                ? api->getFsrDisplayName(static_cast<uint8_t>(ru::RuProfilerAaMode::Fsr4))
-                : "FSR 4";
-        default: return "Unknown";
-    }
-}
-
-const char* PresetNameForBanner(uint8_t preset) noexcept {
-    switch (preset) {
-        case 0u: return "NativeAA";
-        case 1u: return "Quality";
-        case 2u: return "Balanced";
-        case 3u: return "Perf";
-        case 4u: return "UltraPerf";
-        default: return "Custom";
-    }
-}
-
 void FormatTelemetryBannerTag(
     const ru::RuProfilerUpscalerTelemetry& telem,
     const ru::RuProfilerHostApi* api,
     char (&outBuf)[80]) noexcept {
+    const char* fsr3Name = (api != nullptr && api->getFsrDisplayName != nullptr)
+        ? api->getFsrDisplayName(static_cast<uint8_t>(ru::RuProfilerAaMode::Fsr3))
+        : nullptr;
+    const char* fsr4Name = (api != nullptr && api->getFsrDisplayName != nullptr)
+        ? api->getFsrDisplayName(static_cast<uint8_t>(ru::RuProfilerAaMode::Fsr4))
+        : nullptr;
+    const char* aaName = AaModeShortName(telem.effectiveAa, fsr3Name, fsr4Name, "FSR 3");
+
     char modePart[32]{};
     if (telem.fsr1ConditionalActive) {
-        std::snprintf(modePart, sizeof(modePart), "%s+FSR1", AaNameForBanner(telem.effectiveAa, api));
+        std::snprintf(modePart, sizeof(modePart), "%s+FSR1", aaName);
     } else {
-        std::snprintf(modePart, sizeof(modePart), "%s", AaNameForBanner(telem.effectiveAa, api));
+        std::snprintf(modePart, sizeof(modePart), "%s", aaName);
     }
 
     char scalePart[24]{};
-    if (IsFidelityFxTemporalUpscalerMode(telem.effectiveAa)) {
-        std::snprintf(scalePart, sizeof(scalePart), "%s", PresetNameForBanner(telem.preset));
+    if (IsTemporalUpscalerMode(telem.effectiveAa)) {
+        std::snprintf(scalePart, sizeof(scalePart), "%s", UpscalerPresetShortName(telem.preset));
     } else {
         const int pct = static_cast<int>(std::lround(telem.effectiveScaleFactor * 100.0f));
         std::snprintf(scalePart, sizeof(scalePart), "%d%%", pct);
@@ -930,25 +690,14 @@ struct DebugBuffersGuard {
 };
 
 bool TryQuerySrvDimensions(ID3D11ShaderResourceView* srv, uint32_t& outW, uint32_t& outH) noexcept {
-    outW = 0u;
-    outH = 0u;
-    if (srv == nullptr) {
+    D3D11_TEXTURE2D_DESC td{};
+    if (!ru::display::QueryViewTexture2DDesc(srv, td)) {
+        outW = 0u;
+        outH = 0u;
         return false;
     }
-    ID3D11Resource* res = nullptr;
-    srv->GetResource(&res);
-    if (res == nullptr) {
-        return false;
-    }
-    ID3D11Texture2D* tex = nullptr;
-    if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex != nullptr) {
-        D3D11_TEXTURE2D_DESC td{};
-        tex->GetDesc(&td);
-        outW = td.Width;
-        outH = td.Height;
-        tex->Release();
-    }
-    res->Release();
+    outW = td.Width;
+    outH = td.Height;
     return (outW > 0u && outH > 0u);
 }
 
@@ -995,7 +744,7 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
         return;
     }
 
-    ViewerCallGuard guard;
+    ShutdownGate::Guard guard(g_viewerGate);
     if (!guard.entered) {
         return;
     }
@@ -1023,44 +772,8 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
             return;
         }
 
-        auto* swapChain = static_cast<IDXGISwapChain*>(swapChainPtr);
-        ID3D11Device* dev = nullptr;
-        if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) || dev == nullptr) {
-            releaseSnap();
-            return;
-        }
-        ID3D11DeviceContext* ctx = nullptr;
-        dev->GetImmediateContext(&ctx);
-        if (ctx == nullptr) {
-            SafeRelease(dev);
-            releaseSnap();
-            return;
-        }
-
-        ID3D11Texture2D* backbuf = nullptr;
-        if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backbuf))) || backbuf == nullptr) {
-            SafeRelease(ctx);
-            SafeRelease(dev);
-            releaseSnap();
-            return;
-        }
-
-        D3D11_TEXTURE2D_DESC bbDesc{};
-        backbuf->GetDesc(&bbDesc);
-        if (bbDesc.Width == 0u || bbDesc.Height == 0u || !EnsureResources(dev)) {
-            SafeRelease(backbuf);
-            SafeRelease(ctx);
-            SafeRelease(dev);
-            releaseSnap();
-            return;
-        }
-
-        ID3D11RenderTargetView* rtv = nullptr;
-        const HRESULT rtvHr = dev->CreateRenderTargetView(backbuf, nullptr, &rtv);
-        SafeRelease(backbuf);
-        if (FAILED(rtvHr) || rtv == nullptr) {
-            SafeRelease(ctx);
-            SafeRelease(dev);
+        AcquiredBackBuffer bb{};
+        if (!bb.Acquire(swapChainPtr) || !EnsureResources(bb.dev) || !bb.CreateRtv()) {
             releaseSnap();
             return;
         }
@@ -1072,19 +785,19 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
         const uint32_t readSlot = g_mbArgsSlot ^ 1u;
         if (g_mbArgsPending[readSlot]) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (SUCCEEDED(ctx->Map(g_mbArgsReadback[readSlot], 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped)) &&
+            if (SUCCEEDED(bb.ctx->Map(g_mbArgsReadback[readSlot], 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped)) &&
                 mapped.pData != nullptr) {
                 const auto* args = static_cast<const uint32_t*>(mapped.pData);
                 for (uint32_t b = 0u; b < kMbBucketCount; ++b) {
                     g_mbCounts[b] = args[b * 4u + 1u];
                 }
                 g_mbCountsValid = true;
-                ctx->Unmap(g_mbArgsReadback[readSlot], 0u);
+                bb.ctx->Unmap(g_mbArgsReadback[readSlot], 0u);
                 g_mbArgsPending[readSlot] = false;
             }
         }
         auto* argsBuf = static_cast<ID3D11Buffer*>(snap.tileArgsBuf);
-        ctx->CopyResource(g_mbArgsReadback[g_mbArgsSlot], argsBuf);
+        bb.ctx->CopyResource(g_mbArgsReadback[g_mbArgsSlot], argsBuf);
         g_mbArgsPending[g_mbArgsSlot] = true;
         g_mbArgsSlot ^= 1u;
 
@@ -1115,49 +828,40 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
             UpdateHudBannerForMode(mode, false);
         }
 
-        SavedViewerState saved{};
-        saved.Save(ctx);
+        {
+            ru::display::ScopedD3dState<SavedViewerState> saved(bb.ctx);
 
-        D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(bbDesc.Width), static_cast<float>(bbDesc.Height), 0.0f, 1.0f };
-        ctx->RSSetViewports(1u, &vp);
-        ctx->OMSetRenderTargets(1u, &rtv, nullptr);
-        ctx->RSSetState(g_rast);
-        const FLOAT zeroFactor[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
-        ctx->OMSetBlendState(g_alphaBlend, zeroFactor, 0xFFFFFFFFu);
-        ctx->OMSetDepthStencilState(g_depth, 0u);
-        ctx->IASetInputLayout(nullptr);
-        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-        ctx->VSSetShader(g_vsMbTile, nullptr, 0u);
-        ctx->PSSetShader(g_psMbTile, nullptr, 0u);
-        ctx->GSSetShader(nullptr, nullptr, 0u);
-        ctx->HSSetShader(nullptr, nullptr, 0u);
-        ctx->DSSetShader(nullptr, nullptr, 0u);
-        ctx->VSSetConstantBuffers(0u, 1u, &g_cbMbTile);
-        ctx->PSSetConstantBuffers(0u, 1u, &g_cbMbTile);
+            D3D11_VIEWPORT vp = ru::display::MakeViewport(bb.desc.Width, bb.desc.Height);
+            bb.ctx->RSSetViewports(1u, &vp);
+            bb.ctx->OMSetRenderTargets(1u, &bb.rtv, nullptr);
+            bb.ctx->RSSetState(g_rast);
+            const FLOAT zeroFactor[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+            bb.ctx->OMSetBlendState(g_alphaBlend, zeroFactor, 0xFFFFFFFFu);
+            bb.ctx->OMSetDepthStencilState(g_depth, 0u);
+            bb.ctx->IASetInputLayout(nullptr);
+            bb.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            bb.ctx->VSSetShader(g_vsMbTile, nullptr, 0u);
+            bb.ctx->PSSetShader(g_psMbTile, nullptr, 0u);
+            bb.ctx->GSSetShader(nullptr, nullptr, 0u);
+            bb.ctx->HSSetShader(nullptr, nullptr, 0u);
+            bb.ctx->DSSetShader(nullptr, nullptr, 0u);
+            bb.ctx->VSSetConstantBuffers(0u, 1u, &g_cbMbTile);
+            bb.ctx->PSSetConstantBuffers(0u, 1u, &g_cbMbTile);
 
-        for (uint32_t b = 0u; b < kMbBucketCount; ++b) {
-            MbTileOverlayCB cb{};
-            cb.frameDims[0] = snap.width;
-            cb.frameDims[1] = snap.height;
-            cb.bucket       = b;
-            std::memcpy(cb.tileColor, kMbLoadPalette[b], sizeof(cb.tileColor));
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (SUCCEEDED(ctx->Map(g_cbMbTile, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped)) && mapped.pData != nullptr) {
-                std::memcpy(mapped.pData, &cb, sizeof(cb));
-                ctx->Unmap(g_cbMbTile, 0u);
-                auto* tileSrv = static_cast<ID3D11ShaderResourceView*>(snap.tileListSrv[b]);
-                ctx->VSSetShaderResources(0u, 1u, &tileSrv);
-                ctx->DrawInstancedIndirect(argsBuf, b * 16u);
+            for (uint32_t b = 0u; b < kMbBucketCount; ++b) {
+                MbTileOverlayCB cb{};
+                cb.frameDims[0] = snap.width;
+                cb.frameDims[1] = snap.height;
+                cb.bucket       = b;
+                std::memcpy(cb.tileColor, kMbLoadPalette[b], sizeof(cb.tileColor));
+                if (ru::display::UpdateDynamicConstantBuffer(bb.ctx, g_cbMbTile, cb)) {
+                    auto* tileSrv = static_cast<ID3D11ShaderResourceView*>(snap.tileListSrv[b]);
+                    bb.ctx->VSSetShaderResources(0u, 1u, &tileSrv);
+                    bb.ctx->DrawInstancedIndirect(argsBuf, b * 16u);
+                }
             }
         }
 
-        ID3D11ShaderResourceView* nullVsSrv = nullptr;
-        ctx->VSSetShaderResources(0u, 1u, &nullVsSrv);
-        saved.Restore(ctx);
-
-        SafeRelease(rtv);
-        SafeRelease(ctx);
-        SafeRelease(dev);
         releaseSnap();
         return;
     }
@@ -1191,14 +895,13 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
             srv0 = static_cast<ID3D11ShaderResourceView*>(res.mvSrv);
         } else if (mode == BufferViewMode::MvDynamicVsCam && res.valid) {
             srv0 = static_cast<ID3D11ShaderResourceView*>(res.mvSrv);
-            AcquireSRWLockShared(&g_tagDebugLock);
+            ru::SrwSharedLock lock(g_tagDebugLock);
             if (g_dynTagSrv != nullptr) {
                 g_dynTagSrv->AddRef();
                 srv1      = g_dynTagSrv;
                 ownedSrv1 = g_dynTagSrv;
                 hasSrv1   = 1u;
             }
-            ReleaseSRWLockShared(&g_tagDebugLock);
         } else if (mode == BufferViewMode::ReactiveMask) {
             if (res.valid && res.reactiveSrv != nullptr) {
                 srv0    = static_cast<ID3D11ShaderResourceView*>(res.reactiveSrv);
@@ -1262,7 +965,7 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
         if (api->getUpscalerTelemetry != nullptr) {
             api->getUpscalerTelemetry(&telem);
         }
-        if (!IsFidelityFxTemporalUpscalerMode(telem.effectiveAa)) {
+        if (!IsTemporalUpscalerMode(telem.effectiveAa)) {
             UpdateHudBannerForMode(mode, true);
             return;
         }
@@ -1383,48 +1086,8 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
         UpdateHudBannerForMode(mode, false);
     }
 
-    auto* swapChain = static_cast<IDXGISwapChain*>(swapChainPtr);
-    ID3D11Device* dev = nullptr;
-    if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) || dev == nullptr) {
-        SafeRelease(ownedSrv0);
-        SafeRelease(ownedSrv1);
-        return;
-    }
-    ID3D11DeviceContext* ctx = nullptr;
-    dev->GetImmediateContext(&ctx);
-    if (ctx == nullptr) {
-        SafeRelease(dev);
-        SafeRelease(ownedSrv0);
-        SafeRelease(ownedSrv1);
-        return;
-    }
-
-    ID3D11Texture2D* backbuf = nullptr;
-    if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backbuf))) || backbuf == nullptr) {
-        SafeRelease(ctx);
-        SafeRelease(dev);
-        SafeRelease(ownedSrv0);
-        SafeRelease(ownedSrv1);
-        return;
-    }
-
-    D3D11_TEXTURE2D_DESC bbDesc{};
-    backbuf->GetDesc(&bbDesc);
-    if (bbDesc.Width == 0u || bbDesc.Height == 0u || !EnsureResources(dev)) {
-        SafeRelease(backbuf);
-        SafeRelease(ctx);
-        SafeRelease(dev);
-        SafeRelease(ownedSrv0);
-        SafeRelease(ownedSrv1);
-        return;
-    }
-
-    ID3D11RenderTargetView* rtv = nullptr;
-    const HRESULT rtvHr = dev->CreateRenderTargetView(backbuf, nullptr, &rtv);
-    SafeRelease(backbuf);
-    if (FAILED(rtvHr) || rtv == nullptr) {
-        SafeRelease(ctx);
-        SafeRelease(dev);
+    AcquiredBackBuffer bb{};
+    if (!bb.Acquire(swapChainPtr) || !EnsureResources(bb.dev) || !bb.CreateRtv()) {
         SafeRelease(ownedSrv0);
         SafeRelease(ownedSrv1);
         return;
@@ -1454,45 +1117,32 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
         }
     }
 
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (SUCCEEDED(ctx->Map(g_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData != nullptr) {
-        std::memcpy(mapped.pData, &cbData, sizeof(cbData));
-        ctx->Unmap(g_cb, 0);
+    if (ru::display::UpdateDynamicConstantBuffer(bb.ctx, g_cb, cbData)) {
+        ru::display::ScopedD3dState<SavedViewerState> saved(bb.ctx);
 
-        SavedViewerState saved{};
-        saved.Save(ctx);
-
-        D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(bbDesc.Width), static_cast<float>(bbDesc.Height), 0.0f, 1.0f };
-        ctx->RSSetViewports(1u, &vp);
-        ctx->OMSetRenderTargets(1u, &rtv, nullptr);
-        ctx->RSSetState(g_rast);
+        D3D11_VIEWPORT vp = ru::display::MakeViewport(bb.desc.Width, bb.desc.Height);
+        bb.ctx->RSSetViewports(1u, &vp);
+        bb.ctx->OMSetRenderTargets(1u, &bb.rtv, nullptr);
+        bb.ctx->RSSetState(g_rast);
         const FLOAT zeroFactor[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
-        ctx->OMSetBlendState(g_blend, zeroFactor, 0xFFFFFFFFu);
-        ctx->OMSetDepthStencilState(g_depth, 0u);
-        ctx->IASetInputLayout(nullptr);
-        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx->VSSetShader(g_vs, nullptr, 0u);
-        ctx->PSSetShader(g_ps, nullptr, 0u);
-        ctx->GSSetShader(nullptr, nullptr, 0u);
-        ctx->HSSetShader(nullptr, nullptr, 0u);
-        ctx->DSSetShader(nullptr, nullptr, 0u);
-        ctx->PSSetConstantBuffers(0u, 1u, &g_cb);
+        bb.ctx->OMSetBlendState(g_blend, zeroFactor, 0xFFFFFFFFu);
+        bb.ctx->OMSetDepthStencilState(g_depth, 0u);
+        bb.ctx->IASetInputLayout(nullptr);
+        bb.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        bb.ctx->VSSetShader(g_vs, nullptr, 0u);
+        bb.ctx->PSSetShader(g_ps, nullptr, 0u);
+        bb.ctx->GSSetShader(nullptr, nullptr, 0u);
+        bb.ctx->HSSetShader(nullptr, nullptr, 0u);
+        bb.ctx->DSSetShader(nullptr, nullptr, 0u);
+        bb.ctx->PSSetConstantBuffers(0u, 1u, &g_cb);
         ID3D11ShaderResourceView* srvs[2] = { srv0, srv1 };
-        ctx->PSSetShaderResources(0u, 2u, srvs);
+        bb.ctx->PSSetShaderResources(0u, 2u, srvs);
         ID3D11SamplerState* samps[2] = { g_sampler, g_linearSampler };
-        ctx->PSSetSamplers(0u, 2u, samps);
+        bb.ctx->PSSetSamplers(0u, 2u, samps);
 
-        ctx->Draw(3u, 0u);
-
-        ID3D11ShaderResourceView* nullSrvs[2]{ nullptr, nullptr };
-        ctx->PSSetShaderResources(0u, 2u, nullSrvs);
-
-        saved.Restore(ctx);
+        bb.ctx->Draw(3u, 0u);
     }
 
-    SafeRelease(rtv);
-    SafeRelease(ctx);
-    SafeRelease(dev);
     SafeRelease(ownedSrv0);
     SafeRelease(ownedSrv1);
 }
@@ -1518,19 +1168,12 @@ void ShutdownBufferViewer() noexcept {
     g_mode.store(static_cast<int>(BufferViewMode::Off), std::memory_order_release);
     SetHudBufferBanner("");
 
-    g_shuttingDown.store(true, std::memory_order_seq_cst);
-    AcquireSRWLockExclusive(&g_viewerLock);
-    while (g_activeCalls.load(std::memory_order_acquire) != 0u) {
-        ReleaseSRWLockExclusive(&g_viewerLock);
-        SwitchToThread();
-        AcquireSRWLockExclusive(&g_viewerLock);
-    }
-    ReleaseResourcesLocked();
-    ReleaseSRWLockExclusive(&g_viewerLock);
+    g_viewerGate.Shutdown([]() noexcept {
+        ReleaseResourcesLocked();
+    });
 
-    AcquireSRWLockExclusive(&g_tagDebugLock);
+    ru::SrwExclusiveLock tagLock(g_tagDebugLock);
     ReleaseTagDebugResourcesLocked();
-    ReleaseSRWLockExclusive(&g_tagDebugLock);
 }
 
 } // namespace ru::profiler

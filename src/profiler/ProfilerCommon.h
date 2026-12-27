@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
-#include "core/HookTransaction.h"
+#include "core/ProfilerBridge.h"
+#include "core/Time.h"
 
 #include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
 #pragma warning(pop)
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +50,36 @@ enum class SubsystemId : uint8_t {
     LockWait,
     Count
 };
+
+inline constexpr std::array<const char*, static_cast<size_t>(SubsystemId::Count)> kSubsystemLabels = {{
+    "Main",
+    "ServerJob",
+    "GameTime",
+    "Client",
+    "RenderJob",
+    "GPU",
+    "Havok",
+    "HavokPrimary",
+    "HavokEffect",
+    "HavokTOI",
+    "Streaming",
+    "TerrainChunk",
+    "VisualTerrain",
+    "TexUpload",
+    "MeshRead",
+    "AsyncIo",
+    "DeferredCreate",
+    "DeferredDestroy",
+    "Enlighten",
+    "Audio",
+    "UI",
+    "LockWait",
+}};
+
+inline const char* SubsystemName(SubsystemId id) noexcept {
+    const size_t idx = static_cast<size_t>(id);
+    return (idx < kSubsystemLabels.size()) ? kSubsystemLabels[idx] : "Other";
+}
 
 enum FrameFlags : uint32_t {
     kFrameFlagHitch       = 1u << 0,
@@ -180,28 +216,6 @@ struct FrameSample {
     double   gpuPassMs[GpuPass_Count]{};
 };
 
-// Plain POD snapshot passed from ProfilerEntry.cpp into ru_profiler without linking ru_common.
-struct UpscalerHudTelemetry {
-    bool     valid                   = false;
-    uint8_t  requestedAa             = 0u;
-    uint8_t  effectiveAa             = 0u;
-    uint8_t  preset                  = 1u;
-    uint8_t  temporalKind            = 0u;
-    bool     fsr3Supported           = false;
-    bool     fsr4Supported           = false;
-    bool     fsr1ConditionalActive   = false;
-    uint32_t renderWidth             = 0u;
-    uint32_t renderHeight            = 0u;
-    uint32_t displayWidth            = 0u;
-    uint32_t displayHeight           = 0u;
-    float    effectiveScaleFactor    = 1.0f;
-    float    mipBiasApplied          = 0.0f;
-    bool     builtInSharpeningActive = false;
-    float    userSharpness           = 0.0f;
-    char     fsr3DisplayName[24]     = "FSR 3.1";
-    char     fsr4DisplayName[24]     = "FSR 4";
-};
-
 struct MidHookStatSnapshot {
     const char* label      = "";
     uintptr_t   target     = 0;
@@ -217,28 +231,166 @@ struct InstalledHookRecord {
     const char* label  = "";
 };
 
-namespace detail {
-inline constinit std::atomic<int64_t> g_qpcFreq{0};
-} // namespace detail
+inline bool IsTemporalUpscalerMode(uint8_t mode) noexcept {
+    const auto aa = static_cast<ru::RuProfilerAaMode>(mode);
+    return aa == ru::RuProfilerAaMode::Fsr3 || aa == ru::RuProfilerAaMode::Fsr4;
+}
 
-inline double QueryQpcFrequencyInvMs() noexcept {
-    int64_t freq = detail::g_qpcFreq.load(std::memory_order_relaxed);
-    if (freq <= 0) {
-        LARGE_INTEGER li{};
-        QueryPerformanceFrequency(&li);
-        if (li.QuadPart > 0) {
-            detail::g_qpcFreq.store(li.QuadPart, std::memory_order_relaxed);
-            freq = li.QuadPart;
-        }
+inline const char* AaModeShortName(
+    uint8_t mode,
+    const char* fsr3Name = nullptr,
+    const char* fsr4Name = nullptr,
+    const char* fsr3Fallback = "FSR 3.1") noexcept {
+    switch (static_cast<ru::RuProfilerAaMode>(mode)) {
+        case ru::RuProfilerAaMode::None:       return "OFF";
+        case ru::RuProfilerAaMode::FxaaLow:    return "FXAA-L";
+        case ru::RuProfilerAaMode::FxaaMedium: return "FXAA-M";
+        case ru::RuProfilerAaMode::Fxaa:       return "FXAA";
+        case ru::RuProfilerAaMode::Smaa:       return "SMAA";
+        case ru::RuProfilerAaMode::SmaaT2x:    return "SMAA T2x";
+        case ru::RuProfilerAaMode::Fsr3:
+            return (fsr3Name != nullptr && fsr3Name[0] != '\0') ? fsr3Name : fsr3Fallback;
+        case ru::RuProfilerAaMode::Fsr4:
+            return (fsr4Name != nullptr && fsr4Name[0] != '\0') ? fsr4Name : "FSR 4";
+        default:
+            return "Unknown";
     }
-    return (freq > 0) ? (1000.0 / static_cast<double>(freq)) : 0.0;
 }
 
-inline int64_t QueryQpcNow() noexcept {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    return now.QuadPart;
+inline const char* UpscalerPresetShortName(uint8_t preset) noexcept {
+    switch (preset) {
+        case 0u: return "NativeAA";
+        case 1u: return "Quality";
+        case 2u: return "Balanced";
+        case 3u: return "Perf";
+        case 4u: return "UltraPerf";
+        default: return "Custom";
+    }
 }
+
+inline double QpcInvFreqMs() noexcept {
+    return 1000.0 / static_cast<double>(ru::time::QpcFreq());
+}
+
+// Active-call gate with shutdown drain spin loop for profiler D3D11 subsystems.
+struct ShutdownGate {
+    std::atomic<bool>     shuttingDown{false};
+    std::atomic<uint32_t> activeCalls{0u};
+    SRWLOCK               lock = SRWLOCK_INIT;
+
+    struct Guard {
+        ShutdownGate& gate;
+        bool          entered = false;
+
+        explicit Guard(ShutdownGate& g) noexcept : gate(g) {
+            if (gate.shuttingDown.load(std::memory_order_acquire)) {
+                return;
+            }
+            AcquireSRWLockShared(&gate.lock);
+            if (gate.shuttingDown.load(std::memory_order_acquire)) {
+                ReleaseSRWLockShared(&gate.lock);
+                return;
+            }
+            gate.activeCalls.fetch_add(1u, std::memory_order_acq_rel);
+            entered = true;
+        }
+
+        ~Guard() noexcept {
+            if (entered) {
+                gate.activeCalls.fetch_sub(1u, std::memory_order_acq_rel);
+                ReleaseSRWLockShared(&gate.lock);
+            }
+        }
+
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
+    };
+
+    void BeginShutdown() noexcept {
+        shuttingDown.store(true, std::memory_order_seq_cst);
+    }
+
+    bool IsShuttingDown() const noexcept {
+        return shuttingDown.load(std::memory_order_acquire);
+    }
+
+    template <typename Fn>
+    void Shutdown(Fn&& teardown) noexcept {
+        BeginShutdown();
+        AcquireSRWLockExclusive(&lock);
+        while (activeCalls.load(std::memory_order_acquire) != 0u) {
+            ReleaseSRWLockExclusive(&lock);
+            SwitchToThread();
+            AcquireSRWLockExclusive(&lock);
+        }
+        teardown();
+        ReleaseSRWLockExclusive(&lock);
+    }
+};
+
+// RAII wrapper for SwapChain -> Device, immediate context, backbuffer desc, and RTV.
+struct AcquiredBackBuffer {
+    ID3D11Device*           dev     = nullptr;
+    ID3D11DeviceContext*    ctx     = nullptr;
+    ID3D11Texture2D*        backbuf = nullptr;
+    ID3D11RenderTargetView* rtv     = nullptr;
+    D3D11_TEXTURE2D_DESC    desc{};
+
+    AcquiredBackBuffer() noexcept = default;
+    ~AcquiredBackBuffer() noexcept { Release(); }
+
+    AcquiredBackBuffer(const AcquiredBackBuffer&) = delete;
+    AcquiredBackBuffer& operator=(const AcquiredBackBuffer&) = delete;
+
+    bool Acquire(void* swapChainPtr) noexcept {
+        Release();
+        if (swapChainPtr == nullptr) {
+            return false;
+        }
+        auto* swapChain = static_cast<IDXGISwapChain*>(swapChainPtr);
+        if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) || dev == nullptr) {
+            Release();
+            return false;
+        }
+        dev->GetImmediateContext(&ctx);
+        if (ctx == nullptr) {
+            Release();
+            return false;
+        }
+        if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backbuf))) ||
+            backbuf == nullptr) {
+            Release();
+            return false;
+        }
+        backbuf->GetDesc(&desc);
+        if (desc.Width == 0u || desc.Height == 0u) {
+            Release();
+            return false;
+        }
+        return true;
+    }
+
+    bool CreateRtv() noexcept {
+        if (dev == nullptr || backbuf == nullptr) {
+            return false;
+        }
+        const HRESULT hr = dev->CreateRenderTargetView(backbuf, nullptr, &rtv);
+        ru::mem::SafeRelease(backbuf);
+        if (FAILED(hr) || rtv == nullptr) {
+            ru::mem::SafeRelease(rtv);
+            return false;
+        }
+        return true;
+    }
+
+    void Release() noexcept {
+        ru::mem::SafeRelease(rtv);
+        ru::mem::SafeRelease(backbuf);
+        ru::mem::SafeRelease(ctx);
+        ru::mem::SafeRelease(dev);
+        desc = D3D11_TEXTURE2D_DESC{};
+    }
+};
 
 inline bool IsJmpStub(uintptr_t addr) noexcept {
     if (!ru::mem::IsMemoryReadable(addr, 6)) {
@@ -259,6 +411,34 @@ inline bool IsJmpStub(uintptr_t addr) noexcept {
 }
 
 bool IsRuHookedTarget(uintptr_t target) noexcept;
+
+// Creates and enables a SafetyHookInline without notifying HookProfiler's RU hook registry.
+inline bool CreateAndEnableProfilerInlineHook(
+    ru::NoDestruct<SafetyHookInline>& slot,
+    uintptr_t target,
+    void* detour,
+    const char* label) noexcept {
+    if (target == 0 || detour == nullptr) {
+        return false;
+    }
+    auto res = safetyhook::InlineHook::create(
+        reinterpret_cast<void*>(target), detour, safetyhook::InlineHook::StartDisabled);
+    if (!res) {
+        ru::log::Warn("Profiler: InlineHook create failed for %s @ 0x%llX.",
+                      label ? label : "<unnamed>",
+                      static_cast<unsigned long long>(target));
+        return false;
+    }
+    slot = std::move(*res);
+    if (const auto enableRes = slot->enable(); !enableRes) {
+        slot->reset();
+        ru::log::Warn("Profiler: InlineHook enable failed for %s @ 0x%llX.",
+                      label ? label : "<unnamed>",
+                      static_cast<unsigned long long>(target));
+        return false;
+    }
+    return true;
+}
 
 // Installs a SafetyHookInline directly without notifying HookProfiler's RU hook registry.
 // Accepts either a vanilla prologue or an already-installed jump stub when RU hooked the target.
@@ -286,23 +466,7 @@ inline bool InstallChainedInlineHook(
                       label ? label : "<unnamed>",
                       static_cast<unsigned long long>(target));
     }
-    auto res = safetyhook::InlineHook::create(
-        reinterpret_cast<void*>(target), detour, safetyhook::InlineHook::StartDisabled);
-    if (!res) {
-        ru::log::Warn("Profiler: InlineHook create failed for %s @ 0x%llX.",
-                      label ? label : "<unnamed>",
-                      static_cast<unsigned long long>(target));
-        return false;
-    }
-    slot = std::move(*res);
-    if (const auto enableRes = slot->enable(); !enableRes) {
-        slot->reset();
-        ru::log::Warn("Profiler: InlineHook enable failed for %s @ 0x%llX.",
-                      label ? label : "<unnamed>",
-                      static_cast<unsigned long long>(target));
-        return false;
-    }
-    return true;
+    return CreateAndEnableProfilerInlineHook(slot, target, detour, label);
 }
 
 // Installs a SafetyHookMid directly without notifying HookProfiler's RU hook registry.

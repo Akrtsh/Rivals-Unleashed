@@ -3,7 +3,9 @@
 #include "profiler/ProfilerHostClient.h"
 
 #include "core/Callbacks.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
+#include "core/Time.h"
 
 #pragma warning(push, 0)
 #include <tracy/Tracy.hpp>
@@ -102,12 +104,12 @@ void MidHookTrampoline(SafetyHookContext& ctx) {
         slot.frameCalls.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
-    const int64_t t0 = QueryQpcNow();
+    const int64_t t0 = ru::time::NowQpc();
     {
         tracy::ScopedZone ___tracy_ru_mid(&slot.srcLoc, 0, tracy::IsProfilerStarted());
         orig(ctx);
     }
-    const int64_t dt = QueryQpcNow() - t0;
+    const int64_t dt = ru::time::NowQpc() - t0;
     const uint64_t ticks = (dt > 0) ? static_cast<uint64_t>(dt) : 0u;
     slot.totalCalls.fetch_add(1u, std::memory_order_relaxed);
     slot.frameCalls.fetch_add(1u, std::memory_order_relaxed);
@@ -155,10 +157,9 @@ void RecordInstalledHook(uint8_t kind, uintptr_t target, const char* label) noex
     if (target == 0) {
         return;
     }
-    AcquireSRWLockExclusive(&g_hookRecLock);
+    ru::SrwExclusiveLock lock(g_hookRecLock);
     for (size_t i = 0; i < g_hookRecCount; ++i) {
         if (g_hookRecs[i].target == target && g_hookRecs[i].kind == kind) {
-            ReleaseSRWLockExclusive(&g_hookRecLock);
             return;
         }
     }
@@ -172,7 +173,6 @@ void RecordInstalledHook(uint8_t kind, uintptr_t target, const char* label) noex
         ru::log::Warn("HookProfiler: installed-hook table full (%zu slots); dropping remaining records.",
                       kMaxHookRecs);
     }
-    ReleaseSRWLockExclusive(&g_hookRecLock);
 }
 
 size_t GetMidHookSlotCount() noexcept {
@@ -208,28 +208,24 @@ bool IsRuHookedTarget(uintptr_t target) noexcept {
     if (target == 0) {
         return false;
     }
-    bool found = false;
-    AcquireSRWLockShared(&g_hookRecLock);
+    ru::SrwSharedLock lock(g_hookRecLock);
     for (size_t i = 0; i < g_hookRecCount; ++i) {
         if (g_hookRecs[i].target == target) {
-            found = true;
-            break;
+            return true;
         }
     }
-    ReleaseSRWLockShared(&g_hookRecLock);
-    return found;
+    return false;
 }
 
 size_t CopyInstalledHooks(InstalledHookRecord* out, size_t maxCount) noexcept {
     if (out == nullptr || maxCount == 0) {
         return 0;
     }
-    AcquireSRWLockShared(&g_hookRecLock);
+    ru::SrwSharedLock lock(g_hookRecLock);
     const size_t n = (g_hookRecCount < maxCount) ? g_hookRecCount : maxCount;
     for (size_t i = 0; i < n; ++i) {
         out[i] = g_hookRecs[i];
     }
-    ReleaseSRWLockShared(&g_hookRecLock);
     return n;
 }
 
@@ -245,7 +241,7 @@ void ConsumeFrameMidHookSummary(
     outTotalMs     = 0.0;
     outActiveHooks = 0;
 
-    const double qpcToMs = QueryQpcFrequencyInvMs();
+    const double qpcToMs = QpcInvFreqMs();
     const size_t count   = GetMidHookSlotCount();
     MidHookStatSnapshot all[kMaxMidSlots]{};
     size_t active = 0;
