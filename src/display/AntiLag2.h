@@ -3,27 +3,10 @@
 
 struct IUnknown;
 
-namespace ru {
-struct Config;
-}
-
 namespace ru::display {
 
-// Installs the Client::update pre-input hook used to pace frames via AMD Anti-Lag 2 or NVIDIA Reflex DX11.
+// Registers AMD Anti-Lag 2 DX11 callbacks with LowLatencyCommon.
 void InstallAntiLag2();
-
-// Returns true once the Client::update pre-input latency hook has been armed.
-bool IsLowLatencyHookArmed() noexcept;
-
-// Queries PCI vendor/device IDs and sanitized adapter description from a D3D11/DXGI device under SEH.
-bool QueryDxgiAdapterInfoSeh(
-    IUnknown* pDevice,
-    unsigned int& outVendorId,
-    unsigned int& outDeviceId,
-    char (&outDesc)[128]) noexcept;
-
-// Resolves a driver-side target FPS limit from Config::maxFps (0 = unlimited, negative = active display Hz).
-unsigned int ResolveDriverTargetFps(const Config& cfg) noexcept;
 
 // Probes the active D3D11 device's DXGI adapter and amdxx64.dll for AMD Radeon Anti-Lag 2 DX11
 // support (safe to call after D3D11 device/swapchain creation).
@@ -40,15 +23,13 @@ bool StartAsyncInitAntiLag2(IUnknown* pDevice) noexcept;
 // Returns true once AMD Radeon Anti-Lag 2 DX11 has been detected and initialized.
 bool IsAntiLag2Available() noexcept;
 
-// Tracks DXGI presentation occlusion, window activation, and swapchain mode/buffer transitions,
-// and serializes AMD Anti-Lag 2 eMode/maxFPS updates onto Dx11Render outside Present() so
-// Client::update never mutates amdxx64.dll's lockless Delag globals concurrently with
-// DelagDevice::BeginDelag / DelagPresent or ResizeBuffers / SetFullscreenState.
+// Tracks DXGI presentation occlusion and window activation, and serializes AMD Anti-Lag 2
+// eMode/maxFPS updates onto Dx11Render outside Present() so Client::update never mutates
+// amdxx64.dll's lockless Delag globals concurrently with DelagDevice::BeginDelag / DelagPresent
+// or ResizeBuffers / SetFullscreenState.
 void SetAntiLag2PresentOccluded(bool occluded) noexcept;
 void NotifyAntiLag2WindowActive(bool active) noexcept;
 void SyncAntiLag2StateBeforePresent(IUnknown* pSwapChain) noexcept;
 void SyncAntiLag2StateAfterPresent(IUnknown* pSwapChain) noexcept;
-void BeginAntiLag2SwapChainTransition(IUnknown* pSwapChain = nullptr) noexcept;
-void EndAntiLag2SwapChainTransition() noexcept;
 
 } // namespace ru::display

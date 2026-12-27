@@ -23,6 +23,7 @@
 #include "display/Dx11RhiOpt.h"
 #include "display/HudScalingFix.h"
 #include "display/JitterController.h"
+#include "display/LowLatencyCommon.h"
 #include "display/MotionBlur.h"
 #include "display/MotionVectors.h"
 #include "display/OcclusionScaleFix.h"
@@ -195,6 +196,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::WindowAndLatency,  "DisplayHub",                 [](const Config&) { display::InstallDisplayHub(); } },
     { InitPhase::WindowAndLatency,  "RawInputFix",                [](const Config&) { input::InstallRawInputFix(); } },
     { InitPhase::WindowAndLatency,  "HudScalingFix",              [](const Config&) { display::InstallHudScalingFix(); } },
+    { InitPhase::WindowAndLatency,  "LowLatencyCommon",           [](const Config&) { display::InstallLowLatencyCommon(); } },
     { InitPhase::WindowAndLatency,  "AntiLag2",                   [](const Config&) { display::InstallAntiLag2(); } },
     // Phase 6: Photo Mode composition layers
     { InitPhase::OverlaysAndUi,     "PhotoModeEffects",           [](const Config&) { photomode::InstallPhotoModeEffects(); } },

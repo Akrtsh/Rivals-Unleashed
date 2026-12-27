@@ -221,6 +221,7 @@ target_link_libraries(ru_interpolation PUBLIC ru_core ru_frostbite)
 
 # Layer 4a: windowing, swapchain hub, low-latency pacing, and HUD scaling
 add_library(ru_window STATIC
+    src/display/LowLatencyCommon.cpp
     src/display/AntiLag2.cpp
     src/display/NvidiaReflex.cpp
     src/display/DisplayHub.cpp

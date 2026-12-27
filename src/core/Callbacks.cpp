@@ -51,6 +51,7 @@ struct CallbackList {
 };
 
 constexpr size_t kMaxPresentCallbacks          = 16u;
+constexpr size_t kMaxClientUpdateCallbacks     = 8u;
 constexpr size_t kMaxPresentSwapChainCallbacks = 8u;
 constexpr size_t kMaxPeriodicCallbacks         = 16u;
 constexpr size_t kMaxWorldRenderCallbacks      = 16u;
@@ -62,6 +63,7 @@ constexpr size_t kMaxCleanExitCallbacks        = 64u;
 constexpr size_t kMaxLifecycleCallbacks        = 8u;
 
 CallbackList<VoidCallback, kMaxPresentCallbacks>                           g_presentCallbacks{"PresentFrame"};
+CallbackList<ClientUpdateCallback, kMaxClientUpdateCallbacks>              g_clientUpdateCallbacks{"ClientUpdate"};
 CallbackList<PresentSwapChainCallback, kMaxPresentSwapChainCallbacks>      g_presentSwapChainCallbacks{"PresentSwapChain"};
 CallbackList<VoidCallback, kMaxPeriodicCallbacks>                          g_periodicCallbacks{"PeriodicTick"};
 CallbackList<WorldRenderSyncCallback, kMaxWorldRenderCallbacks>            g_worldRenderCallbacks{"WorldRenderSettingsSync"};
@@ -86,6 +88,14 @@ void RegisterOnPresentFrame(VoidCallback fn) noexcept {
 
 void DispatchPresentFrame() noexcept {
     g_presentCallbacks.ForEach([](VoidCallback fn) { fn(); });
+}
+
+void RegisterOnClientUpdate(ClientUpdateCallback fn) noexcept {
+    g_clientUpdateCallbacks.Register(fn);
+}
+
+void DispatchClientUpdate(void* client) noexcept {
+    g_clientUpdateCallbacks.ForEach([client](ClientUpdateCallback fn) { fn(client); });
 }
 
 void RegisterPresentSwapChainObserver(PresentSwapChainCallback fn) noexcept {

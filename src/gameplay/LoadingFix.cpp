@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "gameplay/LoadingFix.h"
 
+#include "core/Callbacks.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -2651,6 +2652,14 @@ void FlushSkippedLoadingDeltas(SafetyHookContext& ctx, int64_t nowQpc, int64_t f
     g_skippedLoadingTicks = 0u;
 }
 
+void OnClientUpdateClearMode0Loading(void* client) noexcept {
+    uintptr_t clientLevel = 0;
+    if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(client) + kOffClientLevel, clientLevel) &&
+        clientLevel != 0) {
+        ru::state::SetMode0LoadingActive(false);
+    }
+}
+
 void OnGameTimeMode0WaitMid(SafetyHookContext& ctx) {
     ScopedLoadingHookCall activeGuard;
     if (!g_fastLoadingEnabled.load(std::memory_order_acquire)) {
@@ -3434,6 +3443,7 @@ void InstallLoadingFix(bool fastLoading) {
                 &OnGameRendererLoadingGateMid,
                 "LoadingFix(GameRenderer::createUpdateJob 30 FPS loading gate)")) {
             txM0.Commit();
+            ru::events::RegisterOnClientUpdate(&OnClientUpdateClearMode0Loading);
             mode0FastInstalled = true;
             ++installedGroupCount;
             log::Debug("LoadingFix: Decoupled loading armed (uncapped ticks, phase-locked 30 FPS visual draw+Present).");

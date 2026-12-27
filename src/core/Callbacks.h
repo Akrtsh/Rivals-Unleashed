@@ -25,6 +25,7 @@ struct WndProcResult {
 };
 
 using VoidCallback                = void (*)();
+using ClientUpdateCallback        = void (*)(void* client);
 using ConfigChangedCallback       = void (*)(const ru::Config& cfg);
 using WorldRenderSyncCallback     = void (*)(const WorldRenderSyncEvent& evt);
 using PostProcessAoCallback       = void (*)(bool gtaoActive);
@@ -44,6 +45,9 @@ using ScopedRegionWrapCallback = void (*)(void (*fn)(void*), void* ctx);
 
 void RegisterOnPresentFrame(VoidCallback fn) noexcept;
 void DispatchPresentFrame() noexcept;
+
+void RegisterOnClientUpdate(ClientUpdateCallback fn) noexcept;
+void DispatchClientUpdate(void* client) noexcept;
 
 void RegisterPresentSwapChainObserver(PresentSwapChainCallback fn) noexcept;
 void DispatchPresentSwapChain(void* swapChain, bool beforePresent) noexcept;

@@ -2,6 +2,7 @@
 #include "display/DisplayHub.h"
 #include "display/AntiLag2.h"
 #include "display/FsrDx12Bridge.h"
+#include "display/LowLatencyCommon.h"
 #include "display/NvidiaReflex.h"
 
 #include "core/Callbacks.h"
@@ -1165,12 +1166,10 @@ void __fastcall Hooked_DxRendererDriverError(
 
 struct ScopedLowLatencySwapChainTransition {
     explicit ScopedLowLatencySwapChainTransition(IUnknown* pSwapChain) noexcept {
-        BeginAntiLag2SwapChainTransition(pSwapChain);
-        BeginNvidiaReflexSwapChainTransition();
+        BeginLowLatencySwapChainTransition(pSwapChain);
     }
     ~ScopedLowLatencySwapChainTransition() noexcept {
-        EndNvidiaReflexSwapChainTransition();
-        EndAntiLag2SwapChainTransition();
+        EndLowLatencySwapChainTransition();
     }
     ScopedLowLatencySwapChainTransition(const ScopedLowLatencySwapChainTransition&) = delete;
     ScopedLowLatencySwapChainTransition& operator=(const ScopedLowLatencySwapChainTransition&) = delete;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/AntiLag2.h"
-#include "display/NvidiaReflex.h"
+#include "display/LowLatencyCommon.h"
 
 #include "core/Callbacks.h"
 #include "core/Config.h"
@@ -8,36 +8,18 @@
 #include "frostbite/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
-#include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
-#include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <type_traits>
 
 namespace ru::display {
 namespace {
-
-// Verified NFS14.exe v1.4.0.0 x64 Client::update bounds & prologue (.pdata 0x140281470..0x140281D07).
-// Runs once per frame on Thread 1 right after GameTime::tick(), before Client::simulationUpdate
-// (which calls Client::updateInput on sim ticks, and on no-tick frames when paused/UI-active).
-constexpr uintptr_t kAddrClientUpdate    = 0x140281470ULL;
-constexpr uintptr_t kAddrClientUpdateEnd = 0x140281D07ULL;
-constexpr uint8_t kPrologClientUpdate[16] = {
-    0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54,
-    0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D,
-};
 
 // Minimal zero-SDK runtime ABI matching AMD FidelityFX Anti-Lag 2 DX11 (MIT, amdxx64.dll!AmdDxExtCreate11).
 class IAmdDxExtInterface {
@@ -75,7 +57,7 @@ constexpr uint32_t  kTransitionDrainMs     = 50u;
 
 SRWLOCK g_initLock    = SRWLOCK_INIT;
 SRWLOCK g_apiCallLock = SRWLOCK_INIT;
-std::atomic<bool> g_hookInstalled{false};
+std::atomic<bool> g_registered{false};
 std::atomic<bool> g_shuttingDown{false};
 std::atomic<bool> g_initAttempted{false};
 std::atomic<bool> g_asyncInitLaunched{false};
@@ -101,9 +83,6 @@ bool g_loggedUserStateValid     = false;
 bool g_loggedUserEnabled        = false;
 unsigned int g_loggedUserMaxFps = 0u;
 
-ru::NoDestruct<SafetyHookInline> g_clientUpdateHook{};
-static_assert(std::is_trivially_destructible_v<decltype(g_clientUpdateHook)>);
-std::atomic<uint32_t> g_activeCalls{0u};
 std::atomic<uint32_t> g_activeWaitCalls{0u};
 ru::seh::FaultSite g_driverApiFault{"AntiLag2::DriverApi"};
 
@@ -372,27 +351,61 @@ void StepAntiLag2BeforeInput() noexcept {
     ReleaseSRWLockShared(&g_apiCallLock);
 }
 
-void __fastcall Hooked_ClientUpdate(void* self, void* updateInfo) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
-    uintptr_t clientLevel = 0;
-    if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x78ULL, clientLevel) &&
-        clientLevel != 0) {
-        ru::state::SetMode0LoadingActive(false);
+bool OnAntiLag2PreInput() noexcept {
+    if (!g_available.load(std::memory_order_acquire)) {
+        return false;
     }
-    const bool loadingUnlocked = ru::state::IsLoadingVisualCapActive();
-    bool reflexMarked = false;
-    if (!loadingUnlocked) {
-        if (g_available.load(std::memory_order_acquire)) {
-            StepAntiLag2BeforeInput();
-        } else if (IsNvidiaReflexAvailable()) {
-            reflexMarked = StepNvidiaReflexBeforeInput();
+    StepAntiLag2BeforeInput();
+    return true;
+}
+
+void BeginAntiLag2SwapChainTransition(IUnknown* pSwapChain) noexcept {
+    g_swapChainTransitionDepth.fetch_add(1u, std::memory_order_acq_rel);
+    // Wait briefly for any in-flight Client::update driver wait to exit before DXGI enters
+    // ResizeBuffers or SetFullscreenState (bounded so a stalled main thread cannot deadlock).
+    (void)ru::hooks::DrainActiveCalls(g_activeWaitCalls, kTransitionDrainMs);
+
+    if (!g_available.load(std::memory_order_acquire) ||
+        !g_appliedEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    // Non-blocking lock acquisition: if Thread 1 is still stalled inside UpdateAntiLagStateDx11
+    // after the bounded drain, never deadlock Dx11Render waiting on g_apiCallLock.
+    if (TryAcquireSRWLockExclusive(&g_apiCallLock) == 0) {
+        return;
+    }
+    IAmdDxExtAntiLagApi* api = g_api.load(std::memory_order_acquire);
+    if (api && g_available.load(std::memory_order_acquire) &&
+        g_appliedEnabled.load(std::memory_order_relaxed)) {
+        FlushD3d11ContextFromSwapChainSeh(pSwapChain);
+
+        AntiLag2ApiDataV1 data{};
+        data.uiSize             = sizeof(data);
+        data.uiVersion          = 1u;
+        data.eMode              = 2u;
+        data.sControlStr        = nullptr;
+        data.uiControlStrLength = 0u;
+        data.maxFPS             = 0u;
+
+        const HRESULT hr = CallUpdateAntiLagStateSeh(api, &data);
+        if (SUCCEEDED(hr)) {
+            g_appliedStateValid.store(true, std::memory_order_release);
+            g_appliedEnabled.store(false, std::memory_order_release);
+            g_appliedMaxFps.store(0u, std::memory_order_release);
+            g_disengagedByFocus         = true;
+            g_foregroundStableSinceTick = 0ULL;
+            g_stateTransitionPending.store(false, std::memory_order_release);
+            ru::log::Debug("AntiLag2: disengaged (eMode=2) for swapchain transition.");
         }
     }
-    if (*g_clientUpdateHook) {
-        g_clientUpdateHook->call<void>(self, updateInfo);
-    }
-    if (reflexMarked) {
-        EndNvidiaReflexSimulation();
+    ReleaseSRWLockExclusive(&g_apiCallLock);
+}
+
+void EndAntiLag2SwapChainTransition() noexcept {
+    uint32_t cur = g_swapChainTransitionDepth.load(std::memory_order_relaxed);
+    while (cur > 0u && !g_swapChainTransitionDepth.compare_exchange_weak(
+                           cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
     }
 }
 
@@ -440,93 +453,20 @@ void ShutdownAntiLag2() noexcept {
 
 } // namespace
 
-bool IsLowLatencyHookArmed() noexcept {
-    return g_hookInstalled.load(std::memory_order_acquire);
-}
-
-bool QueryDxgiAdapterInfoSeh(
-    IUnknown* pDevice,
-    unsigned int& outVendorId,
-    unsigned int& outDeviceId,
-    char (&outDesc)[128]) noexcept {
-    outVendorId = 0u;
-    outDeviceId = 0u;
-    outDesc[0]  = '\0';
-    if (!pDevice) {
-        return false;
-    }
-
-    __try {
-        IDXGIDevice* dxgiDevice = nullptr;
-        if (FAILED(pDevice->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDevice))) ||
-            !dxgiDevice) {
-            return false;
-        }
-
-        IDXGIAdapter* adapter = nullptr;
-        const HRESULT adapterHr = dxgiDevice->GetAdapter(&adapter);
-        dxgiDevice->Release();
-        if (FAILED(adapterHr) || !adapter) {
-            return false;
-        }
-
-        DXGI_ADAPTER_DESC desc{};
-        const HRESULT descHr = adapter->GetDesc(&desc);
-        adapter->Release();
-        if (FAILED(descHr)) {
-            return false;
-        }
-
-        outVendorId = static_cast<unsigned int>(desc.VendorId);
-        outDeviceId = static_cast<unsigned int>(desc.DeviceId);
-        size_t i    = 0;
-        for (; i + 1 < sizeof(outDesc) && desc.Description[i] != L'\0'; ++i) {
-            const wchar_t wc = desc.Description[i];
-            outDesc[i] = (wc >= 0x20 && wc <= 0x7E) ? static_cast<char>(wc) : '?';
-        }
-        outDesc[i] = '\0';
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_driverApiFault, GetExceptionCode())) {
-        outVendorId = 0u;
-        outDeviceId = 0u;
-        outDesc[0]  = '\0';
-        return false;
-    }
-}
-
-unsigned int ResolveDriverTargetFps(const Config& cfg) noexcept {
-    if (cfg.maxFps == 0) {
-        return 0u;
-    }
-    if (cfg.maxFps < 0) {
-        const double hz    = ru::frostbite::GetPrimaryDisplayRefreshHz();
-        const long rounded = std::lround((hz >= 30.0 && hz <= 10000.0) ? hz : 60.0);
-        return static_cast<unsigned int>(std::clamp<long>(rounded, 30L, 10000L));
-    }
-    return static_cast<unsigned int>(std::clamp(cfg.maxFps, 30, 10000));
-}
-
 void InstallAntiLag2() {
-    ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activeCalls, 200u);
-    if (!tx.AddInlineVerified(
-            g_clientUpdateHook,
-            kAddrClientUpdate,
-            kAddrClientUpdateEnd,
-            kPrologClientUpdate,
-            sizeof(kPrologClientUpdate),
-            reinterpret_cast<void*>(&Hooked_ClientUpdate),
-            "Client::update (AntiLag2)",
-            true)) {
-        tx.Rollback();
-        ru::log::Warn("AntiLag2: failed to hook Client::update @ 0x140281470; Anti-Lag 2 disabled.");
+    if (!IsLowLatencyHookArmed()) {
+        ru::log::Warn("AntiLag2: Client::update hook not armed; Anti-Lag 2 disabled.");
+        return;
+    }
+    if (g_registered.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
-    tx.Commit();
-    g_hookInstalled.store(true, std::memory_order_release);
+    RegisterLowLatencySwapChainTransition(
+        &BeginAntiLag2SwapChainTransition,
+        &EndAntiLag2SwapChainTransition);
+    RegisterLowLatencyClientUpdate(&OnAntiLag2PreInput);
     ru::events::RegisterOnCleanExit(&ShutdownAntiLag2);
-    ru::log::Debug("AntiLag2: armed Client::update pre-input hook @ 0x140281470 (awaiting DX11 driver probe).");
 }
 
 struct AsyncAntiLagInitParams {
@@ -629,7 +569,7 @@ DWORD WINAPI AntiLag2InitWorkerProc(LPVOID /*param*/) noexcept {
 }
 
 bool StartAsyncInitAntiLag2(IUnknown* pDevice) noexcept {
-    if (!g_hookInstalled.load(std::memory_order_acquire) || !pDevice ||
+    if (!IsLowLatencyHookArmed() || !g_registered.load(std::memory_order_acquire) || !pDevice ||
         g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
@@ -699,7 +639,7 @@ bool StartAsyncInitAntiLag2(IUnknown* pDevice) noexcept {
 }
 
 bool TryInitAntiLag2(IUnknown* pDevice) noexcept {
-    if (!g_hookInstalled.load(std::memory_order_acquire) ||
+    if (!IsLowLatencyHookArmed() || !g_registered.load(std::memory_order_acquire) ||
         g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
@@ -850,56 +790,6 @@ void SyncAntiLag2StateAfterPresent(IUnknown* pSwapChain) noexcept {
         (g_presentOccluded.load(std::memory_order_acquire) &&
          g_appliedEnabled.load(std::memory_order_acquire))) {
         SyncAntiLag2StateOnRenderThread(pSwapChain);
-    }
-}
-
-void BeginAntiLag2SwapChainTransition(IUnknown* pSwapChain) noexcept {
-    g_swapChainTransitionDepth.fetch_add(1u, std::memory_order_acq_rel);
-    // Wait briefly for any in-flight Client::update driver wait to exit before DXGI enters
-    // ResizeBuffers or SetFullscreenState (bounded so a stalled main thread cannot deadlock).
-    (void)ru::hooks::DrainActiveCalls(g_activeWaitCalls, kTransitionDrainMs);
-
-    if (!g_available.load(std::memory_order_acquire) ||
-        !g_appliedEnabled.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    // Non-blocking lock acquisition: if Thread 1 is still stalled inside UpdateAntiLagStateDx11
-    // after the bounded drain, never deadlock Dx11Render waiting on g_apiCallLock.
-    if (TryAcquireSRWLockExclusive(&g_apiCallLock) == 0) {
-        return;
-    }
-    IAmdDxExtAntiLagApi* api = g_api.load(std::memory_order_acquire);
-    if (api && g_available.load(std::memory_order_acquire) &&
-        g_appliedEnabled.load(std::memory_order_relaxed)) {
-        FlushD3d11ContextFromSwapChainSeh(pSwapChain);
-
-        AntiLag2ApiDataV1 data{};
-        data.uiSize             = sizeof(data);
-        data.uiVersion          = 1u;
-        data.eMode              = 2u;
-        data.sControlStr        = nullptr;
-        data.uiControlStrLength = 0u;
-        data.maxFPS             = 0u;
-
-        const HRESULT hr = CallUpdateAntiLagStateSeh(api, &data);
-        if (SUCCEEDED(hr)) {
-            g_appliedStateValid.store(true, std::memory_order_release);
-            g_appliedEnabled.store(false, std::memory_order_release);
-            g_appliedMaxFps.store(0u, std::memory_order_release);
-            g_disengagedByFocus         = true;
-            g_foregroundStableSinceTick = 0ULL;
-            g_stateTransitionPending.store(false, std::memory_order_release);
-            ru::log::Debug("AntiLag2: disengaged (eMode=2) for swapchain transition.");
-        }
-    }
-    ReleaseSRWLockExclusive(&g_apiCallLock);
-}
-
-void EndAntiLag2SwapChainTransition() noexcept {
-    uint32_t cur = g_swapChainTransitionDepth.load(std::memory_order_relaxed);
-    while (cur > 0u && !g_swapChainTransitionDepth.compare_exchange_weak(
-                           cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
     }
 }
 
