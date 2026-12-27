@@ -60,7 +60,6 @@ std::atomic<uint32_t>              g_activeHookCalls{0u};
 std::atomic<MainUpdatePreCallback> g_preCallbacks[kMaxPreCallbacks]{};
 std::atomic<size_t>                g_preCallbackCount{0u};
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 static_assert(std::is_trivially_destructible_v<std::atomic<MainUpdatePreCallback>>);
 static_assert(std::is_trivially_destructible_v<std::atomic<size_t>>);
 

@@ -3,6 +3,7 @@
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -17,7 +18,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <type_traits>
+
+extern "C" int32_t __fastcall RuLz4DecompressSafeSsse3Asm(
+    const char* src,
+    char*       dst,
+    int32_t     compressedSize,
+    int32_t     maxDecompressedSize) noexcept;
 
 namespace ru::frostbite {
 namespace {
@@ -50,7 +56,6 @@ constexpr uint8_t kSigCasJobProcessNextBlock[16] = {
 
 using FnProcessNextBlock = uint8_t(__fastcall*)(void* jobCtx, void* scratchA, void* scratchB);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_lz4DecompressHook{};
 ru::NoDestruct<SafetyHookInline> g_runSyncHook{};
 std::atomic<uint32_t>            g_activeCalls{0u};
@@ -104,13 +109,12 @@ DWORD WINAPI CasDecompressWorkerProc(LPVOID param) {
         }
 
         if (curEpoch == seenEpoch) {
-            AcquireSRWLockExclusive(&g_workLock);
+            ru::SrwExclusiveLock lock(g_workLock);
             while (g_workEpoch.load(std::memory_order_relaxed) == seenEpoch &&
                    !g_poolStop.load(std::memory_order_relaxed)) {
                 SleepConditionVariableSRW(&g_workCv, &g_workLock, INFINITE, 0u);
             }
             curEpoch = g_workEpoch.load(std::memory_order_acquire);
-            ReleaseSRWLockExclusive(&g_workLock);
         }
 
         if (curEpoch == seenEpoch) {
@@ -218,24 +222,12 @@ int32_t __fastcall Hooked_Lz4DecompressSafeSsse3(
     return result;
 }
 
-int32_t __fastcall Hooked_Lz4DecompressSafeSse2(
-    const char* src,
-    char*       dst,
-    int32_t     compressedSize,
-    int32_t     maxDecompressedSize) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
-    const int32_t result = DecompressBlockSafe(src, dst, compressedSize, maxDecompressedSize);
-    if (result < 0 && *g_lz4DecompressHook) {
-        return g_lz4DecompressHook->call<int32_t>(src, dst, compressedSize, maxDecompressedSize);
-    }
-    return result;
-}
-
 void ShutdownLz4FastDecoder() noexcept {
-    AcquireSRWLockExclusive(&g_workLock);
-    g_poolStop.store(true, std::memory_order_release);
+    {
+        ru::SrwExclusiveLock lock(g_workLock);
+        g_poolStop.store(true, std::memory_order_release);
+    }
     const uint32_t count = g_workerCount;
-    ReleaseSRWLockExclusive(&g_workLock);
     WakeAllConditionVariable(&g_workCv);
 
     if (count > 0u) {
@@ -331,10 +323,10 @@ void InstallLz4FastDecoder() {
         return;
     }
 
-    const bool useSsse3 = CpuSupportsSsse3();
-    void* const lz4Detour = useSsse3
-        ? reinterpret_cast<void*>(&Hooked_Lz4DecompressSafeSsse3)
-        : reinterpret_cast<void*>(&Hooked_Lz4DecompressSafeSse2);
+    if (!CpuSupportsSsse3()) {
+        log::Debug("Lz4FastDecoder: CPU lacks SSSE3; keeping stock LZ4 decoder.");
+        return;
+    }
 
     bool lz4Ok = false;
     {
@@ -346,13 +338,12 @@ void InstallLz4FastDecoder() {
                 kAddrLz4DecompressSafeEnd,
                 kSigLz4DecompressSafe,
                 sizeof(kSigLz4DecompressSafe),
-                lz4Detour,
+                reinterpret_cast<void*>(&Hooked_Lz4DecompressSafeSsse3),
                 "Lz4FastDecoder(LZ4::decompressSafe)",
                 true)) {
             tx.Commit();
             lz4Ok = true;
-            log::Debug("Lz4FastDecoder: armed %s LZ4 block decompressor at 0x%llX.",
-                      useSsse3 ? "MASM SSSE3" : "SSE2",
+            log::Debug("Lz4FastDecoder: armed MASM SSSE3 LZ4 block decompressor at 0x%llX.",
                       static_cast<unsigned long long>(kAddrLz4DecompressSafe));
         } else {
             tx.Rollback();

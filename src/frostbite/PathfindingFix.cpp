@@ -2,6 +2,7 @@
 #include "frostbite/PathfindingFix.h"
 
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -9,9 +10,6 @@
 #include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <Zydis.h>
-#pragma warning(pop)
 
 #include <atomic>
 #include <cstddef>
@@ -79,7 +77,6 @@ constexpr uintptr_t kAddrBfxCoreRemoveHeaderCall    = 0x1410ADAA5ULL;
 constexpr uintptr_t kAddrBfxHeaderReader            = 0x1410C24A0ULL;
 constexpr uintptr_t kAddrBfxHeaderCrashSite         = 0x1410C2566ULL;
 
-constexpr uintptr_t kMaxValidUserAddr               = 0x00007FFFFFFEFFFFULL;
 constexpr uint32_t  kMaxBfxPayloadBytes             = 64U * 1024U * 1024U; // 64 MB upper sanity bound
 constexpr uint32_t  kExpectedBfxHeaderVersion       = 2U;
 constexpr uint32_t  kBadArgumentSentinel            = 0xBADBADBAU;
@@ -90,7 +87,6 @@ using FnBfxSpaceAddResource    = void*(__fastcall*)(void* spaceHandle, const voi
 using FnBfxSpaceRemoveResource = void(__fastcall*)(void* spaceHandle, const void* resourceHandle);
 using FnBfxSpaceRemoveByPtr    = void(__fastcall*)(void* spaceHandle, const void* imagePtr);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_bfxSpaceAddResourceHook{};
 ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveResourceHook{};
 ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveByPtrHook{};
@@ -99,11 +95,6 @@ std::atomic<bool>     g_installed{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<uint64_t> g_skippedAddCount{0};
 std::atomic<uint64_t> g_skippedRemoveCount{0};
-
-struct ScopedHookCall {
-    ScopedHookCall() noexcept { g_activeHookCalls.fetch_add(1, std::memory_order_acq_rel); }
-    ~ScopedHookCall() noexcept { g_activeHookCalls.fetch_sub(1, std::memory_order_acq_rel); }
-};
 
 struct ShadowBfxEntry {
     void*     spaceHandle  = nullptr;
@@ -158,7 +149,7 @@ bool SafeValidateBfxImageSeh(const void* rawPtr, size_t& outTotalBytes) noexcept
         }
 
         const size_t totalBytes = static_cast<size_t>(payloadSize) + kBfxHeaderBytes;
-        if (addr > kMaxValidUserAddr - totalBytes) {
+        if (addr > ru::seh::kMaxUserAddr - totalBytes) {
             return false;
         }
 
@@ -187,7 +178,7 @@ bool SafeCopyBytesSeh(void* dst, const void* src, size_t len) noexcept {
 }
 
 bool SafeIsReadableRangeSeh(uintptr_t addr, size_t len) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr) || len == 0 || addr > kMaxValidUserAddr - len) {
+    if (!ru::seh::IsPlausibleUserPtr(addr) || len == 0 || addr > ru::seh::kMaxUserAddr - len) {
         return false;
     }
     __try {
@@ -250,7 +241,7 @@ void* __fastcall Hooked_BfxSpaceAddResource(
     void* spaceHandle,
     const void* imagePtr,
     const void* offsetParams) {
-    ScopedHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     size_t totalBytes = 0;
     if (!SafeValidateBfxImageSeh(imagePtr, totalBytes)) {
         const uint64_t count = g_skippedAddCount.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -283,15 +274,16 @@ void* __fastcall Hooked_BfxSpaceAddResource(
 
     // Pre-register the shadow entry BEFORE calling orig AddResource so an AI Worker thread
     // triggered before AddResource returns can still match/free it cleanly.
-    AcquireSRWLockExclusive(&g_shadowLock);
-    g_activeShadows->push_back(ShadowBfxEntry{
-        spaceHandle,
-        shadowBuf,
-        reinterpret_cast<uintptr_t>(imagePtr),
-        0,
-        totalBytes,
-    });
-    ReleaseSRWLockExclusive(&g_shadowLock);
+    {
+        ru::SrwExclusiveLock lock(g_shadowLock);
+        g_activeShadows->push_back(ShadowBfxEntry{
+            spaceHandle,
+            shadowBuf,
+            reinterpret_cast<uintptr_t>(imagePtr),
+            0,
+            totalBytes,
+        });
+    }
 
     void* retNode = nullptr;
     const bool ok = InvokeOrigSpaceAddResourceSeh(spaceHandle, shadowBuf, offsetParams, &retNode);
@@ -300,74 +292,77 @@ void* __fastcall Hooked_BfxSpaceAddResource(
             log::Warn("PathfindingFix: caught exception inside bfxSpace::AddResource (orig=%p); recovered cleanly.", imagePtr);
         }
         bool erasedHere = false;
-        AcquireSRWLockExclusive(&g_shadowLock);
-        for (size_t idx = g_activeShadows->size(); idx > 0; --idx) {
-            if ((*g_activeShadows)[idx - 1].shadowBuf == shadowBuf) {
-                (*g_activeShadows)[idx - 1] = g_activeShadows->back();
-                g_activeShadows->pop_back();
-                erasedHere = true;
-                break;
+        {
+            ru::SrwExclusiveLock lock(g_shadowLock);
+            for (size_t idx = g_activeShadows->size(); idx > 0; --idx) {
+                if ((*g_activeShadows)[idx - 1].shadowBuf == shadowBuf) {
+                    (*g_activeShadows)[idx - 1] = g_activeShadows->back();
+                    g_activeShadows->pop_back();
+                    erasedHere = true;
+                    break;
+                }
             }
         }
-        ReleaseSRWLockExclusive(&g_shadowLock);
         if (erasedHere) {
             _aligned_free(shadowBuf);
         }
         return nullptr;
     }
 
-    AcquireSRWLockExclusive(&g_shadowLock);
-    for (size_t idx = g_activeShadows->size(); idx > 0; --idx) {
-        if ((*g_activeShadows)[idx - 1].shadowBuf == shadowBuf) {
-            (*g_activeShadows)[idx - 1].resourceNode = reinterpret_cast<uintptr_t>(retNode);
-            break;
+    {
+        ru::SrwExclusiveLock lock(g_shadowLock);
+        for (size_t idx = g_activeShadows->size(); idx > 0; --idx) {
+            if ((*g_activeShadows)[idx - 1].shadowBuf == shadowBuf) {
+                (*g_activeShadows)[idx - 1].resourceNode = reinterpret_cast<uintptr_t>(retNode);
+                break;
+            }
         }
     }
-    ReleaseSRWLockExclusive(&g_shadowLock);
 
     return retNode;
 }
 
 void __fastcall Hooked_BfxSpaceRemoveResourceByPtr(void* spaceHandle, const void* imagePtr) {
-    ScopedHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const auto inAddr          = reinterpret_cast<uintptr_t>(imagePtr);
     const void* effectiveImage = imagePtr;
     void* shadowToFree         = nullptr;
     uintptr_t origForLog       = inAddr;
 
-    AcquireSRWLockExclusive(&g_shadowLock);
-    // Pass 1: match exact shadow buffer pointer first so a recycled VA from an older
-    // VirtualFree'd compartment's origImagePtr can never shadow a live shadowBuf.
-    size_t matchIdx = g_activeShadows->size();
-    if (inAddr != 0) {
-        for (size_t idx = 0; idx < g_activeShadows->size(); ++idx) {
-            if (inAddr == reinterpret_cast<uintptr_t>((*g_activeShadows)[idx].shadowBuf)) {
-                matchIdx = idx;
-                break;
-            }
-        }
-        // Pass 2: fallback match against (spaceHandle, origImagePtr) if caller bypassed
-        // bfxResourceNode::m_imagePtr. Scoping by spaceHandle prevents a Client/Server
-        // bfxSpace sharing the same streamed origImagePtr from freeing the other space's shadow.
-        if (matchIdx == g_activeShadows->size()) {
+    {
+        ru::SrwExclusiveLock lock(g_shadowLock);
+        // Pass 1: match exact shadow buffer pointer first so a recycled VA from an older
+        // VirtualFree'd compartment's origImagePtr can never shadow a live shadowBuf.
+        size_t matchIdx = g_activeShadows->size();
+        if (inAddr != 0) {
             for (size_t idx = 0; idx < g_activeShadows->size(); ++idx) {
-                if ((*g_activeShadows)[idx].spaceHandle == spaceHandle &&
-                    inAddr == (*g_activeShadows)[idx].origImagePtr) {
+                if (inAddr == reinterpret_cast<uintptr_t>((*g_activeShadows)[idx].shadowBuf)) {
                     matchIdx = idx;
                     break;
                 }
             }
+            // Pass 2: fallback match against (spaceHandle, origImagePtr) if caller bypassed
+            // bfxResourceNode::m_imagePtr. Scoping by spaceHandle prevents a Client/Server
+            // bfxSpace sharing the same streamed origImagePtr from freeing the other space's shadow.
+            if (matchIdx == g_activeShadows->size()) {
+                for (size_t idx = 0; idx < g_activeShadows->size(); ++idx) {
+                    if ((*g_activeShadows)[idx].spaceHandle == spaceHandle &&
+                        inAddr == (*g_activeShadows)[idx].origImagePtr) {
+                        matchIdx = idx;
+                        break;
+                    }
+                }
+            }
+        }
+        if (matchIdx < g_activeShadows->size()) {
+            const ShadowBfxEntry& entry = (*g_activeShadows)[matchIdx];
+            effectiveImage = entry.shadowBuf;
+            shadowToFree   = entry.shadowBuf;
+            origForLog     = entry.origImagePtr;
+            (*g_activeShadows)[matchIdx] = g_activeShadows->back();
+            g_activeShadows->pop_back();
         }
     }
-    if (matchIdx < g_activeShadows->size()) {
-        const ShadowBfxEntry& entry = (*g_activeShadows)[matchIdx];
-        effectiveImage = entry.shadowBuf;
-        shadowToFree   = entry.shadowBuf;
-        origForLog     = entry.origImagePtr;
-        (*g_activeShadows)[matchIdx] = g_activeShadows->back();
-        g_activeShadows->pop_back();
-    }
-    ReleaseSRWLockExclusive(&g_shadowLock);
 
     if (shadowToFree == nullptr) {
         const auto checkAddr = reinterpret_cast<uintptr_t>(effectiveImage);
@@ -397,7 +392,7 @@ void __fastcall Hooked_BfxSpaceRemoveResourceByPtr(void* spaceHandle, const void
 }
 
 void __fastcall Hooked_BfxSpaceRemoveResource(void* spaceHandle, const void* resourceHandle) {
-    ScopedHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (!InvokeOrigSpaceRemoveResourceSeh(spaceHandle, resourceHandle)) {
         log::Warn(
             "PathfindingFix: caught exception inside bfxSpace::RemoveResource (handle=%p); recovered cleanly.",
@@ -405,93 +400,26 @@ void __fastcall Hooked_BfxSpaceRemoveResource(void* spaceHandle, const void* res
     }
 }
 
-uintptr_t FollowTailJumpsZydis(const ZydisDecoder& decoder, uintptr_t targetAddr, unsigned maxHops) noexcept {
-    uintptr_t cur = targetAddr;
-    for (unsigned hop = 0; hop < maxHops && IsInsideExeImage(cur); ++hop) {
-        // Walk short/trivial wrapper functions (like 0x1410AD830..0x1410AD871 ending in `jmp 0x1410AD880`,
-        // even if an early-exit error branch inside the function ends in `ret`) as well as direct `jmp` thunks.
-        DWORD64 imageBase = 0;
-        const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(cur, &imageBase, nullptr);
-        const bool hasShortPdata =
-            rf != nullptr &&
-            (imageBase + rf->BeginAddress) == cur &&
-            (rf->EndAddress - rf->BeginAddress) <= 0x80U;
-        const uintptr_t scanEnd = hasShortPdata
-            ? (imageBase + rf->EndAddress)
-            : (cur + 16ULL);
+struct CallChainCheck {
+    uintptr_t addr;
+    uint8_t   bytes[5];
+};
 
-        uintptr_t p = cur;
-        uintptr_t nextTarget = 0;
-        while (p < scanEnd) {
-            if (!mem::IsMemoryReadable(p, static_cast<size_t>(scanEnd - p))) {
-                break;
-            }
-            ZydisDecodedInstruction ix{};
-            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
-            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(p), scanEnd - p, &ix, ops))) {
-                break;
-            }
-            if (ix.mnemonic == ZYDIS_MNEMONIC_INT3) {
-                break;
-            }
-            if (ix.mnemonic == ZYDIS_MNEMONIC_JMP &&
-                ix.operand_count_visible >= 1 &&
-                ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-                ZyanU64 jmpAbs = 0;
-                if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ix, &ops[0], p, &jmpAbs))) {
-                    const auto candidate = static_cast<uintptr_t>(jmpAbs);
-                    if (!hasShortPdata || candidate < cur || candidate >= scanEnd) {
-                        nextTarget = candidate;
-                        break;
-                    }
-                } else if (!hasShortPdata) {
-                    break;
-                }
-            } else if (!hasShortPdata &&
-                       (ix.meta.category == ZYDIS_CATEGORY_RET ||
-                        ix.meta.category == ZYDIS_CATEGORY_COND_BR ||
-                        ix.mnemonic == ZYDIS_MNEMONIC_JMP)) {
-                break;
-            }
-            p += ix.length;
-        }
-        if (nextTarget == 0 || nextTarget == cur) {
-            break;
-        }
-        cur = nextTarget;
-    }
-    return cur;
-}
-
-bool VerifyCallSiteZydis(uintptr_t callAddr, uintptr_t expectedTarget) noexcept {
-    if (!mem::IsMemoryReadable(callAddr, 16)) {
-        return false;
-    }
-    ZydisDecoder decoder{};
-    if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64))) {
-        return false;
-    }
-
-    ZydisDecodedInstruction ix{};
-    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
-    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(callAddr), 16, &ix, ops)) ||
-        ix.meta.category != ZYDIS_CATEGORY_CALL) {
-        return false;
-    }
-
-    if (ix.operand_count_visible >= 1 && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-        ZyanU64 targetAbs = 0;
-        if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ix, &ops[0], callAddr, &targetAbs))) {
-            return false;
-        }
-        if (static_cast<uintptr_t>(targetAbs) == expectedTarget) {
-            return true;
-        }
-        return FollowTailJumpsZydis(decoder, static_cast<uintptr_t>(targetAbs), 2) == expectedTarget;
-    }
-
-    return false;
-}
+// Verified 5-byte relative call/tail-jump instructions (matching the addresses documented above):
+//   0x140A67498: call 0x1410AD830 (bfxSystem::RemoveResource)
+//   0x1410AD86C: jmp  0x1410AD880 (bfxSpace::RemoveResource)
+//   0x1410AD490: call 0x1410AD160 (bfxCoreSystem::AddResource)
+//   0x1410AD8E9: call 0x1410AD940 (bfxSpace::RemoveResourceByPtr)
+//   0x1410AD9ED: call 0x1410ADA40 (bfxCoreSystem::RemoveResource)
+//   0x1410ADAA5: call 0x1410C24A0 (.bfx section header reader)
+constexpr CallChainCheck kCallChainChecks[] = {
+    { kAddrAiWorkerRemoveCall,       { 0xE8, 0x93, 0x63, 0x64, 0x00 } },
+    { 0x1410AD86CULL,                { 0xE9, 0x0F, 0x00, 0x00, 0x00 } },
+    { kAddrBfxSpaceAddCoreCall,      { 0xE8, 0xCB, 0xFC, 0xFF, 0xFF } },
+    { kAddrBfxSpaceRemoveByPtrCall,  { 0xE8, 0x52, 0x00, 0x00, 0x00 } },
+    { kAddrBfxSpaceRemoveCoreCall,   { 0xE8, 0x4E, 0x00, 0x00, 0x00 } },
+    { kAddrBfxCoreRemoveHeaderCall,  { 0xE8, 0xF6, 0x49, 0x01, 0x00 } },
+};
 
 } // namespace
 
@@ -532,19 +460,19 @@ void InstallPathfindingFix() {
         return;
     }
 
-    if (!VerifyCallSiteZydis(kAddrAiWorkerRemoveCall, kAddrBfxSpaceRemoveResource) ||
-        !VerifyCallSiteZydis(kAddrBfxSpaceAddCoreCall, kAddrBfxCoreAddResource) ||
-        !VerifyCallSiteZydis(kAddrBfxSpaceRemoveByPtrCall, kAddrBfxSpaceRemoveByPtr) ||
-        !VerifyCallSiteZydis(kAddrBfxSpaceRemoveCoreCall, kAddrBfxCoreRemoveResource) ||
-        !VerifyCallSiteZydis(kAddrBfxCoreRemoveHeaderCall, kAddrBfxHeaderReader)) {
-        g_installed.store(false, std::memory_order_release);
-        log::Warn("PathfindingFix: Zydis call-chain verification failed; skipping hook.");
-        return;
+    for (const auto& check : kCallChainChecks) {
+        if (!ru::mem::VerifyBytesEqual(check.addr, check.bytes, sizeof(check.bytes))) {
+            g_installed.store(false, std::memory_order_release);
+            log::Warn("PathfindingFix: call-chain verification failed at 0x%llX; skipping hook.",
+                static_cast<unsigned long long>(check.addr));
+            return;
+        }
     }
 
-    AcquireSRWLockExclusive(&g_shadowLock);
-    g_activeShadows->reserve(64);
-    ReleaseSRWLockExclusive(&g_shadowLock);
+    {
+        ru::SrwExclusiveLock lock(g_shadowLock);
+        g_activeShadows->reserve(64);
+    }
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);

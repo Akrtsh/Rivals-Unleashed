@@ -7,6 +7,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "core/Time.h"
 
 #include <windows.h>
 
@@ -129,19 +130,7 @@ struct alignas(64) TurbTlsSlot {
 };
 static_assert(sizeof(TurbTlsSlot) == 64u);
 
-// Cache-line striped active-call counters cover the entire hkPerlinNoiseSample body
-// (including g_turbTlsIndex / TlsGetValue) without cross-core atomic contention.
-struct alignas(64) PaddedActiveCounter {
-    std::atomic<uint32_t> count{0u};
-    uint8_t               pad[60]{};
-};
-static_assert(sizeof(PaddedActiveCounter) == 64u);
-
 constexpr uint32_t kTurbPoolSlots       = 256u;
-constexpr uint32_t kPerlinStripeCount   = 16u;
-
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookInline> g_collectDrawListsHook{};
 ru::NoDestruct<SafetyHookInline> g_perlinSampleHook{};
@@ -511,9 +500,9 @@ bool     g_creatorWasEmptyLastFrame   = true;
 float    g_nextCreatorBudgetTenthMs   = 30.0f;
 float    g_nextDestroyerBudgetTenthMs = 50.0f;
 
-std::atomic<uint32_t> g_activeCollectCalls{0u};
-std::atomic<uint32_t> g_activeTurbSetupCalls{0u};
-PaddedActiveCounter   g_perlinSampleStripes[kPerlinStripeCount]{};
+std::atomic<uint32_t>         g_activeCollectCalls{0u};
+std::atomic<uint32_t>         g_activeTurbSetupCalls{0u};
+ru::hooks::StripedCallCounter g_perlinSampleStripes{};
 std::atomic<uint32_t> g_overflowSavedCount{0u};
 std::atomic<bool>     g_linearAllocVerified{false};
 std::atomic<DWORD>    g_turbTlsIndex{TLS_OUT_OF_INDEXES};
@@ -692,8 +681,7 @@ void OnMeshPtTurbulanceMid(SafetyHookContext& ctx) {
 }
 
 void __fastcall hkPerlinNoiseSample(const void* self, const float* pos, float* outVal) {
-    const uint32_t stripeIdx = (GetCurrentThreadId() >> 2u) & (kPerlinStripeCount - 1u);
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_perlinSampleStripes[stripeIdx].count);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_perlinSampleStripes);
 
     TurbTlsSlot* slot = nullptr;
     if (self == reinterpret_cast<const void*>(kAddrGlobalPerlinNoise)) {
@@ -1032,12 +1020,7 @@ void InstallVfxPacingFixes() {
     }
 
     // 4. Shared DeferredMemberCreator/Destroyer pacing + capacity loop guards
-    LARGE_INTEGER qpcFreq{};
-    if (QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0) {
-        g_deferredQpcToMs = 1000.0 / static_cast<double>(qpcFreq.QuadPart);
-    } else {
-        g_deferredQpcToMs = 0.0;
-    }
+    g_deferredQpcToMs = 1000.0 / static_cast<double>(ru::time::QpcFreq());
     g_lastDeferredUpdateMs       = 0.0;
     g_lastDeferredFrameSeq       = 0ULL;
     g_lastCreatorFrameSeq        = 0ULL;
@@ -1238,13 +1221,8 @@ void InstallRendererParticleFix() {
     if (turbOk) {
         log::Debug("RendererParticleFix: installed PtTurbulance per-thread noise isolation (Ribbon/QuadPoint/Mesh + PerlinNoise3D::sample).");
     } else {
-        const bool setupDrained = hooks::DrainActiveCalls(g_activeTurbSetupCalls, 250);
-        bool perlinDrained = true;
-        for (uint32_t i = 0u; i < kPerlinStripeCount; ++i) {
-            if (!hooks::DrainActiveCalls(g_perlinSampleStripes[i].count, 250)) {
-                perlinDrained = false;
-            }
-        }
+        const bool setupDrained  = hooks::DrainActiveCalls(g_activeTurbSetupCalls, 250);
+        const bool perlinDrained = hooks::DrainActiveCalls(g_perlinSampleStripes, 250);
         if (setupDrained && perlinDrained) {
             const DWORD idxToFree = g_turbTlsIndex.exchange(TLS_OUT_OF_INDEXES, std::memory_order_acq_rel);
             if (idxToFree != TLS_OUT_OF_INDEXES) {

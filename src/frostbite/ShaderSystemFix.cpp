@@ -63,7 +63,6 @@ using FnMutexOp               = void(__fastcall*)(void* mutex);
 using FnDbAddRef              = int32_t(__fastcall*)(void* db);
 using FnDbRelease             = int32_t(__fastcall*)(void* db);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_updateSolutionsHook{};
 ru::NoDestruct<SafetyHookInline> g_pruneDbsHook{};
 ru::NoDestruct<SafetyHookInline> g_createByNameHook{};

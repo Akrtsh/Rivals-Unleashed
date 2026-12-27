@@ -4,6 +4,7 @@
 #include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/EngineAddresses.h"
@@ -11,6 +12,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "core/Time.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -35,9 +37,8 @@ namespace {
 
 // Frostbite 3 SettingsManager singleton & leaf lookup routine in NFS14.exe v1.4.0.0 x64:
 // NOTE: 0x14016FAC0 is a leaf function (no .pdata entry), so we NEVER inline-hook it;
-// instead we invoke it directly once Frostbite has initialized SettingsManager (*0x141CACD28 != 0).
+// instead we invoke it directly via QuerySettingsContainerSafe once SettingsManager is live.
 constexpr uintptr_t kSettingsManagerSingleton = ru::frostbite::kGlobalSettingsManager;
-constexpr uintptr_t kAddrSettingsGetContainer = ru::frostbite::kAddrSettingsGetContainer;
 
 // Exact live-verified ClassInfo addresses in NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000):
 constexpr uintptr_t kClassInfoAntSettings              = 0x141F317F0ULL;
@@ -83,8 +84,6 @@ constexpr uint8_t kPrologProfileCategoryGetInt[16]     = {
     0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7,
     0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
 };
-constexpr size_t kFallbackOffMsPoolSize                = 0x14ULL;
-constexpr size_t kFallbackOffMsPoolHeadroomSize        = 0x18ULL;
 constexpr size_t kOffMsmLock                           = 0x10ULL;
 constexpr size_t kOffMsmPoolByteBudget0                = 0xC535CULL;
 constexpr size_t kOffMsmPoolHeadroomBytes0             = 0xC5364ULL;
@@ -114,53 +113,6 @@ constexpr uintptr_t kRdataEnd      = ru::frostbite::kRdataEnd;
 constexpr float kUnlimitedMaxVariableFps = 10000.0f;
 constexpr float kBackgroundMaxVariableFps = 30.0f;
 
-// Verified fallback field offsets on WindowSettings (0x141F6B480, size 0x38),
-// DxDisplaySettings (0x141F8A060, size 0x88), GameRenderSettings (0x141F49760, size 0xD0),
-// WorldRenderSettings (0x141F9BBC0, size 0x2D0), VisualTerrainSettings (0x141F92350, size 0x188),
-// and TerrainStreamingSettings (0x141F90E30, size 0x48):
-constexpr size_t kFallbackOffMaxInactiveVariableFps         = 0x38ULL;
-constexpr size_t kFallbackOffDoubleNoTickWait               = 0x51ULL;
-constexpr size_t kFallbackOffClientPcDeadZoneCenter         = 0x84ULL;
-constexpr size_t kFallbackOffClientPcDeadZoneAxis           = 0x88ULL;
-
-constexpr size_t kFallbackOffWinBordersEnable               = 0x30ULL;
-constexpr size_t kFallbackOffWinFullscreenAutoSize          = 0x32ULL;
-
-constexpr size_t kFallbackOffDxFullscreenHeight             = 0x28ULL;
-constexpr size_t kFallbackOffDxFullscreenWidth              = 0x2CULL;
-constexpr size_t kFallbackOffDxFullscreenModeEnable         = 0x70ULL;
-constexpr size_t kFallbackOffDxFullscreen                   = 0x71ULL;
-constexpr size_t kFallbackOffDxVsyncEnable                  = 0x72ULL;
-
-constexpr size_t kFallbackOffRenderResolutionScale          = 0x18ULL;
-constexpr size_t kFallbackOffRenderFullscreen               = 0x94ULL;
-constexpr size_t kFallbackOffRenderForceVsyncEnable         = 0x95ULL;
-
-constexpr size_t kFallbackOffWrShadowmapResolution          = 0x050ULL; // Uint32
-constexpr size_t kFallbackOffWrShadowmapQuality             = 0x054ULL; // Uint32
-constexpr size_t kFallbackOffWrShadowmapSliceCount          = 0x05CULL; // Uint32
-constexpr size_t kFallbackOffWrShadowmapFirstSliceScale     = 0x064ULL; // Float32
-constexpr size_t kFallbackOffWrShadowmapViewDistance        = 0x068ULL; // Float32
-constexpr size_t kFallbackOffWrShadowmapsEnable             = 0x0F0ULL; // Boolean
-constexpr size_t kFallbackOffWrTransShadowmapsEnable        = 0x0F1ULL; // Boolean
-constexpr size_t kFallbackOffWrShadowmapTransBlendEnable    = 0x0F9ULL; // Boolean
-constexpr size_t kFallbackOffWrDxShadowmap16BitEnable       = 0x0FDULL; // Boolean
-constexpr size_t kFallbackOffWrDxSpotShadowmap16BitEnable   = 0x0FEULL; // Boolean
-constexpr size_t kFallbackOffWrSpotShadowmapResolution      = 0x1D4ULL; // Uint32
-constexpr size_t kFallbackOffWrSpotShadowmapLevel           = 0x1E0ULL; // QualityLevel (Int32)
-constexpr size_t kFallbackOffWrDynamicEnvmapResolution      = 0x0DCULL; // Uint32 (WorldRenderSettingsBase)
-constexpr size_t kFallbackOffWrDynamicEnvmapShadowRes       = 0x0E8ULL; // Uint32 (WorldRenderSettingsBase)
-constexpr size_t kFallbackOffWrDynamicEnvmapEnable          = 0x153ULL; // Boolean (WorldRenderSettingsBase)
-constexpr size_t kFallbackOffWrDynamicEnvmapShadowEnable    = 0x15AULL; // Boolean (WorldRenderSettingsBase)
-constexpr size_t kFallbackOffWrDynamicEnvmapSkyCloudEnable  = 0x15CULL; // Boolean (WorldRenderSettingsBase)
-constexpr size_t kFallbackOffWrPlanarReflectionViewScale    = 0x234ULL; // Float32 (WorldRenderSettings)
-constexpr size_t kFallbackOffWrDynamicEnvmapLightingEnable  = 0x278ULL; // Boolean (WorldRenderSettings)
-constexpr size_t kFallbackOffWrPlanarReflectionEnable       = 0x2B1ULL; // Boolean (WorldRenderSettings)
-constexpr size_t kFallbackOffWrPlanarReflectionBlur         = 0x2B2ULL; // Boolean (WorldRenderSettings)
-constexpr size_t kFallbackOffWrPostProcessAaMode            = 0x244ULL;
-constexpr size_t kFallbackOffWrRenderScaleResampleMode      = 0x24CULL;
-constexpr size_t kFallbackOffWrRenderScaleResampleEnable    = 0x2BCULL;
-
 constexpr uint32_t kUnleashedSunShadowResolution            = 3072u;
 constexpr uint32_t kUnleashedSpotShadowResolution           = 1024u;
 constexpr float    kUnleashedShadowFirstSliceScale          = 0.32f;
@@ -175,41 +127,14 @@ constexpr uint32_t kStockMaxDynamicEnvmapResolution         = 512u;
 constexpr uint32_t kRestoredDynamicEnvmapShadowResolution   = 512u; // Game.cfg:608 (downgraded to 256 by Graphics.lua)
 constexpr float    kStockUltraPlanarReflectionViewScale     = 0.4f;
 
-constexpr size_t kFallbackOffGppsDynamicAoMethod            = 0x16CULL; // DynamicAOMethod (0=SSAO, 1=HBAO)
-constexpr size_t kFallbackOffGppsDynamicAoEnable            = 0x201ULL; // Boolean
-constexpr size_t kFallbackOffGppsHbaoHalfResEnable          = 0x208ULL; // Boolean
-
-constexpr size_t kFallbackOffVtTextureSkipMipSpeed          = 0x28ULL;
-constexpr size_t kFallbackOffVtAtlasSampleXFactor           = 0x38ULL;
-constexpr size_t kFallbackOffVtAtlasSampleYFactor           = 0x3CULL;
-constexpr size_t kFallbackOffVtTextureRenderJobCount        = 0x58ULL;
-constexpr size_t kFallbackOffVtTextureRenderJobsPerFrameMax = 0x5CULL;
-constexpr size_t kFallbackOffVtTextureClodFrameCount        = 0x6CULL;
-constexpr size_t kFallbackOffVtStreamableTexInstBufSize     = 0x74ULL;
-constexpr size_t kFallbackOffVtTextureCompressJobCount      = 0x78ULL;
-constexpr size_t kFallbackOffVtSlotReuseWaitCount           = 0xB4ULL;
-constexpr size_t kFallbackOffVtPatchSlotCount               = 0xCCULL;
 // TerrainVTexTileCache::evictUnusedTiles (0x14063D6B0) copies pending-evict slot indices
 // into an unchecked stack fixed_vector<uint16_t, 736> ([rbp-0x60..rbp+0x560), 0x5C0 bytes)
 // directly ahead of its eastl::fixed_rbtree header at [rbp+0x560]; >736 overflows the stack.
 constexpr uint32_t kSafeVtPatchSlotCount                    = 736u;       // stock 368
-
-constexpr size_t kFallbackOffTsActiveFreeDataLoadJobCount   = 0x14ULL;
-constexpr size_t kFallbackOffTsHeightfieldAtlasXFactor      = 0x24ULL;
-constexpr size_t kFallbackOffTsHeightfieldAtlasYFactor      = 0x28ULL;
-constexpr size_t kFallbackOffTsMaskAtlasXFactor             = 0x2CULL;
-constexpr size_t kFallbackOffTsMaskAtlasYFactor             = 0x30ULL;
-constexpr size_t kFallbackOffTsColorAtlasXFactor            = 0x38ULL;
-constexpr size_t kFallbackOffTsColorAtlasYFactor            = 0x3CULL;
-
-constexpr size_t kFallbackOffAudioDataMgrMaxReadIssue       = 0x18ULL;
-constexpr size_t kFallbackOffAudioDataMgrMaxReadActive      = 0x1CULL;
 constexpr uint32_t kTargetAudioDataMgrMaxReadIssueCount     = 16u;       // stock 1
 constexpr uint32_t kTargetAudioDataMgrMaxReadActiveCount    = 32u;       // stock 2
 
-using FnGetContainer                  = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
 ru::seh::FaultSite g_memFault{"EngineSettings::MemoryAccess"};
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_luaOptionSetFlushHook{};
 ru::NoDestruct<SafetyHookInline> g_settingsManagerApplyHook{};
 ru::NoDestruct<SafetyHookInline> g_consoleFlushCommandsHook{};
@@ -253,27 +178,27 @@ struct SettingsReflectionCache {
     size_t offForceVsyncEnable                = 0; // +0x95 (Boolean)
 
     const fb::ClassInfo* ciWorldRenderSettings = nullptr;
-    size_t offWrShadowmapResolution            = kFallbackOffWrShadowmapResolution;
-    size_t offWrShadowmapQuality               = kFallbackOffWrShadowmapQuality;
-    size_t offWrShadowmapSliceCount            = kFallbackOffWrShadowmapSliceCount;
-    size_t offWrShadowmapFirstSliceScale       = kFallbackOffWrShadowmapFirstSliceScale;
-    size_t offWrShadowmapViewDistance          = kFallbackOffWrShadowmapViewDistance;
-    size_t offWrShadowmapsEnable               = kFallbackOffWrShadowmapsEnable;
-    size_t offWrTransShadowmapsEnable          = kFallbackOffWrTransShadowmapsEnable;
-    size_t offWrShadowmapTransBlendEnable      = kFallbackOffWrShadowmapTransBlendEnable;
-    size_t offWrDxShadowmap16BitEnable         = kFallbackOffWrDxShadowmap16BitEnable;
-    size_t offWrDxSpotShadowmap16BitEnable     = kFallbackOffWrDxSpotShadowmap16BitEnable;
-    size_t offWrSpotShadowmapResolution        = kFallbackOffWrSpotShadowmapResolution;
-    size_t offWrSpotShadowmapLevel             = kFallbackOffWrSpotShadowmapLevel;
-    size_t offWrDynamicEnvmapResolution        = kFallbackOffWrDynamicEnvmapResolution;
-    size_t offWrDynamicEnvmapShadowRes         = kFallbackOffWrDynamicEnvmapShadowRes;
-    size_t offWrDynamicEnvmapEnable            = kFallbackOffWrDynamicEnvmapEnable;
-    size_t offWrDynamicEnvmapShadowEnable      = kFallbackOffWrDynamicEnvmapShadowEnable;
-    size_t offWrDynamicEnvmapSkyCloudEnable    = kFallbackOffWrDynamicEnvmapSkyCloudEnable;
-    size_t offWrPlanarReflectionViewScale      = kFallbackOffWrPlanarReflectionViewScale;
-    size_t offWrDynamicEnvmapLightingEnable    = kFallbackOffWrDynamicEnvmapLightingEnable;
-    size_t offWrPlanarReflectionEnable         = kFallbackOffWrPlanarReflectionEnable;
-    size_t offWrPlanarReflectionBlur           = kFallbackOffWrPlanarReflectionBlur;
+    size_t offWrShadowmapResolution            = 0x050ULL;
+    size_t offWrShadowmapQuality               = 0x054ULL;
+    size_t offWrShadowmapSliceCount            = 0x05CULL;
+    size_t offWrShadowmapFirstSliceScale       = 0x064ULL;
+    size_t offWrShadowmapViewDistance          = 0x068ULL;
+    size_t offWrShadowmapsEnable               = 0x0F0ULL;
+    size_t offWrTransShadowmapsEnable          = 0x0F1ULL;
+    size_t offWrShadowmapTransBlendEnable      = 0x0F9ULL;
+    size_t offWrDxShadowmap16BitEnable         = 0x0FDULL;
+    size_t offWrDxSpotShadowmap16BitEnable     = 0x0FEULL;
+    size_t offWrSpotShadowmapResolution        = 0x1D4ULL;
+    size_t offWrSpotShadowmapLevel             = 0x1E0ULL;
+    size_t offWrDynamicEnvmapResolution        = 0x0DCULL;
+    size_t offWrDynamicEnvmapShadowRes         = 0x0E8ULL;
+    size_t offWrDynamicEnvmapEnable            = 0x153ULL;
+    size_t offWrDynamicEnvmapShadowEnable      = 0x15AULL;
+    size_t offWrDynamicEnvmapSkyCloudEnable    = 0x15CULL;
+    size_t offWrPlanarReflectionViewScale      = 0x234ULL;
+    size_t offWrDynamicEnvmapLightingEnable    = 0x278ULL;
+    size_t offWrPlanarReflectionEnable         = 0x2B1ULL;
+    size_t offWrPlanarReflectionBlur           = 0x2B2ULL;
     size_t offPostProcessAaMode                = 0; // +0x244 (PostProcessAAMode / Int32)
     size_t offRenderScaleResampleMode          = 0; // +0x24C (ScaleResampleMode / Int32)
     size_t offRenderScaleResampleEnable        = 0; // +0x2BC (Boolean)
@@ -284,33 +209,33 @@ struct SettingsReflectionCache {
     size_t offGppsHbaoHalfResEnable                  = 0; // +0x208 (Boolean)
 
     const fb::ClassInfo* ciVisualTerrainSettings = nullptr;
-    size_t offVtTextureSkipMipSpeed              = kFallbackOffVtTextureSkipMipSpeed;
-    size_t offVtAtlasSampleXFactor               = kFallbackOffVtAtlasSampleXFactor;
-    size_t offVtAtlasSampleYFactor               = kFallbackOffVtAtlasSampleYFactor;
-    size_t offVtTextureRenderJobCount            = kFallbackOffVtTextureRenderJobCount;
-    size_t offVtTextureRenderJobsPerFrameMax     = kFallbackOffVtTextureRenderJobsPerFrameMax;
-    size_t offVtTextureClodFrameCount            = kFallbackOffVtTextureClodFrameCount;
-    size_t offVtStreamableTexInstBufSize         = kFallbackOffVtStreamableTexInstBufSize;
-    size_t offVtTextureCompressJobCount          = kFallbackOffVtTextureCompressJobCount;
-    size_t offVtSlotReuseWaitCount               = kFallbackOffVtSlotReuseWaitCount;
-    size_t offVtPatchSlotCount                   = kFallbackOffVtPatchSlotCount;
+    size_t offVtTextureSkipMipSpeed              = 0x28ULL;
+    size_t offVtAtlasSampleXFactor               = 0x38ULL;
+    size_t offVtAtlasSampleYFactor               = 0x3CULL;
+    size_t offVtTextureRenderJobCount            = 0x58ULL;
+    size_t offVtTextureRenderJobsPerFrameMax     = 0x5CULL;
+    size_t offVtTextureClodFrameCount            = 0x6CULL;
+    size_t offVtStreamableTexInstBufSize         = 0x74ULL;
+    size_t offVtTextureCompressJobCount          = 0x78ULL;
+    size_t offVtSlotReuseWaitCount               = 0xB4ULL;
+    size_t offVtPatchSlotCount                   = 0xCCULL;
 
     const fb::ClassInfo* ciTerrainStreamingSettings = nullptr;
-    size_t offTsActiveFreeDataLoadJobCount          = kFallbackOffTsActiveFreeDataLoadJobCount;
-    size_t offTsHeightfieldAtlasXFactor             = kFallbackOffTsHeightfieldAtlasXFactor;
-    size_t offTsHeightfieldAtlasYFactor             = kFallbackOffTsHeightfieldAtlasYFactor;
-    size_t offTsMaskAtlasXFactor                    = kFallbackOffTsMaskAtlasXFactor;
-    size_t offTsMaskAtlasYFactor                    = kFallbackOffTsMaskAtlasYFactor;
-    size_t offTsColorAtlasXFactor                   = kFallbackOffTsColorAtlasXFactor;
-    size_t offTsColorAtlasYFactor                   = kFallbackOffTsColorAtlasYFactor;
+    size_t offTsActiveFreeDataLoadJobCount          = 0x14ULL;
+    size_t offTsHeightfieldAtlasXFactor             = 0x24ULL;
+    size_t offTsHeightfieldAtlasYFactor             = 0x28ULL;
+    size_t offTsMaskAtlasXFactor                    = 0x2CULL;
+    size_t offTsMaskAtlasYFactor                    = 0x30ULL;
+    size_t offTsColorAtlasXFactor                   = 0x38ULL;
+    size_t offTsColorAtlasYFactor                   = 0x3CULL;
 
     const fb::ClassInfo* ciAudioSettings     = nullptr;
-    size_t offAudioDataMgrMaxReadIssue       = kFallbackOffAudioDataMgrMaxReadIssue;
-    size_t offAudioDataMgrMaxReadActive      = kFallbackOffAudioDataMgrMaxReadActive;
+    size_t offAudioDataMgrMaxReadIssue       = 0x18ULL;
+    size_t offAudioDataMgrMaxReadActive      = 0x1CULL;
 
     const fb::ClassInfo* ciMeshStreamingSettings = nullptr;
-    size_t offMsPoolSize                         = kFallbackOffMsPoolSize;
-    size_t offMsPoolHeadroomSize                 = kFallbackOffMsPoolHeadroomSize;
+    size_t offMsPoolSize                         = 0x14ULL;
+    size_t offMsPoolHeadroomSize                 = 0x18ULL;
 };
 
 SettingsReflectionCache g_settingsMeta{};
@@ -334,8 +259,6 @@ bool g_prevReflectionOverrideApplied = false;
 SRWLOCK g_refreshRateCacheLock = SRWLOCK_INIT;
 HMONITOR g_cachedRefreshMonitor = nullptr;
 double g_cachedRefreshRateHz    = 0.0;
-bool g_loggedUnlimitedMode      = false;
-std::atomic<int64_t> g_qpcFreq{0};
 bool g_loggedSimRateBaseline        = false;
 bool g_loggedClientSettingsBaseline = false;
 bool g_loggedVisualTerrainClamp     = false;
@@ -494,25 +417,23 @@ double GetTargetDisplayRefreshRateDouble(HWND hwnd, bool forceRequery = false) {
     }
 
     if (!forceRequery) {
-        AcquireSRWLockShared(&g_refreshRateCacheLock);
+        ru::SrwSharedLock lock(g_refreshRateCacheLock);
         if (hMon == g_cachedRefreshMonitor && g_cachedRefreshRateHz >= 30.0) {
-            const double cached = g_cachedRefreshRateHz;
-            ReleaseSRWLockShared(&g_refreshRateCacheLock);
-            return cached;
+            return g_cachedRefreshRateHz;
         }
-        ReleaseSRWLockShared(&g_refreshRateCacheLock);
     }
 
     const double queriedHz = QueryMonitorRefreshRateUncached(hMon);
 
     bool changed = false;
-    AcquireSRWLockExclusive(&g_refreshRateCacheLock);
-    if (hMon != g_cachedRefreshMonitor || std::fabs(queriedHz - g_cachedRefreshRateHz) > 0.05) {
-        g_cachedRefreshMonitor = hMon;
-        g_cachedRefreshRateHz  = queriedHz;
-        changed = true;
+    {
+        ru::SrwExclusiveLock lock(g_refreshRateCacheLock);
+        if (hMon != g_cachedRefreshMonitor || std::fabs(queriedHz - g_cachedRefreshRateHz) > 0.05) {
+            g_cachedRefreshMonitor = hMon;
+            g_cachedRefreshRateHz  = queriedHz;
+            changed = true;
+        }
     }
-    ReleaseSRWLockExclusive(&g_refreshRateCacheLock);
 
     if (changed) {
         log::Info("EngineSettings: detected display refresh rate %.2f Hz (MaxFps=-1).", queriedHz);
@@ -657,192 +578,199 @@ size_t FindVerifiedFieldOffset(
     return 0;
 }
 
-size_t FindVerifiedInt32FieldOffset(
-    const mem::ReadableRangeCache& cache,
-    const fb::ClassInfo* ci,
-    const char* expectedClassName,
-    const char* fieldName,
-    size_t fallbackOffset) noexcept {
-    size_t off = FindVerifiedFieldOffset(cache, ci, expectedClassName, fieldName, "Uint32");
-    if (off == 0) {
-        off = FindVerifiedFieldOffset(cache, ci, expectedClassName, fieldName, "Int32");
+enum class SettingsFieldKind : uint8_t {
+    Exact,
+    Int32,
+    Float32,
+    Bool,
+    EnumOrInt32,
+};
+
+struct SettingsFieldSpec {
+    size_t SettingsReflectionCache::* member;
+    uintptr_t                         classInfoAddr;
+    const char*                       className;
+    const char*                       fieldName;
+    const char*                       typeName;
+    SettingsFieldKind                 kind;
+    size_t                            fallback;
+};
+
+constexpr SettingsFieldSpec kSettingsFieldSpecs[] = {
+    { &SettingsReflectionCache::offMaxVariableFps,             kClassInfoGameTimeSettings,          "GameTimeSettings",          "MaxVariableFps",                             "Float32",           SettingsFieldKind::Exact,       0 },
+    { &SettingsReflectionCache::offMaxInactiveVariableFps,     kClassInfoGameTimeSettings,          "GameTimeSettings",          "MaxInactiveVariableFps",                     nullptr,             SettingsFieldKind::Float32,     0x38ULL },
+    { &SettingsReflectionCache::offMaxSimFps,                  kClassInfoGameTimeSettings,          "GameTimeSettings",          "MaxSimFps",                                  "Float32",           SettingsFieldKind::Exact,       0 },
+    { &SettingsReflectionCache::offForceSimRate,               kClassInfoGameTimeSettings,          "GameTimeSettings",          "ForceSimRate",                               "Uint32",            SettingsFieldKind::Exact,       0 },
+    { &SettingsReflectionCache::offDoubleNoTickWait,           kClassInfoGameTimeSettings,          "GameTimeSettings",          "DoubleNoTickWait",                           nullptr,             SettingsFieldKind::Bool,        0x51ULL },
+
+    { &SettingsReflectionCache::offVisualFrameInterp,          kClassInfoClientSettings,            "ClientSettings",            "VisualFrameInterpolation",                   "Boolean",           SettingsFieldKind::Exact,       0 },
+    { &SettingsReflectionCache::offClientVsyncEnable,          kClassInfoClientSettings,            "ClientSettings",            "VsyncEnable",                                "Boolean",           SettingsFieldKind::Exact,       0 },
+    { &SettingsReflectionCache::offPcGamepadDeadZoneCenter,    kClassInfoClientSettings,            "ClientSettings",            "PCGamepadDeadZoneCenter",                    nullptr,             SettingsFieldKind::Float32,     0x84ULL },
+    { &SettingsReflectionCache::offPcGamepadDeadZoneAxis,      kClassInfoClientSettings,            "ClientSettings",            "PCGamepadDeadZoneAxis",                      nullptr,             SettingsFieldKind::Float32,     0x88ULL },
+
+    { &SettingsReflectionCache::offInterpolatePoses,           kClassInfoAntSettings,               "AntSettings",               "InterpolatePoses",                           "Boolean",           SettingsFieldKind::Exact,       0 },
+    { &SettingsReflectionCache::offForcePoseUpdate,            kClassInfoAntSettings,               "AntSettings",               "ForcePoseUpdate",                            "Boolean",           SettingsFieldKind::Exact,       0 },
+
+    { &SettingsReflectionCache::offBordersEnable,              kClassInfoWindowSettings,            "WindowSettings",            "BordersEnable",                              nullptr,             SettingsFieldKind::Bool,        0x30ULL },
+    { &SettingsReflectionCache::offFullscreenAutoSize,         kClassInfoWindowSettings,            "WindowSettings",            "FullscreenAutoSize",                         nullptr,             SettingsFieldKind::Bool,        0x32ULL },
+
+    { &SettingsReflectionCache::offDxFullscreenHeight,         kClassInfoDxDisplaySettings,         "DxDisplaySettings",         "FullscreenHeight",                           nullptr,             SettingsFieldKind::Int32,       0x28ULL },
+    { &SettingsReflectionCache::offDxFullscreenWidth,          kClassInfoDxDisplaySettings,         "DxDisplaySettings",         "FullscreenWidth",                            nullptr,             SettingsFieldKind::Int32,       0x2CULL },
+    { &SettingsReflectionCache::offDxFullscreenModeEnable,     kClassInfoDxDisplaySettings,         "DxDisplaySettings",         "FullscreenModeEnable",                       nullptr,             SettingsFieldKind::Bool,        0x70ULL },
+    { &SettingsReflectionCache::offDxFullscreen,               kClassInfoDxDisplaySettings,         "DxDisplaySettings",         "Fullscreen",                                 nullptr,             SettingsFieldKind::Bool,        0x71ULL },
+    { &SettingsReflectionCache::offDxVsyncEnable,              kClassInfoDxDisplaySettings,         "DxDisplaySettings",         "VSyncEnable",                                nullptr,             SettingsFieldKind::Bool,        0x72ULL },
+
+    { &SettingsReflectionCache::offResolutionScale,            kClassInfoGameRenderSettings,        "GameRenderSettings",        "ResolutionScale",                            nullptr,             SettingsFieldKind::Float32,     0x18ULL },
+    { &SettingsReflectionCache::offRenderFullscreen,           kClassInfoGameRenderSettings,        "GameRenderSettings",        "Fullscreen",                                 nullptr,             SettingsFieldKind::Bool,        0x94ULL },
+    { &SettingsReflectionCache::offForceVsyncEnable,           kClassInfoGameRenderSettings,        "GameRenderSettings",        "ForceVSyncEnable",                           nullptr,             SettingsFieldKind::Bool,        0x95ULL },
+
+    { &SettingsReflectionCache::offWrShadowmapResolution,      kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "ShadowmapResolution",                        nullptr,             SettingsFieldKind::Int32,       0x050ULL },
+    { &SettingsReflectionCache::offWrShadowmapQuality,         kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "ShadowmapQuality",                           nullptr,             SettingsFieldKind::Int32,       0x054ULL },
+    { &SettingsReflectionCache::offWrShadowmapSliceCount,      kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "ShadowmapSliceCount",                        nullptr,             SettingsFieldKind::Int32,       0x05CULL },
+    { &SettingsReflectionCache::offWrShadowmapFirstSliceScale, kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "ShadowmapFirstSliceScale",                   nullptr,             SettingsFieldKind::Float32,     0x064ULL },
+    { &SettingsReflectionCache::offWrShadowmapViewDistance,    kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "ShadowmapViewDistance",                      nullptr,             SettingsFieldKind::Float32,     0x068ULL },
+    { &SettingsReflectionCache::offWrShadowmapsEnable,         kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "ShadowmapsEnable",                           nullptr,             SettingsFieldKind::Bool,        0x0F0ULL },
+    { &SettingsReflectionCache::offWrTransShadowmapsEnable,    kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "TransparencyShadowmapsEnable",               nullptr,             SettingsFieldKind::Bool,        0x0F1ULL },
+    { &SettingsReflectionCache::offWrShadowmapTransBlendEnable,kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "ShadowmapTransitionBlendEnable",             nullptr,             SettingsFieldKind::Bool,        0x0F9ULL },
+    { &SettingsReflectionCache::offWrDxShadowmap16BitEnable,   kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "DxShadowmap16BitEnable",                     nullptr,             SettingsFieldKind::Bool,        0x0FDULL },
+    { &SettingsReflectionCache::offWrDxSpotShadowmap16BitEnable,kClassInfoWorldRenderSettingsBase,  "WorldRenderSettingsBase",   "DxSpotLightShadowmap16BitEnable",            nullptr,             SettingsFieldKind::Bool,        0x0FEULL },
+    { &SettingsReflectionCache::offWrSpotShadowmapResolution,  kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "SpotLightShadowmapResolution",               nullptr,             SettingsFieldKind::Int32,       0x1D4ULL },
+    { &SettingsReflectionCache::offWrSpotShadowmapLevel,       kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "SpotLightShadowmapLevel",                    "QualityLevel",      SettingsFieldKind::EnumOrInt32, 0x1E0ULL },
+    { &SettingsReflectionCache::offWrDynamicEnvmapResolution,  kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "DynamicEnvmapResolution",                    nullptr,             SettingsFieldKind::Int32,       0x0DCULL },
+    { &SettingsReflectionCache::offWrDynamicEnvmapShadowRes,   kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "DynamicEnvmapShadowResolution",              nullptr,             SettingsFieldKind::Int32,       0x0E8ULL },
+    { &SettingsReflectionCache::offWrDynamicEnvmapEnable,      kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "DynamicEnvmapEnable",                        nullptr,             SettingsFieldKind::Bool,        0x153ULL },
+    { &SettingsReflectionCache::offWrDynamicEnvmapShadowEnable,kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "DynamicEnvmapShadowEnable",                  nullptr,             SettingsFieldKind::Bool,        0x15AULL },
+    { &SettingsReflectionCache::offWrDynamicEnvmapSkyCloudEnable,kClassInfoWorldRenderSettingsBase, "WorldRenderSettingsBase",   "DynamicEnvmapSkyCloudLayerEnable",           nullptr,             SettingsFieldKind::Bool,        0x15CULL },
+    { &SettingsReflectionCache::offWrPlanarReflectionViewScale,kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "PlanarReflectionViewScale",                  nullptr,             SettingsFieldKind::Float32,     0x234ULL },
+    { &SettingsReflectionCache::offWrDynamicEnvmapLightingEnable,kClassInfoWorldRenderSettings,     "WorldRenderSettings",       "DynamicEnvmapLightingEnable",                nullptr,             SettingsFieldKind::Bool,        0x278ULL },
+    { &SettingsReflectionCache::offWrPlanarReflectionEnable,   kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "PlanarReflectionEnable",                     nullptr,             SettingsFieldKind::Bool,        0x2B1ULL },
+    { &SettingsReflectionCache::offWrPlanarReflectionBlur,     kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "PlanarReflectionBlur",                       nullptr,             SettingsFieldKind::Bool,        0x2B2ULL },
+    { &SettingsReflectionCache::offPostProcessAaMode,          kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "PostProcessAntialiasingMode",                "PostProcessAAMode", SettingsFieldKind::EnumOrInt32, 0x244ULL },
+    { &SettingsReflectionCache::offRenderScaleResampleMode,    kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "RenderScaleResampleMode",                    "ScaleResampleMode", SettingsFieldKind::EnumOrInt32, 0x24CULL },
+    { &SettingsReflectionCache::offRenderScaleResampleEnable,  kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "RenderScaleResampleEnable",                  nullptr,             SettingsFieldKind::Bool,        0x2BCULL },
+
+    { &SettingsReflectionCache::offGppsDynamicAoMethod,        kClassInfoGlobalPostProcessSettings, "GlobalPostProcessSettings", "DynamicAOMethod",                            "DynamicAOMethod",   SettingsFieldKind::EnumOrInt32, 0x16CULL },
+    { &SettingsReflectionCache::offGppsDynamicAoEnable,        kClassInfoGlobalPostProcessSettings, "GlobalPostProcessSettings", "DynamicAOEnable",                            nullptr,             SettingsFieldKind::Bool,        0x201ULL },
+    { &SettingsReflectionCache::offGppsHbaoHalfResEnable,      kClassInfoGlobalPostProcessSettings, "GlobalPostProcessSettings", "HbaoHalfResEnable",                          nullptr,             SettingsFieldKind::Bool,        0x208ULL },
+
+    { &SettingsReflectionCache::offVtTextureSkipMipSpeed,      kClassInfoVisualTerrainSettings,     "VisualTerrainSettings",     "TextureSkipMipSpeed",                        nullptr,             SettingsFieldKind::Float32,     0x28ULL },
+    { &SettingsReflectionCache::offVtAtlasSampleXFactor,       kClassInfoVisualTerrainSettings,     "VisualTerrainSettings",     "TextureAtlasSampleCountXFactor",             nullptr,             SettingsFieldKind::Int32,       0x38ULL },
+    { &SettingsReflectionCache::offVtAtlasSampleYFactor,       kClassInfoVisualTerrainSettings,     "VisualTerrainSettings",     "TextureAtlasSampleCountYFactor",             nullptr,             SettingsFieldKind::Int32,       0x3CULL },
+    { &SettingsReflectionCache::offVtTextureRenderJobCount,    kClassInfoVisualTerrainSettings,     "VisualTerrainSettings",     "TextureRenderJobCount",                      nullptr,             SettingsFieldKind::Int32,       0x58ULL },
+    { &SettingsReflectionCache::offVtTextureRenderJobsPerFrameMax,kClassInfoVisualTerrainSettings,  "VisualTerrainSettings",     "TextureRenderJobsLaunchedPerFrameCountMax",  nullptr,             SettingsFieldKind::Int32,       0x5CULL },
+    { &SettingsReflectionCache::offVtTextureClodFrameCount,    kClassInfoVisualTerrainSettings,     "VisualTerrainSettings",     "TextureClodFrameCount",                      nullptr,             SettingsFieldKind::Int32,       0x6CULL },
+    { &SettingsReflectionCache::offVtStreamableTexInstBufSize, kClassInfoVisualTerrainSettings,     "VisualTerrainSettings",     "TextureStreamableTextureInstanceBufferSize", nullptr,             SettingsFieldKind::Int32,       0x74ULL },
+    { &SettingsReflectionCache::offVtTextureCompressJobCount,  kClassInfoVisualTerrainSettings,     "VisualTerrainSettings",     "TextureCompressJobCount",                    nullptr,             SettingsFieldKind::Int32,       0x78ULL },
+    { &SettingsReflectionCache::offVtSlotReuseWaitCount,       kClassInfoVisualTerrainSettings,     "VisualTerrainSettings",     "SlotReuseWaitCount",                         nullptr,             SettingsFieldKind::Int32,       0xB4ULL },
+    { &SettingsReflectionCache::offVtPatchSlotCount,           kClassInfoVisualTerrainSettings,     "VisualTerrainSettings",     "PatchSlotCount",                             nullptr,             SettingsFieldKind::Int32,       0xCCULL },
+
+    { &SettingsReflectionCache::offTsActiveFreeDataLoadJobCount,kClassInfoTerrainStreamingSettings, "TerrainStreamingSettings",  "ActiveFreeStreamingDataLoadJobCount",        nullptr,             SettingsFieldKind::Int32,       0x14ULL },
+    { &SettingsReflectionCache::offTsHeightfieldAtlasXFactor,  kClassInfoTerrainStreamingSettings,  "TerrainStreamingSettings",  "HeightfieldAtlasSampleCountXFactor",         nullptr,             SettingsFieldKind::Int32,       0x24ULL },
+    { &SettingsReflectionCache::offTsHeightfieldAtlasYFactor,  kClassInfoTerrainStreamingSettings,  "TerrainStreamingSettings",  "HeightfieldAtlasSampleCountYFactor",         nullptr,             SettingsFieldKind::Int32,       0x28ULL },
+    { &SettingsReflectionCache::offTsMaskAtlasXFactor,         kClassInfoTerrainStreamingSettings,  "TerrainStreamingSettings",  "MaskAtlasSampleCountXFactor",                nullptr,             SettingsFieldKind::Int32,       0x2CULL },
+    { &SettingsReflectionCache::offTsMaskAtlasYFactor,         kClassInfoTerrainStreamingSettings,  "TerrainStreamingSettings",  "MaskAtlasSampleCountYFactor",                nullptr,             SettingsFieldKind::Int32,       0x30ULL },
+    { &SettingsReflectionCache::offTsColorAtlasXFactor,        kClassInfoTerrainStreamingSettings,  "TerrainStreamingSettings",  "ColorAtlasSampleCountXFactor",               nullptr,             SettingsFieldKind::Int32,       0x38ULL },
+    { &SettingsReflectionCache::offTsColorAtlasYFactor,        kClassInfoTerrainStreamingSettings,  "TerrainStreamingSettings",  "ColorAtlasSampleCountYFactor",               nullptr,             SettingsFieldKind::Int32,       0x3CULL },
+
+    { &SettingsReflectionCache::offMsPoolSize,                 kClassInfoMeshStreamingSettings,     "MeshStreamingSettings",     "PoolSize",                                   nullptr,             SettingsFieldKind::Int32,       0x14ULL },
+    { &SettingsReflectionCache::offMsPoolHeadroomSize,         kClassInfoMeshStreamingSettings,     "MeshStreamingSettings",     "PoolHeadroomSize",                           nullptr,             SettingsFieldKind::Int32,       0x18ULL },
+
+    { &SettingsReflectionCache::offAudioDataMgrMaxReadIssue,   kClassInfoAudioSettings,             "AudioSettings",             "DataManagerMaxReadIssueCount",               nullptr,             SettingsFieldKind::Int32,       0x18ULL },
+    { &SettingsReflectionCache::offAudioDataMgrMaxReadActive,  kClassInfoAudioSettings,             "AudioSettings",             "DataManagerMaxReadActiveCount",              nullptr,             SettingsFieldKind::Int32,       0x1CULL },
+};
+
+size_t ResolveSettingsFieldSpec(const mem::ReadableRangeCache& cache, const SettingsFieldSpec& s) noexcept {
+    const auto* ci = reinterpret_cast<const fb::ClassInfo*>(s.classInfoAddr);
+    size_t off = 0;
+    switch (s.kind) {
+    case SettingsFieldKind::Exact:
+        return FindVerifiedFieldOffset(cache, ci, s.className, s.fieldName, s.typeName);
+    case SettingsFieldKind::Int32:
+        off = FindVerifiedFieldOffset(cache, ci, s.className, s.fieldName, "Uint32");
+        if (off == 0) {
+            off = FindVerifiedFieldOffset(cache, ci, s.className, s.fieldName, "Int32");
+        }
+        return off != 0 ? off : s.fallback;
+    case SettingsFieldKind::Float32:
+        off = FindVerifiedFieldOffset(cache, ci, s.className, s.fieldName, "Float32");
+        return off != 0 ? off : s.fallback;
+    case SettingsFieldKind::Bool:
+        off = FindVerifiedFieldOffset(cache, ci, s.className, s.fieldName, "Boolean");
+        return off != 0 ? off : s.fallback;
+    case SettingsFieldKind::EnumOrInt32:
+        off = FindVerifiedFieldOffset(cache, ci, s.className, s.fieldName, s.typeName);
+        if (off == 0) {
+            off = FindVerifiedFieldOffset(cache, ci, s.className, s.fieldName, "Uint32");
+        }
+        if (off == 0) {
+            off = FindVerifiedFieldOffset(cache, ci, s.className, s.fieldName, "Int32");
+        }
+        return off != 0 ? off : s.fallback;
     }
-    return off != 0 ? off : fallbackOffset;
-}
-
-size_t FindVerifiedFloat32FieldOffset(
-    const mem::ReadableRangeCache& cache,
-    const fb::ClassInfo* ci,
-    const char* expectedClassName,
-    const char* fieldName,
-    size_t fallbackOffset) noexcept {
-    const size_t off = FindVerifiedFieldOffset(cache, ci, expectedClassName, fieldName, "Float32");
-    return off != 0 ? off : fallbackOffset;
-}
-
-size_t FindVerifiedBoolFieldOffset(
-    const mem::ReadableRangeCache& cache,
-    const fb::ClassInfo* ci,
-    const char* expectedClassName,
-    const char* fieldName,
-    size_t fallbackOffset) noexcept {
-    const size_t off = FindVerifiedFieldOffset(cache, ci, expectedClassName, fieldName, "Boolean");
-    return off != 0 ? off : fallbackOffset;
-}
-
-size_t FindVerifiedEnumOrInt32FieldOffset(
-    const mem::ReadableRangeCache& cache,
-    const fb::ClassInfo* ci,
-    const char* expectedClassName,
-    const char* fieldName,
-    const char* expectedEnumTypeName,
-    size_t fallbackOffset) noexcept {
-    size_t off = FindVerifiedFieldOffset(cache, ci, expectedClassName, fieldName, expectedEnumTypeName);
-    if (off == 0) {
-        off = FindVerifiedInt32FieldOffset(cache, ci, expectedClassName, fieldName, 0);
-    }
-    return off != 0 ? off : fallbackOffset;
+    return s.fallback;
 }
 
 void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept {
-    const auto* ciTime   = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameTimeSettings);
-    const auto* ciClient = reinterpret_cast<const fb::ClassInfo*>(kClassInfoClientSettings);
-    const auto* ciAnt    = reinterpret_cast<const fb::ClassInfo*>(kClassInfoAntSettings);
-    const auto* ciWin    = reinterpret_cast<const fb::ClassInfo*>(kClassInfoWindowSettings);
-    const auto* ciDx     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoDxDisplaySettings);
-    const auto* ciRender = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameRenderSettings);
-    const auto* ciWorld     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoWorldRenderSettings);
-    const auto* ciWorldBase = reinterpret_cast<const fb::ClassInfo*>(kClassInfoWorldRenderSettingsBase);
-    const auto* ciGpps      = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGlobalPostProcessSettings);
-    const auto* ciVt     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoVisualTerrainSettings);
-    const auto* ciTs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoTerrainStreamingSettings);
-    const auto* ciMs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoMeshStreamingSettings);
-    const auto* ciAudio  = reinterpret_cast<const fb::ClassInfo*>(kClassInfoAudioSettings);
+    struct ClassGate {
+        const fb::ClassInfo* SettingsReflectionCache::* ciMember;
+        uintptr_t                                       addr;
+        const char*                                     expectedName;
+        size_t                                          minSize;
+    };
+    constexpr ClassGate kClassGates[] = {
+        { &SettingsReflectionCache::ciWindowSettings,            kClassInfoWindowSettings,            "WindowSettings",            0x38 },
+        { &SettingsReflectionCache::ciDxDisplaySettings,         kClassInfoDxDisplaySettings,         "DxDisplaySettings",         0x78 },
+        { &SettingsReflectionCache::ciGameRenderSettings,        kClassInfoGameRenderSettings,        "GameRenderSettings",        0x98 },
+        { &SettingsReflectionCache::ciWorldRenderSettings,       kClassInfoWorldRenderSettings,       "WorldRenderSettings",       0x2C0 },
+        { &SettingsReflectionCache::ciGlobalPostProcessSettings, kClassInfoGlobalPostProcessSettings, "GlobalPostProcessSettings", 0x220 },
+        { &SettingsReflectionCache::ciVisualTerrainSettings,     kClassInfoVisualTerrainSettings,     "VisualTerrainSettings",     0xD0 },
+        { &SettingsReflectionCache::ciTerrainStreamingSettings,  kClassInfoTerrainStreamingSettings,  "TerrainStreamingSettings",  0x40 },
+        { &SettingsReflectionCache::ciMeshStreamingSettings,     kClassInfoMeshStreamingSettings,     "MeshStreamingSettings",     0x60 },
+        { &SettingsReflectionCache::ciAudioSettings,             kClassInfoAudioSettings,             "AudioSettings",             0x70 },
+    };
 
-    g_settingsMeta.offMaxVariableFps         = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxVariableFps", "Float32");
-    g_settingsMeta.offMaxInactiveVariableFps = FindVerifiedFloat32FieldOffset(*cache, ciTime, "GameTimeSettings", "MaxInactiveVariableFps", kFallbackOffMaxInactiveVariableFps);
-    g_settingsMeta.offMaxSimFps              = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxSimFps", "Float32");
-    g_settingsMeta.offForceSimRate     = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "ForceSimRate", "Uint32");
-    g_settingsMeta.offDoubleNoTickWait = FindVerifiedBoolFieldOffset(*cache, ciTime, "GameTimeSettings", "DoubleNoTickWait", kFallbackOffDoubleNoTickWait);
+    for (const auto& gate : kClassGates) {
+        const auto* ci = reinterpret_cast<const fb::ClassInfo*>(gate.addr);
+        const char* name = SafeGetClassInfoName(*cache, ci);
+        if (name && std::strcmp(name, gate.expectedName) == 0 && ci->getSize() >= gate.minSize) {
+            g_settingsMeta.*gate.ciMember = ci;
+        }
+    }
+
+    for (const auto& spec : kSettingsFieldSpecs) {
+        const auto* ci = reinterpret_cast<const fb::ClassInfo*>(spec.classInfoAddr);
+        const bool isUnchecked =
+            spec.classInfoAddr == kClassInfoGameTimeSettings ||
+            spec.classInfoAddr == kClassInfoClientSettings ||
+            spec.classInfoAddr == kClassInfoAntSettings;
+        if (!isUnchecked) {
+            // Skip fields whose target ClassInfo failed its name/size gate (WorldRenderSettingsBase shares WorldRenderSettings).
+            const uintptr_t gateAddr = (spec.classInfoAddr == kClassInfoWorldRenderSettingsBase)
+                ? kClassInfoWorldRenderSettings
+                : spec.classInfoAddr;
+            bool gatedOpen = false;
+            for (const auto& gate : kClassGates) {
+                if (gate.addr == gateAddr && g_settingsMeta.*gate.ciMember != nullptr) {
+                    gatedOpen = true;
+                    break;
+                }
+            }
+            if (!gatedOpen) {
+                continue;
+            }
+        }
+        (void)ci;
+        g_settingsMeta.*spec.member = ResolveSettingsFieldSpec(*cache, spec);
+    }
+
     if (g_settingsMeta.offMaxVariableFps != 0) {
-        g_settingsMeta.ciGameTimeSettings = ciTime;
+        g_settingsMeta.ciGameTimeSettings = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameTimeSettings);
     }
-
-    g_settingsMeta.offVisualFrameInterp       = FindVerifiedFieldOffset(*cache, ciClient, "ClientSettings", "VisualFrameInterpolation", "Boolean");
-    g_settingsMeta.offClientVsyncEnable       = FindVerifiedFieldOffset(*cache, ciClient, "ClientSettings", "VsyncEnable", "Boolean");
-    g_settingsMeta.offPcGamepadDeadZoneCenter = FindVerifiedFloat32FieldOffset(*cache, ciClient, "ClientSettings", "PCGamepadDeadZoneCenter", kFallbackOffClientPcDeadZoneCenter);
-    g_settingsMeta.offPcGamepadDeadZoneAxis   = FindVerifiedFloat32FieldOffset(*cache, ciClient, "ClientSettings", "PCGamepadDeadZoneAxis", kFallbackOffClientPcDeadZoneAxis);
     if (g_settingsMeta.offVisualFrameInterp != 0) {
-        g_settingsMeta.ciClientSettings = ciClient;
+        g_settingsMeta.ciClientSettings = reinterpret_cast<const fb::ClassInfo*>(kClassInfoClientSettings);
     }
-
-    g_settingsMeta.offInterpolatePoses = FindVerifiedFieldOffset(*cache, ciAnt, "AntSettings", "InterpolatePoses", "Boolean");
-    g_settingsMeta.offForcePoseUpdate  = FindVerifiedFieldOffset(*cache, ciAnt, "AntSettings", "ForcePoseUpdate", "Boolean");
     if (g_settingsMeta.offInterpolatePoses != 0 && g_settingsMeta.offForcePoseUpdate != 0) {
-        g_settingsMeta.ciAntSettings = ciAnt;
-    }
-
-    const char* winName = SafeGetClassInfoName(*cache, ciWin);
-    if (winName && std::strcmp(winName, "WindowSettings") == 0 && ciWin->getSize() >= 0x38) {
-        g_settingsMeta.ciWindowSettings      = ciWin;
-        g_settingsMeta.offBordersEnable      = FindVerifiedBoolFieldOffset(*cache, ciWin, "WindowSettings", "BordersEnable", kFallbackOffWinBordersEnable);
-        g_settingsMeta.offFullscreenAutoSize = FindVerifiedBoolFieldOffset(*cache, ciWin, "WindowSettings", "FullscreenAutoSize", kFallbackOffWinFullscreenAutoSize);
-    }
-
-    const char* dxName = SafeGetClassInfoName(*cache, ciDx);
-    if (dxName && std::strcmp(dxName, "DxDisplaySettings") == 0 && ciDx->getSize() >= 0x78) {
-        g_settingsMeta.ciDxDisplaySettings       = ciDx;
-        g_settingsMeta.offDxFullscreenHeight     = FindVerifiedInt32FieldOffset(*cache, ciDx, "DxDisplaySettings", "FullscreenHeight", kFallbackOffDxFullscreenHeight);
-        g_settingsMeta.offDxFullscreenWidth      = FindVerifiedInt32FieldOffset(*cache, ciDx, "DxDisplaySettings", "FullscreenWidth", kFallbackOffDxFullscreenWidth);
-        g_settingsMeta.offDxFullscreenModeEnable = FindVerifiedBoolFieldOffset(*cache, ciDx, "DxDisplaySettings", "FullscreenModeEnable", kFallbackOffDxFullscreenModeEnable);
-        g_settingsMeta.offDxFullscreen           = FindVerifiedBoolFieldOffset(*cache, ciDx, "DxDisplaySettings", "Fullscreen", kFallbackOffDxFullscreen);
-        g_settingsMeta.offDxVsyncEnable          = FindVerifiedBoolFieldOffset(*cache, ciDx, "DxDisplaySettings", "VSyncEnable", kFallbackOffDxVsyncEnable);
-    }
-
-    const char* grName = SafeGetClassInfoName(*cache, ciRender);
-    if (grName && std::strcmp(grName, "GameRenderSettings") == 0 && ciRender->getSize() >= 0x98) {
-        g_settingsMeta.ciGameRenderSettings = ciRender;
-        g_settingsMeta.offResolutionScale   = FindVerifiedFloat32FieldOffset(*cache, ciRender, "GameRenderSettings", "ResolutionScale", kFallbackOffRenderResolutionScale);
-        g_settingsMeta.offRenderFullscreen  = FindVerifiedBoolFieldOffset(*cache, ciRender, "GameRenderSettings", "Fullscreen", kFallbackOffRenderFullscreen);
-        g_settingsMeta.offForceVsyncEnable  = FindVerifiedBoolFieldOffset(*cache, ciRender, "GameRenderSettings", "ForceVSyncEnable", kFallbackOffRenderForceVsyncEnable);
-    }
-
-    const char* wrName = SafeGetClassInfoName(*cache, ciWorld);
-    if (wrName && std::strcmp(wrName, "WorldRenderSettings") == 0 && ciWorld->getSize() >= 0x2C0) {
-        g_settingsMeta.ciWorldRenderSettings        = ciWorld;
-        g_settingsMeta.offWrShadowmapResolution     = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapResolution", kFallbackOffWrShadowmapResolution);
-        g_settingsMeta.offWrShadowmapQuality        = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapQuality", kFallbackOffWrShadowmapQuality);
-        g_settingsMeta.offWrShadowmapSliceCount     = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapSliceCount", kFallbackOffWrShadowmapSliceCount);
-        g_settingsMeta.offWrShadowmapFirstSliceScale = FindVerifiedFloat32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapFirstSliceScale", kFallbackOffWrShadowmapFirstSliceScale);
-        g_settingsMeta.offWrShadowmapViewDistance   = FindVerifiedFloat32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapViewDistance", kFallbackOffWrShadowmapViewDistance);
-        g_settingsMeta.offWrShadowmapsEnable        = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapsEnable", kFallbackOffWrShadowmapsEnable);
-        g_settingsMeta.offWrTransShadowmapsEnable   = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "TransparencyShadowmapsEnable", kFallbackOffWrTransShadowmapsEnable);
-        g_settingsMeta.offWrShadowmapTransBlendEnable = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapTransitionBlendEnable", kFallbackOffWrShadowmapTransBlendEnable);
-        g_settingsMeta.offWrDxShadowmap16BitEnable  = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DxShadowmap16BitEnable", kFallbackOffWrDxShadowmap16BitEnable);
-        g_settingsMeta.offWrDxSpotShadowmap16BitEnable = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DxSpotLightShadowmap16BitEnable", kFallbackOffWrDxSpotShadowmap16BitEnable);
-        g_settingsMeta.offWrSpotShadowmapResolution = FindVerifiedInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "SpotLightShadowmapResolution", kFallbackOffWrSpotShadowmapResolution);
-        g_settingsMeta.offWrSpotShadowmapLevel      = FindVerifiedEnumOrInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "SpotLightShadowmapLevel", "QualityLevel", kFallbackOffWrSpotShadowmapLevel);
-        g_settingsMeta.offWrDynamicEnvmapResolution = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapResolution", kFallbackOffWrDynamicEnvmapResolution);
-        g_settingsMeta.offWrDynamicEnvmapShadowRes  = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapShadowResolution", kFallbackOffWrDynamicEnvmapShadowRes);
-        g_settingsMeta.offWrDynamicEnvmapEnable     = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapEnable", kFallbackOffWrDynamicEnvmapEnable);
-        g_settingsMeta.offWrDynamicEnvmapShadowEnable = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapShadowEnable", kFallbackOffWrDynamicEnvmapShadowEnable);
-        g_settingsMeta.offWrDynamicEnvmapSkyCloudEnable = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapSkyCloudLayerEnable", kFallbackOffWrDynamicEnvmapSkyCloudEnable);
-        g_settingsMeta.offWrPlanarReflectionViewScale = FindVerifiedFloat32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "PlanarReflectionViewScale", kFallbackOffWrPlanarReflectionViewScale);
-        g_settingsMeta.offWrDynamicEnvmapLightingEnable = FindVerifiedBoolFieldOffset(*cache, ciWorld, "WorldRenderSettings", "DynamicEnvmapLightingEnable", kFallbackOffWrDynamicEnvmapLightingEnable);
-        g_settingsMeta.offWrPlanarReflectionEnable  = FindVerifiedBoolFieldOffset(*cache, ciWorld, "WorldRenderSettings", "PlanarReflectionEnable", kFallbackOffWrPlanarReflectionEnable);
-        g_settingsMeta.offWrPlanarReflectionBlur    = FindVerifiedBoolFieldOffset(*cache, ciWorld, "WorldRenderSettings", "PlanarReflectionBlur", kFallbackOffWrPlanarReflectionBlur);
-        g_settingsMeta.offPostProcessAaMode         = FindVerifiedEnumOrInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "PostProcessAntialiasingMode", "PostProcessAAMode", kFallbackOffWrPostProcessAaMode);
-        g_settingsMeta.offRenderScaleResampleMode   = FindVerifiedEnumOrInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "RenderScaleResampleMode", "ScaleResampleMode", kFallbackOffWrRenderScaleResampleMode);
-        g_settingsMeta.offRenderScaleResampleEnable = FindVerifiedBoolFieldOffset(*cache, ciWorld, "WorldRenderSettings", "RenderScaleResampleEnable", kFallbackOffWrRenderScaleResampleEnable);
-    }
-
-    const char* gppsName = SafeGetClassInfoName(*cache, ciGpps);
-    if (gppsName && std::strcmp(gppsName, "GlobalPostProcessSettings") == 0 && ciGpps->getSize() >= 0x220) {
-        g_settingsMeta.ciGlobalPostProcessSettings = ciGpps;
-        g_settingsMeta.offGppsDynamicAoMethod      = FindVerifiedEnumOrInt32FieldOffset(*cache, ciGpps, "GlobalPostProcessSettings", "DynamicAOMethod", "DynamicAOMethod", kFallbackOffGppsDynamicAoMethod);
-        g_settingsMeta.offGppsDynamicAoEnable      = FindVerifiedBoolFieldOffset(*cache, ciGpps, "GlobalPostProcessSettings", "DynamicAOEnable", kFallbackOffGppsDynamicAoEnable);
-        g_settingsMeta.offGppsHbaoHalfResEnable    = FindVerifiedBoolFieldOffset(*cache, ciGpps, "GlobalPostProcessSettings", "HbaoHalfResEnable", kFallbackOffGppsHbaoHalfResEnable);
-    }
-
-    const char* vtName = SafeGetClassInfoName(*cache, ciVt);
-    if (vtName && std::strcmp(vtName, "VisualTerrainSettings") == 0 && ciVt->getSize() >= 0xD0) {
-        g_settingsMeta.ciVisualTerrainSettings           = ciVt;
-        g_settingsMeta.offVtTextureSkipMipSpeed          = FindVerifiedFloat32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureSkipMipSpeed", kFallbackOffVtTextureSkipMipSpeed);
-        g_settingsMeta.offVtAtlasSampleXFactor           = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureAtlasSampleCountXFactor", kFallbackOffVtAtlasSampleXFactor);
-        g_settingsMeta.offVtAtlasSampleYFactor           = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureAtlasSampleCountYFactor", kFallbackOffVtAtlasSampleYFactor);
-        g_settingsMeta.offVtTextureRenderJobCount        = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureRenderJobCount", kFallbackOffVtTextureRenderJobCount);
-        g_settingsMeta.offVtTextureRenderJobsPerFrameMax = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureRenderJobsLaunchedPerFrameCountMax", kFallbackOffVtTextureRenderJobsPerFrameMax);
-        g_settingsMeta.offVtTextureClodFrameCount        = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureClodFrameCount", kFallbackOffVtTextureClodFrameCount);
-        g_settingsMeta.offVtStreamableTexInstBufSize     = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureStreamableTextureInstanceBufferSize", kFallbackOffVtStreamableTexInstBufSize);
-        g_settingsMeta.offVtTextureCompressJobCount      = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureCompressJobCount", kFallbackOffVtTextureCompressJobCount);
-        g_settingsMeta.offVtSlotReuseWaitCount           = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "SlotReuseWaitCount", kFallbackOffVtSlotReuseWaitCount);
-        g_settingsMeta.offVtPatchSlotCount               = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "PatchSlotCount", kFallbackOffVtPatchSlotCount);
-    }
-
-    const char* tsName = SafeGetClassInfoName(*cache, ciTs);
-    if (tsName && std::strcmp(tsName, "TerrainStreamingSettings") == 0 && ciTs->getSize() >= 0x40) {
-        g_settingsMeta.ciTerrainStreamingSettings       = ciTs;
-        g_settingsMeta.offTsActiveFreeDataLoadJobCount  = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "ActiveFreeStreamingDataLoadJobCount", kFallbackOffTsActiveFreeDataLoadJobCount);
-        g_settingsMeta.offTsHeightfieldAtlasXFactor     = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "HeightfieldAtlasSampleCountXFactor", kFallbackOffTsHeightfieldAtlasXFactor);
-        g_settingsMeta.offTsHeightfieldAtlasYFactor     = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "HeightfieldAtlasSampleCountYFactor", kFallbackOffTsHeightfieldAtlasYFactor);
-        g_settingsMeta.offTsMaskAtlasXFactor            = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "MaskAtlasSampleCountXFactor", kFallbackOffTsMaskAtlasXFactor);
-        g_settingsMeta.offTsMaskAtlasYFactor            = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "MaskAtlasSampleCountYFactor", kFallbackOffTsMaskAtlasYFactor);
-        g_settingsMeta.offTsColorAtlasXFactor           = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "ColorAtlasSampleCountXFactor", kFallbackOffTsColorAtlasXFactor);
-        g_settingsMeta.offTsColorAtlasYFactor           = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "ColorAtlasSampleCountYFactor", kFallbackOffTsColorAtlasYFactor);
-    }
-
-    const char* msName = SafeGetClassInfoName(*cache, ciMs);
-    if (msName && std::strcmp(msName, "MeshStreamingSettings") == 0 && ciMs->getSize() >= 0x60) {
-        g_settingsMeta.ciMeshStreamingSettings = ciMs;
-        g_settingsMeta.offMsPoolSize           = FindVerifiedInt32FieldOffset(*cache, ciMs, "MeshStreamingSettings", "PoolSize", kFallbackOffMsPoolSize);
-        g_settingsMeta.offMsPoolHeadroomSize   = FindVerifiedInt32FieldOffset(*cache, ciMs, "MeshStreamingSettings", "PoolHeadroomSize", kFallbackOffMsPoolHeadroomSize);
-    }
-
-    const char* audioName = SafeGetClassInfoName(*cache, ciAudio);
-    if (audioName && std::strcmp(audioName, "AudioSettings") == 0 && ciAudio->getSize() >= 0x70) {
-        g_settingsMeta.ciAudioSettings              = ciAudio;
-        g_settingsMeta.offAudioDataMgrMaxReadIssue  = FindVerifiedInt32FieldOffset(*cache, ciAudio, "AudioSettings", "DataManagerMaxReadIssueCount", kFallbackOffAudioDataMgrMaxReadIssue);
-        g_settingsMeta.offAudioDataMgrMaxReadActive = FindVerifiedInt32FieldOffset(*cache, ciAudio, "AudioSettings", "DataManagerMaxReadActiveCount", kFallbackOffAudioDataMgrMaxReadActive);
+        g_settingsMeta.ciAntSettings = reinterpret_cast<const fb::ClassInfo*>(kClassInfoAntSettings);
     }
 }
 
@@ -925,27 +853,36 @@ void EnsureSettingsMetadataResolved() {
     });
 }
 
-void* QuerySettingsContainerSeh(uintptr_t settingsMgr, const fb::ClassInfo* ci) noexcept {
-    // Validate SettingsManager and its hash-table header (+0xA8 buckets, +0xB0 bucketCount)
-    // BEFORE calling SettingsManager::getContainer (acquires +0x40 CS; SEH unwind skips unlock under /EHs).
-    uintptr_t bucketsPtr = 0;
-    uint32_t bucketCount = 0;
-    if (!ci ||
-        !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
-        !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
-        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
-        !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
-        bucketCount == 0u || bucketCount > 65536u) {
-        return nullptr;
+template <typename T>
+bool SetFieldIfChanged(uint8_t* bytes, size_t off, T value) noexcept {
+    if (off == 0) {
+        return false;
     }
-    auto getContainer = reinterpret_cast<FnGetContainer>(kAddrSettingsGetContainer);
-    return getContainer(settingsMgr, ci);
+    auto* p = reinterpret_cast<T*>(bytes + off);
+    if (*p != value) {
+        *p = value;
+        return true;
+    }
+    return false;
+}
+
+template <typename T>
+bool ClampMinField(uint8_t* bytes, size_t off, T minVal) noexcept {
+    if (off == 0) {
+        return false;
+    }
+    auto* p = reinterpret_cast<T*>(bytes + off);
+    if (*p < minVal) {
+        *p = minVal;
+        return true;
+    }
+    return false;
 }
 
 void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const char* sourceTag) {
     bool changed = false;
 
-    auto clampMinU32 = [&](size_t off, uint32_t minVal) {
+    auto clampMinSignedU32 = [&](size_t off, uint32_t minVal) {
         if (off == 0) {
             return;
         }
@@ -964,8 +901,8 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
         }
     }
 
-    clampMinU32(g_settingsMeta.offVtAtlasSampleXFactor, 2u);
-    clampMinU32(g_settingsMeta.offVtAtlasSampleYFactor, 2u);
+    clampMinSignedU32(g_settingsMeta.offVtAtlasSampleXFactor, 2u);
+    clampMinSignedU32(g_settingsMeta.offVtAtlasSampleYFactor, 2u);
 
     // TerrainTextureTree::initAtlases (0x140647930) hard-caps virtual texture atlases at 8192x8192 (0x2000),
     // so effective sample factor never exceeds 4x even on 2048px base atlases (2x on standard 4096px atlases).
@@ -977,32 +914,24 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
         : 2u;
     const uint64_t scaledBuf = static_cast<uint64_t>(curX) * static_cast<uint64_t>(curY) * 262144ULL;
     const uint32_t minStreamInstBuf = static_cast<uint32_t>(std::clamp<uint64_t>(scaledBuf, 1048576ULL, 4194304ULL));
-    clampMinU32(g_settingsMeta.offVtStreamableTexInstBufSize, minStreamInstBuf);
+    clampMinSignedU32(g_settingsMeta.offVtStreamableTexInstBufSize, minStreamInstBuf);
 
-    clampMinU32(g_settingsMeta.offVtTextureRenderJobCount, 8u);
-    clampMinU32(g_settingsMeta.offVtTextureRenderJobsPerFrameMax, 8u);
-    clampMinU32(g_settingsMeta.offVtTextureCompressJobCount, 8u);
-    clampMinU32(g_settingsMeta.offVtSlotReuseWaitCount, waitFrames);
+    clampMinSignedU32(g_settingsMeta.offVtTextureRenderJobCount, 8u);
+    clampMinSignedU32(g_settingsMeta.offVtTextureRenderJobsPerFrameMax, 8u);
+    clampMinSignedU32(g_settingsMeta.offVtTextureCompressJobCount, 8u);
+    clampMinSignedU32(g_settingsMeta.offVtSlotReuseWaitCount, waitFrames);
 
     // Strictly enforce kSafeVtPatchSlotCount (736): TerrainVTexTileCache::evictUnusedTiles
     // (0x14063D6B0) has an unchecked stack fixed_vector<uint16_t, 736> ([rbp-0x60..rbp+0x560))
     // immediately followed by its fixed_rbtree header at [rbp+0x560].
-    if (g_settingsMeta.offVtPatchSlotCount != 0) {
-        auto* patchSlotsPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offVtPatchSlotCount);
-        if (*patchSlotsPtr != kSafeVtPatchSlotCount) {
-            *patchSlotsPtr = kSafeVtPatchSlotCount;
-            changed = true;
-        }
+    if (SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offVtPatchSlotCount, kSafeVtPatchSlotCount)) {
+        changed = true;
     }
 
     // CRITICAL: TextureClodFrameCount is packed into a 4-bit nibble (bits 12..15 of uint16_t [node+2]
     // via `shl cx, 0xC` @ 0x140641A06): strictly enforce 15u (<= 15) so it never truncates.
-    if (g_settingsMeta.offVtTextureClodFrameCount != 0) {
-        auto* clodPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offVtTextureClodFrameCount);
-        if (*clodPtr != 15u) {
-            *clodPtr = 15u;
-            changed = true;
-        }
+    if (SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offVtTextureClodFrameCount, 15u)) {
+        changed = true;
     }
 
     if (changed || !g_loggedVisualTerrainClamp) {
@@ -1134,20 +1063,8 @@ void SyncLiveMeshStreamingManagerBudget(uint32_t desiredPoolKiB, uint32_t headro
 
 void ClampAudioSettingsLocked(uint8_t* bytes) {
     bool changed = false;
-
-    auto clampMinU32 = [&](size_t off, uint32_t minVal) {
-        if (off == 0) {
-            return;
-        }
-        auto* p = reinterpret_cast<uint32_t*>(bytes + off);
-        if (*p < minVal) {
-            *p = minVal;
-            changed = true;
-        }
-    };
-
-    clampMinU32(g_settingsMeta.offAudioDataMgrMaxReadIssue, kTargetAudioDataMgrMaxReadIssueCount);
-    clampMinU32(g_settingsMeta.offAudioDataMgrMaxReadActive, kTargetAudioDataMgrMaxReadActiveCount);
+    changed |= ClampMinField<uint32_t>(bytes, g_settingsMeta.offAudioDataMgrMaxReadIssue, kTargetAudioDataMgrMaxReadIssueCount);
+    changed |= ClampMinField<uint32_t>(bytes, g_settingsMeta.offAudioDataMgrMaxReadActive, kTargetAudioDataMgrMaxReadActiveCount);
 
     if (changed || !g_loggedAudioSettingsClamp) {
         g_loggedAudioSettingsClamp = true;
@@ -1183,9 +1100,6 @@ void ApplySettingsToContainer(
         const float desiredMaxFps        = driverLimiterActive ? kUnlimitedMaxVariableFps : userTargetFps;
 
         AcquireSRWLockExclusive(&g_settingsSyncLock);
-        if (cfg.maxFps == 0 && !g_loggedUnlimitedMode) {
-            g_loggedUnlimitedMode = true;
-        }
         if (!g_loggedSimRateBaseline) {
             const float curSim = (g_settingsMeta.offMaxSimFps != 0)
                                      ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offMaxSimFps)
@@ -1367,7 +1281,7 @@ void ApplySettingsToContainer(
                 (g_lastSyncedDeadzoneAxisBits.load(std::memory_order_relaxed) != axisBits);
             bool shouldSyncGst = deadzoneChanged || forceDisplayRequery || enforceFullscreenFlags || targetChanged;
             if (!shouldSyncGst) {
-                const int64_t qpcFreq = g_qpcFreq.load(std::memory_order_acquire);
+                const int64_t qpcFreq = ru::time::QpcFreq();
                 LARGE_INTEGER now{};
                 if (qpcFreq > 0 && QueryPerformanceCounter(&now)) {
                     const int64_t nextQpc = g_nextGstDeadzoneSyncQpc.load(std::memory_order_relaxed);
@@ -1380,7 +1294,7 @@ void ApplySettingsToContainer(
                 SyncExistingGstInputDeadzoneOverrides(wantDeadzoneCenter, wantDeadzoneAxis);
                 g_lastSyncedDeadzoneCenterBits.store(centerBits, std::memory_order_relaxed);
                 g_lastSyncedDeadzoneAxisBits.store(axisBits, std::memory_order_relaxed);
-                const int64_t qpcFreq = g_qpcFreq.load(std::memory_order_acquire);
+                const int64_t qpcFreq = ru::time::QpcFreq();
                 LARGE_INTEGER now{};
                 if (qpcFreq > 0 && QueryPerformanceCounter(&now)) {
                     g_nextGstDeadzoneSyncQpc.store(now.QuadPart + (qpcFreq * 5LL), std::memory_order_relaxed);
@@ -1391,89 +1305,50 @@ void ApplySettingsToContainer(
     }
 
     if (typeInfo == g_settingsMeta.ciAntSettings) {
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
-        if (g_settingsMeta.offInterpolatePoses != 0) {
-            auto* ipPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offInterpolatePoses);
-            if (*ipPtr != 0) {
-                *ipPtr = 0;
-                log::Debug("EngineSettings: set AntSettings.InterpolatePoses=0");
-            }
+        ru::SrwExclusiveLock lock(g_settingsSyncLock);
+        if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offInterpolatePoses, 0u)) {
+            log::Debug("EngineSettings: set AntSettings.InterpolatePoses=0");
         }
-        if (g_settingsMeta.offForcePoseUpdate != 0) {
-            auto* fpPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offForcePoseUpdate);
-            if (*fpPtr != 1) {
-                *fpPtr = 1;
-                log::Debug("EngineSettings: set AntSettings.ForcePoseUpdate=1");
-            }
+        if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offForcePoseUpdate, 1u)) {
+            log::Debug("EngineSettings: set AntSettings.ForcePoseUpdate=1");
         }
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
         return;
     }
 
     if (typeInfo == g_settingsMeta.ciWindowSettings) {
         const uint8_t wantBorders = (cfg.windowMode == WindowMode::Windowed) ? 1u : 0u;
         const uint8_t wantFsAuto  = (cfg.windowMode == WindowMode::Borderless) ? 1u : 0u;
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
-        if (g_settingsMeta.offBordersEnable != 0) {
-            auto* bordersPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offBordersEnable);
-            if (*bordersPtr != wantBorders) {
-                *bordersPtr = wantBorders;
-                log::Debug("EngineSettings: set WindowSettings.BordersEnable=%u", static_cast<unsigned>(wantBorders));
-            }
+        ru::SrwExclusiveLock lock(g_settingsSyncLock);
+        if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offBordersEnable, wantBorders)) {
+            log::Debug("EngineSettings: set WindowSettings.BordersEnable=%u", static_cast<unsigned>(wantBorders));
         }
-        if (g_settingsMeta.offFullscreenAutoSize != 0) {
-            auto* fsAutoPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offFullscreenAutoSize);
-            if (*fsAutoPtr != wantFsAuto) {
-                *fsAutoPtr = wantFsAuto;
-                log::Debug("EngineSettings: set WindowSettings.FullscreenAutoSize=%u", static_cast<unsigned>(wantFsAuto));
-            }
+        if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offFullscreenAutoSize, wantFsAuto)) {
+            log::Debug("EngineSettings: set WindowSettings.FullscreenAutoSize=%u", static_cast<unsigned>(wantFsAuto));
         }
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
         return;
     }
 
     if (typeInfo == g_settingsMeta.ciDxDisplaySettings) {
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        ru::SrwExclusiveLock lock(g_settingsSyncLock);
         if (cfg.windowMode != WindowMode::Fullscreen) {
-            if (g_settingsMeta.offDxFullscreenModeEnable != 0) {
-                auto* fsModePtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreenModeEnable);
-                if (*fsModePtr != 0) {
-                    *fsModePtr = 0;
-                    log::Debug("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=0");
-                }
+            if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offDxFullscreenModeEnable, 0u)) {
+                log::Debug("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=0");
             }
-            if (g_settingsMeta.offDxFullscreen != 0) {
-                auto* fsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreen);
-                if (*fsPtr != 0) {
-                    *fsPtr = 0;
-                    log::Debug("EngineSettings: set DxDisplaySettings.Fullscreen=0");
-                }
+            if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offDxFullscreen, 0u)) {
+                log::Debug("EngineSettings: set DxDisplaySettings.Fullscreen=0");
             }
         } else if (enforceFullscreenFlags) {
-            if (g_settingsMeta.offDxFullscreenModeEnable != 0) {
-                auto* fsModePtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreenModeEnable);
-                if (*fsModePtr != 1u) {
-                    *fsModePtr = 1u;
-                    log::Debug("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=1");
-                }
+            if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offDxFullscreenModeEnable, 1u)) {
+                log::Debug("EngineSettings: set DxDisplaySettings.FullscreenModeEnable=1");
             }
-            if (g_settingsMeta.offDxFullscreen != 0) {
-                auto* fsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreen);
-                if (*fsPtr != 1u) {
-                    *fsPtr = 1u;
-                    log::Debug("EngineSettings: set DxDisplaySettings.Fullscreen=1");
-                }
+            if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offDxFullscreen, 1u)) {
+                log::Debug("EngineSettings: set DxDisplaySettings.Fullscreen=1");
             }
         }
-        if (g_settingsMeta.offDxVsyncEnable != 0) {
-            const uint8_t want = cfg.vsync ? 1u : 0u;
-            auto* vsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxVsyncEnable);
-            if (*vsPtr != want) {
-                *vsPtr = want;
-                log::Debug("EngineSettings: set DxDisplaySettings.VSyncEnable=%u", static_cast<unsigned>(want));
-            }
+        const uint8_t want = cfg.vsync ? 1u : 0u;
+        if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offDxVsyncEnable, want)) {
+            log::Debug("EngineSettings: set DxDisplaySettings.VSyncEnable=%u", static_cast<unsigned>(want));
         }
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
         return;
     }
 
@@ -2005,7 +1880,7 @@ void ApplySettingsToContainer(
 bool ReadSettingsManagerPtrSeh(uintptr_t& outMgr) noexcept {
     __try {
         const uintptr_t mgr = *reinterpret_cast<const uintptr_t*>(kSettingsManagerSingleton);
-        if (mgr < 0x10000ULL || mgr > 0x00007FFFFFFEFFFFULL) {
+        if (!ru::seh::IsPlausibleUserPtr(mgr)) {
             return false;
         }
         (void)*reinterpret_cast<const volatile uintptr_t*>(mgr);
@@ -2017,7 +1892,7 @@ bool ReadSettingsManagerPtrSeh(uintptr_t& outMgr) noexcept {
 }
 
 bool ValidateSettingsContainerSeh(uintptr_t contAddr, size_t totalSize, uintptr_t& outVft) noexcept {
-    if (contAddr < 0x10000ULL || contAddr > 0x00007FFFFFFEFFFFULL || totalSize < sizeof(uintptr_t)) {
+    if (!ru::seh::IsPlausibleUserPtr(contAddr) || totalSize < sizeof(uintptr_t)) {
         return false;
     }
     __try {
@@ -2026,6 +1901,60 @@ bool ValidateSettingsContainerSeh(uintptr_t contAddr, size_t totalSize, uintptr_
         return true;
     } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
+    }
+}
+
+void SyncGlobalContainerIfDistinct(
+    const Config& cfg,
+    const fb::ClassInfo* ci,
+    uintptr_t globalPtrAddr,
+    uintptr_t syncedContainerAddr,
+    bool forceDisplayRequery,
+    bool enforceFullscreenFlags,
+    bool* outRestoredResample = nullptr,
+    bool* outRestoredShadow = nullptr,
+    bool* outRestoredReflection = nullptr) {
+    if (!ci) {
+        return;
+    }
+    uintptr_t globalAddr = 0;
+    if (!ru::seh::SafeReadPtr(globalPtrAddr, globalAddr) ||
+        globalAddr == 0 ||
+        globalAddr == syncedContainerAddr) {
+        return;
+    }
+    uintptr_t vft = 0;
+    if (ValidateSettingsContainerSeh(globalAddr, ci->getSize(), vft) &&
+        mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+        ApplySettingsToContainer(
+            cfg,
+            ci,
+            reinterpret_cast<void*>(globalAddr),
+            forceDisplayRequery,
+            enforceFullscreenFlags,
+            outRestoredResample,
+            outRestoredShadow,
+            outRestoredReflection);
+    }
+}
+
+void CommitRestoreFlagsIfAny(bool restoredResample, bool restoredShadow, bool restoredReflection) {
+    if (!restoredResample && !restoredShadow && !restoredReflection) {
+        return;
+    }
+    ru::SrwExclusiveLock lock(g_settingsSyncLock);
+    if (restoredResample) {
+        const float activeTemp = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
+        if (!std::isfinite(activeTemp) || activeTemp <= 0.0f) {
+            g_pendingResampleRestore.store(false, std::memory_order_release);
+            g_savedResampleValid = false;
+        }
+    }
+    if (restoredShadow) {
+        g_prevShadowOverrideApplied = false;
+    }
+    if (restoredReflection) {
+        g_prevReflectionOverrideApplied = false;
     }
 }
 
@@ -2059,8 +1988,7 @@ uintptr_t ResolveCachedSettingsContainer(
         g_cachedSettingsMgr.store(settingsMgr, std::memory_order_release);
     }
 
-    void* container = QuerySettingsContainerSeh(settingsMgr, ci);
-    const auto contAddr = reinterpret_cast<uintptr_t>(container);
+    const uintptr_t contAddr = QuerySettingsContainerSafe(reinterpret_cast<uintptr_t>(ci));
     uintptr_t contVft = 0;
     if (ValidateSettingsContainerSeh(contAddr, typeSize, contVft) &&
         mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
@@ -2139,114 +2067,12 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         }
     }
 
-    // Also synchronize *0x141A4A8E0 directly if GameRenderer holds a cached GameRenderSettings*
-    // distinct from SettingsManager's container pointer.
-    if (g_settingsMeta.ciGameRenderSettings != nullptr) {
-        uintptr_t globalGrs = 0;
-        __try {
-            globalGrs = *reinterpret_cast<const uintptr_t*>(kGameRenderSettingsGlobalPtr);
-        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
-            globalGrs = 0;
-        }
-        if (globalGrs != 0 && globalGrs != syncedGameRenderAddr) {
-            uintptr_t grsVft = 0;
-            if (ValidateSettingsContainerSeh(globalGrs, g_settingsMeta.ciGameRenderSettings->getSize(), grsVft) &&
-                mem::IsRangeWithin(grsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-                ApplySettingsToContainer(
-                    cfg,
-                    g_settingsMeta.ciGameRenderSettings,
-                    reinterpret_cast<void*>(globalGrs),
-                    forceDisplayRequery,
-                    enforceFullscreenFlags);
-            }
-        }
-    }
-
-    // Also synchronize *0x141D04600 directly if WorldRenderer holds a live WorldRenderSettings*
-    // distinct from SettingsManager's container pointer.
-    if (g_settingsMeta.ciWorldRenderSettings != nullptr) {
-        uintptr_t globalWrs = 0;
-        __try {
-            globalWrs = *reinterpret_cast<const uintptr_t*>(kWorldRenderSettingsGlobalPtr);
-        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
-            globalWrs = 0;
-        }
-        if (globalWrs != 0 && globalWrs != syncedWorldRenderAddr) {
-            uintptr_t wrsVft = 0;
-            if (ValidateSettingsContainerSeh(globalWrs, g_settingsMeta.ciWorldRenderSettings->getSize(), wrsVft) &&
-                mem::IsRangeWithin(wrsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-                ApplySettingsToContainer(
-                    cfg,
-                    g_settingsMeta.ciWorldRenderSettings,
-                    reinterpret_cast<void*>(globalWrs),
-                    forceDisplayRequery,
-                    enforceFullscreenFlags,
-                    &restoredResample,
-                    &restoredShadow,
-                    &restoredReflection);
-            }
-        }
-    }
-
-    if (g_settingsMeta.ciAudioSettings != nullptr) {
-        uintptr_t globalAudio = 0;
-        __try {
-            globalAudio = *reinterpret_cast<const uintptr_t*>(kAudioSettingsGlobalPtr);
-        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
-            globalAudio = 0;
-        }
-        if (globalAudio != 0 && globalAudio != syncedAudioAddr) {
-            uintptr_t audioVft = 0;
-            if (ValidateSettingsContainerSeh(globalAudio, g_settingsMeta.ciAudioSettings->getSize(), audioVft) &&
-                mem::IsRangeWithin(audioVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-                ApplySettingsToContainer(
-                    cfg,
-                    g_settingsMeta.ciAudioSettings,
-                    reinterpret_cast<void*>(globalAudio),
-                    forceDisplayRequery,
-                    enforceFullscreenFlags);
-            }
-        }
-    }
-
-    if (g_settingsMeta.ciMeshStreamingSettings != nullptr) {
-        uintptr_t globalMs = 0;
-        __try {
-            globalMs = *reinterpret_cast<const uintptr_t*>(kMeshStreamingSettingsGlobalPtr);
-        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
-            globalMs = 0;
-        }
-        if (globalMs != 0 && globalMs != syncedMeshStreamingAddr) {
-            uintptr_t msVft = 0;
-            if (ValidateSettingsContainerSeh(globalMs, g_settingsMeta.ciMeshStreamingSettings->getSize(), msVft) &&
-                mem::IsRangeWithin(msVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-                ApplySettingsToContainer(
-                    cfg,
-                    g_settingsMeta.ciMeshStreamingSettings,
-                    reinterpret_cast<void*>(globalMs),
-                    forceDisplayRequery,
-                    enforceFullscreenFlags);
-            }
-        }
-    }
-
-    if (restoredResample || restoredShadow || restoredReflection) {
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
-        if (restoredResample) {
-            const float activeTemp = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
-            if (!std::isfinite(activeTemp) || activeTemp <= 0.0f) {
-                g_pendingResampleRestore.store(false, std::memory_order_release);
-                g_savedResampleValid = false;
-            }
-        }
-        if (restoredShadow) {
-            g_prevShadowOverrideApplied = false;
-        }
-        if (restoredReflection) {
-            g_prevReflectionOverrideApplied = false;
-        }
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
-    }
+    // Synchronize cached global container pointers if distinct from SettingsManager's entries.
+    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciGameRenderSettings, kGameRenderSettingsGlobalPtr, syncedGameRenderAddr, forceDisplayRequery, enforceFullscreenFlags);
+    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciWorldRenderSettings, kWorldRenderSettingsGlobalPtr, syncedWorldRenderAddr, forceDisplayRequery, enforceFullscreenFlags, &restoredResample, &restoredShadow, &restoredReflection);
+    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciAudioSettings, kAudioSettingsGlobalPtr, syncedAudioAddr, forceDisplayRequery, enforceFullscreenFlags);
+    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciMeshStreamingSettings, kMeshStreamingSettingsGlobalPtr, syncedMeshStreamingAddr, forceDisplayRequery, enforceFullscreenFlags);
+    CommitRestoreFlagsIfAny(restoredResample, restoredShadow, restoredReflection);
 }
 
 void SyncResolutionScaleContainersOnly() {
@@ -2298,68 +2124,9 @@ void SyncResolutionScaleContainersOnly() {
         }
     }
 
-    if (g_settingsMeta.ciGameRenderSettings != nullptr) {
-        uintptr_t globalGrs = 0;
-        __try {
-            globalGrs = *reinterpret_cast<const uintptr_t*>(kGameRenderSettingsGlobalPtr);
-        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
-            globalGrs = 0;
-        }
-        if (globalGrs != 0 && globalGrs != syncedGameRenderAddr) {
-            uintptr_t grsVft = 0;
-            if (ValidateSettingsContainerSeh(globalGrs, g_settingsMeta.ciGameRenderSettings->getSize(), grsVft) &&
-                mem::IsRangeWithin(grsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-                ApplySettingsToContainer(
-                    cfg,
-                    g_settingsMeta.ciGameRenderSettings,
-                    reinterpret_cast<void*>(globalGrs),
-                    false,
-                    false);
-            }
-        }
-    }
-
-    if (g_settingsMeta.ciWorldRenderSettings != nullptr) {
-        uintptr_t globalWrs = 0;
-        __try {
-            globalWrs = *reinterpret_cast<const uintptr_t*>(kWorldRenderSettingsGlobalPtr);
-        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
-            globalWrs = 0;
-        }
-        if (globalWrs != 0 && globalWrs != syncedWorldRenderAddr) {
-            uintptr_t wrsVft = 0;
-            if (ValidateSettingsContainerSeh(globalWrs, g_settingsMeta.ciWorldRenderSettings->getSize(), wrsVft) &&
-                mem::IsRangeWithin(wrsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-                ApplySettingsToContainer(
-                    cfg,
-                    g_settingsMeta.ciWorldRenderSettings,
-                    reinterpret_cast<void*>(globalWrs),
-                    false,
-                    false,
-                    &restoredResample,
-                    &restoredShadow,
-                    &restoredReflection);
-            }
-        }
-    }
-
-    if (restoredResample || restoredShadow || restoredReflection) {
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
-        if (restoredResample) {
-            const float activeTemp = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
-            if (!std::isfinite(activeTemp) || activeTemp <= 0.0f) {
-                g_pendingResampleRestore.store(false, std::memory_order_release);
-                g_savedResampleValid = false;
-            }
-        }
-        if (restoredShadow) {
-            g_prevShadowOverrideApplied = false;
-        }
-        if (restoredReflection) {
-            g_prevReflectionOverrideApplied = false;
-        }
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
-    }
+    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciGameRenderSettings, kGameRenderSettingsGlobalPtr, syncedGameRenderAddr, false, false);
+    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciWorldRenderSettings, kWorldRenderSettingsGlobalPtr, syncedWorldRenderAddr, false, false, &restoredResample, &restoredShadow, &restoredReflection);
+    CommitRestoreFlagsIfAny(restoredResample, restoredShadow, restoredReflection);
 }
 
 bool __fastcall Hooked_LuaOptionSetFlush(void* self) {
@@ -2469,11 +2236,6 @@ void InstallEngineSettings() {
         return;
     }
 
-    LARGE_INTEGER freq{};
-    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-        g_qpcFreq.store(freq.QuadPart, std::memory_order_release);
-    }
-
     const Config& cfg = Config::Get();
     const float initialDesiredFps = ResolveDesiredMaxVariableFpsImpl(cfg, nullptr, false);
     g_vtSlotWaitFrames.store(ComputeTerrainWaitFramesImpl(cfg, initialDesiredFps), std::memory_order_relaxed);
@@ -2492,7 +2254,7 @@ void RefreshEngineSettings(void* hwnd) {
         g_targetWindowHwnd.store(reinterpret_cast<uintptr_t>(hwnd), std::memory_order_relaxed);
         ru::state::SetGameWindowHwnd(hwnd);
     }
-    const int64_t qpcFreq = g_qpcFreq.load(std::memory_order_acquire);
+    const int64_t qpcFreq = ru::time::QpcFreq();
     if (!g_settingsSyncInstalled.load(std::memory_order_acquire) || qpcFreq <= 0) {
         return;
     }

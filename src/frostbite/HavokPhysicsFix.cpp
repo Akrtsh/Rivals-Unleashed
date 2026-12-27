@@ -255,8 +255,6 @@ constexpr uint8_t kSigSimplePhysicsQualityWrite[14] = {
     0x4D, 0x8B, 0xC5,       // mov r8, r13
 };
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookMid>    g_clientWorkersHook{};
 ru::NoDestruct<SafetyHookMid>    g_serverWorkersHook{};
 ru::NoDestruct<SafetyHookInline> g_massContactCbHook{};

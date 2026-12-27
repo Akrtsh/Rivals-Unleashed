@@ -16,7 +16,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <type_traits>
 
 namespace ru::frostbite {
 namespace {
@@ -25,9 +24,7 @@ namespace {
 constexpr uintptr_t kAddrComputeLodDissolveStart   = 0x14066D7E0ULL;
 constexpr uintptr_t kAddrComputeLodDissolveEnd     = 0x14066D9C4ULL;
 constexpr uintptr_t kGlobalMeshSettingsPtr         = 0x141CE6AB8ULL;
-constexpr uintptr_t kGlobalSettingsManagerPtr      = ru::frostbite::kGlobalSettingsManager;
 constexpr uintptr_t kAddrMeshSettingsTypeInfo      = 0x141F8D550ULL;
-constexpr uintptr_t kAddrSettingsGetContainer      = ru::frostbite::kAddrSettingsGetContainer;
 
 constexpr uintptr_t kAddrVegClUpdateStart          = 0x140674A20ULL;
 constexpr uintptr_t kAddrVegClUpdateEnd            = 0x1406751C2ULL;
@@ -74,9 +71,6 @@ constexpr uint8_t kPatchVegBackEdge[6] = { 0xE9, 0xF3, 0xFE, 0xFF, 0xFF, 0x90 };
 constexpr uint8_t kOrigBreakPartOr[3]    = { 0x80, 0xC9, 0x04 }; // or cl, 4
 constexpr uint8_t kPatchBreakPartTest[3] = { 0xF6, 0xC1, 0x04 }; // test cl, 4
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-
 ru::NoDestruct<SafetyHookInline> g_computeLodDissolveHook{};
 ru::NoDestruct<SafetyHookMid>    g_vegClUpdateLoopHook{};
 ru::NoDestruct<SafetyHookMid>    g_vegClEffectBudgetHook{};
@@ -91,22 +85,8 @@ uintptr_t ResolveMeshSettingsSafe() noexcept {
         ru::seh::IsPlausibleUserPtr(meshSettings)) {
         return meshSettings;
     }
-    uintptr_t settingsMgr = 0u;
-    uintptr_t bucketsPtr  = 0u;
-    uint32_t  bucketCount = 0u;
-    // Validate SettingsManager header before calling getContainer outside SEH (acquires +0x40 CS).
-    if (!ru::seh::SafeReadPtr(kGlobalSettingsManagerPtr, settingsMgr) ||
-        !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
-        !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
-        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
-        !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
-        bucketCount == 0u || bucketCount > 65536u) {
-        return 0u;
-    }
-    using GetContainerFn = uintptr_t(__fastcall*)(uintptr_t, uintptr_t);
-    meshSettings = reinterpret_cast<GetContainerFn>(kAddrSettingsGetContainer)(
-        settingsMgr, kAddrMeshSettingsTypeInfo);
-    if (!ru::seh::IsPlausibleUserPtr(meshSettings)) {
+    meshSettings = QuerySettingsContainerSafe(kAddrMeshSettingsTypeInfo);
+    if (meshSettings == 0u) {
         return 0u;
     }
     (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(kGlobalMeshSettingsPtr, meshSettings);
@@ -179,7 +159,7 @@ void OnVegClUpdateLoopCondMid(SafetyHookContext& ctx) {
     const uint32_t r9d  = static_cast<uint32_t>(ctx.r9);
     const uint32_t r12d = static_cast<uint32_t>(ctx.r12);
     // SafetyHookMid pushes trampoline return address before push rsp, so origRsp == ctx.rsp + 8.
-    const uintptr_t origRsp = ctx.rsp + sizeof(uintptr_t);
+    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
     uint32_t totalTrees = 0u;
     uint32_t simBudget  = 0u;
     if (ru::seh::SafeReadU32(origRsp + 0x70ULL, totalTrees) &&
@@ -203,7 +183,7 @@ void OnVegClEffectBudgetMid(SafetyHookContext& ctx) {
 void OnVegClSimBudgetMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVegCalls);
     // Enforce sim deactivation budget independently when loop continues for effect deactivations.
-    const uintptr_t origRsp = ctx.rsp + sizeof(uintptr_t);
+    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
     uint32_t simBudget = 0u;
     if (ru::seh::SafeReadU32(origRsp + 0x78ULL, simBudget) &&
         static_cast<uint32_t>(ctx.r12) >= simBudget) {
@@ -219,12 +199,7 @@ void InstallVegetationFix() {
     }
 
     bool dissolveOk = false;
-    if (ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrComputeLodDissolveStart,
-            kAddrComputeLodDissolveEnd,
-            kPrologComputeLodDissolve,
-            sizeof(kPrologComputeLodDissolve),
-            "VegetationRenderer::computeLodDissolveFactor")) {
+    {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeVegCalls, 200);
         if (tx.AddInlineVerified(
@@ -250,29 +225,14 @@ void InstallVegetationFix() {
             kAddrVegClUpdateEnd,
             "VegetationSystem::clientUpdateJobWorker",
             true)) {
+        const ru::hooks::MidHookSpec kVegMidHooks[] = {
+            { &g_vegClUpdateLoopHook,   kAddrVegClUpdateLoopCond,   kAddrVegClUpdateStart, kAddrVegClUpdateEnd, kSigVegLoopCond,     sizeof(kSigVegLoopCond),     &OnVegClUpdateLoopCondMid, "VegetationSystem::clientUpdateJobWorker deactivation loop", true },
+            { &g_vegClEffectBudgetHook, kAddrVegClEffectBudgetSite, kAddrVegClUpdateStart, kAddrVegClUpdateEnd, kSigVegEffectBudget, sizeof(kSigVegEffectBudget), &OnVegClEffectBudgetMid,   "VegetationSystem::clientUpdateJobWorker effect budget",     true },
+            { &g_vegClSimBudgetHook,    kAddrVegClSimBudgetSite,    kAddrVegClUpdateStart, kAddrVegClUpdateEnd, kSigVegSimBudget,    sizeof(kSigVegSimBudget),    &OnVegClSimBudgetMid,      "VegetationSystem::clientUpdateJobWorker sim budget",        true },
+        };
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeVegCalls, 200);
-        if (tx.AddMidVerified(
-                g_vegClUpdateLoopHook,
-                kAddrVegClUpdateLoopCond,
-                kSigVegLoopCond,
-                sizeof(kSigVegLoopCond),
-                &OnVegClUpdateLoopCondMid,
-                "VegetationSystem::clientUpdateJobWorker deactivation loop") &&
-            tx.AddMidVerified(
-                g_vegClEffectBudgetHook,
-                kAddrVegClEffectBudgetSite,
-                kSigVegEffectBudget,
-                sizeof(kSigVegEffectBudget),
-                &OnVegClEffectBudgetMid,
-                "VegetationSystem::clientUpdateJobWorker effect budget") &&
-            tx.AddMidVerified(
-                g_vegClSimBudgetHook,
-                kAddrVegClSimBudgetSite,
-                kSigVegSimBudget,
-                sizeof(kSigVegSimBudget),
-                &OnVegClSimBudgetMid,
-                "VegetationSystem::clientUpdateJobWorker sim budget") &&
+        if (tx.AddMidTable(kVegMidHooks, std::size(kVegMidHooks)) &&
             tx.AddBytePatchVerified(
                 kAddrVegClUpdateEntryJae,
                 kOrigVegEntryJae,

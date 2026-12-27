@@ -2,12 +2,14 @@
 #include "frostbite/BlueprintPatcher.h"
 
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "core/ThreadSlotTable.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -190,7 +192,7 @@ struct EntityBusCacheEntry {
 #pragma warning(push)
 #pragma warning(disable : 4324) // structure was padded due to alignment specifier
 struct alignas(64) ThreadEntityBusCacheBank {
-    std::atomic<DWORD> ownerTid{0};
+    std::atomic<DWORD> tid{0};
     SRWLOCK            lock = SRWLOCK_INIT;
     EntityBusCacheEntry entries[8]{};
 };
@@ -198,7 +200,7 @@ struct alignas(64) ThreadEntityBusCacheBank {
 
 static_assert(std::atomic<DWORD>::is_always_lock_free);
 static_assert(std::is_trivially_destructible_v<ThreadEntityBusCacheBank>);
-ThreadEntityBusCacheBank g_entityBusCacheBanks[64]{};
+ru::ThreadSlotTable<ThreadEntityBusCacheBank, 64> g_entityBusCacheBanks{};
 std::atomic<uint64_t>    g_entityBusCacheEpoch{1};
 std::atomic<uint32_t>    g_entityBusVictimCursor{0};
 
@@ -207,26 +209,13 @@ ThreadEntityBusCacheBank* AcquireThreadEntityBusCacheBank() noexcept {
     if (tid == 0) {
         return nullptr;
     }
-    for (DWORD probe = 0; probe < 4U; ++probe) {
-        ThreadEntityBusCacheBank& bank =
-            g_entityBusCacheBanks[((tid * 2654435761U) + probe) & 63U];
-        DWORD owner = bank.ownerTid.load(std::memory_order_acquire);
-        if (owner == tid) {
-            return &bank;
-        }
-        if (owner == 0 &&
-            bank.ownerTid.compare_exchange_strong(
-                owner, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            return &bank;
-        }
-        if (owner == tid) {
-            return &bank;
-        }
+    if (ThreadEntityBusCacheBank* bank = g_entityBusCacheBanks.Acquire(tid)) {
+        return bank;
     }
     // Reuse banks round-robin past 64 threads; TryAcquireSRWLockExclusive protects bank.entries.
     const uint32_t victimIdx = g_entityBusVictimCursor.fetch_add(1U, std::memory_order_relaxed) & 63U;
     ThreadEntityBusCacheBank& victim = g_entityBusCacheBanks[victimIdx];
-    victim.ownerTid.store(tid, std::memory_order_release);
+    victim.tid.store(tid, std::memory_order_release);
     return &victim;
 }
 
@@ -285,7 +274,7 @@ bool SafeReadI32Seh(uintptr_t addr, fb::s32& outVal) noexcept {
 }
 
 bool SafeTouchSpanSeh(uintptr_t addr, size_t byteLen) noexcept {
-    if (!IsPlausibleUserAddr(addr) || byteLen == 0 || addr > 0x00007FFFFFFEFFFFULL - byteLen) {
+    if (!IsPlausibleUserAddr(addr) || byteLen == 0 || addr > ru::seh::kMaxUserAddr - byteLen) {
         return false;
     }
     __try {
@@ -1446,7 +1435,7 @@ void OnFullEntityBusCtor(SafetyHookContext& ctx) {
     // NOTE: SafetyHookMid's x64 stub (external/safetyhook/safetyhook.cpp:745-746, 840-841) executes
     // `push qword ptr [rip+0x15f]` (pushing trampoline RIP) BEFORE `push rsp` (0x54), and restores
     // via `pop rsp; ret`, so `entryRsp == ctx.rsp + 0x08` ([ctx.rsp + 0x30] & [ctx.rsp + 0x38]).
-    if (ctx.rsp != 0 && ctx.rsp <= 0x00007FFFFFFEFFFFULL - 0x40ULL) {
+    if (ctx.rsp != 0 && ctx.rsp <= ru::seh::kMaxUserAddr - 0x40ULL) {
         const uintptr_t entryRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
         uintptr_t stackCreator = 0;
         uintptr_t stackDataBus = 0;

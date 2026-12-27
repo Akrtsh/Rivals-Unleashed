@@ -76,8 +76,6 @@ constexpr uint8_t kSigSessionStatsUpdaterReg[16]       = {
 constexpr uint8_t kExpectedSessionStatsPass2[4]        = { 0x44, 0x8D, 0x42, 0x02 }; // lea r8d, [rdx + 2] (PostFrame)
 constexpr uint8_t kPatchedSessionStatsPass1[4]         = { 0x44, 0x8D, 0x42, 0x01 }; // lea r8d, [rdx + 1] (PostSim)
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookMid>    g_gameTimeMode4ClampHook{};
 ru::NoDestruct<SafetyHookInline> g_gameTimeWindowVisibleHook{};

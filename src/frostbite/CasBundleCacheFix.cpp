@@ -2,10 +2,12 @@
 #include "frostbite/CasBundleCacheFix.h"
 
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "core/ThreadSlotTable.h"
 #include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
@@ -204,7 +206,6 @@ using FnNativeFileSkip   = void(__fastcall*)(void* self, int64_t delta);
 using FnNativeFileSetPos = int64_t(__fastcall*)(void* self, int64_t pos);
 using FnNativeFileGetPos = int64_t(__fastcall*)(void* self);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_getPrimaryHook{};
 ru::NoDestruct<SafetyHookInline> g_getDeltaHook{};
 ru::NoDestruct<SafetyHookInline> g_casBufDtorHook{};
@@ -265,25 +266,14 @@ struct alignas(64) SubStreamTlsSlot {
 static_assert(std::atomic<DWORD>::is_always_lock_free);
 static_assert(std::is_trivially_destructible_v<SubStreamTlsSlot>);
 
-SubStreamTlsSlot      g_subStreamTlsSlots[kMaxSubStreamTlsSlots]{};
+ru::ThreadSlotTable<SubStreamTlsSlot, kMaxSubStreamTlsSlots> g_subStreamTlsSlots{};
 std::atomic<uint32_t> g_subStreamTlsActiveCount{0u};
 
 SubStreamTlsSlot* FindSubStreamTlsSlot() noexcept {
     if (g_subStreamTlsActiveCount.load(std::memory_order_acquire) == 0u) {
         return nullptr;
     }
-    const DWORD tid = GetCurrentThreadId();
-    if (tid == 0u) {
-        return nullptr;
-    }
-    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxSubStreamTlsSlots - 1u);
-    for (size_t probe = 0u; probe < kMaxSubStreamTlsSlots; ++probe) {
-        auto& slot = g_subStreamTlsSlots[(start + probe) & (kMaxSubStreamTlsSlots - 1u)];
-        if (slot.tid.load(std::memory_order_acquire) == tid) {
-            return &slot;
-        }
-    }
-    return nullptr;
+    return g_subStreamTlsSlots.Find(GetCurrentThreadId());
 }
 
 SubStreamTlsSlot* AcquireSubStreamTlsSlot() noexcept {
@@ -291,35 +281,26 @@ SubStreamTlsSlot* AcquireSubStreamTlsSlot() noexcept {
     if (tid == 0u) {
         return nullptr;
     }
-    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxSubStreamTlsSlots - 1u);
     if (g_subStreamTlsActiveCount.load(std::memory_order_acquire) != 0u) {
-        for (size_t probe = 0u; probe < kMaxSubStreamTlsSlots; ++probe) {
-            auto& slot = g_subStreamTlsSlots[(start + probe) & (kMaxSubStreamTlsSlots - 1u)];
-            if (slot.tid.load(std::memory_order_acquire) == tid) {
-                return &slot;
-            }
+        if (SubStreamTlsSlot* existing = g_subStreamTlsSlots.Find(tid)) {
+            return existing;
         }
     }
-    g_subStreamTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
-    for (size_t probe = 0u; probe < kMaxSubStreamTlsSlots; ++probe) {
-        auto& slot = g_subStreamTlsSlots[(start + probe) & (kMaxSubStreamTlsSlots - 1u)];
-        DWORD expected = 0u;
-        if (slot.tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            slot.inSubStreamCtorDepth = 0u;
-            slot.suppressedNativeObj  = nullptr;
-            slot.suppressedNativePos  = 0;
-            return &slot;
-        }
+    SubStreamTlsSlot* slot = g_subStreamTlsSlots.Acquire(tid);
+    if (slot != nullptr) {
+        slot->inSubStreamCtorDepth = 0u;
+        slot->suppressedNativeObj  = nullptr;
+        slot->suppressedNativePos  = 0;
+        g_subStreamTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
     }
-    g_subStreamTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
-    return nullptr;
+    return slot;
 }
 
 void ReleaseSubStreamTlsSlot(SubStreamTlsSlot* slot) noexcept {
     slot->inSubStreamCtorDepth = 0u;
     slot->suppressedNativeObj  = nullptr;
     slot->suppressedNativePos  = 0;
-    slot->tid.store(0u, std::memory_order_release);
+    g_subStreamTlsSlots.Release(slot);
     g_subStreamTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
 }
 
@@ -920,7 +901,8 @@ bool RegisterOrEraseFileSubStream(void* subSelf) {
 
 int64_t __fastcall hkNativeFileSetPos(void* self, int64_t pos);
 
-void* __fastcall hkSubStreamCtor1(void* self, void* inner, uint64_t offset, uint64_t size) {
+template <typename CallOrigFn>
+void* RunSubStreamCtor(CallOrigFn&& callOrig) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCasCalls);
     SubStreamTlsSlot* const slot = AcquireSubStreamTlsSlot();
     void*   prevSuppressedObj = nullptr;
@@ -933,7 +915,7 @@ void* __fastcall hkSubStreamCtor1(void* self, void* inner, uint64_t offset, uint
         ++slot->inSubStreamCtorDepth;
     }
 
-    void* const ret = g_subStreamCtor1Hook->call<void*>(self, inner, offset, size);
+    void* const ret = callOrig();
 
     void*    suppressedObj  = nullptr;
     int64_t  suppressedPos  = 0;
@@ -964,48 +946,12 @@ void* __fastcall hkSubStreamCtor1(void* self, void* inner, uint64_t offset, uint
     return ret;
 }
 
+void* __fastcall hkSubStreamCtor1(void* self, void* inner, uint64_t offset, uint64_t size) {
+    return RunSubStreamCtor([&]() { return g_subStreamCtor1Hook->call<void*>(self, inner, offset, size); });
+}
+
 void* __fastcall hkSubStreamCtor2(void* self, void* inner, uint64_t offset, uint64_t size, uint8_t ownsInner) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCasCalls);
-    SubStreamTlsSlot* const slot = AcquireSubStreamTlsSlot();
-    void*   prevSuppressedObj = nullptr;
-    int64_t prevSuppressedPos = 0;
-    if (slot != nullptr) {
-        prevSuppressedObj         = slot->suppressedNativeObj;
-        prevSuppressedPos         = slot->suppressedNativePos;
-        slot->suppressedNativeObj = nullptr;
-        slot->suppressedNativePos = 0;
-        ++slot->inSubStreamCtorDepth;
-    }
-
-    void* const ret = g_subStreamCtor2Hook->call<void*>(self, inner, offset, size, ownsInner);
-
-    void*    suppressedObj  = nullptr;
-    int64_t  suppressedPos  = 0;
-    uint32_t remainingDepth = 0u;
-    if (slot != nullptr) {
-        --slot->inSubStreamCtorDepth;
-        remainingDepth            = slot->inSubStreamCtorDepth;
-        suppressedObj             = slot->suppressedNativeObj;
-        suppressedPos             = slot->suppressedNativePos;
-        slot->suppressedNativeObj = prevSuppressedObj;
-        slot->suppressedNativePos = prevSuppressedPos;
-        if (slot->inSubStreamCtorDepth == 0u &&
-            slot->suppressedNativeObj == nullptr &&
-            slot->suppressedNativePos == 0) {
-            ReleaseSubStreamTlsSlot(slot);
-        }
-    }
-
-    const bool tracked = (ret != nullptr) ? RegisterOrEraseFileSubStream(ret) : false;
-    if (!tracked && suppressedObj != nullptr) {
-        if (remainingDepth == 0u) {
-            (void)hkNativeFileSetPos(suppressedObj, suppressedPos);
-        } else if (slot != nullptr) {
-            slot->suppressedNativeObj = suppressedObj;
-            slot->suppressedNativePos = suppressedPos;
-        }
-    }
-    return ret;
+    return RunSubStreamCtor([&]() { return g_subStreamCtor2Hook->call<void*>(self, inner, offset, size, ownsInner); });
 }
 
 void* __fastcall hkSubStreamDtor(void* subSelf, uint32_t flags) {
@@ -1582,25 +1528,32 @@ void InstallCasBundleCacheFix() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeCasCalls, 200);
 
+    const ru::hooks::VtablePatchSpec kVtablePatches[] = {
+        { kAddrSubStreamVtReadSlot,    0, reinterpret_cast<void*>(&hkSubStreamRead),     &origSubRead,   "SubStream::read" },
+        { kAddrSubStreamVtGetRemSlot,  0, reinterpret_cast<void*>(&hkSubStreamGetRem),   &origSubGetRem, "SubStream::getRemaining" },
+        { kAddrSubStreamVtSkipSlot,    0, reinterpret_cast<void*>(&hkSubStreamSkip),     &origSubSkip,   "SubStream::skip" },
+        { kAddrSubStreamVtSetPosSlot,  0, reinterpret_cast<void*>(&hkSubStreamSetPos),   &origSubSetPos, "SubStream::setPosition" },
+        { kAddrSubStreamVtGetPosSlot,  0, reinterpret_cast<void*>(&hkSubStreamGetPos),   &origSubGetPos, "SubStream::getPosition" },
+        { kAddrNativeFileVtDtorSlot,   0, reinterpret_cast<void*>(&hkNativeFileDtor),    &origNatDtor,   "NativeFile::dtor" },
+        { kAddrNativeFileVtReadSlot,   0, reinterpret_cast<void*>(&hkNativeFileRead),    &origNatRead,   "NativeFile::read" },
+        { kAddrNativeFileVtSkipSlot,   0, reinterpret_cast<void*>(&hkNativeFileSkip),    &origNatSkip,   "NativeFile::skip" },
+        { kAddrNativeFileVtSetPosSlot, 0, reinterpret_cast<void*>(&hkNativeFileSetPos),  &origNatSetPos, "NativeFile::setPosition" },
+        { kAddrNativeFileVtGetPosSlot, 0, reinterpret_cast<void*>(&hkNativeFileGetPos),  &origNatGetPos, "NativeFile::getPosition" },
+    };
+    const ru::hooks::InlineHookSpec kInlineHooks[] = {
+        { &g_subStreamCtor1Hook, kAddrSubStreamCtor1,      kAddrSubStreamCtor1End,      kSigSubStreamCtor, sizeof(kSigSubStreamCtor), reinterpret_cast<void*>(&hkSubStreamCtor1),         "SubStream::ctor1",             true },
+        { &g_subStreamCtor2Hook, kAddrSubStreamCtor2,      kAddrSubStreamCtor2End,      kSigSubStreamCtor, sizeof(kSigSubStreamCtor), reinterpret_cast<void*>(&hkSubStreamCtor2),         "SubStream::ctor2",             true },
+        { &g_subStreamDtorHook,  kAddrSubStreamDtor,       kAddrSubStreamDtorEnd,       kSigDtor19,        sizeof(kSigDtor19),        reinterpret_cast<void*>(&hkSubStreamDtor),          "SubStream::dtor",              true },
+        { &g_casBufDtorHook,     kAddrCasBundleBufDtor,    kAddrCasBundleBufDtorEnd,    kSigDtor19,        sizeof(kSigDtor19),        reinterpret_cast<void*>(&hkCasBundleBufferDtor),    "CasBundleBuffer::dtor",        true },
+        { &g_getPrimaryHook,     kAddrGetPrimaryBuf,       kAddrGetPrimaryBufEnd,       kSigGetBundleBuf,  sizeof(kSigGetBundleBuf),  reinterpret_cast<void*>(&hkGetPrimaryBundleBuffer), "CasBundleCache::getPrimary",   true },
+        { &g_getDeltaHook,       kAddrGetDeltaBuf,         kAddrGetDeltaBufEnd,         kSigGetBundleBuf,  sizeof(kSigGetBundleBuf),  reinterpret_cast<void*>(&hkGetDeltaBundleBuffer),   "CasBundleCache::getDelta",     true },
+        { &g_openFileHook,       kAddrBundleFsOpenFile,    kAddrBundleFsOpenFileEnd,    kSigOpenFile,      sizeof(kSigOpenFile),      reinterpret_cast<void*>(&hkBundleFsOpenFile),       "BundleFileSystem::openFile",   true },
+        { &g_getFileSizeHook,    kAddrBundleFsGetFileSize, kAddrBundleFsGetFileSizeEnd, kSigGetFileSize,   sizeof(kSigGetFileSize),   reinterpret_cast<void*>(&hkBundleFsGetFileSize),    "BundleFileSystem::getFileSize",true },
+    };
+
     const bool ok =
-        tx.AddVtablePatch(kAddrSubStreamVtReadSlot, reinterpret_cast<void*>(&hkSubStreamRead), &origSubRead, "SubStream::read") &&
-        tx.AddVtablePatch(kAddrSubStreamVtGetRemSlot, reinterpret_cast<void*>(&hkSubStreamGetRem), &origSubGetRem, "SubStream::getRemaining") &&
-        tx.AddVtablePatch(kAddrSubStreamVtSkipSlot, reinterpret_cast<void*>(&hkSubStreamSkip), &origSubSkip, "SubStream::skip") &&
-        tx.AddVtablePatch(kAddrSubStreamVtSetPosSlot, reinterpret_cast<void*>(&hkSubStreamSetPos), &origSubSetPos, "SubStream::setPosition") &&
-        tx.AddVtablePatch(kAddrSubStreamVtGetPosSlot, reinterpret_cast<void*>(&hkSubStreamGetPos), &origSubGetPos, "SubStream::getPosition") &&
-        tx.AddVtablePatch(kAddrNativeFileVtDtorSlot, reinterpret_cast<void*>(&hkNativeFileDtor), &origNatDtor, "NativeFile::dtor") &&
-        tx.AddVtablePatch(kAddrNativeFileVtReadSlot, reinterpret_cast<void*>(&hkNativeFileRead), &origNatRead, "NativeFile::read") &&
-        tx.AddVtablePatch(kAddrNativeFileVtSkipSlot, reinterpret_cast<void*>(&hkNativeFileSkip), &origNatSkip, "NativeFile::skip") &&
-        tx.AddVtablePatch(kAddrNativeFileVtSetPosSlot, reinterpret_cast<void*>(&hkNativeFileSetPos), &origNatSetPos, "NativeFile::setPosition") &&
-        tx.AddVtablePatch(kAddrNativeFileVtGetPosSlot, reinterpret_cast<void*>(&hkNativeFileGetPos), &origNatGetPos, "NativeFile::getPosition") &&
-        tx.AddInlineVerified(g_subStreamCtor1Hook, kAddrSubStreamCtor1, kAddrSubStreamCtor1End, kSigSubStreamCtor, sizeof(kSigSubStreamCtor), reinterpret_cast<void*>(&hkSubStreamCtor1), "SubStream::ctor1", true) &&
-        tx.AddInlineVerified(g_subStreamCtor2Hook, kAddrSubStreamCtor2, kAddrSubStreamCtor2End, kSigSubStreamCtor, sizeof(kSigSubStreamCtor), reinterpret_cast<void*>(&hkSubStreamCtor2), "SubStream::ctor2", true) &&
-        tx.AddInlineVerified(g_subStreamDtorHook, kAddrSubStreamDtor, kAddrSubStreamDtorEnd, kSigDtor19, sizeof(kSigDtor19), reinterpret_cast<void*>(&hkSubStreamDtor), "SubStream::dtor", true) &&
-        tx.AddInlineVerified(g_casBufDtorHook, kAddrCasBundleBufDtor, kAddrCasBundleBufDtorEnd, kSigDtor19, sizeof(kSigDtor19), reinterpret_cast<void*>(&hkCasBundleBufferDtor), "CasBundleBuffer::dtor", true) &&
-        tx.AddInlineVerified(g_getPrimaryHook, kAddrGetPrimaryBuf, kAddrGetPrimaryBufEnd, kSigGetBundleBuf, sizeof(kSigGetBundleBuf), reinterpret_cast<void*>(&hkGetPrimaryBundleBuffer), "CasBundleCache::getPrimary", true) &&
-        tx.AddInlineVerified(g_getDeltaHook, kAddrGetDeltaBuf, kAddrGetDeltaBufEnd, kSigGetBundleBuf, sizeof(kSigGetBundleBuf), reinterpret_cast<void*>(&hkGetDeltaBundleBuffer), "CasBundleCache::getDelta", true) &&
-        tx.AddInlineVerified(g_openFileHook, kAddrBundleFsOpenFile, kAddrBundleFsOpenFileEnd, kSigOpenFile, sizeof(kSigOpenFile), reinterpret_cast<void*>(&hkBundleFsOpenFile), "BundleFileSystem::openFile", true) &&
-        tx.AddInlineVerified(g_getFileSizeHook, kAddrBundleFsGetFileSize, kAddrBundleFsGetFileSizeEnd, kSigGetFileSize, sizeof(kSigGetFileSize), reinterpret_cast<void*>(&hkBundleFsGetFileSize), "BundleFileSystem::getFileSize", true);
+        tx.AddVtablePatchTable(kVtablePatches, std::size(kVtablePatches)) &&
+        tx.AddInlineTable(kInlineHooks, std::size(kInlineHooks));
 
     if (ok) {
         tx.Commit();

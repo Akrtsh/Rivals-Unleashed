@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "core/Time.h"
 #include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 
@@ -125,10 +126,6 @@ constexpr size_t    kAsyncIoBankStride             = 0x478ULL;
 constexpr size_t    kOffAsyncIoBankPending         = 0x08ULL;
 constexpr size_t    kOffAsyncIoBankCompleted       = 0x0CULL;
 
-// Verified code cross-references for loading-mode global pointers (0x141D09F10, 0x141D08BC8).
-constexpr uintptr_t kAddrGetUiSystemRef            = 0x140353CA0ULL;
-constexpr uintptr_t kAddrStreamingGateCheckRef     = 0x14033CCF2ULL;
-
 // 2. fb::Thread::sleep (0x1401341F0 -> 0x1401B4060 -> SleepEx(ms, TRUE)) & 11 verified synchronous
 //    bundle-load / compartment-flush / boot-init polling loops that sleep 5-100 ms (~15.6 ms OS timer
 //    quantum) prior to calling ResourceManager::update (0x140179660) or retrying initialization:
@@ -217,8 +214,6 @@ constexpr uint8_t   kSigCasCatSortMid[12]     = {
 //    - MeshStreamingSettings (ClassInfo 0x141F8D4F0, vft 0x1414E1C20, cached @ *0x141D03670):
 //      MaxPendingLoadCount (+0x3C, Uint32, stock 4 -> 16; MUST NOT exceed 16 due to inline
 //      fixed_vector<uint16_t, 16> [0x20 bytes] @ MeshStreamingManager+0xB4168)
-constexpr uintptr_t kSettingsManagerSingleton     = ru::frostbite::kGlobalSettingsManager;
-constexpr uintptr_t kAddrSettingsGetContainer     = ru::frostbite::kAddrSettingsGetContainer;
 constexpr uintptr_t kGlobalTextureStreamingSetPtr = 0x141D03678ULL;
 constexpr uintptr_t kGlobalMeshStreamingSetPtr    = 0x141D03670ULL;
 
@@ -330,25 +325,15 @@ constexpr uint8_t kSigEaConditionSignal[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
     0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x0F,
 };
-constexpr uint8_t kSigGetUiSystemRef[8] = {
-    0x48, 0x8B, 0x05, 0x69, 0x62, 0x9B, 0x01, 0xC3,
-};
-constexpr uint8_t kSigStreamingGateCheckRef[8] = {
-    0x48, 0x83, 0x3D, 0xCE, 0xBE, 0x9C, 0x01, 0x00,
-};
 constexpr uint8_t kSigThreadSleep[16] = {
     0x48, 0x83, 0xEC, 0x28, 0x8B, 0xC1, 0x48, 0x8D,
     0x4C, 0x24, 0x38, 0x48, 0x89, 0x44, 0x24, 0x38,
-};
-constexpr uint8_t kSigSettingsGetContainer[5] = {
-    0xE9, 0x3B, 0xFF, 0xFF, 0xFF,
 };
 
 // ============================================================================
 // Hook Function Pointer Typedefs & State
 // ============================================================================
 
-using FnSettingsGetCont = void*(__fastcall*)(void* settingsMgr, const fb::ClassInfo* classInfo);
 struct FbThreadDelegate {
     void* ctx;
     void(__fastcall* fn)(void*);
@@ -364,8 +349,6 @@ using FnJobHandleQuery       = uint8_t(__fastcall*)(void* jobHandle);
 using FnJobManagerWait       = void(__fastcall*)(void* jobHandle);
 using FnEaConditionSignal    = uint64_t(__fastcall*)(void* cond, uint64_t broadcast);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookInline> g_casBundleTurboLoopHook{};
 ru::NoDestruct<SafetyHookInline> g_casBundleUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_areAllQueuesIdleHook{};
@@ -422,11 +405,6 @@ HANDLE                 g_casWorkerExitedEvent = nullptr;
 std::atomic<uint64_t>  g_asyncIoDoneSeq{0};
 alignas(16) uint8_t    g_casWorkerThreadStorage[0x98]{};
 
-struct ScopedEngineLoadingHookCall {
-    ScopedEngineLoadingHookCall() noexcept { g_activeHookCalls.fetch_add(1U, std::memory_order_acq_rel); }
-    ~ScopedEngineLoadingHookCall() noexcept { g_activeHookCalls.fetch_sub(1U, std::memory_order_acq_rel); }
-};
-
 // Zero-TLS lock-free per-TID burst counters for Hooked_ThreadSleep (avoids implicit .tls directory
 // hazards on pre-existing engine/server threads and Wine/Proton ASI loaders).
 struct ThreadPollSlot {
@@ -435,11 +413,8 @@ struct ThreadPollSlot {
 };
 ThreadPollSlot g_pollSlots[8]{};
 
-std::once_flag    g_initSyncOnce;
-std::atomic<bool> g_canCallGetContainer{false};
-SRWLOCK           g_settingsSyncLock = SRWLOCK_INIT;
+SRWLOCK              g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<int64_t> g_nextSettingsSyncQpc{0};
-std::atomic<int64_t> g_qpcFrequency{0};
 std::atomic<bool>    g_loggedSettingsBoost{false};
 std::atomic<bool>    g_loggedTerrainBoost{false};
 std::atomic<int>     g_appliedBurstMode{-1}; // -1=unapplied, bit0=burstMode, bit1=allowSparePoolFill
@@ -468,59 +443,19 @@ struct SyncApplyResult {
 // Low-Level Pointer & Settings Sync Helpers
 // ============================================================================
 
-void EnsureLoadingSyncInitialized() {
-    std::call_once(g_initSyncOnce, []() {
-        LARGE_INTEGER freq{};
-        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-            g_qpcFrequency.store(freq.QuadPart, std::memory_order_release);
-        }
-
-        if (mem::IsMemoryReadable(kAddrSettingsGetContainer, sizeof(kSigSettingsGetContainer)) &&
-            std::memcmp(
-                reinterpret_cast<const void*>(kAddrSettingsGetContainer),
-                kSigSettingsGetContainer,
-                sizeof(kSigSettingsGetContainer)) == 0) {
-            g_canCallGetContainer.store(true, std::memory_order_release);
-        }
-    });
-}
-
-uintptr_t QueryValidatedSettingsContainer(const fb::ClassInfo* ci) noexcept {
-    if (!ci || !g_canCallGetContainer.load(std::memory_order_acquire)) {
-        return 0;
-    }
-    // Validate SettingsManager and its hash-table header (+0xA8 buckets, +0xB0 bucketCount)
-    // before calling SettingsManager::getContainer (acquires +0x40 CS; SEH unwind skips unlock under /EHs).
-    uintptr_t settingsMgr = 0;
-    uintptr_t bucketsPtr  = 0;
-    uint32_t bucketCount  = 0;
-    if (!ru::seh::SafeReadPtr(kSettingsManagerSingleton, settingsMgr) ||
-        !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
-        !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
-        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
-        !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
-        bucketCount == 0u || bucketCount > 65536u) {
-        return 0;
-    }
-    const auto getContainer = reinterpret_cast<FnSettingsGetCont>(kAddrSettingsGetContainer);
-    return reinterpret_cast<uintptr_t>(getContainer(reinterpret_cast<void*>(settingsMgr), ci));
-}
-
 bool ApplyLoadingStreamingSettingsSeh(bool burstMode, bool allowSparePoolFill, SyncApplyResult* outResult) noexcept {
     // 1. Resolve TextureStreamingSettings and MeshStreamingSettings pointers outside SEH
     //    so lock-taking SettingsManager::getContainer never runs inside __try.
     uintptr_t texAddr = 0;
     (void)ru::seh::SafeReadPtr(kGlobalTextureStreamingSetPtr, texAddr);
     if (!ru::seh::IsPlausibleUserPtr(texAddr)) {
-        texAddr = QueryValidatedSettingsContainer(
-            reinterpret_cast<const fb::ClassInfo*>(kClassInfoTextureStreamSet));
+        texAddr = QuerySettingsContainerSafe(kClassInfoTextureStreamSet);
     }
 
     uintptr_t meshAddr = 0;
     (void)ru::seh::SafeReadPtr(kGlobalMeshStreamingSetPtr, meshAddr);
     if (!ru::seh::IsPlausibleUserPtr(meshAddr)) {
-        meshAddr = QueryValidatedSettingsContainer(
-            reinterpret_cast<const fb::ClassInfo*>(kClassInfoMeshStreamSet));
+        meshAddr = QuerySettingsContainerSafe(kClassInfoMeshStreamSet);
     }
 
     bool texOk  = false;
@@ -590,8 +525,7 @@ bool ApplyLoadingStreamingSettingsSeh(bool burstMode, bool allowSparePoolFill, S
     }
 
     // 3. TerrainStreamingSettings::ActiveFreeStreamingDataLoadJobCount (8 -> 64 during loads)
-    uintptr_t terAddr = QueryValidatedSettingsContainer(
-        reinterpret_cast<const fb::ClassInfo*>(kClassInfoTerrainStreamSet));
+    uintptr_t terAddr = QuerySettingsContainerSafe(kClassInfoTerrainStreamSet);
     bool terOk = false;
     uintptr_t terVft = 0;
     if (ru::seh::IsPlausibleUserPtr(terAddr) &&
@@ -637,7 +571,7 @@ constexpr bool IsCasLatchWaitState(int32_t state) noexcept {
 }
 
 void OnCasRetireDirectWatermarkMid(SafetyHookContext& ctx) noexcept {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const uintptr_t shardAddr = ctx.rdi;
     const uint64_t  queueIdx  = ctx.rcx;
     if (!ru::seh::IsPlausibleUserPtr(shardAddr) || queueIdx >= 2ULL) {
@@ -967,7 +901,7 @@ void __fastcall CasWorkerThreadMain(void*) {
 }
 
 void __fastcall Hooked_ShutdownResourceManager() {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     g_casWorkerStop.store(true, std::memory_order_seq_cst);
     g_casMgrPtr.store(0ULL, std::memory_order_seq_cst);
     if (g_casWakeEvent != nullptr) {
@@ -996,7 +930,7 @@ void __fastcall Hooked_ShutdownResourceManager() {
 }
 
 void __fastcall Hooked_CasBundleUpdate(void* self) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (g_casWorkerStop.load(std::memory_order_acquire)) {
         if (*g_casBundleUpdateHook) {
             g_casBundleUpdateHook->call<void>(self);
@@ -1084,7 +1018,7 @@ void __fastcall Hooked_CasBundleUpdate(void* self) {
 }
 
 void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (g_casWorkerStop.load(std::memory_order_acquire)) {
         return;
     }
@@ -1104,7 +1038,7 @@ void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
 }
 
 bool __fastcall Hooked_AreAllQueuesIdle(bool flushJobs) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (flushJobs &&
         !g_casWorkerStop.load(std::memory_order_acquire) &&
         g_casWorkerStarted.load(std::memory_order_acquire)) {
@@ -1146,7 +1080,7 @@ uint32_t* __fastcall Hooked_EnqueueChunkReadOp(
     void* rangeArray,
     int32_t rangeCount,
     int32_t priority) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     uint32_t* ret = (*g_enqueueChunkReadOpHook)
         ? g_enqueueChunkReadOpHook->call<uint32_t*>(outHandle, casMgr, chunkGuid, rangeArray, rangeCount, priority)
         : outHandle;
@@ -1155,7 +1089,7 @@ uint32_t* __fastcall Hooked_EnqueueChunkReadOp(
 }
 
 uint8_t __fastcall Hooked_EndChunkRead(uint32_t handle) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const uint8_t ret = (*g_endChunkReadHook)
         ? g_endChunkReadHook->call<uint8_t>(handle)
         : 0u;
@@ -1187,7 +1121,7 @@ uint32_t* __fastcall Hooked_MountBundlesAsync(
     void* extra,
     uint32_t extraCount,
     uint32_t queueIdx) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     uint32_t* ret = (*g_mountBundlesAsyncHook)
         ? g_mountBundlesAsyncHook->call<uint32_t*>(outOpHandle, compartmentId, bundleNames, bundleCount, extra, extraCount, queueIdx)
         : outOpHandle;
@@ -1196,7 +1130,7 @@ uint32_t* __fastcall Hooked_MountBundlesAsync(
 }
 
 uint64_t __fastcall Hooked_AcknowledgeEvent(void* listener) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const uint64_t ret = (*g_acknowledgeEventHook)
         ? g_acknowledgeEventHook->call<uint64_t>(listener)
         : 0ULL;
@@ -1220,7 +1154,7 @@ uint64_t __fastcall Hooked_AcknowledgeEvent(void* listener) {
 // ============================================================================
 
 void __fastcall Hooked_AsyncIoServiceChannel(void* self, void* channel, uint64_t chunkLimit, uint64_t bankIdx) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (*g_asyncIoServiceChannelHook) {
         g_asyncIoServiceChannelHook->call<void>(self, channel, chunkLimit, bankIdx);
     }
@@ -1231,7 +1165,7 @@ void __fastcall Hooked_AsyncIoServiceChannel(void* self, void* channel, uint64_t
 }
 
 void OnAsyncIoWaitCheckMid(SafetyHookContext& ctx) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (!g_engineLoadingOptEnabled.load(std::memory_order_acquire)) {
         return;
     }
@@ -1273,7 +1207,7 @@ void OnAsyncIoWaitCheckMid(SafetyHookContext& ctx) {
 }
 
 void OnAsyncIoCloseWakeMid(SafetyHookContext& ctx) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (!g_engineLoadingOptEnabled.load(std::memory_order_acquire)) {
         return;
     }
@@ -1343,7 +1277,7 @@ uint32_t NextSyncPollCountForCurrentThread() noexcept {
 }
 
 void __fastcall Hooked_ThreadSleep(uint32_t milliseconds) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (g_engineLoadingOptEnabled.load(std::memory_order_acquire)) {
         const auto retAddr = reinterpret_cast<uintptr_t>(_ReturnAddress());
         if (IsVerifiedSyncBundlePollCaller(retAddr)) {
@@ -1409,7 +1343,7 @@ void FlushSkippedLoadingDeltas(SafetyHookContext& ctx, int64_t nowQpc, int64_t f
 }
 
 void OnGameTimeMode0WaitMid(SafetyHookContext& ctx) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (!g_engineLoadingOptEnabled.load(std::memory_order_acquire)) {
         ru::state::SetMode0LoadingActive(false);
         return;
@@ -1450,7 +1384,7 @@ void OnGameTimeMode0WaitMid(SafetyHookContext& ctx) {
 }
 
 void OnGameTimeMode4LoadingUncapMid(SafetyHookContext& ctx) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     ru::state::SetMode0LoadingActive(false);
     if (!g_engineLoadingOptEnabled.load(std::memory_order_acquire)) {
         return;
@@ -1475,7 +1409,7 @@ void OnGameTimeMode4LoadingUncapMid(SafetyHookContext& ctx) {
 }
 
 void OnGameRendererLoadingGateMid(SafetyHookContext& ctx) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if ((ctx.r12 & 0xFFULL) != 0ULL || (ctx.r14 & 0xFFULL) == 0ULL) {
         return;
     }
@@ -1486,7 +1420,7 @@ void OnGameRendererLoadingGateMid(SafetyHookContext& ctx) {
     if (!loadingCap) {
         g_nextLoadingVisualQpc.store(0, std::memory_order_relaxed);
         int64_t exitNowQpc = 0;
-        const int64_t exitFreq = g_qpcFrequency.load(std::memory_order_acquire);
+        const int64_t exitFreq = ru::time::QpcFreq();
         LARGE_INTEGER exitNowLi{};
         if (exitFreq > 0 && g_lastDrawnLoadingQpc > 0 && QueryPerformanceCounter(&exitNowLi)) {
             exitNowQpc = exitNowLi.QuadPart;
@@ -1496,8 +1430,7 @@ void OnGameRendererLoadingGateMid(SafetyHookContext& ctx) {
         return;
     }
 
-    EnsureLoadingSyncInitialized();
-    const int64_t freq = g_qpcFrequency.load(std::memory_order_acquire);
+    const int64_t freq = ru::time::QpcFreq();
     LARGE_INTEGER nowLi{};
     if (freq <= 0 || !QueryPerformanceCounter(&nowLi)) {
         FlushSkippedLoadingDeltas(ctx, 0, 0);
@@ -1600,7 +1533,7 @@ bool PopulateCasSha1EntriesSeh(
 }
 
 void OnCasCatSortMid(SafetyHookContext& ctx) {
-    ScopedEngineLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (!g_engineLoadingOptEnabled.load(std::memory_order_acquire)) {
         return;
     }
@@ -1634,8 +1567,7 @@ void OnCasCatSortMid(SafetyHookContext& ctx) {
         return;
     }
 
-    EnsureLoadingSyncInitialized();
-    const int64_t freq = g_qpcFrequency.load(std::memory_order_acquire);
+    const int64_t freq = ru::time::QpcFreq();
     LARGE_INTEGER t0{};
     LARGE_INTEGER t1{};
     (void)QueryPerformanceCounter(&t0);
@@ -1740,11 +1672,9 @@ void SyncLoadingStreamingSettings(bool burstMode, bool allowSparePoolFill) noexc
         return;
     }
 
-    EnsureLoadingSyncInitialized();
-
     // Throttle retries during early boot before containers exist; apply mode transitions immediately.
     if (appliedMode == desiredMode && !ready) {
-        const int64_t freq = g_qpcFrequency.load(std::memory_order_acquire);
+        const int64_t freq = ru::time::QpcFreq();
         LARGE_INTEGER now{};
         if (freq > 0 && QueryPerformanceCounter(&now)) {
             int64_t nextAllowed = g_nextSettingsSyncQpc.load(std::memory_order_relaxed);
@@ -1843,12 +1773,6 @@ void InstallEngineLoadingOpt() noexcept {
     // ------------------------------------------------------------------------
     // Group A: CasBundleReadManager dedicated worker + streaming settings sync
     // ------------------------------------------------------------------------
-    const bool turboGlobalsOk =
-        mem::IsMemoryReadable(kAddrGetUiSystemRef, sizeof(kSigGetUiSystemRef)) &&
-        mem::IsMemoryReadable(kAddrStreamingGateCheckRef, sizeof(kSigStreamingGateCheckRef)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrGetUiSystemRef), kSigGetUiSystemRef, sizeof(kSigGetUiSystemRef)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrStreamingGateCheckRef), kSigStreamingGateCheckRef, sizeof(kSigStreamingGateCheckRef)) == 0;
-
     const bool casAsyncHelpersOk =
         mem::IsMemoryReadable(kAddrCasStateTable, sizeof(uintptr_t) * static_cast<size_t>(kCasStateCount)) &&
         mem::IsMemoryReadable(kAddrCasPumpEpilogue, sizeof(kSigCasPumpEpilogue)) &&
@@ -1870,13 +1794,8 @@ void InstallEngineLoadingOpt() noexcept {
         std::memcmp(reinterpret_cast<const void*>(kAddrJobHandleIsDone), kSigJobHandleIsDone, sizeof(kSigJobHandleIsDone)) == 0 &&
         std::memcmp(reinterpret_cast<const void*>(kAddrJobManagerWaitForJob), kSigJobManagerWaitForJob, sizeof(kSigJobManagerWaitForJob)) == 0;
 
-    if (turboGlobalsOk &&
-        ru::hooks::VerifyFunctionPdata(kAddrCasBundleTurboLoop, kAddrCasBundleTurboLoopEnd, "EngineLoadingOpt(CasBundleTurboLoop)", true) &&
-        ru::hooks::VerifyFunctionPdata(kAddrCasBundleUpdate, kAddrCasBundleUpdateEnd, "EngineLoadingOpt(CasBundleUpdate)", true) &&
-        mem::IsMemoryReadable(kAddrCasBundleTurboLoop, sizeof(kSigCasBundleTurboLoop)) &&
-        mem::IsMemoryReadable(kAddrCasBundleUpdate, sizeof(kSigCasBundleUpdate)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrCasBundleTurboLoop), kSigCasBundleTurboLoop, sizeof(kSigCasBundleTurboLoop)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrCasBundleUpdate), kSigCasBundleUpdate, sizeof(kSigCasBundleUpdate)) == 0) {
+    if (ru::hooks::VerifyFunctionPdataAndPrologue(kAddrCasBundleTurboLoop, kAddrCasBundleTurboLoopEnd, kSigCasBundleTurboLoop, sizeof(kSigCasBundleTurboLoop), "EngineLoadingOpt(CasBundleTurboLoop)", true) &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(kAddrCasBundleUpdate, kAddrCasBundleUpdateEnd, kSigCasBundleUpdate, sizeof(kSigCasBundleUpdate), "EngineLoadingOpt(CasBundleUpdate)", true)) {
         ru::hooks::HookTransaction txA;
         txA.SetDrainCounter(&g_activeHookCalls, 200);
         const bool baseOk =
@@ -1892,61 +1811,16 @@ void InstallEngineLoadingOpt() noexcept {
                 "EngineLoadingOpt(CasBundleUpdate)");
         bool wakeOk = false;
         if (baseOk && casAsyncHelpersOk) {
+            const ru::hooks::InlineHookSpec kCasWakeInlines[] = {
+                { &g_areAllQueuesIdleHook,   kAddrAreAllQueuesIdle,        kAddrAreAllQueuesIdleEnd,        kSigAreAllQueuesIdle,        sizeof(kSigAreAllQueuesIdle),        reinterpret_cast<void*>(&Hooked_AreAllQueuesIdle),   "EngineLoadingOpt(ResourceManager::areAllQueuesIdle)",         true },
+                { &g_enqueueChunkReadOpHook, kAddrEnqueueChunkReadOp,      kAddrEnqueueChunkReadOpEnd,      kSigEnqueueChunkReadOp,      sizeof(kSigEnqueueChunkReadOp),      reinterpret_cast<void*>(&Hooked_EnqueueChunkReadOp), "EngineLoadingOpt(ChunkLoader::enqueueChunkReadOp)",           true },
+                { &g_endChunkReadHook,       kAddrEndChunkRead,            kAddrEndChunkReadEnd,            kSigEndChunkRead,            sizeof(kSigEndChunkRead),            reinterpret_cast<void*>(&Hooked_EndChunkRead),       "EngineLoadingOpt(ResourceManager_endChunkRead)",              true },
+                { &g_mountBundlesAsyncHook,  kAddrMountBundlesAsync,       kAddrMountBundlesAsyncEnd,       kSigMountBundlesAsync,       sizeof(kSigMountBundlesAsync),       reinterpret_cast<void*>(&Hooked_MountBundlesAsync),  "EngineLoadingOpt(ResourceManager::mountBundlesAsync)",        true },
+                { &g_acknowledgeEventHook,   kAddrAcknowledgeEvent,        kAddrAcknowledgeEventEnd,        kSigAcknowledgeEvent,        sizeof(kSigAcknowledgeEvent),        reinterpret_cast<void*>(&Hooked_AcknowledgeEvent),   "EngineLoadingOpt(ResourceCompartmentListener::acknowledgeEvent)", true },
+                { &g_shutdownResourceMgrHook,kAddrShutdownResourceManager, kAddrShutdownResourceManagerEnd, kSigShutdownResourceManager, sizeof(kSigShutdownResourceManager), reinterpret_cast<void*>(&Hooked_ShutdownResourceManager), "EngineLoadingOpt(ResourceManager::shutdown)",             true },
+            };
             wakeOk =
-                txA.AddInlineVerified(
-                    g_areAllQueuesIdleHook,
-                    kAddrAreAllQueuesIdle,
-                    kAddrAreAllQueuesIdleEnd,
-                    kSigAreAllQueuesIdle,
-                    sizeof(kSigAreAllQueuesIdle),
-                    reinterpret_cast<void*>(&Hooked_AreAllQueuesIdle),
-                    "EngineLoadingOpt(ResourceManager::areAllQueuesIdle)",
-                    true) &&
-                txA.AddInlineVerified(
-                    g_enqueueChunkReadOpHook,
-                    kAddrEnqueueChunkReadOp,
-                    kAddrEnqueueChunkReadOpEnd,
-                    kSigEnqueueChunkReadOp,
-                    sizeof(kSigEnqueueChunkReadOp),
-                    reinterpret_cast<void*>(&Hooked_EnqueueChunkReadOp),
-                    "EngineLoadingOpt(ChunkLoader::enqueueChunkReadOp)",
-                    true) &&
-                txA.AddInlineVerified(
-                    g_endChunkReadHook,
-                    kAddrEndChunkRead,
-                    kAddrEndChunkReadEnd,
-                    kSigEndChunkRead,
-                    sizeof(kSigEndChunkRead),
-                    reinterpret_cast<void*>(&Hooked_EndChunkRead),
-                    "EngineLoadingOpt(ResourceManager_endChunkRead)",
-                    true) &&
-                txA.AddInlineVerified(
-                    g_mountBundlesAsyncHook,
-                    kAddrMountBundlesAsync,
-                    kAddrMountBundlesAsyncEnd,
-                    kSigMountBundlesAsync,
-                    sizeof(kSigMountBundlesAsync),
-                    reinterpret_cast<void*>(&Hooked_MountBundlesAsync),
-                    "EngineLoadingOpt(ResourceManager::mountBundlesAsync)",
-                    true) &&
-                txA.AddInlineVerified(
-                    g_acknowledgeEventHook,
-                    kAddrAcknowledgeEvent,
-                    kAddrAcknowledgeEventEnd,
-                    kSigAcknowledgeEvent,
-                    sizeof(kSigAcknowledgeEvent),
-                    reinterpret_cast<void*>(&Hooked_AcknowledgeEvent),
-                    "EngineLoadingOpt(ResourceCompartmentListener::acknowledgeEvent)",
-                    true) &&
-                txA.AddInlineVerified(
-                    g_shutdownResourceMgrHook,
-                    kAddrShutdownResourceManager,
-                    kAddrShutdownResourceManagerEnd,
-                    kSigShutdownResourceManager,
-                    sizeof(kSigShutdownResourceManager),
-                    reinterpret_cast<void*>(&Hooked_ShutdownResourceManager),
-                    "EngineLoadingOpt(ResourceManager::shutdown)",
-                    true) &&
+                txA.AddInlineTable(kCasWakeInlines, std::size(kCasWakeInlines)) &&
                 txA.AddMidVerified(
                     g_casRetireDirectWatermarkHook,
                     kAddrCasRetireDirectWatermarkMid,
@@ -2085,31 +1959,15 @@ void InstallEngineLoadingOpt() noexcept {
     // Group B2: Decoupled loading (uncapped ticks, phase-locked 30 FPS visuals)
     // ------------------------------------------------------------------------
     bool mode0FastInstalled = false;
-    if (ru::hooks::VerifyFunctionPdata(kAddrGameTimeTick, kAddrGameTimeTickEnd, "EngineLoadingOpt(GameTime::tick)", true) &&
-        ru::hooks::VerifyFunctionPdata(kAddrGameRendererCreateUpdateJob, kAddrGameRendererCreateUpdateJobEnd, "EngineLoadingOpt(GameRenderer::createUpdateJob)", true)) {
+    {
+        const ru::hooks::MidHookSpec kLoadingMidHooks[] = {
+            { &g_gameTimeMode0WaitHook,         kAddrGameTimeMode0Wait,         kAddrGameTimeTick,                kAddrGameTimeTickEnd,                kSigGameTimeMode0Wait,         sizeof(kSigGameTimeMode0Wait),         &OnGameTimeMode0WaitMid,         "EngineLoadingOpt(GameTime::tick Mode 0 uncap)",                 true },
+            { &g_gameTimeMode4LoadingUncapHook, kAddrGameTimeMode4LoadingUncap, kAddrGameTimeTick,                kAddrGameTimeTickEnd,                kSigGameTimeMode4LoadingUncap, sizeof(kSigGameTimeMode4LoadingUncap), &OnGameTimeMode4LoadingUncapMid, "EngineLoadingOpt(GameTime::tick Mode 4 loading uncap)",         true },
+            { &g_gameRendererLoadingGateHook,   kAddrGameRendererLoadingGateMid, kAddrGameRendererCreateUpdateJob, kAddrGameRendererCreateUpdateJobEnd, kSigGameRendererLoadingGate,   sizeof(kSigGameRendererLoadingGate),   &OnGameRendererLoadingGateMid,   "EngineLoadingOpt(GameRenderer::createUpdateJob 30 FPS loading gate)", true },
+        };
         ru::hooks::HookTransaction txM0;
         txM0.SetDrainCounter(&g_activeHookCalls, 200);
-        if (txM0.AddMidVerified(
-                g_gameTimeMode0WaitHook,
-                kAddrGameTimeMode0Wait,
-                kSigGameTimeMode0Wait,
-                sizeof(kSigGameTimeMode0Wait),
-                &OnGameTimeMode0WaitMid,
-                "EngineLoadingOpt(GameTime::tick Mode 0 uncap)") &&
-            txM0.AddMidVerified(
-                g_gameTimeMode4LoadingUncapHook,
-                kAddrGameTimeMode4LoadingUncap,
-                kSigGameTimeMode4LoadingUncap,
-                sizeof(kSigGameTimeMode4LoadingUncap),
-                &OnGameTimeMode4LoadingUncapMid,
-                "EngineLoadingOpt(GameTime::tick Mode 4 loading uncap)") &&
-            txM0.AddMidVerified(
-                g_gameRendererLoadingGateHook,
-                kAddrGameRendererLoadingGateMid,
-                kSigGameRendererLoadingGate,
-                sizeof(kSigGameRendererLoadingGate),
-                &OnGameRendererLoadingGateMid,
-                "EngineLoadingOpt(GameRenderer::createUpdateJob 30 FPS loading gate)")) {
+        if (txM0.AddMidTable(kLoadingMidHooks, std::size(kLoadingMidHooks))) {
             txM0.Commit();
             mode0FastInstalled = true;
             ++installedGroupCount;
@@ -2118,8 +1976,6 @@ void InstallEngineLoadingOpt() noexcept {
             txM0.Rollback();
             log::Warn("EngineLoadingOpt: Decoupled loading hook verification failed; rolled back.");
         }
-    } else {
-        log::Warn("EngineLoadingOpt: Decoupled loading .pdata mismatch; skipping loading visual lock.");
     }
     g_decoupledLoadingInstalled.store(mode0FastInstalled, std::memory_order_release);
 

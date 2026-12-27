@@ -75,7 +75,6 @@ void (*g_onEngineReadyCallback)() = nullptr;
 std::once_flag g_engineReadyOnce;
 std::atomic<bool> g_engineReadyFired{false};
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid>    g_executionContextHook{};
 std::atomic<uint32_t>            g_activeEngineSettingsCalls{0};
 

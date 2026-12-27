@@ -5,6 +5,7 @@
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "core/ThreadSlotTable.h"
 
 #include <intrin.h>
 #include <windows.h>
@@ -20,8 +21,6 @@
 
 namespace ru::frostbite {
 namespace {
-
-constexpr uintptr_t kSafetyHookMidRspShift = ru::hooks::kSafetyHookMidRspShift;
 
 // Static fb::CoreSettings block (.data):
 //   +0x00 (0x141A7A170): int32 ProcessorCount        = -1
@@ -158,25 +157,14 @@ struct alignas(64) JobAffinityTlsSlot {
 static_assert(std::atomic<DWORD>::is_always_lock_free);
 static_assert(std::is_trivially_destructible_v<JobAffinityTlsSlot>);
 
-JobAffinityTlsSlot    g_jobAffinityTlsSlots[kMaxJobAffinityTlsSlots]{};
+ru::ThreadSlotTable<JobAffinityTlsSlot, kMaxJobAffinityTlsSlots> g_jobAffinityTlsSlots{};
 std::atomic<uint32_t> g_jobAffinityTlsActiveCount{0u};
 
 JobAffinityTlsSlot* FindJobAffinityTlsSlot() noexcept {
     if (g_jobAffinityTlsActiveCount.load(std::memory_order_acquire) == 0u) {
         return nullptr;
     }
-    const DWORD tid = GetCurrentThreadId();
-    if (tid == 0u) {
-        return nullptr;
-    }
-    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxJobAffinityTlsSlots - 1u);
-    for (size_t probe = 0u; probe < kMaxJobAffinityTlsSlots; ++probe) {
-        auto& slot = g_jobAffinityTlsSlots[(start + probe) & (kMaxJobAffinityTlsSlots - 1u)];
-        if (slot.tid.load(std::memory_order_acquire) == tid) {
-            return &slot;
-        }
-    }
-    return nullptr;
+    return g_jobAffinityTlsSlots.Find(GetCurrentThreadId());
 }
 
 JobAffinityTlsSlot* AcquireJobAffinityTlsSlot() noexcept {
@@ -184,33 +172,24 @@ JobAffinityTlsSlot* AcquireJobAffinityTlsSlot() noexcept {
     if (tid == 0u) {
         return nullptr;
     }
-    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxJobAffinityTlsSlots - 1u);
     if (g_jobAffinityTlsActiveCount.load(std::memory_order_acquire) != 0u) {
-        for (size_t probe = 0u; probe < kMaxJobAffinityTlsSlots; ++probe) {
-            auto& slot = g_jobAffinityTlsSlots[(start + probe) & (kMaxJobAffinityTlsSlots - 1u)];
-            if (slot.tid.load(std::memory_order_acquire) == tid) {
-                return &slot;
-            }
+        if (JobAffinityTlsSlot* existing = g_jobAffinityTlsSlots.Find(tid)) {
+            return existing;
         }
     }
-    g_jobAffinityTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
-    for (size_t probe = 0u; probe < kMaxJobAffinityTlsSlots; ++probe) {
-        auto& slot = g_jobAffinityTlsSlots[(start + probe) & (kMaxJobAffinityTlsSlots - 1u)];
-        DWORD expected = 0u;
-        if (slot.tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            slot.depth = 0u;
-            slot.mask  = 0u;
-            return &slot;
-        }
+    JobAffinityTlsSlot* slot = g_jobAffinityTlsSlots.Acquire(tid);
+    if (slot != nullptr) {
+        slot->depth = 0u;
+        slot->mask  = 0u;
+        g_jobAffinityTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
     }
-    g_jobAffinityTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
-    return nullptr;
+    return slot;
 }
 
 void ReleaseJobAffinityTlsSlot(JobAffinityTlsSlot* slot) noexcept {
     slot->depth = 0u;
     slot->mask  = 0u;
-    slot->tid.store(0u, std::memory_order_release);
+    g_jobAffinityTlsSlots.Release(slot);
     g_jobAffinityTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
 }
 
@@ -470,7 +449,7 @@ void __fastcall Hooked_WaitForJobImpl(void* jobHandle) noexcept {
 
 void OnJobManagerAddWorkerMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
-    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
     const uint32_t workerIdx = static_cast<uint32_t>(ctx.rbx & 0xFFFFFFFFULL);
     const uint32_t totalSlots = static_cast<uint32_t>(ctx.rsi & 0xFFFFFFFFULL);
     if (totalSlots >= 2u) {

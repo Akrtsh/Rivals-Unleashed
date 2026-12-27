@@ -9,6 +9,8 @@
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "core/ThreadSlotTable.h"
+#include "core/Time.h"
 
 #include <windows.h>
 
@@ -72,7 +74,6 @@ constexpr uintptr_t kAddrVisualTerrainExtrapSite  = 0x140628965ULL;
 
 constexpr float     kIndirOriginSentinel        = -1.0e9f;
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_terrainVtRetire1Hook{};
 ru::NoDestruct<SafetyHookMid> g_terrainVtRetire2Hook{};
 ru::NoDestruct<SafetyHookMid> g_terrainStreamingRetireHook{};
@@ -105,7 +106,7 @@ static_assert(std::atomic<uint32_t>::is_always_lock_free);
 static_assert(std::atomic<uint8_t>::is_always_lock_free);
 static_assert(std::is_trivially_destructible_v<TerrainCommitTlsSlot>);
 
-TerrainCommitTlsSlot  g_terrainCommitTlsSlots[kMaxTerrainCommitTlsSlots]{};
+ru::ThreadSlotTable<TerrainCommitTlsSlot, kMaxTerrainCommitTlsSlots> g_terrainCommitTlsSlots{};
 std::atomic<uint32_t> g_terrainCommitTlsActiveCount{0u};
 std::atomic<int64_t>  g_terrainCommitStaleTicks{0};
 
@@ -113,18 +114,7 @@ TerrainCommitTlsSlot* FindTerrainCommitTlsSlot() noexcept {
     if (g_terrainCommitTlsActiveCount.load(std::memory_order_acquire) == 0u) {
         return nullptr;
     }
-    const DWORD tid = GetCurrentThreadId();
-    if (tid == 0u) {
-        return nullptr;
-    }
-    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxTerrainCommitTlsSlots - 1u);
-    for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
-        auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
-        if (slot.tid.load(std::memory_order_acquire) == tid) {
-            return &slot;
-        }
-    }
-    return nullptr;
+    return g_terrainCommitTlsSlots.Find(GetCurrentThreadId());
 }
 
 TerrainCommitTlsSlot* AcquireTerrainCommitTlsSlot(int64_t nowQpc) noexcept {
@@ -132,45 +122,28 @@ TerrainCommitTlsSlot* AcquireTerrainCommitTlsSlot(int64_t nowQpc) noexcept {
     if (tid == 0u) {
         return nullptr;
     }
-    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxTerrainCommitTlsSlots - 1u);
     if (g_terrainCommitTlsActiveCount.load(std::memory_order_acquire) != 0u) {
-        for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
-            auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
-            if (slot.tid.load(std::memory_order_acquire) == tid) {
-                return &slot;
-            }
+        if (TerrainCommitTlsSlot* existing = g_terrainCommitTlsSlots.Find(tid)) {
+            return existing;
         }
     }
-    g_terrainCommitTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
-    for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
-        auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
-        DWORD expected = 0u;
-        if (slot.tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            slot.deadlineQpc.store(0, std::memory_order_relaxed);
-            slot.count.store(0u, std::memory_order_relaxed);
-            slot.exceeded.store(0u, std::memory_order_relaxed);
-            return &slot;
-        }
-    }
-    g_terrainCommitTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
-
-    // TerrainStreamingTree::updateInternal has no exit hook, so recycle slots whose deadline expired >10 s ago.
     const int64_t staleTicks = g_terrainCommitStaleTicks.load(std::memory_order_acquire);
-    if (staleTicks > 0 && nowQpc > 0) {
-        for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
-            auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
-            DWORD owner = slot.tid.load(std::memory_order_acquire);
-            const int64_t dl = slot.deadlineQpc.load(std::memory_order_acquire);
-            if (owner != 0u && dl > 0 && nowQpc > dl && (nowQpc - dl) > staleTicks &&
-                slot.tid.compare_exchange_strong(owner, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                slot.deadlineQpc.store(0, std::memory_order_relaxed);
-                slot.count.store(0u, std::memory_order_relaxed);
-                slot.exceeded.store(0u, std::memory_order_relaxed);
-                return &slot;
+    TerrainCommitTlsSlot* slot = g_terrainCommitTlsSlots.AcquireOrRecycle(
+        tid,
+        [staleTicks, nowQpc](const TerrainCommitTlsSlot& s) noexcept {
+            if (staleTicks <= 0 || nowQpc <= 0) {
+                return false;
             }
-        }
+            const int64_t dl = s.deadlineQpc.load(std::memory_order_acquire);
+            return dl > 0 && nowQpc > dl && (nowQpc - dl) > staleTicks;
+        });
+    if (slot != nullptr) {
+        slot->deadlineQpc.store(0, std::memory_order_relaxed);
+        slot->count.store(0u, std::memory_order_relaxed);
+        slot->exceeded.store(0u, std::memory_order_relaxed);
+        g_terrainCommitTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
     }
-    return nullptr;
+    return slot;
 }
 
 void ReleaseTerrainCommitTlsSlot() noexcept {
@@ -477,12 +450,10 @@ void InstallTerrainVtFix() {
         0xF3, 0x0F, 0x11, 0x44, 0x24, 0x60,             // movss dword ptr [rsp + 0x60], xmm0
     };
 
-    LARGE_INTEGER freq{};
-    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-        // 0.5 ms per-tree terrain tile commit budget during live driving (>= 1 tile guaranteed).
-        g_terrainCommitBudgetTicks.store(freq.QuadPart / 2000LL, std::memory_order_release);
-        g_terrainCommitStaleTicks.store(freq.QuadPart * 10LL, std::memory_order_release);
-    }
+    const int64_t qpcFreq = ru::time::QpcFreq();
+    // 0.5 ms per-tree terrain tile commit budget during live driving (>= 1 tile guaranteed).
+    g_terrainCommitBudgetTicks.store(qpcFreq / 2000LL, std::memory_order_release);
+    g_terrainCommitStaleTicks.store(qpcFreq * 10LL, std::memory_order_release);
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeTerrainCalls, 200);

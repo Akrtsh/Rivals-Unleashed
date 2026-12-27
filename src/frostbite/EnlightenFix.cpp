@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "core/Time.h"
 
 #include <d3d11.h>
 #include <intrin.h>
@@ -193,8 +194,6 @@ struct AtlasFillBuffer {
     uint8_t             fillByte      = 0u;
 };
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookMid>    g_createEnvTexHook{};
 ru::NoDestruct<SafetyHookMid>    g_createChromaTexHook{};
 ru::NoDestruct<SafetyHookMid>    g_createLumaTexHook{};
@@ -1217,12 +1216,8 @@ void __fastcall Hooked_SyncRadiosityModifiers(void* selfPtr, int8_t skyDirtyMode
         int64_t paceStartQpc  = 0;
         int64_t paceBudgetQpc = 0;
         if (paceNewEntities) {
-            LARGE_INTEGER freq{};
-            LARGE_INTEGER now{};
-            QueryPerformanceFrequency(&freq);
-            QueryPerformanceCounter(&now);
-            paceStartQpc  = now.QuadPart;
-            paceBudgetQpc = freq.QuadPart / 2000; // 0.5 ms budget per frame
+            paceStartQpc  = ru::time::NowQpc();
+            paceBudgetQpc = ru::time::QpcFreq() / 2000; // 0.5 ms budget per frame
         }
         size_t processedNewEntities = 0u;
 
@@ -1587,12 +1582,7 @@ void InstallEnlightenFix() {
 
     // Cache CPUID SIMD detection once with _xgetbv(0) OS AVX validation.
     bool cpuidOk = false;
-    if (ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrDetectCpuSimdStart,
-            kAddrDetectCpuSimdEnd,
-            kSigDetectCpuSimdProlog,
-            sizeof(kSigDetectCpuSimdProlog),
-            "Enlighten::DetectCpuSimdFlags")) {
+    {
         ru::hooks::HookTransaction cpuidTx;
         cpuidTx.SetDrainCounter(&g_activeEnlightenCalls, 200);
         if (cpuidTx.AddInlineVerified(

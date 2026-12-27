@@ -10,6 +10,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "core/Time.h"
 
 #include <windows.h>
 #include <dxgi.h>
@@ -140,7 +141,6 @@ constexpr size_t    kOffMsmSlotLodCount          = 0xBEULL;
 constexpr size_t    kOffMsmSlotLodByteSizeBase   = 0xC8ULL;
 constexpr size_t    kOffMsmSlotPendingLodBase    = 0x108ULL;
 
-constexpr uintptr_t kSafetyHookMidRspShift       = ru::hooks::kSafetyHookMidRspShift;
 constexpr double    kDrivingDmaBytesPerSec       = 192.0 * 1024.0 * 1024.0;
 constexpr int64_t   kDrivingDmaBurstBytes        = 4LL * 1024LL * 1024LL;
 constexpr int64_t   kDrivingDmaDebtFloorBytes    = -4LL * 1024LL * 1024LL;
@@ -212,8 +212,6 @@ constexpr uint32_t kTsmSlotCap               = 0x2000u;    // 8,192 dual-ended p
 
 using FnMutexOp = void(__fastcall*)(void*);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookMid>    g_tsmAllocHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmPendingPushHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmUnregHandleHook{};
@@ -240,7 +238,6 @@ ru::NoDestruct<SafetyHookMid>    g_uiTexCacheEvictHook{};
 std::atomic<uint32_t> g_activePoolCalls{0u};
 std::atomic<bool>     g_uploadItemIsCancelledUpdate{false};
 std::atomic<bool>     g_uploadRestoreZeroR14b{false};
-std::atomic<int64_t>  g_qpcFreq{0};
 std::atomic<int64_t>  g_uploadBudgetTicks{0};
 std::atomic<int64_t>  g_uploadDeadlineQpc{0};
 std::atomic<int64_t>  g_uploadLastTickQpc{0};
@@ -664,7 +661,7 @@ void OnTsmUploadsBudgetMid(SafetyHookContext& ctx) noexcept {
     g_uploadItemIsCancelledUpdate.store(false, std::memory_order_relaxed);
     g_uploadRestoreZeroR14b.store(false, std::memory_order_relaxed);
 
-    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
     const int64_t now = NowQpc();
     if (!ShouldPaceDrivingStreaming()) {
         // Use the engine's unlimited sentinels (0 bytes, 0 creates) outside active driving so
@@ -679,7 +676,7 @@ void OnTsmUploadsBudgetMid(SafetyHookContext& ctx) noexcept {
     }
 
     int64_t tokens = g_dmaTokenBytes.load(std::memory_order_relaxed);
-    const int64_t freq = g_qpcFreq.load(std::memory_order_relaxed);
+    const int64_t freq = ru::time::QpcFreq();
     const int64_t prev = g_uploadLastTickQpc.exchange(now, std::memory_order_relaxed);
     if (prev > 0 && now > prev && freq > 0) {
         const double dt = (std::clamp)(
@@ -924,7 +921,7 @@ void OnTsmUploadsPostItem(SafetyHookContext& ctx) noexcept {
             ctx.r14 &= ~0xFFULL;
         } else {
             uint32_t createCap = 0u;
-            (void)ru::seh::SafeReadU32(ctx.rsp + kSafetyHookMidRspShift + 0x30ULL, createCap);
+            (void)ru::seh::SafeReadU32(ctx.rsp + ru::hooks::kSafetyHookMidRspShift + 0x30ULL, createCap);
             const uint32_t newCreates = static_cast<uint32_t>(ctx.r12);
             const uint32_t newBytes   = static_cast<uint32_t>(ctx.r15);
             const bool canContinue =
@@ -1045,7 +1042,7 @@ void OnTsmMipStepMid(SafetyHookContext& ctx) noexcept {
     }
 
     if (bestTarget > static_cast<uint8_t>(curMips + 1u) && accBytes <= 0xFFFFFFFFULL) {
-        const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+        const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
         ctx.rdi = (ctx.rdi & ~0xFFULL) | static_cast<uint64_t>(bestTarget);
         (void)ru::seh::WriteFieldSafeNoProtect<uint8_t>(origRsp + 0x31ULL, bestTarget);
         ctx.r12 = accBytes;
@@ -1218,14 +1215,11 @@ void InstallStreamingPoolFix() {
         log::Warn("StreamingPoolFix: verification or hook install failed; rolled back.");
     }
 
-    LARGE_INTEGER freq{};
-    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-        g_qpcFreq.store(freq.QuadPart, std::memory_order_release);
-        // 1.0 ms render-thread fallback deadline during live driving.
-        g_uploadBudgetTicks.store(freq.QuadPart / 1000LL, std::memory_order_release);
-        // 0.75 ms per-frame mesh LOD commit budget during live driving (>= 1 LOD guaranteed).
-        g_msmBudgetTicks.store((freq.QuadPart * 3LL) / 4000LL, std::memory_order_release);
-    }
+    const int64_t qpcFreq = ru::time::QpcFreq();
+    // 1.0 ms render-thread fallback deadline during live driving.
+    g_uploadBudgetTicks.store(qpcFreq / 1000LL, std::memory_order_release);
+    // 0.75 ms per-frame mesh LOD commit budget during live driving (>= 1 LOD guaranteed).
+    g_msmBudgetTicks.store((qpcFreq * 3LL) / 4000LL, std::memory_order_release);
 
     // VRAM-aware Pool 0 sizing (only affects streamed pool 0, stays < 2 GiB combined).
     static constexpr uint8_t kSigTsmResizePool[16] = {
