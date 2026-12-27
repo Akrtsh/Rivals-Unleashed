@@ -391,14 +391,14 @@ void OnGpuFenceSpinGetDataMid(SafetyHookContext& ctx) noexcept {
     (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x20ULL, kD3d11AsyncGetDataDoNotFlush);
 }
 
-void* __fastcall Hooked_DxConstantBufferPoolCtor(void* self, void* device, void* allocator) {
+void* __fastcall Hooked_DxConstantBufferPoolCtor(void* self, void* arena, void* settings) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
     if (self) {
         // Initialize uninitialized m_frameIndex (+0x28) + padding (+0x2C) before ctor runs.
         (void)ru::seh::WriteFieldSafeNoProtect<uint64_t>(reinterpret_cast<uintptr_t>(self) + 0x28ULL, 0ULL);
     }
     if (*g_cbPoolCtorHook) {
-        return g_cbPoolCtorHook->call<void*>(self, device, allocator);
+        return g_cbPoolCtorHook->call<void*>(self, arena, settings);
     }
     return self;
 }
@@ -895,27 +895,6 @@ void InstallDx11RhiOpt() noexcept {
 
     if (!anyInstalled) {
         g_installed.store(false, std::memory_order_release);
-    }
-}
-
-void __fastcall Hooked_Dx11InitAmdAdl(void* /*self*/) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
-}
-
-void __fastcall Hooked_Dx11DetectMultiGpuTopology(void* self, void* screen) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
-    const bool exclusiveFs = (ru::Config::Get().windowMode == WindowMode::Fullscreen);
-    const int cx = GetSystemMetrics(SM_CXSCREEN);
-    const int cy = GetSystemMetrics(SM_CYSCREEN);
-    const bool possibleSls = exclusiveFs && (cy > 0) && (cx >= cy * 3);
-    if (!possibleSls) {
-        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(
-            reinterpret_cast<uintptr_t>(self) + kOffDx11DeviceMultiGpuAdapterIdx,
-            0xFFFFFFFFu);
-        return;
-    }
-    if (*g_detectMultiGpuHook) {
-        g_detectMultiGpuHook->call<void>(self, screen);
     }
 }
 
