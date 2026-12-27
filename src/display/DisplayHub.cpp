@@ -1949,6 +1949,7 @@ void InstallDisplayHub() {
         return;
     }
     g_shuttingDownWindowWorker.store(false, std::memory_order_release);
+    ru::events::SetApplyWindowAndVSyncCallback(&ApplyWindowAndVSyncConfig);
     ru::events::RegisterOnCleanExit(&ShutdownDisplayHub);
 
     if (!g_dpiFixApplied.load(std::memory_order_acquire)) {

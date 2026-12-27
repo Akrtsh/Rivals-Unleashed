@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 
 namespace ru::state {
 namespace {
@@ -31,9 +32,24 @@ std::atomic<bool>     g_antiLag2Available{false};
 std::atomic<bool>     g_nvidiaReflexAvailable{false};
 std::atomic<bool>     g_fsr3Supported{false};
 std::atomic<bool>     g_fsr4Supported{false};
+SRWLOCK               g_fsrNameLock = SRWLOCK_INIT;
+char                  g_fsr3DisplayName[32] = "FSR 3.1";
+char                  g_fsr4DisplayName[32] = "FSR 4";
 std::atomic<uint32_t> g_dxAsyncInFlightCount{0u};
 std::atomic<bool>     g_keyboardActiveInputDevice{false};
 std::atomic<uintptr_t> g_gameWindowHwnd{0};
+
+void CopyFixedName(char* out, size_t cap, const char* src) noexcept {
+    if (out == nullptr || cap == 0u) {
+        return;
+    }
+    const size_t len = (src != nullptr) ? std::strlen(src) : 0u;
+    const size_t copyLen = std::min(len, cap - 1u);
+    if (copyLen > 0u) {
+        std::memcpy(out, src, copyLen);
+    }
+    out[copyLen] = '\0';
+}
 
 int64_t GetQpcFrequencyCached() noexcept {
     int64_t freq = g_qpcFreq.load(std::memory_order_acquire);
@@ -236,6 +252,32 @@ bool IsFsr4Supported() noexcept {
 
 void SetFsr4Supported(bool supported) noexcept {
     g_fsr4Supported.store(supported, std::memory_order_release);
+}
+
+void SetFsr3DisplayName(const char* name) noexcept {
+    const char* effective = (name != nullptr && name[0] != '\0') ? name : "FSR 3.1";
+    AcquireSRWLockExclusive(&g_fsrNameLock);
+    CopyFixedName(g_fsr3DisplayName, sizeof(g_fsr3DisplayName), effective);
+    ReleaseSRWLockExclusive(&g_fsrNameLock);
+}
+
+void CopyFsr3DisplayName(char* out, size_t cap) noexcept {
+    AcquireSRWLockShared(&g_fsrNameLock);
+    CopyFixedName(out, cap, g_fsr3DisplayName);
+    ReleaseSRWLockShared(&g_fsrNameLock);
+}
+
+void SetFsr4DisplayName(const char* name) noexcept {
+    const char* effective = (name != nullptr && name[0] != '\0') ? name : "FSR 4";
+    AcquireSRWLockExclusive(&g_fsrNameLock);
+    CopyFixedName(g_fsr4DisplayName, sizeof(g_fsr4DisplayName), effective);
+    ReleaseSRWLockExclusive(&g_fsrNameLock);
+}
+
+void CopyFsr4DisplayName(char* out, size_t cap) noexcept {
+    AcquireSRWLockShared(&g_fsrNameLock);
+    CopyFixedName(out, cap, g_fsr4DisplayName);
+    ReleaseSRWLockShared(&g_fsrNameLock);
 }
 
 uint32_t GetDxAsyncInFlightCount() noexcept {

@@ -38,7 +38,8 @@ using WndProcObserver          = WndProcResult (*)(void* hwnd, uint32_t msg, uin
 using PresentSwapChainCallback = void (*)(void* swapChain, bool beforePresent);
 using MidHookWrapCallback      = void* (*)(uintptr_t target, void* origDetour, const char* label);
 using HookRecordCallback       = void (*)(uint8_t kind, uintptr_t target, const char* label);
-using ScopedRegionWrapCallback = void (*)(void (*fn)(void*), void* ctx);
+using ScopedRegionWrapCallback    = void (*)(void (*fn)(void*), void* ctx);
+using ApplyWindowAndVSyncCallback = void (*)(uint32_t targetWidth, uint32_t targetHeight);
 
 // Append-only, fixed-capacity, trivially destructible callback registries.
 // Safe to register during single-threaded bootstrap and dispatch concurrently.
@@ -61,6 +62,9 @@ void NotifyHookInstalled(uint8_t kind, uintptr_t target, const char* label) noex
 
 void SetAntiLagWaitWrapCallback(ScopedRegionWrapCallback fn) noexcept;
 void InvokeAntiLagWait(void (*fn)(void*), void* ctx) noexcept;
+
+void SetApplyWindowAndVSyncCallback(ApplyWindowAndVSyncCallback fn) noexcept;
+void InvokeApplyWindowAndVSync(uint32_t targetWidth = 0u, uint32_t targetHeight = 0u) noexcept;
 
 void RegisterSubsystemPreInit(VoidCallback fn) noexcept;
 void DispatchSubsystemPreInit() noexcept;

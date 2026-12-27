@@ -63,7 +63,7 @@ set(ALLOWED_ru_gameplay "ru_core_base;ru_core;ru_frostbite;ru_gameplay")
 set(ALLOWED_ru_interpolation "ru_core_base;ru_core;ru_frostbite;ru_interpolation")
 set(ALLOWED_ru_window "ru_core_base;ru_core;ru_frostbite;ru_d3d11_util;ru_rhi;ru_window")
 set(ALLOWED_ru_render "ru_core_base;ru_core;ru_frostbite;ru_d3d11_util;ru_rhi;ru_interpolation;ru_render")
-set(ALLOWED_ru_ui "ru_core_base;ru_core;ru_frostbite;ru_d3d11_util;ru_rhi;ru_window;ru_ui")
+set(ALLOWED_ru_ui "ru_core_base;ru_core;ru_frostbite;ru_d3d11_util;ru_ui")
 set(ALLOWED_ru_photomode "ru_core_base;ru_core;ru_frostbite;ru_d3d11_util;ru_rhi;ru_render;ru_gameplay;ru_input;ru_interpolation;ru_photomode")
 set(ALLOWED_rivals_profiler_asi "ru_core_base;ru_d3d11_util;rivals_profiler_asi")
 

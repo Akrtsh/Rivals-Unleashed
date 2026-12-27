@@ -287,8 +287,6 @@ ru_configure_static_lib(ru_ui)
 target_link_libraries(ru_ui PUBLIC
     ru_core
     ru_frostbite
-    ru_rhi
-    ru_window
 )
 
 add_library(ru_photomode STATIC

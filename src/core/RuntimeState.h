@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ru::state {
@@ -70,6 +71,12 @@ void SetFsr3Supported(bool supported) noexcept;
 
 bool IsFsr4Supported() noexcept;
 void SetFsr4Supported(bool supported) noexcept;
+
+void SetFsr3DisplayName(const char* name) noexcept;
+void CopyFsr3DisplayName(char* out, size_t cap) noexcept;
+
+void SetFsr4DisplayName(const char* name) noexcept;
+void CopyFsr4DisplayName(char* out, size_t cap) noexcept;
 
 uint32_t GetDxAsyncInFlightCount() noexcept;
 void IncrementDxAsyncInFlightCount() noexcept;

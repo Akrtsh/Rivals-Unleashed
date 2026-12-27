@@ -202,7 +202,6 @@ public:
     ScopedBlueprintCs& operator=(const ScopedBlueprintCs&) = delete;
 };
 
-void LogOnceOrDebug(std::atomic<bool>& flag, const char* fmt, ...) noexcept;
 void* CloneWidgetRef(const void* templateWidgetRef, const char* instanceName, void* overrideBp = nullptr) noexcept;
 void EnsureBlueprintPatchedOnce(uintptr_t bpAddr);
 void PatchAmbientOcclusionTiers(void* aoOptionEnumAsset) noexcept;

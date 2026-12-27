@@ -12,7 +12,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -25,11 +24,6 @@ namespace {
 
 INIT_ONCE g_blueprintCsOnce = INIT_ONCE_STATIC_INIT;
 CRITICAL_SECTION g_blueprintCs{};
-
-std::atomic<bool> g_loggedReorderSettings{false};
-std::atomic<bool> g_loggedAddGameRows{false};
-std::atomic<bool> g_loggedRebuildPc{false};
-std::atomic<bool> g_loggedRebuildAudio{false};
 
 BOOL CALLBACK InitBlueprintCsCallback(PINIT_ONCE, PVOID, PVOID*) noexcept {
     InitializeCriticalSectionAndSpinCount(&g_blueprintCs, 4000u);
@@ -307,23 +301,6 @@ void EnterBlueprintCs() noexcept {
 
 void LeaveBlueprintCs() noexcept {
     LeaveCriticalSection(&g_blueprintCs);
-}
-
-void LogOnceOrDebug(std::atomic<bool>& flag, const char* fmt, ...) noexcept {
-    (void)flag;
-    if (!fmt) {
-        return;
-    }
-    char buf[512]{};
-    va_list args;
-    va_start(args, fmt);
-    const int n = std::vsnprintf(buf, sizeof(buf), fmt, args);
-    va_end(args);
-    if (n <= 0) {
-        return;
-    }
-    buf[sizeof(buf) - 1] = '\0';
-    log::Debug("%s", buf);
 }
 
 void* CloneWidgetRef(const void* templateWidgetRef, const char* instanceName, void* overrideBp) noexcept {
@@ -604,9 +581,7 @@ void PatchSubMenuSettingsWidget(uintptr_t bpAddr) {
 
     if (auto* newArr = AllocFbArray(finalLinks.data(), finalLinks.size())) {
         WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, newArr);
-        LogOnceOrDebug(
-            g_loggedReorderSettings,
-            "SettingsMenuMod: reordered SubMenuSettingsWidget (PC SETTINGS next to GAME).");
+        log::Debug("SettingsMenuMod: reordered SubMenuSettingsWidget (PC SETTINGS next to GAME).");
     }
 }
 
@@ -1574,8 +1549,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         WriteFieldSafe<EventConnection*>(bpAddr + 0x38, eventsArr);
     }
 
-    LogOnceOrDebug(
-        g_loggedAddGameRows,
+    log::Debug(
         "SettingsMenuMod: added RU Gameplay rows to GAME settings (%zu rows).",
         menuItemLinks.size());
 }
@@ -2240,8 +2214,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
     WriteFieldSafe<EventConnection*>(bpAddr + 0x38, eventsArr);
 
-    LogOnceOrDebug(
-        g_loggedRebuildPc,
+    log::Debug(
         "SettingsMenuMod: rebuilt PC SETTINGS with %zu ordered rows.",
         visibleIdx);
 }
@@ -2513,8 +2486,7 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
     WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
 
-    LogOnceOrDebug(
-        g_loggedRebuildAudio,
+    log::Debug(
         "SettingsMenuMod: rebuilt AUDIO settings with Master Volume & Speakers (%zu Win32 rows).",
         visibleIdx);
 }

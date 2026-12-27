@@ -2,6 +2,7 @@
 #include "ui/SettingsMenuMod.h"
 #include "ui/SettingsMenuInternal.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "frostbite/EngineSettings.h"
 #include "core/HookTransaction.h"
@@ -10,7 +11,6 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "display/DisplayHub.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 
@@ -1365,7 +1365,7 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
         if (state.windowMode == WindowMode::Fullscreen) {
             (void)TryReadSelectedResolutionDimensionsSeh(targetW, targetH);
         }
-        display::ApplyWindowAndVSyncConfig(targetW, targetH);
+        ru::events::InvokeApplyWindowAndVSync(targetW, targetH);
     } else {
         frostbite::RequestImmediateSettingsSync();
     }

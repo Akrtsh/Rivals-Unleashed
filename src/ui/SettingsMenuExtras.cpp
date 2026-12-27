@@ -15,9 +15,6 @@ namespace ru::ui::detail {
 namespace {
 
 std::atomic<void*> g_cachedGettingStartedBp{nullptr};
-std::atomic<bool> g_loggedAddExtrasBtn{false};
-std::atomic<bool> g_loggedWireExtrasPage{false};
-std::atomic<bool> g_loggedPatchXboxL3{false};
 
 void* FindGettingStartedBlueprintFromManualContainer(uintptr_t manualContainerBpAddr) noexcept {
     if (!IsPlausibleUserPtr(manualContainerBpAddr)) {
@@ -466,7 +463,7 @@ void PatchSubMenuExtraWidget(uintptr_t bpAddr) {
     WriteFieldSafe<void**>(subMenuObj + 0x30, compsArr);
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
 
-    LogOnceOrDebug(g_loggedAddExtrasBtn, "SettingsMenuMod: added RIVALS UNLEASHED button to EXTRAS.");
+    log::Debug("SettingsMenuMod: added RIVALS UNLEASHED button to EXTRAS.");
 }
 
 void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
@@ -603,9 +600,7 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
     WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
 
-    LogOnceOrDebug(
-        g_loggedWireExtrasPage,
-        "SettingsMenuMod: wired RIVALS UNLEASHED 4-chapter page into SubMenuExtraContainerWidget.");
+    log::Debug("SettingsMenuMod: wired RIVALS UNLEASHED 4-chapter page into SubMenuExtraContainerWidget.");
 }
 
 void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
@@ -722,8 +717,7 @@ void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
     OnXbox360CalloutTextDataPatched(reinterpret_cast<const void*>(l3Elem));
 
     if (mutated) {
-        LogOnceOrDebug(
-            g_loggedPatchXboxL3,
+        log::Debug(
             "SettingsMenuMod: patched SubMenuSettingsXBOX360Widget L3 callout "
             "(L3=0x%llX, L3Alpha=%.1f, dots=%s).",
             static_cast<unsigned long long>(l3Elem),

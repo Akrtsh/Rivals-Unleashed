@@ -78,6 +78,7 @@ CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_sub
 std::atomic<MidHookWrapCallback>                                           g_midHookWrapCallback{nullptr};
 std::atomic<HookRecordCallback>                                            g_hookRecordCallback{nullptr};
 std::atomic<ScopedRegionWrapCallback>                                      g_antiLagWaitWrapCallback{nullptr};
+std::atomic<ApplyWindowAndVSyncCallback>                                   g_applyWindowAndVSyncCallback{nullptr};
 std::atomic<bool>                                                          g_cleanExitDispatched{false};
 
 } // namespace
@@ -147,6 +148,17 @@ void InvokeAntiLagWait(void (*fn)(void*), void* ctx) noexcept {
         wrap(fn, ctx);
     } else {
         fn(ctx);
+    }
+}
+
+void SetApplyWindowAndVSyncCallback(ApplyWindowAndVSyncCallback fn) noexcept {
+    g_applyWindowAndVSyncCallback.store(fn, std::memory_order_release);
+}
+
+void InvokeApplyWindowAndVSync(uint32_t targetWidth, uint32_t targetHeight) noexcept {
+    const ApplyWindowAndVSyncCallback fn = g_applyWindowAndVSyncCallback.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        fn(targetWidth, targetHeight);
     }
 }
 

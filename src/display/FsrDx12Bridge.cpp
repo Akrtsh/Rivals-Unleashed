@@ -1620,10 +1620,18 @@ void ReleaseAllDeviceObjectsLocked(FsrBridgeState& b) noexcept {
 }
 
 void PublishFsrSupportStateLocked() noexcept {
+    char fsr3Name[24]{};
+    char fsr4Name[24]{};
     AcquireSRWLockShared(&g_capLock);
     const bool fsr3Cap = g_cachedCap->fsr3.supported;
     const bool fsr4Cap = g_cachedCap->fsr4.supported;
+    std::memcpy(fsr3Name, g_cachedCap->fsr3.displayName, sizeof(fsr3Name));
+    std::memcpy(fsr4Name, g_cachedCap->fsr4.displayName, sizeof(fsr4Name));
     ReleaseSRWLockShared(&g_capLock);
+    fsr3Name[sizeof(fsr3Name) - 1u] = '\0';
+    fsr4Name[sizeof(fsr4Name) - 1u] = '\0';
+    ru::state::SetFsr3DisplayName(fsr3Name);
+    ru::state::SetFsr4DisplayName(fsr4Name);
     const bool bridgeDead = g_bridgeFailed.load(std::memory_order_acquire);
     ru::state::SetFsr3Supported(
         !bridgeDead && fsr3Cap && !g_fsr3Failed.load(std::memory_order_acquire));
