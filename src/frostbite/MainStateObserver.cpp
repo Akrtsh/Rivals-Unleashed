@@ -30,8 +30,7 @@ constexpr uint8_t   kSigMainUpdate[16] = {
 };
 
 // Driving Pause Menu singleton (ClientUIMenuRootWidgetEntity) and UISystem screen list.
-constexpr uintptr_t kGlobalMenuRootWidgetPtr  = 0x141D9ECF0ULL;
-constexpr uintptr_t kVtableMenuRootWidget     = 0x1415BE8A0ULL;
+// kGlobalMenuRootWidgetPtr and kVtableMenuRootWidget are defined in EngineAddresses.h
 constexpr size_t    kOffEntityData            = 0x28ULL;        // Entity::m_data
 constexpr size_t    kOffMenuRootIsInGarage    = 0xC0ULL;        // UIMenuRootWidgetEntityData::IsInGarage (bool)
 constexpr size_t    kOffUiSysScreensBegin     = 0x398ULL;       // ClientUIScreenRenderEntity* vector begin
@@ -65,13 +64,15 @@ static_assert(std::is_trivially_destructible_v<std::atomic<size_t>>);
 
 ru::seh::FaultSite g_stateFault{"MainStateObserver::Snapshot"};
 
-void ReadMenuRootSnapshotSeh(bool& outInGarage, bool& outDrivingMenuOpen) noexcept {
+void ReadMenuRootSnapshotSeh(bool& outMenuRootActive, bool& outInGarage, bool& outDrivingMenuOpen) noexcept {
+    outMenuRootActive  = false;
     outInGarage        = false;
     outDrivingMenuOpen = false;
     __try {
         const uintptr_t menuRootAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMenuRootWidgetPtr);
         if (ru::seh::IsPlausibleUserPtr(menuRootAddr) &&
             *reinterpret_cast<const uintptr_t*>(menuRootAddr) == kVtableMenuRootWidget) {
+            outMenuRootActive = true;
             const uintptr_t menuDataAddr = *reinterpret_cast<const uintptr_t*>(menuRootAddr + kOffEntityData);
             if (ru::seh::IsPlausibleUserPtr(menuDataAddr)) {
                 const uint8_t isInGarage = *reinterpret_cast<const uint8_t*>(menuDataAddr + kOffMenuRootIsInGarage);
@@ -83,6 +84,7 @@ void ReadMenuRootSnapshotSeh(bool& outInGarage, bool& outDrivingMenuOpen) noexce
             }
         }
     } __except (ru::seh::RecordFaultFilter(g_stateFault, GetExceptionCode())) {
+        outMenuRootActive  = false;
         outInGarage        = false;
         outDrivingMenuOpen = false;
     }
@@ -180,11 +182,13 @@ void DispatchPreCallbacks(uintptr_t mainPtr) noexcept {
 bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     ru::hooks::ScopedActiveCall<uint32_t> hookGuard(g_activeHookCalls);
 
+    bool menuRootActive  = false;
     bool inGarage        = false;
     bool drivingMenuOpen = false;
-    ReadMenuRootSnapshotSeh(inGarage, drivingMenuOpen);
+    ReadMenuRootSnapshotSeh(menuRootActive, inGarage, drivingMenuOpen);
     const bool screenFadeActive = IsScreenFadeWidgetActiveSeh();
 
+    ru::state::SetMenuRootActive(menuRootActive);
     ru::state::SetInGarageOrHideout(inGarage);
     ru::state::SetDrivingMenuOpen(drivingMenuOpen);
     ru::state::SetScreenFadeActiveCached(screenFadeActive);

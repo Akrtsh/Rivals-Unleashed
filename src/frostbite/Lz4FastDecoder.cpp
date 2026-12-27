@@ -182,9 +182,19 @@ BOOL CALLBACK InitPoolOnce(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
-    AcquireSRWLockExclusive(&g_workLock);
-    if (g_poolStop.load(std::memory_order_relaxed)) {
-        ReleaseSRWLockExclusive(&g_workLock);
+    bool stopped = false;
+    {
+        ru::SrwExclusiveLock lock(g_workLock);
+        stopped = g_poolStop.load(std::memory_order_relaxed);
+        if (!stopped) {
+            for (uint32_t i = 0u; i < started; ++i) {
+                g_workerThreads[i] = workerThreads[i];
+            }
+            g_callerScratch = callerBuf;
+            g_workerCount   = started;
+        }
+    }
+    if (stopped) {
         WakeAllConditionVariable(&g_workCv);
         const DWORD waitRes = WaitForMultipleObjects(started, workerThreads, TRUE, 2000u);
         for (uint32_t i = 0u; i < started; ++i) {
@@ -197,13 +207,6 @@ BOOL CALLBACK InitPoolOnce(PINIT_ONCE, PVOID, PVOID*) {
         VirtualFree(callerBuf, 0u, MEM_RELEASE);
         return TRUE;
     }
-
-    for (uint32_t i = 0u; i < started; ++i) {
-        g_workerThreads[i] = workerThreads[i];
-    }
-    g_callerScratch = callerBuf;
-    g_workerCount   = started;
-    ReleaseSRWLockExclusive(&g_workLock);
     log::Debug("Lz4FastDecoder: started %u CAS decompress worker thread(s) (%u-way parallel runSync).",
               started, started + 1u);
     return TRUE;
@@ -282,21 +285,22 @@ void __fastcall Hooked_CasRunSync(void* jobCtx) {
         return;
     }
 
-    AcquireSRWLockExclusive(&g_workLock);
-    if (g_poolStop.load(std::memory_order_acquire) || g_workerCount == 0u || g_callerScratch == nullptr) {
-        ReleaseSRWLockExclusive(&g_workLock);
-        g_poolBusy.clear(std::memory_order_release);
-        g_runSyncHook->call<void>(jobCtx);
-        return;
+    uint32_t targetWorkers = 0u;
+    {
+        ru::SrwExclusiveLock lock(g_workLock);
+        if (g_poolStop.load(std::memory_order_acquire) || g_workerCount == 0u || g_callerScratch == nullptr) {
+            g_poolBusy.clear(std::memory_order_release);
+            g_runSyncHook->call<void>(jobCtx);
+            return;
+        }
+
+        targetWorkers = std::min(g_workerCount, blockCount - 1u);
+        g_activeJobCtx.store(jobCtx, std::memory_order_relaxed);
+        g_targetWorkers.store(targetWorkers, std::memory_order_relaxed);
+        g_doneWorkers.store(0u, std::memory_order_relaxed);
+
+        g_workEpoch.fetch_add(1ULL, std::memory_order_release);
     }
-
-    const uint32_t targetWorkers = std::min(g_workerCount, blockCount - 1u);
-    g_activeJobCtx.store(jobCtx, std::memory_order_relaxed);
-    g_targetWorkers.store(targetWorkers, std::memory_order_relaxed);
-    g_doneWorkers.store(0u, std::memory_order_relaxed);
-
-    g_workEpoch.fetch_add(1ULL, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_workLock);
     WakeAllConditionVariable(&g_workCv);
 
     const auto processNext = reinterpret_cast<FnProcessNextBlock>(kAddrCasJobProcessNextBlock);

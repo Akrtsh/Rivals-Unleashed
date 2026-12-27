@@ -103,12 +103,7 @@ HANDLE g_singleInstanceMutex = nullptr;
 ru::NoDestruct<std::filesystem::path> g_exeDir{};
 
 std::filesystem::path GetModuleDirectory(HMODULE mod) {
-    wchar_t buf[MAX_PATH * 4]{};
-    const DWORD len = GetModuleFileNameW(mod, buf, static_cast<DWORD>(std::size(buf)));
-    if (len == 0 || len >= std::size(buf)) {
-        return {};
-    }
-    return std::filesystem::path(buf).parent_path();
+    return std::filesystem::path(ru::mem::GetModuleDirectoryW(mod));
 }
 
 const char* GetBuildTargetName() {

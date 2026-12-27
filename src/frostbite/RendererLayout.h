@@ -7,9 +7,14 @@
 namespace ru::frostbite::render {
 
 // Verified NFS14.exe v1.4.0.0 x64 Frostbite DX11 / WorldRenderer layout constants.
-inline constexpr uintptr_t kDefaultImageBase              = 0x140000000ULL;
 inline constexpr uintptr_t kAddrRenderViewSetViewportOffset = 0x1405AF660ULL;
 inline constexpr uintptr_t kAddrRenderViewUpdateMatrices    = 0x1405B22C0ULL;
+inline constexpr uintptr_t kAddrDrawFinalPostBegin          = 0x1405C38C0ULL;
+inline constexpr uintptr_t kAddrDrawFinalPostEnd            = 0x1405C5513ULL;
+inline constexpr uintptr_t kAddrDrawTonemapBegin            = 0x1405CE8B0ULL;
+inline constexpr uintptr_t kAddrDrawTonemapEnd              = 0x1405CF21AULL;
+inline constexpr uintptr_t kAddrPresentScreensBegin         = 0x1405EC9D0ULL;
+inline constexpr uintptr_t kAddrPresentScreensEnd           = 0x1405ECFA2ULL;
 inline constexpr uintptr_t kAddrPrepareViewBegin            = 0x1406CA210ULL;
 inline constexpr uintptr_t kAddrPrepareViewEnd              = 0x1406CD418ULL;
 inline constexpr uintptr_t kAddrDrawRootViewBegin           = 0x1406DF0C0ULL;
@@ -23,6 +28,10 @@ inline constexpr uint8_t   kSigRenderViewSetViewportOffset[37] = {
     0x83, 0x89, 0x90, 0x00, 0x00, 0x00, 0x09, 0x48,
     0x89, 0x41, 0x40, 0xF3, 0xC3,
 };
+inline constexpr uint8_t   kSigRenderViewUpdateMatrices[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+    0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B,
+};
 
 inline constexpr uintptr_t kVtblDx11RenderTarget  = 0x1414E50A0ULL;
 inline constexpr uintptr_t kVtblDxRenderTargetSet = 0x1414E5110ULL;
@@ -30,23 +39,40 @@ inline constexpr size_t    kMaxViews              = 2u;
 
 // Dx11RenderContext / Dx11Texture / Dx11RenderTarget offsets.
 inline constexpr size_t kOffDx11CtxD3dContext     = 0x0018ULL;
+inline constexpr size_t kOffDx11CtxCurrentRt      = 0x0028ULL;
+inline constexpr size_t kOffDx11CtxCachedPS       = 0x1D00ULL;
+inline constexpr size_t kOffDx11CtxCachedCS       = 0x1D18ULL;
 inline constexpr size_t kOffDx11TextureD3dRes     = 0x0098ULL;
 inline constexpr size_t kOffDx11TextureSrvLinear  = 0x00A8ULL;
 inline constexpr size_t kOffDx11TextureSrv        = 0x00B0ULL;
 inline constexpr size_t kOffDx11RtRtv0            = 0x0028ULL;
 inline constexpr size_t kOffDx11RtDsv             = 0x0068ULL;
 
-// WorldRenderer / WorldRendererView / RenderView / PostProcessDrawContext offsets.
-inline constexpr size_t kOffWorldRendererSettings  = 0x000C8ULL;
-inline constexpr size_t kOffWorldRendererDeltaTime = 0x00204ULL;
-inline constexpr size_t kOffViewDepthTexReadOnly   = 0x000E8ULL;
-inline constexpr size_t kOffViewIndex              = 0x00560ULL;
-inline constexpr size_t kOffViewCurrRenderView     = 0x005D0ULL;
-inline constexpr size_t kOffViewIsCameraCut        = 0x01810ULL;
-inline constexpr size_t kOffViewInternalWidth      = 0x329B0ULL;
-inline constexpr size_t kOffViewInternalHeight     = 0x329B4ULL;
-inline constexpr size_t kOffRenderViewViewportOff  = 0x00040ULL;
-inline constexpr size_t kOffRenderViewProjMatrix   = 0x002D0ULL;
-inline constexpr size_t kOffPpDrawCtxRenderContext = 0x00030ULL;
+// WorldRenderer / WorldRendererSettings / WorldRendererView / RenderView / PostProcessDrawContext offsets.
+inline constexpr size_t kOffWorldRendererSettings     = 0x000C8ULL;
+inline constexpr size_t kOffWorldRendererFrameCount   = 0x00200ULL;
+inline constexpr size_t kOffWorldRendererDeltaTime    = 0x00204ULL;
+inline constexpr size_t kOffWrsMotionBlurEnable       = 0x00106ULL;
+inline constexpr size_t kOffWrsReadOnlyDepthEnable    = 0x00115ULL;
+inline constexpr size_t kOffViewDepthTexReadOnly      = 0x000E8ULL;
+inline constexpr size_t kOffViewHdr0Tex               = 0x00108ULL;
+inline constexpr size_t kOffViewGBuffer0Tex           = 0x00150ULL;
+inline constexpr size_t kOffViewDepthTexFallback      = 0x00508ULL;
+inline constexpr size_t kOffViewLinearDepthTex        = 0x00518ULL;
+inline constexpr size_t kOffViewIndex                 = 0x00560ULL;
+inline constexpr size_t kOffViewWorldViewMode         = 0x00588ULL;
+inline constexpr size_t kOffViewCurrRenderView        = 0x005D0ULL;
+inline constexpr size_t kOffViewPrevRenderView        = 0x00EF0ULL;
+inline constexpr size_t kOffViewIsCameraCut           = 0x01810ULL;
+inline constexpr size_t kOffViewInternalWidth         = 0x329B0ULL;
+inline constexpr size_t kOffViewInternalHeight        = 0x329B4ULL;
+inline constexpr size_t kOffViewOutputRenderTarget    = 0x329C0ULL;
+inline constexpr size_t kOffViewOutputViewport        = 0x329D0ULL;
+inline constexpr size_t kOffRenderViewViewportOff     = 0x00040ULL;
+inline constexpr size_t kOffRenderViewProjType        = 0x00060ULL;
+inline constexpr size_t kOffRenderViewNearPlane       = 0x0006CULL;
+inline constexpr size_t kOffRenderViewDirtyFlags      = 0x00090ULL;
+inline constexpr size_t kOffRenderViewProjMatrix      = 0x002D0ULL;
+inline constexpr size_t kOffPpDrawCtxRenderContext    = 0x00030ULL;
 
 } // namespace ru::frostbite::render

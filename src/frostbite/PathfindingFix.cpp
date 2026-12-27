@@ -40,7 +40,6 @@ namespace {
 // ClientRacePathfindingSystemEntity::~ClientRacePathfindingSystemEntity (0x1407E3430 -> 0x1407E25E0 ->
 // NavMeshResource::~NavMeshResource 0x140A9AD50) and NavigationSystem teardown (0x1407D44F0 -> 0x140A67070 -> 0x140A5E4E0).
 
-constexpr uintptr_t kExeImageBase                   = 0x140000000ULL;
 constexpr uintptr_t kExeImageEnd                    = ru::frostbite::kExeScanEnd;
 
 constexpr uintptr_t kAddrAiWorkerConsumer           = 0x140A67310ULL;
@@ -100,7 +99,6 @@ struct ShadowBfxEntry {
     void*     spaceHandle  = nullptr;
     void*     shadowBuf    = nullptr;
     uintptr_t origImagePtr = 0;
-    uintptr_t resourceNode = 0;
     size_t    totalBytes   = 0;
 };
 
@@ -109,7 +107,7 @@ ru::NoDestruct<std::vector<ShadowBfxEntry>> g_activeShadows{};
 static_assert(std::is_trivially_destructible_v<decltype(g_activeShadows)>);
 
 constexpr bool IsInsideExeImage(uintptr_t addr) noexcept {
-    return addr >= kExeImageBase && addr < kExeImageEnd;
+    return addr >= ru::frostbite::kExeBase && addr < kExeImageEnd;
 }
 
 // Zero-syscall SEH validation of a BabelFlux NavPower .bfx ResourceHeader (0x18 bytes):
@@ -153,7 +151,7 @@ bool SafeValidateBfxImageSeh(const void* rawPtr, size_t& outTotalBytes) noexcept
             return false;
         }
 
-        // Probe tail byte before allocating the shadow buffer; SafeCopyBytesSeh's SEH-guarded
+        // Probe tail byte before allocating the shadow buffer; SafeReadBytes's SEH-guarded
         // memcpy validates every intermediate page in a single pass.
         (void)*reinterpret_cast<const volatile uint8_t*>(addr + totalBytes - 1ULL);
 
@@ -161,18 +159,6 @@ bool SafeValidateBfxImageSeh(const void* rawPtr, size_t& outTotalBytes) noexcept
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         outTotalBytes = 0;
-        return false;
-    }
-}
-
-bool SafeCopyBytesSeh(void* dst, const void* src, size_t len) noexcept {
-    if (!dst || !src || len == 0) {
-        return false;
-    }
-    __try {
-        std::memcpy(dst, src, len);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
@@ -259,7 +245,7 @@ void* __fastcall Hooked_BfxSpaceAddResource(
     // and links NavGraph sections in-place and re-reads the .bfx header inside RemoveResource on
     // "AI Worker Thread" after high-FPS render frames may have already VirtualFree'd the compartment.
     void* shadowBuf = _aligned_malloc(totalBytes, kShadowAlignment);
-    if (!shadowBuf || !SafeCopyBytesSeh(shadowBuf, imagePtr, totalBytes)) {
+    if (!shadowBuf || !ru::seh::SafeReadBytes(reinterpret_cast<uintptr_t>(imagePtr), shadowBuf, totalBytes)) {
         if (shadowBuf) {
             _aligned_free(shadowBuf);
         }
@@ -280,7 +266,6 @@ void* __fastcall Hooked_BfxSpaceAddResource(
             spaceHandle,
             shadowBuf,
             reinterpret_cast<uintptr_t>(imagePtr),
-            0,
             totalBytes,
         });
     }
@@ -307,16 +292,6 @@ void* __fastcall Hooked_BfxSpaceAddResource(
             _aligned_free(shadowBuf);
         }
         return nullptr;
-    }
-
-    {
-        ru::SrwExclusiveLock lock(g_shadowLock);
-        for (size_t idx = g_activeShadows->size(); idx > 0; --idx) {
-            if ((*g_activeShadows)[idx - 1].shadowBuf == shadowBuf) {
-                (*g_activeShadows)[idx - 1].resourceNode = reinterpret_cast<uintptr_t>(retNode);
-                break;
-            }
-        }
     }
 
     return retNode;
@@ -453,7 +428,7 @@ void InstallPathfindingFix() {
     static constexpr uint8_t kExpectedLeafSig[15] = {
         0x41, 0x8B, 0x42, 0x08, 0x83, 0xC0, 0x18, 0x41, 0x89, 0x41, 0x08, 0x49, 0x8B, 0xC1, 0xC3
     };
-    if (std::memcmp(reinterpret_cast<const void*>(kAddrBfxHeaderCrashSite), kExpectedLeafSig, sizeof(kExpectedLeafSig)) != 0) {
+    if (!ru::mem::VerifyBytesEqual(kAddrBfxHeaderCrashSite, kExpectedLeafSig, sizeof(kExpectedLeafSig))) {
         g_installed.store(false, std::memory_order_release);
         log::Warn("PathfindingFix: leaf header-reader signature mismatch at 0x%llX; skipping hook.",
             static_cast<unsigned long long>(kAddrBfxHeaderCrashSite));

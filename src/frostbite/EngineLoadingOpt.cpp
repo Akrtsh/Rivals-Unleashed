@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "core/ThreadSlotTable.h"
 #include "core/Time.h"
 #include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
@@ -24,7 +25,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 #include <type_traits>
 
 namespace ru::frostbite {
@@ -60,8 +60,6 @@ constexpr uintptr_t kAddrFbThreadDtorEnd           = 0x14013145DULL;
 constexpr uintptr_t kAddrShutdownResourceManager   = 0x140178CF0ULL;
 constexpr uintptr_t kAddrShutdownResourceManagerEnd = 0x140178D10ULL;
 constexpr uintptr_t kAddrJobHandleIsValid          = 0x140712830ULL;
-constexpr uintptr_t kAddrJobHandleIsDone           = 0x1407112E0ULL;
-constexpr uintptr_t kAddrJobManagerWaitForJob      = 0x140134500ULL;
 
 constexpr uintptr_t kAddrCasBundleTurboLoop        = 0x14017E870ULL;
 constexpr uintptr_t kAddrCasBundleTurboLoopEnd     = 0x14017E91AULL;
@@ -175,8 +173,6 @@ constexpr size_t    kOffServerLevel           = 0xD8ULL;
 constexpr size_t    kOffClientLevel           = 0x78ULL;
 constexpr size_t    kOffGameTimeKind          = 0x28ULL;
 
-constexpr uintptr_t kAddrGameTimeTick              = 0x1403B7230ULL;
-constexpr uintptr_t kAddrGameTimeTickEnd           = 0x1403B78B5ULL;
 constexpr uintptr_t kAddrGameTimeMode0Wait         = 0x1403B76E2ULL;
 constexpr uintptr_t kAddrGameTimeMode4LoadingUncap = 0x1403B73A7ULL;
 constexpr uint8_t   kSigGameTimeMode0Wait[14] = {
@@ -407,11 +403,19 @@ alignas(16) uint8_t    g_casWorkerThreadStorage[0x98]{};
 
 // Zero-TLS lock-free per-TID burst counters for Hooked_ThreadSleep (avoids implicit .tls directory
 // hazards on pre-existing engine/server threads and Wine/Proton ASI loaders).
-struct ThreadPollSlot {
-    std::atomic<DWORD>    tid;
-    std::atomic<uint32_t> count;
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure was padded due to alignment specifier
+struct alignas(64) ThreadPollSlot {
+    std::atomic<DWORD>    tid{0u};
+    std::atomic<uint32_t> count{0u};
 };
-ThreadPollSlot g_pollSlots[8]{};
+#pragma warning(pop)
+
+static_assert(std::atomic<DWORD>::is_always_lock_free);
+static_assert(std::is_trivially_destructible_v<ThreadPollSlot>);
+
+ru::ThreadSlotTable<ThreadPollSlot, 8u> g_pollSlots{};
+std::atomic<uint32_t>                   g_pollSlotVictimCursor{0u};
 
 SRWLOCK              g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<int64_t> g_nextSettingsSyncQpc{0};
@@ -727,7 +731,6 @@ void __fastcall CasWorkerThreadMain(void*) {
             g_wakePending.store(false, std::memory_order_seq_cst);
             bool madeProgress = false;
             bool anyIoWait    = false;
-            bool anyLatchWait = false;
 
             const uint32_t baseFlags = *reinterpret_cast<const uint32_t*>(mgrAddr + kOffCasBaseFlags);
             const uint32_t flags     = baseFlags | kCasFlagSyncDecompress;
@@ -786,17 +789,20 @@ void __fastcall CasWorkerThreadMain(void*) {
                     }
                     g_casWorkerLastShard.store(shardIdx, std::memory_order_relaxed);
                     g_casWorkerLastState.store(stateBefore, std::memory_order_relaxed);
-                    const ULONGLONG stepStartMs = GetTickCount64();
+                    const bool measureStep = !g_casWorkerStallLogged.load(std::memory_order_relaxed);
+                    const ULONGLONG stepStartMs = measureStep ? GetTickCount64() : 0ULL;
                     const int32_t ret = fn(reinterpret_cast<void*>(mgrAddr), shardIdx, flags);
                     const int32_t stateAfter  = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardState);
                     const int32_t decompAfter = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardDecompActive);
                     const int32_t progAfter   = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardDecompProgress);
                     g_casWorkerHeartbeat.fetch_add(1ULL, std::memory_order_release);
 
-                    const ULONGLONG stepMs = GetTickCount64() - stepStartMs;
-                    if (stepMs >= 2000ULL && !g_casWorkerStallLogged.exchange(true, std::memory_order_acq_rel)) {
-                        log::Warn("EngineLoadingOpt: CasWorker state handler took %llu ms (shard=%d, state=%d->%d, ret=%d).",
-                                  stepMs, shardIdx, stateBefore, stateAfter, ret);
+                    if (measureStep) {
+                        const ULONGLONG stepMs = GetTickCount64() - stepStartMs;
+                        if (stepMs >= 2000ULL && !g_casWorkerStallLogged.exchange(true, std::memory_order_acq_rel)) {
+                            log::Warn("EngineLoadingOpt: CasWorker state handler took %llu ms (shard=%d, state=%d->%d, ret=%d).",
+                                      stepMs, shardIdx, stateBefore, stateAfter, ret);
+                        }
                     }
 
                     // Match pumpLoop behavior: break on non-progressing ret==0 waits (for example state 7)
@@ -825,17 +831,13 @@ void __fastcall CasWorkerThreadMain(void*) {
                         const int32_t curQueued = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardQueuedCount);
                         if (curQueued > 0) {
                             const uint32_t completed = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardCompletedCount);
-                            if (completed + 1u >= 0x20u) {
-                                anyLatchWait = true;
-                            } else {
+                            if (completed + 1u < 0x20u) {
                                 anyIoWait = true;
                             }
                         }
                         break;
                     }
-                    if (IsCasLatchWaitState(stateAfter)) {
-                        anyLatchWait = true;
-                    } else {
+                    if (!IsCasLatchWaitState(stateAfter)) {
                         anyIoWait = true;
                     }
                     break;
@@ -873,7 +875,6 @@ void __fastcall CasWorkerThreadMain(void*) {
                 }
                 continue;
             }
-            (void)anyLatchWait;
             InterlockedIncrement(reinterpret_cast<volatile LONG*>(kGlobalCasPumpCounter));
             break;
         }
@@ -1256,24 +1257,12 @@ bool IsVerifiedSyncBundlePollCaller(uintptr_t retAddr) noexcept {
 
 uint32_t NextSyncPollCountForCurrentThread() noexcept {
     const DWORD tid = GetCurrentThreadId();
-    const size_t startIdx = (static_cast<size_t>(tid >> 2U) * 2654435761ULL) & 7ULL;
-    for (size_t probe = 0; probe < 8; ++probe) {
-        const size_t idx = (startIdx + probe) & 7ULL;
-        DWORD slotTid = g_pollSlots[idx].tid.load(std::memory_order_relaxed);
-        if (slotTid == tid) {
-            return g_pollSlots[idx].count.fetch_add(1U, std::memory_order_relaxed) + 1U;
-        }
-        if (slotTid == 0U) {
-            DWORD expected = 0U;
-            if (g_pollSlots[idx].tid.compare_exchange_weak(
-                    expected, tid, std::memory_order_relaxed, std::memory_order_relaxed) ||
-                expected == tid) {
-                return g_pollSlots[idx].count.fetch_add(1U, std::memory_order_relaxed) + 1U;
-            }
-        }
+    if (ThreadPollSlot* slot = g_pollSlots.Acquire(tid)) {
+        return slot->count.fetch_add(1U, std::memory_order_relaxed) + 1U;
     }
-    g_pollSlots[startIdx].tid.store(tid, std::memory_order_relaxed);
-    return g_pollSlots[startIdx].count.fetch_add(1U, std::memory_order_relaxed) + 1U;
+    const size_t victimIdx = static_cast<size_t>(g_pollSlotVictimCursor.fetch_add(1U, std::memory_order_relaxed)) & 7ULL;
+    g_pollSlots[victimIdx].tid.store(tid, std::memory_order_release);
+    return g_pollSlots[victimIdx].count.fetch_add(1U, std::memory_order_relaxed) + 1U;
 }
 
 void __fastcall Hooked_ThreadSleep(uint32_t milliseconds) {
@@ -1421,9 +1410,8 @@ void OnGameRendererLoadingGateMid(SafetyHookContext& ctx) {
         g_nextLoadingVisualQpc.store(0, std::memory_order_relaxed);
         int64_t exitNowQpc = 0;
         const int64_t exitFreq = ru::time::QpcFreq();
-        LARGE_INTEGER exitNowLi{};
-        if (exitFreq > 0 && g_lastDrawnLoadingQpc > 0 && QueryPerformanceCounter(&exitNowLi)) {
-            exitNowQpc = exitNowLi.QuadPart;
+        if (exitFreq > 0 && g_lastDrawnLoadingQpc > 0) {
+            exitNowQpc = ru::time::NowQpc();
         }
         FlushSkippedLoadingDeltas(ctx, exitNowQpc, exitFreq);
         g_lastDrawnLoadingQpc = 0;
@@ -1431,13 +1419,12 @@ void OnGameRendererLoadingGateMid(SafetyHookContext& ctx) {
     }
 
     const int64_t freq = ru::time::QpcFreq();
-    LARGE_INTEGER nowLi{};
-    if (freq <= 0 || !QueryPerformanceCounter(&nowLi)) {
+    if (freq <= 0) {
         FlushSkippedLoadingDeltas(ctx, 0, 0);
         return;
     }
 
-    const int64_t nowQpc = nowLi.QuadPart;
+    const int64_t nowQpc = ru::time::NowQpc();
     const int64_t interval = (freq + 15) / 30;
     const int64_t nextQpc = g_nextLoadingVisualQpc.load(std::memory_order_relaxed);
     if (nextQpc == 0) {
@@ -1568,9 +1555,7 @@ void OnCasCatSortMid(SafetyHookContext& ctx) {
     }
 
     const int64_t freq = ru::time::QpcFreq();
-    LARGE_INTEGER t0{};
-    LARGE_INTEGER t1{};
-    (void)QueryPerformanceCounter(&t0);
+    const int64_t t0 = ru::time::NowQpc();
 
     auto* out = reinterpret_cast<CasSha1Pair*>(vecBegin);
     uint32_t maxCasId = 0u;
@@ -1598,9 +1583,9 @@ void OnCasCatSortMid(SafetyHookContext& ctx) {
         return;
     }
 
-    (void)QueryPerformanceCounter(&t1);
+    const int64_t t1 = ru::time::NowQpc();
     const double ms = (freq > 0)
-                          ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                          ? (static_cast<double>(t1 - t0) * 1000.0 /
                              static_cast<double>(freq))
                           : 0.0;
 
@@ -1675,15 +1660,15 @@ void SyncLoadingStreamingSettings(bool burstMode, bool allowSparePoolFill) noexc
     // Throttle retries during early boot before containers exist; apply mode transitions immediately.
     if (appliedMode == desiredMode && !ready) {
         const int64_t freq = ru::time::QpcFreq();
-        LARGE_INTEGER now{};
-        if (freq > 0 && QueryPerformanceCounter(&now)) {
+        if (freq > 0) {
+            const int64_t nowQpc = ru::time::NowQpc();
             int64_t nextAllowed = g_nextSettingsSyncQpc.load(std::memory_order_relaxed);
-            if (now.QuadPart < nextAllowed) {
+            if (nowQpc < nextAllowed) {
                 return;
             }
             if (!g_nextSettingsSyncQpc.compare_exchange_strong(
                     nextAllowed,
-                    now.QuadPart + (freq / 2),
+                    nowQpc + (freq / 2),
                     std::memory_order_acq_rel,
                     std::memory_order_relaxed)) {
                 return;
@@ -1766,8 +1751,7 @@ void InstallEngineLoadingOpt() noexcept {
 
     const bool fbThreadDtorOk =
         ru::hooks::VerifyFunctionPdata(kAddrFbThreadDtor, kAddrFbThreadDtorEnd, "EngineLoadingOpt(fb::Thread::dtor)", true) &&
-        mem::IsMemoryReadable(kAddrFbThreadDtor, sizeof(kSigFbThreadDtor)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrFbThreadDtor), kSigFbThreadDtor, sizeof(kSigFbThreadDtor)) == 0;
+        ru::mem::VerifyBytesEqual(kAddrFbThreadDtor, kSigFbThreadDtor, sizeof(kSigFbThreadDtor));
     g_fbThreadDtorVerified.store(fbThreadDtorOk, std::memory_order_release);
 
     // ------------------------------------------------------------------------
@@ -1775,24 +1759,17 @@ void InstallEngineLoadingOpt() noexcept {
     // ------------------------------------------------------------------------
     const bool casAsyncHelpersOk =
         mem::IsMemoryReadable(kAddrCasStateTable, sizeof(uintptr_t) * static_cast<size_t>(kCasStateCount)) &&
-        mem::IsMemoryReadable(kAddrCasPumpEpilogue, sizeof(kSigCasPumpEpilogue)) &&
-        mem::IsMemoryReadable(kAddrCasReleaseDecompBufs, sizeof(kSigCasReleaseDecompBufs)) &&
-        mem::IsMemoryReadable(kAddrCasDrainDeferred, sizeof(kSigCasDrainDeferred)) &&
-        mem::IsMemoryReadable(kAddrFbThreadCtor, sizeof(kSigFbThreadCtor)) &&
-        mem::IsMemoryReadable(kAddrJobHandleIsValid, sizeof(kSigJobHandleIsValid)) &&
-        mem::IsMemoryReadable(kAddrJobHandleIsDone, sizeof(kSigJobHandleIsDone)) &&
-        mem::IsMemoryReadable(kAddrJobManagerWaitForJob, sizeof(kSigJobManagerWaitForJob)) &&
         ru::hooks::VerifyFunctionPdata(kAddrCasReleaseDecompBufs, kAddrCasReleaseDecompBufsEnd, "EngineLoadingOpt(releaseDecompressBuffers)", true) &&
         ru::hooks::VerifyFunctionPdata(kAddrCasDrainDeferred, kAddrCasDrainDeferredEnd, "EngineLoadingOpt(drainDeferred)", true) &&
         ru::hooks::VerifyFunctionPdata(kAddrCasRetireMatchedBegin, kAddrCasRetireMatchedEnd, "EngineLoadingOpt(ResourceQueueShard::retireMatchedOp)", true) &&
         ru::hooks::VerifyFunctionPdata(kAddrFbThreadCtor, kAddrFbThreadCtorEnd, "EngineLoadingOpt(fb::Thread::ctor)", true) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrCasPumpEpilogue), kSigCasPumpEpilogue, sizeof(kSigCasPumpEpilogue)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrCasReleaseDecompBufs), kSigCasReleaseDecompBufs, sizeof(kSigCasReleaseDecompBufs)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrCasDrainDeferred), kSigCasDrainDeferred, sizeof(kSigCasDrainDeferred)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrFbThreadCtor), kSigFbThreadCtor, sizeof(kSigFbThreadCtor)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrJobHandleIsValid), kSigJobHandleIsValid, sizeof(kSigJobHandleIsValid)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrJobHandleIsDone), kSigJobHandleIsDone, sizeof(kSigJobHandleIsDone)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrJobManagerWaitForJob), kSigJobManagerWaitForJob, sizeof(kSigJobManagerWaitForJob)) == 0;
+        ru::mem::VerifyBytesEqual(kAddrCasPumpEpilogue, kSigCasPumpEpilogue, sizeof(kSigCasPumpEpilogue)) &&
+        ru::mem::VerifyBytesEqual(kAddrCasReleaseDecompBufs, kSigCasReleaseDecompBufs, sizeof(kSigCasReleaseDecompBufs)) &&
+        ru::mem::VerifyBytesEqual(kAddrCasDrainDeferred, kSigCasDrainDeferred, sizeof(kSigCasDrainDeferred)) &&
+        ru::mem::VerifyBytesEqual(kAddrFbThreadCtor, kSigFbThreadCtor, sizeof(kSigFbThreadCtor)) &&
+        ru::mem::VerifyBytesEqual(kAddrJobHandleIsValid, kSigJobHandleIsValid, sizeof(kSigJobHandleIsValid)) &&
+        ru::mem::VerifyBytesEqual(kAddrJobHandleIsDone, kSigJobHandleIsDone, sizeof(kSigJobHandleIsDone)) &&
+        ru::mem::VerifyBytesEqual(kAddrJobManagerWaitForJob, kSigJobManagerWaitForJob, sizeof(kSigJobManagerWaitForJob));
 
     if (ru::hooks::VerifyFunctionPdataAndPrologue(kAddrCasBundleTurboLoop, kAddrCasBundleTurboLoopEnd, kSigCasBundleTurboLoop, sizeof(kSigCasBundleTurboLoop), "EngineLoadingOpt(CasBundleTurboLoop)", true) &&
         ru::hooks::VerifyFunctionPdataAndPrologue(kAddrCasBundleUpdate, kAddrCasBundleUpdateEnd, kSigCasBundleUpdate, sizeof(kSigCasBundleUpdate), "EngineLoadingOpt(CasBundleUpdate)", true)) {
@@ -1921,11 +1898,10 @@ void InstallEngineLoadingOpt() noexcept {
     uint16_t validPollMask  = 0;
     size_t   validPollCount = 0;
     for (size_t i = 0; i < std::size(kSyncPollSites); ++i) {
-        if (mem::IsMemoryReadable(kSyncPollSites[i].movInsnAddr, sizeof(kSyncPollSites[i].expectedBytes)) &&
-            std::memcmp(
-                reinterpret_cast<const void*>(kSyncPollSites[i].movInsnAddr),
+        if (ru::mem::VerifyBytesEqual(
+                kSyncPollSites[i].movInsnAddr,
                 kSyncPollSites[i].expectedBytes,
-                sizeof(kSyncPollSites[i].expectedBytes)) == 0) {
+                sizeof(kSyncPollSites[i].expectedBytes))) {
             validPollMask = static_cast<uint16_t>(validPollMask | static_cast<uint16_t>(1U << i));
             ++validPollCount;
         }
@@ -1934,8 +1910,7 @@ void InstallEngineLoadingOpt() noexcept {
 
     if (validPollMask != 0 &&
         ru::hooks::VerifyFunctionPdata(kAddrThreadSleep, kAddrThreadSleepEnd, "EngineLoadingOpt(Thread::sleep)", true) &&
-        mem::IsMemoryReadable(kAddrThreadSleep, sizeof(kSigThreadSleep)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrThreadSleep), kSigThreadSleep, sizeof(kSigThreadSleep)) == 0) {
+        ru::mem::VerifyBytesEqual(kAddrThreadSleep, kSigThreadSleep, sizeof(kSigThreadSleep))) {
         ru::hooks::HookTransaction txB;
         txB.SetDrainCounter(&g_activeHookCalls, 200);
         if (txB.AddInline(

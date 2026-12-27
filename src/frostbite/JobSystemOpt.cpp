@@ -158,12 +158,8 @@ static_assert(std::atomic<DWORD>::is_always_lock_free);
 static_assert(std::is_trivially_destructible_v<JobAffinityTlsSlot>);
 
 ru::ThreadSlotTable<JobAffinityTlsSlot, kMaxJobAffinityTlsSlots> g_jobAffinityTlsSlots{};
-std::atomic<uint32_t> g_jobAffinityTlsActiveCount{0u};
 
 JobAffinityTlsSlot* FindJobAffinityTlsSlot() noexcept {
-    if (g_jobAffinityTlsActiveCount.load(std::memory_order_acquire) == 0u) {
-        return nullptr;
-    }
     return g_jobAffinityTlsSlots.Find(GetCurrentThreadId());
 }
 
@@ -172,7 +168,7 @@ JobAffinityTlsSlot* AcquireJobAffinityTlsSlot() noexcept {
     if (tid == 0u) {
         return nullptr;
     }
-    if (g_jobAffinityTlsActiveCount.load(std::memory_order_acquire) != 0u) {
+    if (g_jobAffinityTlsSlots.HasActiveSlots()) {
         if (JobAffinityTlsSlot* existing = g_jobAffinityTlsSlots.Find(tid)) {
             return existing;
         }
@@ -181,7 +177,6 @@ JobAffinityTlsSlot* AcquireJobAffinityTlsSlot() noexcept {
     if (slot != nullptr) {
         slot->depth = 0u;
         slot->mask  = 0u;
-        g_jobAffinityTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
     }
     return slot;
 }
@@ -190,7 +185,6 @@ void ReleaseJobAffinityTlsSlot(JobAffinityTlsSlot* slot) noexcept {
     slot->depth = 0u;
     slot->mask  = 0u;
     g_jobAffinityTlsSlots.Release(slot);
-    g_jobAffinityTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
 }
 
 std::atomic<uint64_t>            g_selectiveWakeEpoch{0ULL}; // even = idle, odd = one thread holds detached waiters
@@ -522,10 +516,7 @@ void InstallJobSystemOpt() noexcept {
     tx.Commit();
 
     bool waitBackoffOk = false;
-    if (ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrWaitForJobImplBegin, kAddrWaitForJobImplEnd,
-            kSigWaitForJobImplProlog, sizeof(kSigWaitForJobImplProlog),
-            "JobManager::waitForJobImpl")) {
+    {
         ru::hooks::HookTransaction waitTx;
         waitTx.SetDrainCounter(&g_activeCalls, 200);
         if (waitTx.AddInlineVerified(
@@ -543,10 +534,7 @@ void InstallJobSystemOpt() noexcept {
     }
 
     bool eaMutexBackoffOk = false;
-    if (ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrEaMutexLockBegin, kAddrEaMutexLockEnd,
-            kSigEaMutexLockProlog, sizeof(kSigEaMutexLockProlog),
-            "EA::Thread::Mutex::Lock")) {
+    {
         ru::hooks::HookTransaction mutexTx;
         mutexTx.SetDrainCounter(&g_activeCalls, 200);
         if (mutexTx.AddInlineVerified(

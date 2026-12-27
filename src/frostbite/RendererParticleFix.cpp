@@ -2,6 +2,7 @@
 #include "frostbite/RendererParticleFix.h"
 
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -734,51 +735,52 @@ void OnLightEffectRandMid(SafetyHookContext& ctx) {
     constexpr float kPeriod30Hz = 1.0f / 30.0f;
     float outSample = minInt;
 
-    AcquireSRWLockExclusive(&g_lightFlickerLock);
-    LightFlickerSlot* slot  = nullptr;
-    LightFlickerSlot* empty = nullptr;
-    LightFlickerSlot* lru   = &g_lightFlickerCache[0];
-    for (LightFlickerSlot& cand : g_lightFlickerCache) {
-        if (cand.entity == entity) {
-            slot = &cand;
-            break;
+    {
+        ru::SrwExclusiveLock lock(g_lightFlickerLock);
+        LightFlickerSlot* slot  = nullptr;
+        LightFlickerSlot* empty = nullptr;
+        LightFlickerSlot* lru   = &g_lightFlickerCache[0];
+        for (LightFlickerSlot& cand : g_lightFlickerCache) {
+            if (cand.entity == entity) {
+                slot = &cand;
+                break;
+            }
+            if (!empty && cand.entity == 0ULL) {
+                empty = &cand;
+            }
+            if (cand.lastUse < lru->lastUse) {
+                lru = &cand;
+            }
         }
-        if (!empty && cand.entity == 0ULL) {
-            empty = &cand;
+        if (!slot) {
+            slot = empty ? empty : lru;
         }
-        if (cand.lastUse < lru->lastUse) {
-            lru = &cand;
+        const uint32_t seq = ++g_lightFlickerSeq;
+        if (slot->entity != entity) {
+            slot->entity      = entity;
+            slot->prevElapsed = elapsed;
+            slot->accumSec    = 0.0f;
+            slot->sample      = lcgRange(reinterpret_cast<void*>(kAddrLightEffectRngState), minInt, maxInt);
+            slot->lastUse     = seq;
+            outSample         = slot->sample;
+        } else {
+            float dt = elapsed - slot->prevElapsed;
+            if (dt < 0.0f && std::isfinite(lifetime) && lifetime > 0.0f) {
+                dt += lifetime;
+            }
+            if (!std::isfinite(dt) || dt <= 0.0f || dt > 0.25f) {
+                dt = frameDt;
+            }
+            slot->prevElapsed = elapsed;
+            slot->accumSec   += dt;
+            slot->lastUse     = seq;
+            if (slot->accumSec >= kPeriod30Hz) {
+                slot->accumSec = std::fmod(slot->accumSec, kPeriod30Hz);
+                slot->sample   = lcgRange(reinterpret_cast<void*>(kAddrLightEffectRngState), minInt, maxInt);
+            }
+            outSample = (std::clamp)(slot->sample, (std::min)(minInt, maxInt), (std::max)(minInt, maxInt));
         }
     }
-    if (!slot) {
-        slot = empty ? empty : lru;
-    }
-    const uint32_t seq = ++g_lightFlickerSeq;
-    if (slot->entity != entity) {
-        slot->entity      = entity;
-        slot->prevElapsed = elapsed;
-        slot->accumSec    = 0.0f;
-        slot->sample      = lcgRange(reinterpret_cast<void*>(kAddrLightEffectRngState), minInt, maxInt);
-        slot->lastUse     = seq;
-        outSample         = slot->sample;
-    } else {
-        float dt = elapsed - slot->prevElapsed;
-        if (dt < 0.0f && std::isfinite(lifetime) && lifetime > 0.0f) {
-            dt += lifetime;
-        }
-        if (!std::isfinite(dt) || dt <= 0.0f || dt > 0.25f) {
-            dt = frameDt;
-        }
-        slot->prevElapsed = elapsed;
-        slot->accumSec   += dt;
-        slot->lastUse     = seq;
-        if (slot->accumSec >= kPeriod30Hz) {
-            slot->accumSec = std::fmod(slot->accumSec, kPeriod30Hz);
-            slot->sample   = lcgRange(reinterpret_cast<void*>(kAddrLightEffectRngState), minInt, maxInt);
-        }
-        outSample = (std::clamp)(slot->sample, (std::min)(minInt, maxInt), (std::max)(minInt, maxInt));
-    }
-    ReleaseSRWLockExclusive(&g_lightFlickerLock);
 
     ctx.xmm0.f32[0] = outSample;
     ctx.rip         = kAddrLightEffectRandResume;
@@ -788,9 +790,7 @@ double QueryNowMs() noexcept {
     if (g_deferredQpcToMs <= 0.0) {
         return 0.0;
     }
-    LARGE_INTEGER qpc{};
-    QueryPerformanceCounter(&qpc);
-    return static_cast<double>(qpc.QuadPart) * g_deferredQpcToMs;
+    return static_cast<double>(ru::time::NowQpc()) * g_deferredQpcToMs;
 }
 
 bool CanStaticModelGrowToMember(uintptr_t entityAddr, uint32_t memberIdx) noexcept {

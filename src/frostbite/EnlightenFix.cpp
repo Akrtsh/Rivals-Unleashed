@@ -2,8 +2,10 @@
 #include "frostbite/EnlightenFix.h"
 
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -110,7 +112,7 @@ constexpr uintptr_t kAddrEnlightenRemoveDbChunkBeg = 0x140690FF8ULL;
 constexpr uintptr_t kAddrEnlightenRemoveDbChunkEnd = 0x1406910A8ULL;
 constexpr uintptr_t kAddrEnlightenRemoveDbWaitMid  = 0x140691012ULL;
 
-constexpr uintptr_t kAddrJobManagerWaitForJob    = 0x140134500ULL;
+// kAddrJobManagerWaitForJob is defined in EngineAddresses.h
 constexpr uintptr_t kAddrJobManagerWaitForJobEnd = 0x140134531ULL;
 
 constexpr uintptr_t kOffEnlightenJobHandle      = 0x0020ULL;
@@ -266,12 +268,14 @@ bool ReserveAtlasBuffer(AtlasFillBuffer& buf, size_t maxBytes, uint8_t fillByte)
 }
 
 void ReleaseAtlasBuffer(AtlasFillBuffer& buf) noexcept {
-    AcquireSRWLockExclusive(&g_atlasBufLock);
-    uint8_t* mem = buf.base;
-    buf.base          = nullptr;
-    buf.reservedBytes = 0u;
-    buf.committedBytes.store(0u, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_atlasBufLock);
+    uint8_t* mem = nullptr;
+    {
+        ru::SrwExclusiveLock lock(g_atlasBufLock);
+        mem               = buf.base;
+        buf.base          = nullptr;
+        buf.reservedBytes = 0u;
+        buf.committedBytes.store(0u, std::memory_order_release);
+    }
     if (mem) {
         VirtualFree(mem, 0, MEM_RELEASE);
     }
@@ -287,10 +291,9 @@ const void* EnsureAtlasFillData(AtlasFillBuffer& buf, size_t neededBytes) noexce
         return buf.base;
     }
 
-    AcquireSRWLockExclusive(&g_atlasBufLock);
+    ru::SrwExclusiveLock lock(g_atlasBufLock);
     const size_t cur = buf.committedBytes.load(std::memory_order_relaxed);
     if (!buf.base || neededBytes > buf.reservedBytes) {
-        ReleaseSRWLockExclusive(&g_atlasBufLock);
         return nullptr;
     }
     if (cur < neededBytes) {
@@ -301,7 +304,6 @@ const void* EnsureAtlasFillData(AtlasFillBuffer& buf, size_t neededBytes) noexce
         const size_t delta = target - cur;
         void* committed = VirtualAlloc(buf.base + cur, delta, MEM_COMMIT, PAGE_READWRITE);
         if (!committed) {
-            ReleaseSRWLockExclusive(&g_atlasBufLock);
             return nullptr;
         }
         if (buf.fillByte != 0u) {
@@ -309,9 +311,7 @@ const void* EnsureAtlasFillData(AtlasFillBuffer& buf, size_t neededBytes) noexce
         }
         buf.committedBytes.store(target, std::memory_order_release);
     }
-    const void* result = buf.base;
-    ReleaseSRWLockExclusive(&g_atlasBufLock);
-    return result;
+    return buf.base;
 }
 
 void ClearInitialDataFields(uintptr_t rbp) noexcept {
@@ -397,29 +397,30 @@ void ReleaseAllVisRingsForManager(uintptr_t visMgr, bool releaseAll) noexcept {
     std::array<ID3D11Texture2D*, kMaxVisRingEntries * kVisRingDepth> toRelease{};
     size_t releaseCount = 0u;
 
-    AcquireSRWLockExclusive(&g_visRingLock);
-    for (auto& entry : g_visRingEntries) {
-        if (!entry.inUse) {
-            continue;
-        }
-        if (releaseAll || entry.visMgr == visMgr) {
-            for (auto*& tex : entry.ring) {
-                if (tex != nullptr && releaseCount < toRelease.size()) {
-                    toRelease[releaseCount++] = tex;
-                    tex = nullptr;
-                }
+    {
+        ru::SrwExclusiveLock lock(g_visRingLock);
+        for (auto& entry : g_visRingEntries) {
+            if (!entry.inUse) {
+                continue;
             }
-            entry.visMgr          = 0;
-            entry.stockStagingTex = 0;
-            entry.width           = 0;
-            entry.height          = 0;
-            entry.format          = DXGI_FORMAT_UNKNOWN;
-            entry.writeSeq        = 0;
-            entry.readSeq         = 0;
-            entry.inUse           = false;
+            if (releaseAll || entry.visMgr == visMgr) {
+                for (auto*& tex : entry.ring) {
+                    if (tex != nullptr && releaseCount < toRelease.size()) {
+                        toRelease[releaseCount++] = tex;
+                        tex = nullptr;
+                    }
+                }
+                entry.visMgr          = 0;
+                entry.stockStagingTex = 0;
+                entry.width           = 0;
+                entry.height          = 0;
+                entry.format          = DXGI_FORMAT_UNKNOWN;
+                entry.writeSeq        = 0;
+                entry.readSeq         = 0;
+                entry.inUse           = false;
+            }
         }
     }
-    ReleaseSRWLockExclusive(&g_visRingLock);
 
     for (size_t i = 0u; i < releaseCount; ++i) {
         toRelease[i]->Release();
@@ -516,40 +517,41 @@ void OnVisCopyMid(SafetyHookContext& ctx) noexcept {
     }
 
     // Lock ordering: Dx11RenderDevice::m_ownershipMutex (already held on Dx11Render) -> g_visRingLock.
-    AcquireSRWLockExclusive(&g_visRingLock);
-    VisStagingRingEntry* target = nullptr;
-    VisStagingRingEntry* freeSlot = nullptr;
-    for (auto& entry : g_visRingEntries) {
-        if (entry.inUse && entry.visMgr == visMgr && entry.stockStagingTex == stockStagingTex) {
-            target = &entry;
-            break;
-        }
-        if (!entry.inUse && !freeSlot) {
-            freeSlot = &entry;
-        }
-    }
-    if (!target && freeSlot) {
-        target                  = freeSlot;
-        target->visMgr          = visMgr;
-        target->stockStagingTex = stockStagingTex;
-        target->inUse           = true;
-        target->writeSeq        = 0;
-        target->readSeq         = 0;
-    }
-
     bool copied = false;
-    if (target && EnsureVisRingAllocated(*target, d3dCtx, srcDesc)) {
-        if (target->writeSeq >= target->readSeq + kVisRingDepth) {
-            target->readSeq = target->writeSeq - (kVisRingDepth - 1u);
+    {
+        ru::SrwExclusiveLock lock(g_visRingLock);
+        VisStagingRingEntry* target = nullptr;
+        VisStagingRingEntry* freeSlot = nullptr;
+        for (auto& entry : g_visRingEntries) {
+            if (entry.inUse && entry.visMgr == visMgr && entry.stockStagingTex == stockStagingTex) {
+                target = &entry;
+                break;
+            }
+            if (!entry.inUse && !freeSlot) {
+                freeSlot = &entry;
+            }
         }
-        ID3D11Texture2D* dstStaging = target->ring[static_cast<size_t>(target->writeSeq & (kVisRingDepth - 1u))];
-        if (dstStaging) {
-            d3dCtx->CopyResource(dstStaging, srcD3dTex);
-            ++target->writeSeq;
-            copied = true;
+        if (!target && freeSlot) {
+            target                  = freeSlot;
+            target->visMgr          = visMgr;
+            target->stockStagingTex = stockStagingTex;
+            target->inUse           = true;
+            target->writeSeq        = 0;
+            target->readSeq         = 0;
+        }
+
+        if (target && EnsureVisRingAllocated(*target, d3dCtx, srcDesc)) {
+            if (target->writeSeq >= target->readSeq + kVisRingDepth) {
+                target->readSeq = target->writeSeq - (kVisRingDepth - 1u);
+            }
+            ID3D11Texture2D* dstStaging = target->ring[static_cast<size_t>(target->writeSeq & (kVisRingDepth - 1u))];
+            if (dstStaging) {
+                d3dCtx->CopyResource(dstStaging, srcD3dTex);
+                ++target->writeSeq;
+                copied = true;
+            }
         }
     }
-    ReleaseSRWLockExclusive(&g_visRingLock);
 
     if (copied) {
         ctx.rip = kAddrVisCopySkipTarget;
@@ -628,59 +630,59 @@ void* __fastcall Hooked_GetOrUpdateGpuVisibility(void* visMgrPtr, uint16_t light
 
     // Lock ordering matches OnVisCopyMid: Dx11RenderDevice::m_ownershipMutex -> g_visRingLock.
     acquireOwnership(devObj);
-    AcquireSRWLockExclusive(&g_visRingLock);
-
     bool handledByRing = false;
-    for (auto& entry : g_visRingEntries) {
-        if (!entry.inUse || entry.visMgr != visMgr || entry.stockStagingTex != stockStagingTex) {
-            continue;
-        }
-        handledByRing = true;
-        if (entry.writeSeq > entry.readSeq && entry.width > 0u && entry.height > 0u && mirrorBytes > 0u) {
-            // Probe newest-first with D3D11_MAP_FLAG_DO_NOT_WAIT so we copy the freshest
-            // completed GPU snapshot with zero pipeline stall, or keep the prior cpuMirror.
-            const uint64_t newest = entry.writeSeq - 1u;
-            const uint64_t oldest = (entry.writeSeq > kVisRingDepth)
-                                        ? std::max(entry.readSeq, entry.writeSeq - kVisRingDepth)
-                                        : entry.readSeq;
-            for (uint64_t seq = newest;; --seq) {
-                ID3D11Texture2D* tex = entry.ring[static_cast<size_t>(seq & (kVisRingDepth - 1u))];
-                if (tex != nullptr) {
-                    D3D11_MAPPED_SUBRESOURCE mapped{};
-                    const HRESULT hr = d3dCtx->Map(
-                        tex,
-                        0u,
-                        D3D11_MAP_READ,
-                        D3D11_MAP_FLAG_DO_NOT_WAIT,
-                        &mapped);
-                    if (SUCCEEDED(hr)) {
-                        if (mapped.pData != nullptr) {
-                            auto* dst = reinterpret_cast<uint8_t*>(cpuMirrorAddr);
-                            const auto* src = static_cast<const uint8_t*>(mapped.pData);
-                            const UINT rowBytes = entry.width;
-                            const UINT maxRows = std::min<UINT>(entry.height, mirrorBytes / rowBytes);
-                            for (UINT y = 0u; y < maxRows; ++y) {
-                                std::memcpy(dst + static_cast<size_t>(y) * rowBytes,
-                                            src + static_cast<size_t>(y) * mapped.RowPitch,
-                                            rowBytes);
+    {
+        ru::SrwExclusiveLock lock(g_visRingLock);
+
+        for (auto& entry : g_visRingEntries) {
+            if (!entry.inUse || entry.visMgr != visMgr || entry.stockStagingTex != stockStagingTex) {
+                continue;
+            }
+            handledByRing = true;
+            if (entry.writeSeq > entry.readSeq && entry.width > 0u && entry.height > 0u && mirrorBytes > 0u) {
+                // Probe newest-first with D3D11_MAP_FLAG_DO_NOT_WAIT so we copy the freshest
+                // completed GPU snapshot with zero pipeline stall, or keep the prior cpuMirror.
+                const uint64_t newest = entry.writeSeq - 1u;
+                const uint64_t oldest = (entry.writeSeq > kVisRingDepth)
+                                            ? std::max(entry.readSeq, entry.writeSeq - kVisRingDepth)
+                                            : entry.readSeq;
+                for (uint64_t seq = newest;; --seq) {
+                    ID3D11Texture2D* tex = entry.ring[static_cast<size_t>(seq & (kVisRingDepth - 1u))];
+                    if (tex != nullptr) {
+                        D3D11_MAPPED_SUBRESOURCE mapped{};
+                        const HRESULT hr = d3dCtx->Map(
+                            tex,
+                            0u,
+                            D3D11_MAP_READ,
+                            D3D11_MAP_FLAG_DO_NOT_WAIT,
+                            &mapped);
+                        if (SUCCEEDED(hr)) {
+                            if (mapped.pData != nullptr) {
+                                auto* dst = reinterpret_cast<uint8_t*>(cpuMirrorAddr);
+                                const auto* src = static_cast<const uint8_t*>(mapped.pData);
+                                const UINT rowBytes = entry.width;
+                                const UINT maxRows = std::min<UINT>(entry.height, mirrorBytes / rowBytes);
+                                for (UINT y = 0u; y < maxRows; ++y) {
+                                    std::memcpy(dst + static_cast<size_t>(y) * rowBytes,
+                                                src + static_cast<size_t>(y) * mapped.RowPitch,
+                                                rowBytes);
+                                }
+                                entry.readSeq = seq + 1u;
                             }
-                            entry.readSeq = seq + 1u;
-                        }
-                        d3dCtx->Unmap(tex, 0u);
-                        if (mapped.pData != nullptr) {
-                            break;
+                            d3dCtx->Unmap(tex, 0u);
+                            if (mapped.pData != nullptr) {
+                                break;
+                            }
                         }
                     }
-                }
-                if (seq == oldest) {
-                    break;
+                    if (seq == oldest) {
+                        break;
+                    }
                 }
             }
+            break;
         }
-        break;
     }
-
-    ReleaseSRWLockExclusive(&g_visRingLock);
     releaseOwnership(devObj);
 
     if (handledByRing) {
@@ -756,7 +758,7 @@ void OnRadiosityWaitMid(SafetyHookContext& ctx) noexcept {
 }
 
 void RecordDirtyEnlightenEntity(uintptr_t runtimeAddr, uintptr_t entityAddr) noexcept {
-    AcquireSRWLockExclusive(&g_dirtyEnlightenLock);
+    ru::SrwExclusiveLock lock(g_dirtyEnlightenLock);
     bool found = false;
     for (size_t i = 0u; i < g_dirtyEnlightenCount; ++i) {
         if (g_dirtyEnlightenEntries[i].runtime == runtimeAddr &&
@@ -772,11 +774,10 @@ void RecordDirtyEnlightenEntity(uintptr_t runtimeAddr, uintptr_t entityAddr) noe
             g_dirtyEnlightenOverflow = true;
         }
     }
-    ReleaseSRWLockExclusive(&g_dirtyEnlightenLock);
 }
 
 void RemoveDirtyEnlightenEntity(uintptr_t runtimeAddr, uintptr_t entityAddr) noexcept {
-    AcquireSRWLockExclusive(&g_dirtyEnlightenLock);
+    ru::SrwExclusiveLock lock(g_dirtyEnlightenLock);
     for (size_t i = 0u; i < g_dirtyEnlightenCount;) {
         if (g_dirtyEnlightenEntries[i].runtime == runtimeAddr &&
             g_dirtyEnlightenEntries[i].entity == entityAddr) {
@@ -785,11 +786,10 @@ void RemoveDirtyEnlightenEntity(uintptr_t runtimeAddr, uintptr_t entityAddr) noe
             ++i;
         }
     }
-    ReleaseSRWLockExclusive(&g_dirtyEnlightenLock);
 }
 
 void RemoveAllDirtyEnlightenForRuntime(uintptr_t runtimeAddr) noexcept {
-    AcquireSRWLockExclusive(&g_dirtyEnlightenLock);
+    ru::SrwExclusiveLock lock(g_dirtyEnlightenLock);
     for (size_t i = 0u; i < g_dirtyEnlightenCount;) {
         if (g_dirtyEnlightenEntries[i].runtime == runtimeAddr) {
             g_dirtyEnlightenEntries[i] = g_dirtyEnlightenEntries[--g_dirtyEnlightenCount];
@@ -800,7 +800,6 @@ void RemoveAllDirtyEnlightenForRuntime(uintptr_t runtimeAddr) noexcept {
     if (g_dirtyEnlightenCount == 0u) {
         g_dirtyEnlightenOverflow = false;
     }
-    ReleaseSRWLockExclusive(&g_dirtyEnlightenLock);
 }
 
 size_t PopDirtyEnlightenForRuntime(
@@ -808,7 +807,7 @@ size_t PopDirtyEnlightenForRuntime(
     std::array<uintptr_t, kMaxDirtyEnlightenEntries>& outEntities,
     bool& outOverflow) noexcept {
     size_t popped = 0u;
-    AcquireSRWLockExclusive(&g_dirtyEnlightenLock);
+    ru::SrwExclusiveLock lock(g_dirtyEnlightenLock);
     outOverflow = g_dirtyEnlightenOverflow;
     for (size_t i = 0u; i < g_dirtyEnlightenCount;) {
         if (g_dirtyEnlightenEntries[i].runtime == runtimeAddr) {
@@ -825,7 +824,6 @@ size_t PopDirtyEnlightenForRuntime(
     if (g_dirtyEnlightenCount == 0u) {
         g_dirtyEnlightenOverflow = false;
     }
-    ReleaseSRWLockExclusive(&g_dirtyEnlightenLock);
     return popped;
 }
 
@@ -836,15 +834,6 @@ void __fastcall Hooked_AddDynamicEnlightenEntity(void* runtimePtr, void* entityP
     const uintptr_t entityAddr  = reinterpret_cast<uintptr_t>(entityPtr);
     if (ru::seh::IsPlausibleUserPtr(runtimeAddr) && ru::seh::IsPlausibleUserPtr(entityAddr)) {
         RecordDirtyEnlightenEntity(runtimeAddr, entityAddr);
-    }
-}
-
-bool CopySysMatIdsSeh(const uint64_t* src, uint64_t* dst, uint32_t count) noexcept {
-    __try {
-        std::memcpy(dst, src, static_cast<size_t>(count) * sizeof(uint64_t));
-        return true;
-    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
-        return false;
     }
 }
 
@@ -1064,7 +1053,10 @@ void ApplyRadiosityMaterialOverridesFast(
         if (matCount > 16u && matCount <= 1024u) {
             uint32_t wsMatCount = 0u;
             if (ru::seh::SafeReadU32(inputWsPtr + 0x04ULL, wsMatCount) && wsMatCount > 16u) {
-                if (CopySysMatIdsSeh(lookupMatIds, sortedSysMatIds, matCount)) {
+                if (ru::seh::SafeReadBytes(
+                        reinterpret_cast<uintptr_t>(lookupMatIds),
+                        sortedSysMatIds,
+                        static_cast<size_t>(matCount) * sizeof(uint64_t))) {
                     std::sort(sortedSysMatIds, sortedSysMatIds + matCount);
                     lookupMatIds = sortedSysMatIds;
                     lookupSorted = true;
@@ -1246,9 +1238,7 @@ void __fastcall Hooked_SyncRadiosityModifiers(void* selfPtr, int8_t skyDirtyMode
                     }
                 }
                 if (paceNewEntities && isNewlyAddedDirty && processedNewEntities >= 1u) {
-                    LARGE_INTEGER now{};
-                    QueryPerformanceCounter(&now);
-                    if (now.QuadPart - paceStartQpc >= paceBudgetQpc) {
+                    if (ru::time::NowQpc() - paceStartQpc >= paceBudgetQpc) {
                         RecordDirtyEnlightenEntity(selfAddr, entityAddr);
                         continue;
                     }
@@ -1315,8 +1305,6 @@ void __fastcall Hooked_EnlightenRuntimeDtor(void* runtimePtr) {
     }
 }
 
-} // namespace
-
 uint32_t ComputeCpuSimdFlagsOnce() noexcept {
     int info[4]{};
     __cpuidex(info, 1, 0);
@@ -1353,6 +1341,8 @@ uint32_t ComputeCpuSimdFlagsOnce() noexcept {
     }
     return flags;
 }
+
+} // namespace
 
 uint32_t __fastcall Hooked_DetectCpuSimdFlags() {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEnlightenCalls);
@@ -1532,10 +1522,8 @@ void InstallEnlightenFix() {
             kAddrEnlightenRemoveDbWaitMid, kAddrEnlightenRemoveDbChunkBeg, kAddrEnlightenRemoveDbChunkEnd, "EnlightenRuntime::removeDatabase", true) &&
         ru::hooks::VerifyFunctionPdata(
             kAddrJobManagerWaitForJob, kAddrJobManagerWaitForJobEnd, "JobManager::waitForJob", true) &&
-        mem::IsMemoryReadable(kAddrRadiosityUnlockExit, sizeof(kSigRadiosityUnlockExit)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrRadiosityUnlockExit), kSigRadiosityUnlockExit, sizeof(kSigRadiosityUnlockExit)) == 0 &&
-        mem::IsMemoryReadable(kAddrJobManagerWaitForJob, sizeof(kSigWaitForJob)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrJobManagerWaitForJob), kSigWaitForJob, sizeof(kSigWaitForJob)) == 0;
+        ru::mem::VerifyBytesEqual(kAddrRadiosityUnlockExit, kSigRadiosityUnlockExit, sizeof(kSigRadiosityUnlockExit)) &&
+        ru::mem::VerifyBytesEqual(kAddrJobManagerWaitForJob, kSigWaitForJob, sizeof(kSigWaitForJob));
 
     if (waitTargetOk) {
         g_radiosityDeferState = RadiosityDeferState{};

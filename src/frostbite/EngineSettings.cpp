@@ -60,30 +60,17 @@ constexpr uintptr_t kMeshStreamingSettingsGlobalPtr     = 0x141D03670ULL;
 constexpr uintptr_t kGlobalMeshStreamingManagerPtr      = 0x141D36080ULL;
 constexpr uintptr_t kAudioSettingsGlobalPtr             = 0x141DF2BD0ULL;
 constexpr uintptr_t kPrimaryWindowHwndGlobalPtr        = ru::frostbite::kGlobalPrimaryWindowHwnd;
-constexpr uintptr_t kProfileOptionsMgrGlobalPtr        = ru::frostbite::kGlobalProfileOptionsManager;
 
 // Verified ProfileOptionsCategory float lookup/write helpers (Category 2 = GstInput at mgr + 0xD0):
-constexpr uintptr_t kAddrProfileCategoryGetFloat       = 0x1402A15B0ULL;
-constexpr uintptr_t kAddrProfileCategoryGetFloatEnd    = 0x1402A166CULL;
 constexpr uint8_t kPrologProfileCategoryGetFloat[16]   = {
     0x40, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0xC7,
     0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
 };
-constexpr uintptr_t kAddrProfileCategorySetFloat       = 0x1402A7DB0ULL;
-constexpr uintptr_t kAddrProfileCategorySetFloatEnd    = 0x1402A7E6FULL;
 constexpr uint8_t kPrologProfileCategorySetFloat[16]   = {
     0x48, 0x8B, 0xC4, 0x57, 0x48, 0x83, 0xEC, 0x60,
     0x48, 0xC7, 0x40, 0xB8, 0xFE, 0xFF, 0xFF, 0xFF,
 };
-constexpr size_t kOffProfileOptionsGstInput            = 0xD0ULL;
-constexpr size_t kOffProfileOptionsGstRender           = 0x70ULL;
 
-constexpr uintptr_t kAddrProfileCategoryGetInt         = 0x1402A1760ULL;
-constexpr uintptr_t kAddrProfileCategoryGetIntEnd      = 0x1402A1813ULL;
-constexpr uint8_t kPrologProfileCategoryGetInt[16]     = {
-    0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7,
-    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
-};
 constexpr size_t kOffMsmLock                           = 0x10ULL;
 constexpr size_t kOffMsmPoolByteBudget0                = 0xC535CULL;
 constexpr size_t kOffMsmPoolHeadroomBytes0             = 0xC5364ULL;
@@ -100,11 +87,6 @@ constexpr uintptr_t kAddrSettingsManagerApplyEnd       = 0x14016ED71ULL;
 constexpr uintptr_t kAddrConsoleFlushCommands          = 0x140141E20ULL;
 constexpr uintptr_t kAddrConsoleFlushCommandsEnd       = 0x140141EE2ULL;
 
-
-// NFS14.exe section bounds for overflow-safe reflection validation:
-constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
-constexpr uintptr_t kRdataStart    = ru::frostbite::kRdataStart;
-constexpr uintptr_t kRdataEnd      = ru::frostbite::kRdataEnd;
 
 // Frostbite 3's GameTime variable-FPS limiter computes minFrameTime = 1.0f / MaxVariableFps while
 // requiring MaxVariableFps > MaxSimFps (30.0f) to keep sub-step VisualFrameInterpolation active.
@@ -271,8 +253,6 @@ int     g_lastLoggedShadowMode      = -1; // -1=none, 0=stock, 1=unleashed
 int     g_lastLoggedReflectionMode  = -1; // -1=none, 0=stock, 1=unleashed
 bool    g_loggedEnvmapShadowResFix  = false;
 int     g_lastLoggedAoMode          = -1; // -1=none, 0=stock, 1=hbaofull, 2=gtao
-std::atomic<bool> g_profileGetIntChecked{false};
-std::atomic<bool> g_profileGetIntVerified{false};
 int32_t  g_lastLoggedMeshPoolTier   = -1;
 uint32_t g_lastLoggedMeshPoolKiB    = 0u;
 float g_lastPushedJitterRatio    = 1.0f;
@@ -292,18 +272,8 @@ void SyncExistingGstInputDeadzoneOverrides(float wantCenter, float wantAxis) noe
     // Validate the ProfileOptionsManager singleton and GstInput hash-table header BEFORE entering
     // ProfileOptionsCategory::getFloat/setFloat, rather than wrapping lock-taking game calls in SEH
     // (an exception caught after EnterCriticalSection would skip LeaveCriticalSection and deadlock).
-    uintptr_t profileMgrAddr = 0;
-    if (!ru::seh::SafeReadPtr(kProfileOptionsMgrGlobalPtr, profileMgrAddr) ||
-        !ru::seh::IsPlausibleAlignedPtr(profileMgrAddr, 8u)) {
-        return;
-    }
-    const uintptr_t gstInputAddr = profileMgrAddr + kOffProfileOptionsGstInput;
-    uintptr_t bucketsPtr = 0;
-    uint32_t bucketCount = 0;
-    if (!ru::seh::SafeReadPtr(gstInputAddr + 0x38ULL, bucketsPtr) ||
-        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
-        !ru::seh::SafeReadU32(gstInputAddr + 0x40ULL, bucketCount) ||
-        bucketCount == 0u || bucketCount > 65536u) {
+    uintptr_t gstInputAddr = 0;
+    if (!ValidateProfileOptionsCategoryHeader(kOffProfileOptionsGstInput, gstInputAddr)) {
         return;
     }
 
@@ -331,12 +301,12 @@ HWND ResolveKnownGameHwndImpl(HWND candidate) noexcept {
         return stored;
     }
     if (mem::IsMainExecutableRivalsX64()) {
-        __try {
-            const HWND globalHwnd = *reinterpret_cast<HWND const*>(kPrimaryWindowHwndGlobalPtr);
+        uintptr_t globalHwndAddr = 0u;
+        if (ru::seh::SafeReadPtr(kPrimaryWindowHwndGlobalPtr, globalHwndAddr)) {
+            const HWND globalHwnd = reinterpret_cast<HWND>(globalHwndAddr);
             if (globalHwnd != nullptr && IsWindow(globalHwnd)) {
                 return globalHwnd;
             }
-        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         }
     }
     return nullptr;
@@ -786,7 +756,7 @@ bool PopulateSettingsMetadataSeh(const mem::ReadableRangeCache* cache) noexcept 
 void EnsureSettingsMetadataResolved() {
     std::call_once(g_resolveMetadataOnce, []() {
         mem::ReadableRangeCache cache;
-        cache.Build(kExeScanStart, kExeScanEnd);
+        cache.Build(kExeBase, kExeScanEnd);
 
         if (!PopulateSettingsMetadataSeh(&cache)) {
             log::Warn("EngineSettings: reflection SEH caught exception during metadata verification; skipping direct sync.");
@@ -989,43 +959,8 @@ void ClampTerrainStreamingSettingsLocked(uint8_t* bytes) {
 }
 
 int32_t ReadGstRenderMeshQualityTier() noexcept {
-    if (!g_profileGetIntChecked.load(std::memory_order_acquire)) {
-        const bool verified =
-            ru::hooks::VerifyFunctionPdata(
-                kAddrProfileCategoryGetInt,
-                kAddrProfileCategoryGetIntEnd,
-                "ProfileOptions::getInt",
-                true) &&
-            ru::hooks::VerifyPrologueBytes(
-                kAddrProfileCategoryGetInt,
-                kPrologProfileCategoryGetInt,
-                sizeof(kPrologProfileCategoryGetInt),
-                "ProfileOptions::getInt");
-        g_profileGetIntVerified.store(verified, std::memory_order_release);
-        g_profileGetIntChecked.store(true, std::memory_order_release);
-    }
-    if (!g_profileGetIntVerified.load(std::memory_order_acquire)) {
-        return 3;
-    }
-
-    uintptr_t profileMgrAddr = 0;
-    if (!ru::seh::SafeReadPtr(kProfileOptionsMgrGlobalPtr, profileMgrAddr) ||
-        !ru::seh::IsPlausibleAlignedPtr(profileMgrAddr, 8u)) {
-        return 3;
-    }
-    const uintptr_t gstRenderAddr = profileMgrAddr + kOffProfileOptionsGstRender;
-    uintptr_t bucketsPtr = 0;
-    uint32_t bucketCount = 0;
-    if (!ru::seh::SafeReadPtr(gstRenderAddr + 0x38ULL, bucketsPtr) ||
-        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
-        !ru::seh::SafeReadU32(gstRenderAddr + 0x40ULL, bucketCount) ||
-        bucketCount == 0u || bucketCount > 65536u) {
-        return 3;
-    }
-
-    using FnCatGetInt = int32_t(__fastcall*)(void* cat, const char* key, int32_t fallback);
-    const auto getInt = reinterpret_cast<FnCatGetInt>(kAddrProfileCategoryGetInt);
-    const int32_t tier = getInt(reinterpret_cast<void*>(gstRenderAddr), "MeshQuality", 3);
+    int32_t tier = 3;
+    (void)QueryProfileOptionIntSeh(kOffProfileOptionsGstRender, "MeshQuality", 3, tier);
     return std::clamp(tier, 0, 3);
 }
 
@@ -1099,7 +1034,7 @@ void ApplySettingsToContainer(
         const bool driverLimiterActive   = antiLag2LimiterActive || reflexLimiterActive;
         const float desiredMaxFps        = driverLimiterActive ? kUnlimitedMaxVariableFps : userTargetFps;
 
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        ru::SrwExclusiveLock lock(g_settingsSyncLock);
         if (!g_loggedSimRateBaseline) {
             const float curSim = (g_settingsMeta.offMaxSimFps != 0)
                                      ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offMaxSimFps)
@@ -1187,7 +1122,6 @@ void ApplySettingsToContainer(
                 log::Debug("EngineSettings: set GameTimeSettings.DoubleNoTickWait=0");
             }
         }
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
         return;
     }
 
@@ -1196,61 +1130,62 @@ void ApplySettingsToContainer(
         // Scale axial deadzone proportionally with center deadzone (vanilla: 0.22 center, 0.15 axis; 0% -> 0.0 / 0.0).
         const float wantDeadzoneAxis   = wantDeadzoneCenter * (0.15f / 0.22f);
 
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
-        if (!g_loggedClientSettingsBaseline) {
-            const unsigned curVfi = (g_settingsMeta.offVisualFrameInterp != 0)
-                                        ? *reinterpret_cast<const uint8_t*>(bytes + g_settingsMeta.offVisualFrameInterp)
-                                        : 0u;
-            const unsigned curVs = (g_settingsMeta.offClientVsyncEnable != 0)
-                                       ? *reinterpret_cast<const uint8_t*>(bytes + g_settingsMeta.offClientVsyncEnable)
-                                       : 0u;
-            const float curDzC = (g_settingsMeta.offPcGamepadDeadZoneCenter != 0)
-                                     ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneCenter)
-                                     : 0.22f;
-            const float curDzA = (g_settingsMeta.offPcGamepadDeadZoneAxis != 0)
-                                     ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneAxis)
-                                     : 0.15f;
-            log::Debug(
-                "EngineSettings: live ClientSettings (VisualFrameInterpolation=%u, VsyncEnable=%u, PCGamepadDeadZoneCenter=%.2f, PCGamepadDeadZoneAxis=%.2f)",
-                curVfi,
-                curVs,
-                curDzC,
-                curDzA);
-            g_loggedClientSettingsBaseline = true;
-        }
-        if (g_settingsMeta.offVisualFrameInterp != 0) {
-            auto* vfiPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offVisualFrameInterp);
-            if (*vfiPtr != 1) {
-                *vfiPtr = 1;
-                log::Debug("EngineSettings: enabled ClientSettings.VisualFrameInterpolation=1");
-            }
-        }
-        // ClientSettings.VsyncEnable (+0xC9) has zero runtime readers in NFS14.exe;
-        // live VSync is controlled by DxDisplaySettings.VSyncEnable (+0x72) and
-        // GameRenderSettings.ForceVSyncEnable (+0x95).
         bool deadzoneChanged = false;
-        if (g_settingsMeta.offPcGamepadDeadZoneCenter != 0) {
-            auto* dzCPtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneCenter);
-            if (std::fabs(*dzCPtr - wantDeadzoneCenter) > 0.0005f) {
-                *dzCPtr = wantDeadzoneCenter;
-                deadzoneChanged = true;
+        {
+            ru::SrwExclusiveLock lock(g_settingsSyncLock);
+            if (!g_loggedClientSettingsBaseline) {
+                const unsigned curVfi = (g_settingsMeta.offVisualFrameInterp != 0)
+                                            ? *reinterpret_cast<const uint8_t*>(bytes + g_settingsMeta.offVisualFrameInterp)
+                                            : 0u;
+                const unsigned curVs = (g_settingsMeta.offClientVsyncEnable != 0)
+                                           ? *reinterpret_cast<const uint8_t*>(bytes + g_settingsMeta.offClientVsyncEnable)
+                                           : 0u;
+                const float curDzC = (g_settingsMeta.offPcGamepadDeadZoneCenter != 0)
+                                         ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneCenter)
+                                         : 0.22f;
+                const float curDzA = (g_settingsMeta.offPcGamepadDeadZoneAxis != 0)
+                                         ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneAxis)
+                                         : 0.15f;
+                log::Debug(
+                    "EngineSettings: live ClientSettings (VisualFrameInterpolation=%u, VsyncEnable=%u, PCGamepadDeadZoneCenter=%.2f, PCGamepadDeadZoneAxis=%.2f)",
+                    curVfi,
+                    curVs,
+                    curDzC,
+                    curDzA);
+                g_loggedClientSettingsBaseline = true;
+            }
+            if (g_settingsMeta.offVisualFrameInterp != 0) {
+                auto* vfiPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offVisualFrameInterp);
+                if (*vfiPtr != 1) {
+                    *vfiPtr = 1;
+                    log::Debug("EngineSettings: enabled ClientSettings.VisualFrameInterpolation=1");
+                }
+            }
+            // ClientSettings.VsyncEnable (+0xC9) has zero runtime readers in NFS14.exe;
+            // live VSync is controlled by DxDisplaySettings.VSyncEnable (+0x72) and
+            // GameRenderSettings.ForceVSyncEnable (+0x95).
+            if (g_settingsMeta.offPcGamepadDeadZoneCenter != 0) {
+                auto* dzCPtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneCenter);
+                if (std::fabs(*dzCPtr - wantDeadzoneCenter) > 0.0005f) {
+                    *dzCPtr = wantDeadzoneCenter;
+                    deadzoneChanged = true;
+                }
+            }
+            if (g_settingsMeta.offPcGamepadDeadZoneAxis != 0) {
+                auto* dzAPtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneAxis);
+                if (std::fabs(*dzAPtr - wantDeadzoneAxis) > 0.0005f) {
+                    *dzAPtr = wantDeadzoneAxis;
+                    deadzoneChanged = true;
+                }
+            }
+            if (deadzoneChanged) {
+                log::Debug(
+                    "EngineSettings: set ClientSettings stick deadzone (Center=%.2f, Axis=%.3f, %d%%)",
+                    wantDeadzoneCenter,
+                    wantDeadzoneAxis,
+                    std::clamp(cfg.stickDeadzone, 0, 30));
             }
         }
-        if (g_settingsMeta.offPcGamepadDeadZoneAxis != 0) {
-            auto* dzAPtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneAxis);
-            if (std::fabs(*dzAPtr - wantDeadzoneAxis) > 0.0005f) {
-                *dzAPtr = wantDeadzoneAxis;
-                deadzoneChanged = true;
-            }
-        }
-        if (deadzoneChanged) {
-            log::Debug(
-                "EngineSettings: set ClientSettings stick deadzone (Center=%.2f, Axis=%.3f, %d%%)",
-                wantDeadzoneCenter,
-                wantDeadzoneAxis,
-                std::clamp(cfg.stickDeadzone, 0, 30));
-        }
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
 
         // If the user's PROF_SAVE_profile already contains explicit GstInput.DeadzoneCenter/Axis overrides,
         // update them in-place (never inserting new keys into clean profiles) so they cannot shadow StickDeadzone.
@@ -1282,10 +1217,9 @@ void ApplySettingsToContainer(
             bool shouldSyncGst = deadzoneChanged || forceDisplayRequery || enforceFullscreenFlags || targetChanged;
             if (!shouldSyncGst) {
                 const int64_t qpcFreq = ru::time::QpcFreq();
-                LARGE_INTEGER now{};
-                if (qpcFreq > 0 && QueryPerformanceCounter(&now)) {
+                if (qpcFreq > 0) {
                     const int64_t nextQpc = g_nextGstDeadzoneSyncQpc.load(std::memory_order_relaxed);
-                    if (now.QuadPart >= nextQpc) {
+                    if (ru::time::NowQpc() >= nextQpc) {
                         shouldSyncGst = true;
                     }
                 }
@@ -1295,9 +1229,8 @@ void ApplySettingsToContainer(
                 g_lastSyncedDeadzoneCenterBits.store(centerBits, std::memory_order_relaxed);
                 g_lastSyncedDeadzoneAxisBits.store(axisBits, std::memory_order_relaxed);
                 const int64_t qpcFreq = ru::time::QpcFreq();
-                LARGE_INTEGER now{};
-                if (qpcFreq > 0 && QueryPerformanceCounter(&now)) {
-                    g_nextGstDeadzoneSyncQpc.store(now.QuadPart + (qpcFreq * 5LL), std::memory_order_relaxed);
+                if (qpcFreq > 0) {
+                    g_nextGstDeadzoneSyncQpc.store(ru::time::NowQpc() + (qpcFreq * 5LL), std::memory_order_relaxed);
                 }
             }
         }
@@ -1358,7 +1291,7 @@ void ApplySettingsToContainer(
         const float desiredScale = isTempOverride
             ? std::clamp(tempOverride, 0.33f, 2.00f)
             : std::clamp(GetEffectiveRenderScale(cfg), 0.33f, 1.50f);
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        ru::SrwExclusiveLock lock(g_settingsSyncLock);
         if (g_settingsMeta.offResolutionScale != 0) {
             auto* scalePtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offResolutionScale);
             if (!std::isfinite(*scalePtr) || std::fabs(*scalePtr - desiredScale) > 0.001f) {
@@ -1392,7 +1325,6 @@ void ApplySettingsToContainer(
                 log::Debug("EngineSettings: cleared GameRenderSettings.ForceVSyncEnable=0");
             }
         }
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
         return;
     }
 
@@ -1420,7 +1352,8 @@ void ApplySettingsToContainer(
                 ? GetUpscalerPresetRatio(NormalizeFidelityFxPreset(cfg.upscalerPreset))
                 : ((desiredScale < 0.999f) ? (1.0f / desiredScale) : 1.0f);
         bool pushJitterRatio = false;
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        {
+        ru::SrwExclusiveLock lock(g_settingsSyncLock);
         if (!g_hasPushedBiasMode ||
             std::fabs(jitterRatio - g_lastPushedJitterRatio) > 0.0005f ||
             g_lastPushedFidelityFxBias != wantFidelityFxBias) {
@@ -1744,7 +1677,7 @@ void ApplySettingsToContainer(
                 *outRestoredResample = true;
             }
         }
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        }
         ru::events::WorldRenderSyncEvent syncEvt{};
         syncEvt.wantUnleashedShadows = wantUnleashedShadows;
         syncEvt.shadowTargetsChanged = shadowTargetsChanged;
@@ -1761,8 +1694,8 @@ void ApplySettingsToContainer(
         const bool wantGtao     = (cfg.ambientOcclusion == AmbientOcclusionMode::Gtao);
         const bool wantHbaoFull = (cfg.ambientOcclusion == AmbientOcclusionMode::HbaoFull);
         bool gtaoActive = false;
-
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        {
+        ru::SrwExclusiveLock lock(g_settingsSyncLock);
         if (g_settingsMeta.offGppsDynamicAoEnable != 0 &&
             g_settingsMeta.offGppsDynamicAoMethod != 0 &&
             g_settingsMeta.offGppsHbaoHalfResEnable != 0) {
@@ -1818,23 +1751,21 @@ void ApplySettingsToContainer(
                 g_prevAoOverrideApplied = false;
             }
         }
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        }
         ru::events::DispatchPostProcessAoSync(gtaoActive);
         return;
     }
 
     if (typeInfo == g_settingsMeta.ciVisualTerrainSettings) {
         const uint32_t waitFrames = g_vtSlotWaitFrames.load(std::memory_order_relaxed);
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        ru::SrwExclusiveLock lock(g_settingsSyncLock);
         ClampVisualTerrainSettingsLocked(bytes, waitFrames, "EngineSettings");
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
         return;
     }
 
     if (typeInfo == g_settingsMeta.ciTerrainStreamingSettings) {
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        ru::SrwExclusiveLock lock(g_settingsSyncLock);
         ClampTerrainStreamingSettingsLocked(bytes);
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
         return;
     }
 
@@ -1842,37 +1773,37 @@ void ApplySettingsToContainer(
         int32_t tier = 3;
         const uint32_t desiredPoolKiB = ResolveDesiredMeshStreamingPoolSizeKiB(&tier);
         uint32_t headroomKiB = 0u;
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
-        if (g_settingsMeta.offMsPoolSize != 0) {
-            auto* poolPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offMsPoolSize);
-            const uint32_t curPoolKiB = *poolPtr;
-            if (curPoolKiB != desiredPoolKiB) {
-                *poolPtr = desiredPoolKiB;
+        {
+            ru::SrwExclusiveLock lock(g_settingsSyncLock);
+            if (g_settingsMeta.offMsPoolSize != 0) {
+                auto* poolPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offMsPoolSize);
+                const uint32_t curPoolKiB = *poolPtr;
+                if (curPoolKiB != desiredPoolKiB) {
+                    *poolPtr = desiredPoolKiB;
+                }
+                if (g_lastLoggedMeshPoolTier != tier || g_lastLoggedMeshPoolKiB != desiredPoolKiB) {
+                    g_lastLoggedMeshPoolTier = tier;
+                    g_lastLoggedMeshPoolKiB  = desiredPoolKiB;
+                    static constexpr const char* kTierNames[4] = {"Low", "Medium", "High", "Ultra"};
+                    log::Debug(
+                        "EngineSettings: set MeshStreamingSettings.PoolSize: %u -> %u KiB (%u MiB, MeshQuality=%s)",
+                        curPoolKiB,
+                        desiredPoolKiB,
+                        desiredPoolKiB >> 10u,
+                        kTierNames[std::clamp(tier, 0, 3)]);
+                }
             }
-            if (g_lastLoggedMeshPoolTier != tier || g_lastLoggedMeshPoolKiB != desiredPoolKiB) {
-                g_lastLoggedMeshPoolTier = tier;
-                g_lastLoggedMeshPoolKiB  = desiredPoolKiB;
-                static constexpr const char* kTierNames[4] = {"Low", "Medium", "High", "Ultra"};
-                log::Debug(
-                    "EngineSettings: set MeshStreamingSettings.PoolSize: %u -> %u KiB (%u MiB, MeshQuality=%s)",
-                    curPoolKiB,
-                    desiredPoolKiB,
-                    desiredPoolKiB >> 10u,
-                    kTierNames[std::clamp(tier, 0, 3)]);
+            if (g_settingsMeta.offMsPoolHeadroomSize != 0) {
+                headroomKiB = *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offMsPoolHeadroomSize);
             }
         }
-        if (g_settingsMeta.offMsPoolHeadroomSize != 0) {
-            headroomKiB = *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offMsPoolHeadroomSize);
-        }
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
         SyncLiveMeshStreamingManagerBudget(desiredPoolKiB, headroomKiB);
         return;
     }
 
     if (typeInfo == g_settingsMeta.ciAudioSettings) {
-        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        ru::SrwExclusiveLock lock(g_settingsSyncLock);
         ClampAudioSettingsLocked(bytes);
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
         return;
     }
 }
@@ -2132,7 +2063,9 @@ void SyncResolutionScaleContainersOnly() {
 bool __fastcall Hooked_LuaOptionSetFlush(void* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
     const bool flushed = g_luaOptionSetFlushHook->call<bool>(self);
-    SyncFrostbiteSettings(false, true);
+    if (flushed) {
+        SyncFrostbiteSettings(false, true);
+    }
     return flushed;
 }
 
@@ -2166,46 +2099,22 @@ void InstallLuaOptionSetFlushHooks() {
         0x49, 0xC7, 0x43, 0xC8, 0xFE, 0xFF, 0xFF, 0xFF,
     };
 
-    auto tryHookChecked = [](uintptr_t beginAddr,
-                             uintptr_t endAddr,
-                             const uint8_t (&expectedSig)[16],
-                             void* detour,
-                             ru::NoDestruct<SafetyHookInline>& outHook,
-                             const char* label) -> bool {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeEngineSettingsCalls, 200);
-        if (!tx.AddInlineVerified(
-                outHook, beginAddr, endAddr, expectedSig, sizeof(expectedSig), detour, label, true)) {
-            tx.Rollback();
-            return false;
-        }
-        tx.Commit();
-        return true;
+    const ru::hooks::InlineHookSpec kSpecs[] = {
+        { &g_luaOptionSetFlushHook,    kAddrLuaOptionSetFlush,    kAddrLuaOptionSetFlushEnd,
+          kSigLuaOptionSetFlush,    sizeof(kSigLuaOptionSetFlush),
+          reinterpret_cast<void*>(&Hooked_LuaOptionSetFlush),    "LuaOptionSetManager::flush",     true },
+        { &g_settingsManagerApplyHook, kAddrSettingsManagerApply, kAddrSettingsManagerApplyEnd,
+          kSigSettingsManagerApply, sizeof(kSigSettingsManagerApply),
+          reinterpret_cast<void*>(&Hooked_SettingsManagerApply), "SettingsManager::apply",         true },
+        { &g_consoleFlushCommandsHook, kAddrConsoleFlushCommands, kAddrConsoleFlushCommandsEnd,
+          kSigConsoleFlushCommands, sizeof(kSigConsoleFlushCommands),
+          reinterpret_cast<void*>(&Hooked_ConsoleFlushCommands), "Console::flushQueuedCommands",   true },
     };
+    (void)ru::hooks::InstallInlineHookTable(kSpecs, std::size(kSpecs));
 
-    const bool okLuaFlush = tryHookChecked(
-        kAddrLuaOptionSetFlush,
-        kAddrLuaOptionSetFlushEnd,
-        kSigLuaOptionSetFlush,
-        reinterpret_cast<void*>(&Hooked_LuaOptionSetFlush),
-        g_luaOptionSetFlushHook,
-        "LuaOptionSetManager::flush");
-
-    const bool okSmApply = tryHookChecked(
-        kAddrSettingsManagerApply,
-        kAddrSettingsManagerApplyEnd,
-        kSigSettingsManagerApply,
-        reinterpret_cast<void*>(&Hooked_SettingsManagerApply),
-        g_settingsManagerApplyHook,
-        "SettingsManager::apply");
-
-    const bool okConsoleFlush = tryHookChecked(
-        kAddrConsoleFlushCommands,
-        kAddrConsoleFlushCommandsEnd,
-        kSigConsoleFlushCommands,
-        reinterpret_cast<void*>(&Hooked_ConsoleFlushCommands),
-        g_consoleFlushCommandsHook,
-        "Console::flushQueuedCommands");
+    const bool okLuaFlush     = static_cast<bool>(*g_luaOptionSetFlushHook);
+    const bool okSmApply      = static_cast<bool>(*g_settingsManagerApplyHook);
+    const bool okConsoleFlush = static_cast<bool>(*g_consoleFlushCommandsHook);
 
     log::Debug(
         "EngineSettings: armed flush hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX).",
@@ -2259,10 +2168,9 @@ void RefreshEngineSettings(void* hwnd) {
         return;
     }
 
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
+    const int64_t nowQpc = ru::time::NowQpc();
     int64_t nextAllowed = g_nextRefreshQpc.load(std::memory_order_relaxed);
-    if (now.QuadPart < nextAllowed) {
+    if (nowQpc < nextAllowed) {
         return;
     }
 
@@ -2270,7 +2178,7 @@ void RefreshEngineSettings(void* hwnd) {
     const int64_t interval = qpcFreq / 2;
     if (g_nextRefreshQpc.compare_exchange_strong(
             nextAllowed,
-            now.QuadPart + interval,
+            nowQpc + interval,
             std::memory_order_relaxed,
             std::memory_order_relaxed)) {
         SyncFrostbiteSettings(false);
@@ -2346,9 +2254,8 @@ void ClampVisualTerrainSettings(uint8_t* bytes, uint32_t waitFrames, const char*
         return;
     }
     EnsureSettingsMetadataResolved();
-    AcquireSRWLockExclusive(&g_settingsSyncLock);
+    ru::SrwExclusiveLock lock(g_settingsSyncLock);
     ClampVisualTerrainSettingsLocked(bytes, waitFrames, sourceTag);
-    ReleaseSRWLockExclusive(&g_settingsSyncLock);
 }
 
 } // namespace ru::frostbite

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/EbxBuilder.h"
 
+#include "core/Memory.h"
 #include "core/SehMemory.h"
 
 #include <algorithm>
@@ -18,53 +19,11 @@ bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept {
     if (sLen < xLen) {
         return false;
     }
-    const char* tail = str + (sLen - xLen);
-    for (size_t i = 0; i < xLen; ++i) {
-        unsigned char a = static_cast<unsigned char>(tail[i]);
-        unsigned char b = static_cast<unsigned char>(suffix[i]);
-        if (a >= 'A' && a <= 'Z') {
-            a = static_cast<unsigned char>(a - 'A' + 'a');
-        }
-        if (b >= 'A' && b <= 'Z') {
-            b = static_cast<unsigned char>(b - 'A' + 'a');
-        }
-        if (a != b) {
-            return false;
-        }
-    }
-    return true;
+    return ru::mem::AsciiEqualsIgnoreCase(str + (sLen - xLen), suffix, xLen + 1u);
 }
 
 bool ContainsIgnoreCase(const char* haystack, const char* needle) noexcept {
-    if (!haystack || !needle || needle[0] == '\0') {
-        return false;
-    }
-    const size_t hLen = std::strlen(haystack);
-    const size_t nLen = std::strlen(needle);
-    if (hLen < nLen) {
-        return false;
-    }
-    for (size_t i = 0; i + nLen <= hLen; ++i) {
-        bool match = true;
-        for (size_t j = 0; j < nLen; ++j) {
-            unsigned char a = static_cast<unsigned char>(haystack[i + j]);
-            unsigned char b = static_cast<unsigned char>(needle[j]);
-            if (a >= 'A' && a <= 'Z') {
-                a = static_cast<unsigned char>(a - 'A' + 'a');
-            }
-            if (b >= 'A' && b <= 'Z') {
-                b = static_cast<unsigned char>(b - 'A' + 'a');
-            }
-            if (a != b) {
-                match = false;
-                break;
-            }
-        }
-        if (match) {
-            return true;
-        }
-    }
-    return false;
+    return ru::mem::AsciiContainsIgnoreCase(haystack, needle);
 }
 
 void* AllocPermanentAligned(size_t size, size_t alignment) noexcept {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "frostbite/EngineAddresses.h"
+
 #include <windows.h>
 
 #include <atomic>
@@ -796,7 +798,7 @@ struct CacheData
 {
     void callListeners(bool isFirstTimeWritten)
     {
-        auto native = reinterpret_cast<void(__fastcall*)(CacheData*, bool)>(0x140150CB0);
+        auto native = reinterpret_cast<void(__fastcall*)(CacheData*, bool)>(ru::frostbite::kAddrCacheDataCallListeners);
         native(this, isFirstTimeWritten);
     }
 
@@ -1405,7 +1407,7 @@ public:
 protected:
     void flushCommandBuffer()
     {
-        auto native = reinterpret_cast<void(__fastcall*)(SimpleUpdaterBase*)>(0x14024B430);
+        auto native = reinterpret_cast<void(__fastcall*)(SimpleUpdaterBase*)>(ru::frostbite::kAddrSimpleUpdaterFlush);
         native(this);
     }
 
@@ -1747,7 +1749,7 @@ private:
                                   "Member function pointers must be single-inheritance pointer size");
                     union { decltype(preQueryFn) m; void* p; } uPre{ preQueryFn };
                     s_vftable[1] = uPre.p;                              // preQueryUpdate (Phase 1)
-                    s_vftable[2] = reinterpret_cast<void*>(0x140169F90); // postQueryUpdate (void no-op)
+                    s_vftable[2] = reinterpret_cast<void*>(ru::frostbite::kAddrStubNoop); // postQueryUpdate (void no-op)
                 }
                 else
                 {
@@ -1758,9 +1760,9 @@ private:
                     s_vftable[1] = reinterpret_cast<void*>(0x1400A8390); // preQueryUpdate (no-op return nullptr)
                     s_vftable[2] = uPost.p;                              // postQueryUpdate (Phase 3)
                 }
-                s_vftable[3] = reinterpret_cast<void*>(0x140169F90); // stub
+                s_vftable[3] = reinterpret_cast<void*>(ru::frostbite::kAddrStubNoop); // stub
                 s_vftable[4] = uExit.p;                              // exitLevel
-                s_vftable[5] = reinterpret_cast<void*>(0x140169F90); // resetTicksTilNextUpdate
+                s_vftable[5] = reinterpret_cast<void*>(ru::frostbite::kAddrStubNoop); // resetTicksTilNextUpdate
                 s_vftableReady.store(true, std::memory_order_release);
             }
         }

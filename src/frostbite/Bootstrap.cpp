@@ -9,6 +9,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/UnpackBarrier.h"
 
 #include <windows.h>
 #pragma warning(push, 0)
@@ -29,14 +30,7 @@
 namespace ru::frostbite {
 namespace {
 
-// Verified IAT slots in NFS14.exe v1.4.0.0 x64 (.rdata):
-// - MSVCR110.dll: __getmainargs (0x1413AA670), _initterm (0x1413AA6B0)
-// - KERNEL32.dll: GetCommandLineA (0x1413AA1F8, called by Frostbite's Main Engine Thread
-//   at 0x1401475C4 after CRT _initterm has constructed all TypeInfo/ClassInfo instances and
-//   immediately before fb::ExecutionContext @ 0x14016860D).
-constexpr uintptr_t kIatMsvcrGetMainArgs     = 0x1413AA670ULL;
-constexpr uintptr_t kIatMsvcrInitTerm        = 0x1413AA6B0ULL;
-constexpr uintptr_t kIatKernelGetCmdLineA    = 0x1413AA1F8ULL;
+// Verified ExecutionContext::ctor entry in NFS14.exe v1.4.0.0 x64.
 constexpr uintptr_t kExecutionContextBegin   = 0x1401685F0ULL;
 constexpr uintptr_t kExecutionContextEnd     = 0x140168756ULL;
 constexpr uintptr_t kExecutionContextMidAddr = 0x14016860DULL;
@@ -51,25 +45,6 @@ constexpr uint8_t kSigExecutionContextMid[14] = {
 constexpr uint32_t kSafeVtPatchSlotCount                    = 736u;       // stock 368
 constexpr uint32_t kTargetAudioDataMgrMaxReadIssueCount     = 16u;       // stock 1
 constexpr uint32_t kTargetAudioDataMgrMaxReadActiveCount    = 32u;       // stock 2
-
-using FnGetMainArgs                   = int(__cdecl*)(int*, char***, char***, int, void*);
-using FnInitTerm                      = void(__cdecl*)(void*, void*);
-using FnGetCommandLineA               = LPSTR(WINAPI*)();
-
-SRWLOCK g_iatHookLock = SRWLOCK_INIT;
-std::atomic<FnGetMainArgs> g_origGetMainArgs{nullptr};
-std::atomic<FnInitTerm> g_origInitTerm{nullptr};
-std::atomic<FnGetCommandLineA> g_origGetCommandLineA{nullptr};
-bool g_hookedGetMainArgs     = false;
-bool g_hookedInitTerm        = false;
-bool g_hookedGetCommandLineA = false;
-std::atomic<bool> g_iatHooksClosed{false};
-std::atomic<int> g_armedIatHookCount{0};
-SRWLOCK g_watchdogLock = SRWLOCK_INIT;
-HANDLE g_watchdogStopEvent = nullptr;
-HANDLE g_watchdogThread    = nullptr;
-std::atomic<DWORD> g_watchdogTid{0u};
-bool g_watchdogWaitInProgress = false;
 
 void (*g_onEngineReadyCallback)() = nullptr;
 std::once_flag g_engineReadyOnce;
@@ -109,31 +84,6 @@ bool IsManagedTerrainCliArg(std::string_view low) noexcept {
            low == "-terrainstreaming.maskatlassamplecountyfactor" ||
            low == "-terrainstreaming.coloratlassamplecountxfactor" ||
            low == "-terrainstreaming.coloratlassamplecountyfactor";
-}
-
-void RestoreEarlyIatHooks() {
-    AcquireSRWLockExclusive(&g_iatHookLock);
-    g_iatHooksClosed.store(true, std::memory_order_release);
-    if (g_hookedGetMainArgs) {
-        if (const FnGetMainArgs orig = g_origGetMainArgs.load(std::memory_order_acquire)) {
-            mem::PatchVtableSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(orig), nullptr);
-        }
-        g_hookedGetMainArgs = false;
-    }
-    if (g_hookedInitTerm) {
-        if (const FnInitTerm orig = g_origInitTerm.load(std::memory_order_acquire)) {
-            mem::PatchVtableSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(orig), nullptr);
-        }
-        g_hookedInitTerm = false;
-    }
-    if (g_hookedGetCommandLineA) {
-        if (const FnGetCommandLineA orig = g_origGetCommandLineA.load(std::memory_order_acquire)) {
-            mem::PatchVtableSlot(kIatKernelGetCmdLineA, reinterpret_cast<void*>(orig), nullptr);
-        }
-        g_hookedGetCommandLineA = false;
-    }
-    g_armedIatHookCount.store(0, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_iatHookLock);
 }
 
 void OnExecutionContextCtor(SafetyHookContext& ctx) {
@@ -411,80 +361,13 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     log::Flush();
 }
 
-void StopAndCloseWatchdog(bool allowWait) noexcept {
-    const DWORD selfTid = GetCurrentThreadId();
-    HANDLE hThread = nullptr;
-    HANDLE hEventToClose = nullptr;
-
-    AcquireSRWLockExclusive(&g_watchdogLock);
-    if (g_watchdogStopEvent != nullptr) {
-        SetEvent(g_watchdogStopEvent);
-    }
-    if (g_watchdogThread == nullptr) {
-        if (!g_watchdogWaitInProgress && g_watchdogStopEvent != nullptr) {
-            hEventToClose = g_watchdogStopEvent;
-            g_watchdogStopEvent = nullptr;
-        }
-        ReleaseSRWLockExclusive(&g_watchdogLock);
-        if (hEventToClose != nullptr) {
-            CloseHandle(hEventToClose);
-        }
-        return;
-    }
-
-    const DWORD tid = g_watchdogTid.load(std::memory_order_acquire);
-    if (tid == selfTid) {
-        // Called from the watchdog thread itself right before returning 0.
-        // No other thread holds hThread because g_watchdogThread was still non-null under lock.
-        hThread = g_watchdogThread;
-        hEventToClose = g_watchdogStopEvent;
-        g_watchdogThread = nullptr;
-        g_watchdogStopEvent = nullptr;
-        ReleaseSRWLockExclusive(&g_watchdogLock);
-        if (hEventToClose != nullptr) {
-            CloseHandle(hEventToClose);
-        }
-        CloseHandle(hThread);
-        return;
-    }
-
-    if (!allowWait) {
-        ReleaseSRWLockExclusive(&g_watchdogLock);
-        return;
-    }
-
-    hThread = g_watchdogThread;
-    g_watchdogThread = nullptr;
-    g_watchdogWaitInProgress = true;
-    ReleaseSRWLockExclusive(&g_watchdogLock);
-
-    const DWORD waitRes = WaitForSingleObject(hThread, 500u);
-    if (waitRes == WAIT_OBJECT_0) {
-        CloseHandle(hThread);
-        AcquireSRWLockExclusive(&g_watchdogLock);
-        hEventToClose = g_watchdogStopEvent;
-        g_watchdogStopEvent = nullptr;
-        g_watchdogWaitInProgress = false;
-        ReleaseSRWLockExclusive(&g_watchdogLock);
-        if (hEventToClose != nullptr) {
-            CloseHandle(hEventToClose);
-        }
-    } else {
-        AcquireSRWLockExclusive(&g_watchdogLock);
-        g_watchdogThread = hThread;
-        g_watchdogWaitInProgress = false;
-        ReleaseSRWLockExclusive(&g_watchdogLock);
-    }
-}
-
 void OnCleanExitShutdownWatchdog() noexcept {
-    StopAndCloseWatchdog(true);
+    ru::unpack::Stop(true);
 }
 
 void FireEngineReadyInternal(const char* triggerSource) {
     std::call_once(g_engineReadyOnce, [triggerSource]() {
-        RestoreEarlyIatHooks();
-        StopAndCloseWatchdog(true);
+        ru::unpack::Stop(true);
 
         log::Debug("Bootstrap: engine unpack barrier passed via %s; installing hooks.", triggerSource ? triggerSource : "unknown");
 
@@ -558,203 +441,12 @@ void FireEngineReadyInternal(const char* triggerSource) {
     });
 }
 
-void __cdecl Hooked_InitTerm(void* pfbegin, void* pfend) {
-    const FnInitTerm orig = g_origInitTerm.load(std::memory_order_acquire);
-    if (orig) {
-        orig(pfbegin, pfend);
-    }
-    // Only fire AFTER C++ static initializers (__xc_a..__xc_z in .rdata) have finished running.
-    const auto beginAddr = reinterpret_cast<uintptr_t>(pfbegin);
-    if (!g_engineReadyFired.load(std::memory_order_acquire) &&
-        mem::IsRangeWithin(beginAddr, sizeof(void*), ru::frostbite::kRdataStart, ru::frostbite::kRdataEnd) &&
-        mem::IsExecutableUnpacked()) {
-        FireEngineReadyInternal("MSVCR110!_initterm");
-    }
-}
-
-int __cdecl Hooked_GetMainArgs(int* argc, char*** argv, char*** env, int doWildCard, void* startInfo) {
-    if (!g_engineReadyFired.load(std::memory_order_acquire) && mem::IsExecutableUnpacked()) {
-        FireEngineReadyInternal("MSVCR110!__getmainargs");
-    }
-    const FnGetMainArgs orig = g_origGetMainArgs.load(std::memory_order_acquire);
-    return orig ? orig(argc, argv, env, doWildCard, startInfo) : 0;
-}
-
-LPSTR WINAPI Hooked_GetCommandLineA() {
-    const FnGetCommandLineA orig = g_origGetCommandLineA.load(std::memory_order_acquire);
-    LPSTR cmd = orig ? orig() : nullptr;
-    if (!g_engineReadyFired.load(std::memory_order_acquire) && mem::IsExecutableUnpacked()) {
-        FireEngineReadyInternal("KERNEL32!GetCommandLineA");
-    }
-    return cmd;
-}
-
-int TryArmEarlyIatHooks(bool logDiagnostics) {
-    if (g_engineReadyFired.load(std::memory_order_acquire) ||
-        g_iatHooksClosed.load(std::memory_order_acquire)) {
-        return 0;
-    }
-
-    AcquireSRWLockExclusive(&g_iatHookLock);
-    if (g_engineReadyFired.load(std::memory_order_acquire) ||
-        g_iatHooksClosed.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_iatHookLock);
-        return 0;
-    }
-
-    int newlyArmed = 0;
-    HMODULE hMsvcr = GetModuleHandleW(L"MSVCR110.dll");
-    if (hMsvcr) {
-        if (!g_hookedInitTerm && mem::IsMemoryReadable(kIatMsvcrInitTerm, sizeof(void*))) {
-            void* cur = *reinterpret_cast<void* const*>(kIatMsvcrInitTerm);
-            if (mem::IsPointerInsideModule(hMsvcr, cur)) {
-                g_origInitTerm.store(reinterpret_cast<FnInitTerm>(cur), std::memory_order_release);
-                void* orig = nullptr;
-                if (mem::PatchVtableSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(&Hooked_InitTerm), &orig)) {
-                    if (orig) {
-                        g_origInitTerm.store(reinterpret_cast<FnInitTerm>(orig), std::memory_order_release);
-                    }
-                    g_hookedInitTerm = true;
-                    ++newlyArmed;
-                } else {
-                    g_origInitTerm.store(nullptr, std::memory_order_release);
-                }
-            }
-        }
-
-        if (!g_hookedGetMainArgs && mem::IsMemoryReadable(kIatMsvcrGetMainArgs, sizeof(void*))) {
-            void* cur = *reinterpret_cast<void* const*>(kIatMsvcrGetMainArgs);
-            if (mem::IsPointerInsideModule(hMsvcr, cur)) {
-                g_origGetMainArgs.store(reinterpret_cast<FnGetMainArgs>(cur), std::memory_order_release);
-                void* orig = nullptr;
-                if (mem::PatchVtableSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(&Hooked_GetMainArgs), &orig)) {
-                    if (orig) {
-                        g_origGetMainArgs.store(reinterpret_cast<FnGetMainArgs>(orig), std::memory_order_release);
-                    }
-                    g_hookedGetMainArgs = true;
-                    ++newlyArmed;
-                } else {
-                    g_origGetMainArgs.store(nullptr, std::memory_order_release);
-                }
-            }
-        }
-    }
-
-    HMODULE hKernel32 = GetModuleHandleW(L"KERNEL32.dll");
-    if (hKernel32 && !g_hookedGetCommandLineA && mem::IsMemoryReadable(kIatKernelGetCmdLineA, sizeof(void*))) {
-        void* cur = *reinterpret_cast<void* const*>(kIatKernelGetCmdLineA);
-        if (mem::IsPointerInsideModule(hKernel32, cur)) {
-            g_origGetCommandLineA.store(reinterpret_cast<FnGetCommandLineA>(cur), std::memory_order_release);
-            void* orig = nullptr;
-            if (mem::PatchVtableSlot(kIatKernelGetCmdLineA, reinterpret_cast<void*>(&Hooked_GetCommandLineA), &orig)) {
-                if (orig) {
-                    g_origGetCommandLineA.store(reinterpret_cast<FnGetCommandLineA>(orig), std::memory_order_release);
-                }
-                g_hookedGetCommandLineA = true;
-                ++newlyArmed;
-            } else {
-                g_origGetCommandLineA.store(nullptr, std::memory_order_release);
-            }
-        }
-    }
-
-    const int totalArmed =
-        (g_hookedInitTerm ? 1 : 0) +
-        (g_hookedGetMainArgs ? 1 : 0) +
-        (g_hookedGetCommandLineA ? 1 : 0);
-    g_armedIatHookCount.store(totalArmed, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_iatHookLock);
-
-    if (logDiagnostics) {
-        log::Debug("Bootstrap: armed %d early IAT hook(s).", totalArmed);
-    } else if (newlyArmed > 0) {
-        log::Debug("Bootstrap: armed %d deferred IAT hook(s) (total=%d).", newlyArmed, totalArmed);
-    }
-
-    return totalArmed;
-}
-
-DWORD WINAPI DeferredUnpackWatchdogThread(LPVOID) {
-    g_watchdogTid.store(GetCurrentThreadId(), std::memory_order_release);
-    AcquireSRWLockShared(&g_watchdogLock);
-    const HANDLE stopEvent = g_watchdogStopEvent;
-    ReleaseSRWLockShared(&g_watchdogLock);
-
-    ULONGLONG unpackDetectedTick = 0;
-
-    for (int attempt = 0; attempt < 12000; ++attempt) {
-        if (g_engineReadyFired.load(std::memory_order_acquire) ||
-            g_iatHooksClosed.load(std::memory_order_acquire)) {
-            return 0;
-        }
-        if (stopEvent != nullptr) {
-            if (WaitForSingleObject(stopEvent, 5) != WAIT_TIMEOUT) {
-                return 0;
-            }
-        } else {
-            Sleep(5);
-        }
-        if (g_engineReadyFired.load(std::memory_order_acquire) ||
-            g_iatHooksClosed.load(std::memory_order_acquire)) {
-            return 0;
-        }
-
-        if (g_armedIatHookCount.load(std::memory_order_acquire) < 3) {
-            TryArmEarlyIatHooks(false);
-        }
-
-        if (mem::IsExecutableUnpacked()) {
-            const ULONGLONG now = GetTickCount64();
-            if (unpackDetectedTick == 0) {
-                unpackDetectedTick = now;
-            }
-            const ULONGLONG elapsedMs = now - unpackDetectedTick;
-            const bool hasIatHooks = g_armedIatHookCount.load(std::memory_order_acquire) > 0;
-            const ULONGLONG graceMs = hasIatHooks ? 15000ULL : 500ULL;
-
-            if (elapsedMs >= graceMs) {
-                FireEngineReadyInternal("DeferredUnpackWatchdog");
-                return 0;
-            }
-        }
-    }
-
-    if (!g_engineReadyFired.load(std::memory_order_acquire)) {
-        log::Warn("Bootstrap: deferred unpack watchdog timed out waiting for NFS14.exe .text unpack.");
-    }
-    return 0;
-}
-
 } // namespace
 
 void InstallEarlyExecutionContextHook(void (*onEngineReadyCallback)()) {
     g_onEngineReadyCallback = onEngineReadyCallback;
-
-    TryArmEarlyIatHooks(true);
-
-    bool watchdogStarted = false;
-    AcquireSRWLockExclusive(&g_watchdogLock);
-    if (!g_engineReadyFired.load(std::memory_order_acquire) &&
-        !g_iatHooksClosed.load(std::memory_order_acquire) &&
-        g_watchdogThread == nullptr) {
-        if (g_watchdogStopEvent == nullptr) {
-            g_watchdogStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        }
-        if (g_watchdogStopEvent != nullptr) {
-            g_watchdogThread = CreateThread(nullptr, 0, &DeferredUnpackWatchdogThread, nullptr, 0, nullptr);
-            if (g_watchdogThread != nullptr) {
-                watchdogStarted = true;
-            } else {
-                CloseHandle(g_watchdogStopEvent);
-                g_watchdogStopEvent = nullptr;
-            }
-        }
-    }
-    ReleaseSRWLockExclusive(&g_watchdogLock);
-
-    if (watchdogStarted) {
-        ru::events::RegisterOnCleanExit(&OnCleanExitShutdownWatchdog);
-    }
+    ru::unpack::Start(&FireEngineReadyInternal, "Bootstrap", true);
+    ru::events::RegisterOnCleanExit(&OnCleanExitShutdownWatchdog);
 }
 
 } // namespace ru::frostbite

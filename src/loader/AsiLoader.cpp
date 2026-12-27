@@ -4,6 +4,8 @@
 #include <windows.h>
 #include <unknwn.h>
 
+#include "core/Locks.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <cwchar>
@@ -383,7 +385,7 @@ int __cdecl Hooked_GetMainArgs(int* argc, char*** argv, char*** env, int doWildC
 LPSTR WINAPI Hooked_GetCommandLineA();
 
 void RestoreEarlyIatHooks() noexcept {
-    AcquireSRWLockExclusive(&g_iatLock);
+    ru::SrwExclusiveLock lock(g_iatLock);
     g_iatHooksClosed = 1;
     if (g_hookedInitTerm) {
         RestoreIatSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(&Hooked_InitTerm), LoadPtrAtomic(&g_origInitTerm));
@@ -397,7 +399,6 @@ void RestoreEarlyIatHooks() noexcept {
         RestoreIatSlot(kIatKernelGetCmdLineA, reinterpret_cast<void*>(&Hooked_GetCommandLineA), LoadPtrAtomic(&g_origGetCommandLineA));
         g_hookedGetCommandLineA = false;
     }
-    ReleaseSRWLockExclusive(&g_iatLock);
 }
 
 void LoadAsiPlugin(const wchar_t* dirPath, const wchar_t* fileName) noexcept {
@@ -474,9 +475,8 @@ LPSTR WINAPI Hooked_GetCommandLineA() {
 }
 
 void TryArmEarlyIatHooks() noexcept {
-    AcquireSRWLockExclusive(&g_iatLock);
+    ru::SrwExclusiveLock lock(g_iatLock);
     if (g_iatHooksClosed != 0) {
-        ReleaseSRWLockExclusive(&g_iatLock);
         return;
     }
 
@@ -497,8 +497,6 @@ void TryArmEarlyIatHooks() noexcept {
         ArmIatSlot(kIatKernelGetCmdLineA, hKernel32, reinterpret_cast<void*>(&Hooked_GetCommandLineA), &g_origGetCommandLineA)) {
         g_hookedGetCommandLineA = true;
     }
-
-    ReleaseSRWLockExclusive(&g_iatLock);
 }
 
 DWORD WINAPI DeferredAsiLoadThread(LPVOID) noexcept {

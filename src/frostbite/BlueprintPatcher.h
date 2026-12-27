@@ -9,6 +9,5 @@ void RegisterPreInstantiateCallback(PreInstantiateBlueprintCallback callback);
 
 void InstallBlueprintPatcher();
 void NotifyEntityBus(const void* entityBus, const void* dataContainerPtr);
-bool IsInterpolatedMultiplierData(const void* dataContainerPtr);
 
 } // namespace ru::frostbite

@@ -107,13 +107,9 @@ static_assert(std::atomic<uint8_t>::is_always_lock_free);
 static_assert(std::is_trivially_destructible_v<TerrainCommitTlsSlot>);
 
 ru::ThreadSlotTable<TerrainCommitTlsSlot, kMaxTerrainCommitTlsSlots> g_terrainCommitTlsSlots{};
-std::atomic<uint32_t> g_terrainCommitTlsActiveCount{0u};
 std::atomic<int64_t>  g_terrainCommitStaleTicks{0};
 
 TerrainCommitTlsSlot* FindTerrainCommitTlsSlot() noexcept {
-    if (g_terrainCommitTlsActiveCount.load(std::memory_order_acquire) == 0u) {
-        return nullptr;
-    }
     return g_terrainCommitTlsSlots.Find(GetCurrentThreadId());
 }
 
@@ -122,7 +118,7 @@ TerrainCommitTlsSlot* AcquireTerrainCommitTlsSlot(int64_t nowQpc) noexcept {
     if (tid == 0u) {
         return nullptr;
     }
-    if (g_terrainCommitTlsActiveCount.load(std::memory_order_acquire) != 0u) {
+    if (g_terrainCommitTlsSlots.HasActiveSlots()) {
         if (TerrainCommitTlsSlot* existing = g_terrainCommitTlsSlots.Find(tid)) {
             return existing;
         }
@@ -141,7 +137,6 @@ TerrainCommitTlsSlot* AcquireTerrainCommitTlsSlot(int64_t nowQpc) noexcept {
         slot->deadlineQpc.store(0, std::memory_order_relaxed);
         slot->count.store(0u, std::memory_order_relaxed);
         slot->exceeded.store(0u, std::memory_order_relaxed);
-        g_terrainCommitTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
     }
     return slot;
 }
@@ -151,13 +146,10 @@ void ReleaseTerrainCommitTlsSlot() noexcept {
     if (slot == nullptr) {
         return;
     }
-    DWORD expected = GetCurrentThreadId();
     slot->deadlineQpc.store(0, std::memory_order_relaxed);
     slot->count.store(0u, std::memory_order_relaxed);
     slot->exceeded.store(0u, std::memory_order_relaxed);
-    if (slot->tid.compare_exchange_strong(expected, 0u, std::memory_order_acq_rel, std::memory_order_acquire)) {
-        g_terrainCommitTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
-    }
+    g_terrainCommitTlsSlots.Release(slot);
 }
 
 ru::seh::FaultSite g_vtReadSourceFault{"TerrainVtFix::ReadSourceSettings"};
@@ -376,15 +368,13 @@ void OnTerrainCommitEntryMid(SafetyHookContext&) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
     const int64_t budgetTicks = g_terrainCommitBudgetTicks.load(std::memory_order_relaxed);
     if (ShouldPaceTerrainCommits() && budgetTicks > 0) {
-        LARGE_INTEGER now{};
-        if (QueryPerformanceCounter(&now)) {
-            if (TerrainCommitTlsSlot* const slot = AcquireTerrainCommitTlsSlot(now.QuadPart); slot != nullptr) {
-                slot->count.store(0u, std::memory_order_relaxed);
-                slot->exceeded.store(0u, std::memory_order_relaxed);
-                slot->deadlineQpc.store(now.QuadPart + budgetTicks, std::memory_order_release);
-            }
-            return;
+        const int64_t nowQpc = ru::time::NowQpc();
+        if (TerrainCommitTlsSlot* const slot = AcquireTerrainCommitTlsSlot(nowQpc); slot != nullptr) {
+            slot->count.store(0u, std::memory_order_relaxed);
+            slot->exceeded.store(0u, std::memory_order_relaxed);
+            slot->deadlineQpc.store(nowQpc + budgetTicks, std::memory_order_release);
         }
+        return;
     }
     ReleaseTerrainCommitTlsSlot();
 }
@@ -404,13 +394,10 @@ void OnTerrainCommitGateMid(SafetyHookContext& ctx) noexcept {
     }
     const uint32_t count = slot->count.load(std::memory_order_relaxed);
     const int64_t deadlineQpc = slot->deadlineQpc.load(std::memory_order_relaxed);
-    if (count >= 1u && deadlineQpc > 0) {
-        LARGE_INTEGER now{};
-        if (QueryPerformanceCounter(&now) && now.QuadPart >= deadlineQpc) {
-            slot->exceeded.store(1u, std::memory_order_relaxed);
-            ctx.rip = kAddrTerrainCommitDeferTarget;
-            return;
-        }
+    if (count >= 1u && deadlineQpc > 0 && ru::time::NowQpc() >= deadlineQpc) {
+        slot->exceeded.store(1u, std::memory_order_relaxed);
+        ctx.rip = kAddrTerrainCommitDeferTarget;
+        return;
     }
     slot->count.store(count + 1u, std::memory_order_relaxed);
 }

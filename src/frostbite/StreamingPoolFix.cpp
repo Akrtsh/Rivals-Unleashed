@@ -464,8 +464,7 @@ void OnMsmPendingPush2(SafetyHookContext& ctx) {
 }
 
 int64_t NowQpc() noexcept {
-    LARGE_INTEGER now{};
-    return QueryPerformanceCounter(&now) ? now.QuadPart : 0;
+    return ru::time::NowQpc();
 }
 
 uint64_t QueryDedicatedVramBytesSeh() noexcept {

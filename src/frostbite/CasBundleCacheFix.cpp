@@ -267,12 +267,8 @@ static_assert(std::atomic<DWORD>::is_always_lock_free);
 static_assert(std::is_trivially_destructible_v<SubStreamTlsSlot>);
 
 ru::ThreadSlotTable<SubStreamTlsSlot, kMaxSubStreamTlsSlots> g_subStreamTlsSlots{};
-std::atomic<uint32_t> g_subStreamTlsActiveCount{0u};
 
 SubStreamTlsSlot* FindSubStreamTlsSlot() noexcept {
-    if (g_subStreamTlsActiveCount.load(std::memory_order_acquire) == 0u) {
-        return nullptr;
-    }
     return g_subStreamTlsSlots.Find(GetCurrentThreadId());
 }
 
@@ -281,7 +277,7 @@ SubStreamTlsSlot* AcquireSubStreamTlsSlot() noexcept {
     if (tid == 0u) {
         return nullptr;
     }
-    if (g_subStreamTlsActiveCount.load(std::memory_order_acquire) != 0u) {
+    if (g_subStreamTlsSlots.HasActiveSlots()) {
         if (SubStreamTlsSlot* existing = g_subStreamTlsSlots.Find(tid)) {
             return existing;
         }
@@ -291,7 +287,6 @@ SubStreamTlsSlot* AcquireSubStreamTlsSlot() noexcept {
         slot->inSubStreamCtorDepth = 0u;
         slot->suppressedNativeObj  = nullptr;
         slot->suppressedNativePos  = 0;
-        g_subStreamTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
     }
     return slot;
 }
@@ -301,7 +296,6 @@ void ReleaseSubStreamTlsSlot(SubStreamTlsSlot* slot) noexcept {
     slot->suppressedNativeObj  = nullptr;
     slot->suppressedNativePos  = 0;
     g_subStreamTlsSlots.Release(slot);
-    g_subStreamTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
 }
 
 uint64_t ClampAddSigned(uint64_t cur, int64_t delta, uint64_t maxVal) noexcept {
@@ -326,9 +320,8 @@ bool SafeCopyFromMappedView(uint8_t* dst, const uint8_t* src, size_t count) noex
 }
 
 void CacheIneligibleHandle(HANDLE hFile) {
-    AcquireSRWLockExclusive(&g_mapLock);
+    ru::SrwExclusiveLock lock(g_mapLock);
     (*g_handleViewMap)[hFile] = nullptr;
-    ReleaseSRWLockExclusive(&g_mapLock);
 }
 
 const MappedFileView* GetOrCreateMappedView(HANDLE hFile) noexcept {
@@ -336,13 +329,12 @@ const MappedFileView* GetOrCreateMappedView(HANDLE hFile) noexcept {
         return nullptr;
     }
 
-    AcquireSRWLockShared(&g_mapLock);
-    if (const auto it = g_handleViewMap->find(hFile); it != g_handleViewMap->end()) {
-        const MappedFileView* const cached = it->second;
-        ReleaseSRWLockShared(&g_mapLock);
-        return cached;
+    {
+        ru::SrwSharedLock lock(g_mapLock);
+        if (const auto it = g_handleViewMap->find(hFile); it != g_handleViewMap->end()) {
+            return it->second;
+        }
     }
-    ReleaseSRWLockShared(&g_mapLock);
 
     BY_HANDLE_FILE_INFORMATION fi{};
     if (!GetFileInformationByHandle(hFile, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
@@ -357,19 +349,18 @@ const MappedFileView* GetOrCreateMappedView(HANDLE hFile) noexcept {
     }
 
     const FileIdentityKey key{ fi.dwVolumeSerialNumber, fi.nFileIndexHigh, fi.nFileIndexLow, fileSize };
-    AcquireSRWLockExclusive(&g_mapLock);
-    if (const auto it = g_fileIdViews->find(key); it != g_fileIdViews->end()) {
-        const MappedFileView* const view = &it->second;
-        (*g_handleViewMap)[hFile] = view;
-        ReleaseSRWLockExclusive(&g_mapLock);
-        return view;
+    {
+        ru::SrwExclusiveLock lock(g_mapLock);
+        if (const auto it = g_fileIdViews->find(key); it != g_fileIdViews->end()) {
+            const MappedFileView* const view = &it->second;
+            (*g_handleViewMap)[hFile] = view;
+            return view;
+        }
+        if (g_mappedFileCount >= kMaxMappedFiles || fileSize > (kMaxTotalMappedBytes - g_totalMappedBytes)) {
+            (*g_handleViewMap)[hFile] = nullptr;
+            return nullptr;
+        }
     }
-    if (g_mappedFileCount >= kMaxMappedFiles || fileSize > (kMaxTotalMappedBytes - g_totalMappedBytes)) {
-        (*g_handleViewMap)[hFile] = nullptr;
-        ReleaseSRWLockExclusive(&g_mapLock);
-        return nullptr;
-    }
-    ReleaseSRWLockExclusive(&g_mapLock);
 
     HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0u, 0u, nullptr);
     if (hMap == nullptr) {
@@ -386,18 +377,19 @@ const MappedFileView* GetOrCreateMappedView(HANDLE hFile) noexcept {
     bool     inserted    = false;
     uint32_t mappedCount = 0u;
     const MappedFileView* result = nullptr;
-    AcquireSRWLockExclusive(&g_mapLock);
-    if (auto [it, wasInserted] = g_fileIdViews->try_emplace(key, MappedFileView{ static_cast<const uint8_t*>(viewBase), fileSize }); true) {
-        inserted = wasInserted;
-        if (inserted) {
-            ++g_mappedFileCount;
-            g_totalMappedBytes += fileSize;
-            mappedCount = g_mappedFileCount;
+    {
+        ru::SrwExclusiveLock lock(g_mapLock);
+        if (auto [it, wasInserted] = g_fileIdViews->try_emplace(key, MappedFileView{ static_cast<const uint8_t*>(viewBase), fileSize }); true) {
+            inserted = wasInserted;
+            if (inserted) {
+                ++g_mappedFileCount;
+                g_totalMappedBytes += fileSize;
+                mappedCount = g_mappedFileCount;
+            }
+            result = &it->second;
+            (*g_handleViewMap)[hFile] = result;
         }
-        result = &it->second;
-        (*g_handleViewMap)[hFile] = result;
     }
-    ReleaseSRWLockExclusive(&g_mapLock);
 
     if (!inserted) {
         UnmapViewOfFile(viewBase);
@@ -665,23 +657,24 @@ void ReleaseCasBundleBuffer(void* buf) {
         return;
     }
     bool destroyNow = false;
-    AcquireSRWLockExclusive(&g_casLock);
-    for (size_t i = 0; i < g_bufRefs->size(); ++i) {
-        auto& e = (*g_bufRefs)[i];
-        if (e.buf == buf) {
-            if (e.refs > 0u) {
-                --e.refs;
+    {
+        ru::SrwExclusiveLock lock(g_casLock);
+        for (size_t i = 0; i < g_bufRefs->size(); ++i) {
+            auto& e = (*g_bufRefs)[i];
+            if (e.buf == buf) {
+                if (e.refs > 0u) {
+                    --e.refs;
+                }
+                if (e.refs == 0u) {
+                    destroyNow = e.evicted;
+                    e = g_bufRefs->back();
+                    g_bufRefs->pop_back();
+                    g_bufRefCount.store(g_bufRefs->size(), std::memory_order_release);
+                }
+                break;
             }
-            if (e.refs == 0u) {
-                destroyNow = e.evicted;
-                e = g_bufRefs->back();
-                g_bufRefs->pop_back();
-                g_bufRefCount.store(g_bufRefs->size(), std::memory_order_release);
-            }
-            break;
         }
     }
-    ReleaseSRWLockExclusive(&g_casLock);
 
     if (destroyNow) {
         if (*g_casBufDtorHook) {
@@ -693,23 +686,23 @@ void ReleaseCasBundleBuffer(void* buf) {
 }
 
 void PushPendingVfsFrame(DWORD tid) {
-    AcquireSRWLockExclusive(&g_casLock);
+    ru::SrwExclusiveLock lock(g_casLock);
     g_pendingFrames->push_back(PendingVfsFrame{tid, nullptr});
-    ReleaseSRWLockExclusive(&g_casLock);
 }
 
 void* PopPendingVfsFrame(DWORD tid) {
     void* pinned = nullptr;
-    AcquireSRWLockExclusive(&g_casLock);
-    for (size_t i = g_pendingFrames->size(); i > 0; --i) {
-        const size_t idx = i - 1u;
-        if ((*g_pendingFrames)[idx].tid == tid) {
-            pinned = (*g_pendingFrames)[idx].pinnedBuf;
-            g_pendingFrames->erase(g_pendingFrames->begin() + static_cast<ptrdiff_t>(idx));
-            break;
+    {
+        ru::SrwExclusiveLock lock(g_casLock);
+        for (size_t i = g_pendingFrames->size(); i > 0; --i) {
+            const size_t idx = i - 1u;
+            if ((*g_pendingFrames)[idx].tid == tid) {
+                pinned = (*g_pendingFrames)[idx].pinnedBuf;
+                g_pendingFrames->erase(g_pendingFrames->begin() + static_cast<ptrdiff_t>(idx));
+                break;
+            }
         }
     }
-    ReleaseSRWLockExclusive(&g_casLock);
     return pinned;
 }
 
@@ -743,7 +736,7 @@ void* LookupAndPinBundleBuffer(void* cacheSelf, const char* name, void* entry, v
             }
 
             const DWORD tid = GetCurrentThreadId();
-            AcquireSRWLockExclusive(&g_casLock);
+            ru::SrwExclusiveLock lock(g_casLock);
             for (size_t i = g_pendingFrames->size(); i > 0; --i) {
                 auto& frame = (*g_pendingFrames)[i - 1u];
                 if (frame.tid == tid) {
@@ -753,7 +746,6 @@ void* LookupAndPinBundleBuffer(void* cacheSelf, const char* name, void* entry, v
                     break;
                 }
             }
-            ReleaseSRWLockExclusive(&g_casLock);
         }
     }
     unlockFn(mutex);
@@ -778,15 +770,16 @@ void* __fastcall hkCasBundleBufferDtor(void* buf, uint32_t flags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCasCalls);
     if (buf && (flags & 1u) != 0u && g_bufRefCount.load(std::memory_order_acquire) != 0u) {
         bool deferDelete = false;
-        AcquireSRWLockExclusive(&g_casLock);
-        for (auto& e : *g_bufRefs) {
-            if (e.buf == buf && e.refs > 0u) {
-                e.evicted   = true;
-                deferDelete = true;
-                break;
+        {
+            ru::SrwExclusiveLock lock(g_casLock);
+            for (auto& e : *g_bufRefs) {
+                if (e.buf == buf && e.refs > 0u) {
+                    e.evicted   = true;
+                    deferDelete = true;
+                    break;
+                }
             }
         }
-        ReleaseSRWLockExclusive(&g_casLock);
         if (deferDelete) {
             const uint32_t n = g_deferredEvictCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (n <= 4u) {
@@ -813,17 +806,18 @@ void* __fastcall hkBundleFsOpenFile(void* fsSelf, uint32_t mode, void* pathDesc)
             uintptr_t inner = 0;
             if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(stream) + kOffSubStreamInner, inner) &&
                 inner == reinterpret_cast<uintptr_t>(pinned)) {
-                AcquireSRWLockExclusive(&g_subStreamLock);
-                auto [it, inserted] = g_subStreams->try_emplace(stream, pinned);
-                if (!inserted) {
-                    prevBufToDrop = it->second.buf;
-                    it->second.buf = pinned;
-                    it->second.segIdx.store(0u, std::memory_order_relaxed);
-                    it->second.segOff.store(0ULL, std::memory_order_relaxed);
-                    it->second.logicalPos.store(0ULL, std::memory_order_relaxed);
+                {
+                    ru::SrwExclusiveLock lock(g_subStreamLock);
+                    auto [it, inserted] = g_subStreams->try_emplace(stream, pinned);
+                    if (!inserted) {
+                        prevBufToDrop = it->second.buf;
+                        it->second.buf = pinned;
+                        it->second.segIdx.store(0u, std::memory_order_relaxed);
+                        it->second.segOff.store(0ULL, std::memory_order_relaxed);
+                        it->second.logicalPos.store(0ULL, std::memory_order_relaxed);
+                    }
+                    g_subStreamCount.store(g_subStreams->size(), std::memory_order_release);
                 }
-                g_subStreamCount.store(g_subStreams->size(), std::memory_order_release);
-                ReleaseSRWLockExclusive(&g_subStreamLock);
                 transferred = true;
             }
         }
@@ -855,13 +849,12 @@ uint8_t __fastcall hkBundleFsGetFileSize(void* fsSelf, void* pathDesc, uint64_t*
 bool RegisterOrEraseFileSubStream(void* subSelf) {
     void* staleCasBuf = nullptr;
     if (subSelf && g_subStreamCount.load(std::memory_order_acquire) != 0u) {
-        AcquireSRWLockExclusive(&g_subStreamLock);
+        ru::SrwExclusiveLock lock(g_subStreamLock);
         if (const auto it = g_subStreams->find(subSelf); it != g_subStreams->end()) {
             staleCasBuf = it->second.buf;
             g_subStreams->erase(it);
             g_subStreamCount.store(g_subStreams->size(), std::memory_order_release);
         }
-        ReleaseSRWLockExclusive(&g_subStreamLock);
     }
 
     void*      outerInner = nullptr;
@@ -870,7 +863,7 @@ bool RegisterOrEraseFileSubStream(void* subSelf) {
     uint64_t   subSize    = 0ULL;
     const bool tracked    = ResolveRootNativeFileSubStream(subSelf, outerInner, hFile, baseOffset, subSize);
     if (tracked) {
-        AcquireSRWLockExclusive(&g_fileSubStreamLock);
+        ru::SrwExclusiveLock lock(g_fileSubStreamLock);
         auto [it, inserted] = g_fileSubStreams->try_emplace(subSelf, outerInner, hFile, baseOffset, subSize);
         if (!inserted) {
             it->second.outerInner = outerInner;
@@ -880,14 +873,12 @@ bool RegisterOrEraseFileSubStream(void* subSelf) {
             it->second.pos.store(0ULL, std::memory_order_relaxed);
         }
         g_fileSubStreamCount.store(g_fileSubStreams->size(), std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_fileSubStreamLock);
     } else if (subSelf && g_fileSubStreamCount.load(std::memory_order_acquire) != 0u) {
-        AcquireSRWLockExclusive(&g_fileSubStreamLock);
+        ru::SrwExclusiveLock lock(g_fileSubStreamLock);
         if (const auto it = g_fileSubStreams->find(subSelf); it != g_fileSubStreams->end()) {
             g_fileSubStreams->erase(it);
             g_fileSubStreamCount.store(g_fileSubStreams->size(), std::memory_order_release);
         }
-        ReleaseSRWLockExclusive(&g_fileSubStreamLock);
     }
 
     if (staleCasBuf) {
@@ -958,21 +949,19 @@ void* __fastcall hkSubStreamDtor(void* subSelf, uint32_t flags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCasCalls);
     void* bufToRelease = nullptr;
     if (subSelf && g_subStreamCount.load(std::memory_order_acquire) != 0u) {
-        AcquireSRWLockExclusive(&g_subStreamLock);
+        ru::SrwExclusiveLock lock(g_subStreamLock);
         if (const auto it = g_subStreams->find(subSelf); it != g_subStreams->end()) {
             bufToRelease = it->second.buf;
             g_subStreams->erase(it);
             g_subStreamCount.store(g_subStreams->size(), std::memory_order_release);
         }
-        ReleaseSRWLockExclusive(&g_subStreamLock);
     }
     if (subSelf && g_fileSubStreamCount.load(std::memory_order_acquire) != 0u) {
-        AcquireSRWLockExclusive(&g_fileSubStreamLock);
+        ru::SrwExclusiveLock lock(g_fileSubStreamLock);
         if (const auto it = g_fileSubStreams->find(subSelf); it != g_fileSubStreams->end()) {
             g_fileSubStreams->erase(it);
             g_fileSubStreamCount.store(g_fileSubStreams->size(), std::memory_order_release);
         }
-        ReleaseSRWLockExclusive(&g_fileSubStreamLock);
     }
 
     void* const ret = g_subStreamDtorHook->call<void*>(subSelf, flags);
@@ -1066,16 +1055,17 @@ bool LookupCasSubStream(void* subSelf, void*& outBuf, uint32_t& outSegIdx, uint6
         return false;
     }
     bool found = false;
-    AcquireSRWLockShared(&g_subStreamLock);
-    if (const auto it = g_subStreams->find(subSelf);
-        it != g_subStreams->end() && curInner == reinterpret_cast<uintptr_t>(it->second.buf)) {
-        outBuf        = it->second.buf;
-        outSegIdx     = it->second.segIdx.load(std::memory_order_relaxed);
-        outSegOff     = it->second.segOff.load(std::memory_order_relaxed);
-        outLogicalPos = it->second.logicalPos.load(std::memory_order_relaxed);
-        found         = true;
+    {
+        ru::SrwSharedLock lock(g_subStreamLock);
+        if (const auto it = g_subStreams->find(subSelf);
+            it != g_subStreams->end() && curInner == reinterpret_cast<uintptr_t>(it->second.buf)) {
+            outBuf        = it->second.buf;
+            outSegIdx     = it->second.segIdx.load(std::memory_order_relaxed);
+            outSegOff     = it->second.segOff.load(std::memory_order_relaxed);
+            outLogicalPos = it->second.logicalPos.load(std::memory_order_relaxed);
+            found         = true;
+        }
     }
-    ReleaseSRWLockShared(&g_subStreamLock);
     return found;
 }
 
@@ -1093,17 +1083,18 @@ bool LookupFileSubStream(void* subSelf, void*& outOuterInner, HANDLE& outHandle,
         return false;
     }
     bool found = false;
-    AcquireSRWLockShared(&g_fileSubStreamLock);
-    if (const auto it = g_fileSubStreams->find(subSelf);
-        it != g_fileSubStreams->end() && curInner == reinterpret_cast<uintptr_t>(it->second.outerInner)) {
-        outOuterInner = it->second.outerInner;
-        outHandle     = it->second.hFile;
-        outBaseOffset = it->second.baseOffset;
-        outSubSize    = it->second.subSize;
-        outPos        = it->second.pos.load(std::memory_order_relaxed);
-        found         = true;
+    {
+        ru::SrwSharedLock lock(g_fileSubStreamLock);
+        if (const auto it = g_fileSubStreams->find(subSelf);
+            it != g_fileSubStreams->end() && curInner == reinterpret_cast<uintptr_t>(it->second.outerInner)) {
+            outOuterInner = it->second.outerInner;
+            outHandle     = it->second.hFile;
+            outBaseOffset = it->second.baseOffset;
+            outSubSize    = it->second.subSize;
+            outPos        = it->second.pos.load(std::memory_order_relaxed);
+            found         = true;
+        }
     }
-    ReleaseSRWLockShared(&g_fileSubStreamLock);
     return found;
 }
 
@@ -1118,7 +1109,7 @@ int32_t __fastcall hkSubStreamRead(void* subSelf, void* dst, uint64_t count) {
         uint64_t      advanced = 0ULL;
         const int32_t res      = ReadOrSkipCasBuffer(casBuf, segIdx, segOff, static_cast<uint8_t*>(dst), count, &advanced);
         if (advanced != 0ULL) {
-            AcquireSRWLockShared(&g_subStreamLock);
+            ru::SrwSharedLock lock(g_subStreamLock);
             if (const auto it = g_subStreams->find(subSelf);
                 it != g_subStreams->end() && it->second.buf == casBuf &&
                 it->second.logicalPos.load(std::memory_order_relaxed) == origLogical) {
@@ -1126,7 +1117,6 @@ int32_t __fastcall hkSubStreamRead(void* subSelf, void* dst, uint64_t count) {
                 it->second.segOff.store(segOff, std::memory_order_relaxed);
                 it->second.logicalPos.store(origLogical + advanced, std::memory_order_relaxed);
             }
-            ReleaseSRWLockShared(&g_subStreamLock);
         }
         return res;
     }
@@ -1146,7 +1136,7 @@ int32_t __fastcall hkSubStreamRead(void* subSelf, void* dst, uint64_t count) {
         const uint32_t err    = ReadWin32HandleAtOffset(hFile, baseOffset + pos, static_cast<uint8_t*>(dst), toRead, got);
         if (got > 0ULL) {
             const uint64_t nextPos = (pos + got <= subSize) ? (pos + got) : subSize;
-            AcquireSRWLockShared(&g_fileSubStreamLock);
+            ru::SrwSharedLock lock(g_fileSubStreamLock);
             if (const auto it = g_fileSubStreams->find(subSelf);
                 it != g_fileSubStreams->end() &&
                 it->second.outerInner == outerInner &&
@@ -1154,7 +1144,6 @@ int32_t __fastcall hkSubStreamRead(void* subSelf, void* dst, uint64_t count) {
                 it->second.baseOffset == baseOffset) {
                 it->second.pos.store(nextPos, std::memory_order_relaxed);
             }
-            ReleaseSRWLockShared(&g_fileSubStreamLock);
         }
         return static_cast<int32_t>(err);
     }
@@ -1201,7 +1190,7 @@ void __fastcall hkSubStreamSkip(void* subSelf, int64_t delta) {
     if (subSelf && g_subStreamCount.load(std::memory_order_acquire) != 0u) {
         uintptr_t curInner = 0;
         if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(subSelf) + kOffSubStreamInner, curInner)) {
-            AcquireSRWLockShared(&g_subStreamLock);
+            ru::SrwSharedLock lock(g_subStreamLock);
             if (const auto it = g_subStreams->find(subSelf);
                 it != g_subStreams->end() && curInner == reinterpret_cast<uintptr_t>(it->second.buf)) {
                 if (delta > 0) {
@@ -1224,26 +1213,22 @@ void __fastcall hkSubStreamSkip(void* subSelf, int64_t delta) {
                     it->second.segOff.store(segOff, std::memory_order_relaxed);
                     it->second.logicalPos.store(adv, std::memory_order_relaxed);
                 }
-                ReleaseSRWLockShared(&g_subStreamLock);
                 return;
             }
-            ReleaseSRWLockShared(&g_subStreamLock);
         }
     }
 
     if (subSelf && g_fileSubStreamCount.load(std::memory_order_acquire) != 0u) {
         uintptr_t curInner = 0;
         if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(subSelf) + kOffSubStreamInner, curInner)) {
-            AcquireSRWLockShared(&g_fileSubStreamLock);
+            ru::SrwSharedLock lock(g_fileSubStreamLock);
             if (const auto it = g_fileSubStreams->find(subSelf);
                 it != g_fileSubStreams->end() && curInner == reinterpret_cast<uintptr_t>(it->second.outerInner)) {
                 const uint64_t curPos = it->second.pos.load(std::memory_order_relaxed);
                 const uint64_t newPos = ClampAddSigned(curPos, delta, it->second.subSize);
                 it->second.pos.store(newPos, std::memory_order_relaxed);
-                ReleaseSRWLockShared(&g_fileSubStreamLock);
                 return;
             }
-            ReleaseSRWLockShared(&g_fileSubStreamLock);
         }
     }
 
@@ -1258,7 +1243,7 @@ void __fastcall hkSubStreamSetPos(void* subSelf, uint64_t newPos) {
     if (subSelf && g_subStreamCount.load(std::memory_order_acquire) != 0u) {
         uintptr_t curInner = 0;
         if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(subSelf) + kOffSubStreamInner, curInner)) {
-            AcquireSRWLockShared(&g_subStreamLock);
+            ru::SrwSharedLock lock(g_subStreamLock);
             if (const auto it = g_subStreams->find(subSelf);
                 it != g_subStreams->end() && curInner == reinterpret_cast<uintptr_t>(it->second.buf)) {
                 uint32_t segIdx = 0u;
@@ -1268,25 +1253,21 @@ void __fastcall hkSubStreamSetPos(void* subSelf, uint64_t newPos) {
                 it->second.segIdx.store(segIdx, std::memory_order_relaxed);
                 it->second.segOff.store(segOff, std::memory_order_relaxed);
                 it->second.logicalPos.store(adv, std::memory_order_relaxed);
-                ReleaseSRWLockShared(&g_subStreamLock);
                 return;
             }
-            ReleaseSRWLockShared(&g_subStreamLock);
         }
     }
 
     if (subSelf && g_fileSubStreamCount.load(std::memory_order_acquire) != 0u) {
         uintptr_t curInner = 0;
         if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(subSelf) + kOffSubStreamInner, curInner)) {
-            AcquireSRWLockShared(&g_fileSubStreamLock);
+            ru::SrwSharedLock lock(g_fileSubStreamLock);
             if (const auto it = g_fileSubStreams->find(subSelf);
                 it != g_fileSubStreams->end() && curInner == reinterpret_cast<uintptr_t>(it->second.outerInner)) {
                 const uint64_t clamped = (newPos > it->second.subSize) ? it->second.subSize : newPos;
                 it->second.pos.store(clamped, std::memory_order_relaxed);
-                ReleaseSRWLockShared(&g_fileSubStreamLock);
                 return;
             }
-            ReleaseSRWLockShared(&g_fileSubStreamLock);
         }
     }
 
@@ -1328,9 +1309,8 @@ void* __fastcall hkNativeFileDtor(void* self, uint32_t deleteFlags) {
         if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(self) + kOffNativeFileHandle, hRaw)) {
             const auto hFile = reinterpret_cast<HANDLE>(hRaw);
             if (hFile != nullptr && hFile != INVALID_HANDLE_VALUE) {
-                AcquireSRWLockExclusive(&g_mapLock);
+                ru::SrwExclusiveLock lock(g_mapLock);
                 g_handleViewMap->erase(hFile);
-                ReleaseSRWLockExclusive(&g_mapLock);
             }
         }
     }

@@ -31,5 +31,26 @@ inline constexpr uintptr_t kAddrSimpleUpdaterFlush    = 0x14024B430ULL;
 
 inline constexpr uintptr_t kGlobalUiSystemPtr         = 0x141D09F10ULL;
 inline constexpr uintptr_t kGlobalStreamingGatePtr    = 0x141D08BC8ULL;
+inline constexpr uintptr_t kGlobalMenuRootWidgetPtr   = 0x141D9ECF0ULL;
+inline constexpr uintptr_t kVtableMenuRootWidget      = 0x1415BE8A0ULL;
+
+inline constexpr uintptr_t kGlobalOnlineInitFlag      = 0x141D8D888ULL;
+inline constexpr uintptr_t kGlobalOnlineMgrPtr        = 0x141D8D870ULL;
+
+inline constexpr uintptr_t kAddrGameTimeTick          = 0x1403B7230ULL;
+inline constexpr uintptr_t kAddrGameTimeTickEnd       = 0x1403B78B5ULL;
+inline constexpr uintptr_t kAddrJobHandleIsDone       = 0x1407112E0ULL;
+inline constexpr uintptr_t kAddrJobManagerWaitForJob  = 0x140134500ULL;
+
+inline constexpr uintptr_t kAddrProfileCategoryGetFloat    = 0x1402A15B0ULL;
+inline constexpr uintptr_t kAddrProfileCategoryGetFloatEnd = 0x1402A166CULL;
+inline constexpr uintptr_t kAddrProfileCategorySetFloat    = 0x1402A7DB0ULL;
+inline constexpr uintptr_t kAddrProfileCategorySetFloatEnd = 0x1402A7E6FULL;
+inline constexpr uintptr_t kAddrProfileCategoryGetInt      = 0x1402A1760ULL;
+inline constexpr uintptr_t kAddrProfileCategoryGetIntEnd   = 0x1402A1813ULL;
+
+inline constexpr uintptr_t kAddrEntityBusLinkHandleCtor = 0x14020FCF0ULL;
+inline constexpr uintptr_t kAddrEntityBusLinkHandleGet  = 0x140214830ULL;
+inline constexpr uintptr_t kAddrEntityBusLinkHandleDtor = 0x140210E50ULL;
 
 } // namespace ru::frostbite

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/EnginePatches.h"
-#include "frostbite/EngineSettings.h"
+#include "frostbite/EngineAddresses.h"
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 
 #include <windows.h>
 #pragma warning(push, 0)
@@ -27,8 +28,6 @@ namespace {
 // Zeroing xmm7 at 0x1403B73BB removes Frostbite's trailing ~267 ms sim-frame average clamp across all GPUs
 // and limiters (Anti-Lag 2, RTSS, NVCP, MaxFps=0, and Frostbite's own cap) while preserving
 // MaxInactiveVariableFps (30 FPS) when the window is unfocused or minimized.
-constexpr uintptr_t kAddrGameTimeTick                  = 0x1403B7230ULL;
-constexpr uintptr_t kAddrGameTimeTickEnd               = 0x1403B78B5ULL;
 constexpr uintptr_t kAddrGameTimeMode4NonSimCalc       = 0x1403B73BBULL;
 constexpr uint8_t kBytesGameTimeMode4NonSimCalc[11]    = {
     0x0F, 0x5A, 0xC6,       // cvtps2pd xmm0, xmm6
@@ -96,20 +95,7 @@ bool __fastcall Hooked_GameTimeIsWindowVisible() {
         return false;
     }
 
-    const HWND hwnd = static_cast<HWND>(ru::frostbite::ResolveKnownGameHwnd(nullptr));
-    if (!hwnd) {
-        return true;
-    }
-    const HWND fg = GetForegroundWindow();
-    if (!fg) {
-        return false;
-    }
-    if (fg == hwnd) {
-        return true;
-    }
-    DWORD fgPid = 0u;
-    GetWindowThreadProcessId(fg, &fgPid);
-    return (fgPid == GetCurrentProcessId());
+    return ru::state::IsGameWindowForeground();
 }
 
 } // namespace
