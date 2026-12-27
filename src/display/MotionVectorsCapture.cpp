@@ -476,6 +476,9 @@ void __fastcall Hooked_ShaderDrawListAddDrawCall(void* self, const void* drawBlo
 void* __fastcall Hooked_ShaderDrawListFinish(void* self) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     void* const out = g_hookDrawListFinish->call<void*>(self);
+    if (!IsMotionVectorsActive() && !g_hasActiveResources.load(std::memory_order_acquire)) {
+        return out;
+    }
     if (self != nullptr) {
         ThreadCaptureState* state = GetThreadCaptureState(false);
         if (state != nullptr) {

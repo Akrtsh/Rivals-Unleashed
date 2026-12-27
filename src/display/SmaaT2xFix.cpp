@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <type_traits>
 
 namespace ru::display {
@@ -63,28 +64,28 @@ constexpr uintptr_t kGlobalParamRcpFrame     = 0x141D362ACULL; // cb0[0] (rcpFra
 
 // Verified WorldRenderer / WorldRendererView / RenderView / Dx11RenderContext offsets:
 constexpr uintptr_t kOffWorldRendererSettings     = ru::frostbite::render::kOffWorldRendererSettings;  // WorldRenderSettings*
-constexpr uintptr_t kOffWorldRendererFrameCount   = 0x0200ULL;  // uint32_t frameCount
-constexpr uintptr_t kOffWrsReadOnlyDepthEnable    = 0x0115ULL;  // bool ReadOnlyDepthEnable
+constexpr uintptr_t kOffWorldRendererFrameCount   = ru::frostbite::render::kOffWorldRendererFrameCount;  // uint32_t frameCount
+constexpr uintptr_t kOffWrsReadOnlyDepthEnable    = ru::frostbite::render::kOffWrsReadOnlyDepthEnable;  // bool ReadOnlyDepthEnable
 
 constexpr uintptr_t kOffViewDepthTexReadOnly      = ru::frostbite::render::kOffViewDepthTexReadOnly;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable != 0)
-constexpr uintptr_t kOffViewDepthTexFallback      = 0x0508ULL;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable == 0)
+constexpr uintptr_t kOffViewDepthTexFallback      = ru::frostbite::render::kOffViewDepthTexFallback;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable == 0)
 constexpr uintptr_t kOffViewIndex                 = ru::frostbite::render::kOffViewIndex;  // uint32_t viewIndex (0..1)
 constexpr uintptr_t kOffViewCurrRenderView        = ru::frostbite::render::kOffViewCurrRenderView;  // RenderView currView (jittered)
-constexpr uintptr_t kOffViewPrevRenderView        = 0x0EF0ULL;  // RenderView prevView (un-jittered)
+constexpr uintptr_t kOffViewPrevRenderView        = ru::frostbite::render::kOffViewPrevRenderView;  // RenderView prevView (un-jittered)
 constexpr uintptr_t kOffViewIsCameraCut           = ru::frostbite::render::kOffViewIsCameraCut;  // uint8_t isCameraCut (WorldViewParams + 0x12A0)
 constexpr uintptr_t kOffViewInternalWidth         = ru::frostbite::render::kOffViewInternalWidth; // uint32_t scaled internal width
 constexpr uintptr_t kOffViewInternalHeight        = ru::frostbite::render::kOffViewInternalHeight; // uint32_t scaled internal height
 
 constexpr uintptr_t kOffRenderViewTransform       = 0x0000ULL;  // float[4][4] right/up/forward/trans (rows)
 constexpr uintptr_t kOffRenderViewJitterOffset    = ru::frostbite::render::kOffRenderViewViewportOff;  // float2 (jx, jy) in screen fraction
-constexpr uintptr_t kOffRenderViewProjType        = 0x0060ULL;  // uint32_t projectionType (0 = perspective, non-zero = ortho)
-constexpr uintptr_t kOffRenderViewDirtyFlags      = 0x0090ULL;  // uint32_t dirty bitmask (bit 0 = matrices dirty)
+constexpr uintptr_t kOffRenderViewProjType        = ru::frostbite::render::kOffRenderViewProjType;  // uint32_t projectionType (0 = perspective, non-zero = ortho)
+constexpr uintptr_t kOffRenderViewDirtyFlags      = ru::frostbite::render::kOffRenderViewDirtyFlags;  // uint32_t dirty bitmask (bit 0 = matrices dirty)
 constexpr uintptr_t kOffRenderViewProjMatrix      = ru::frostbite::render::kOffRenderViewProjMatrix;  // float[4][4] row-vector projection matrix
 
 constexpr uintptr_t kOffPpDrawCtxRcpFrame         = 0x0010ULL;  // float4 rcpFrame
 constexpr uintptr_t kOffPpDrawCtxRenderContext    = ru::frostbite::render::kOffPpDrawCtxRenderContext;  // Dx11RenderContext*
 constexpr uintptr_t kOffDx11CtxD3D11Context       = ru::frostbite::render::kOffDx11CtxD3dContext;  // ID3D11DeviceContext*
-constexpr uintptr_t kOffDx11CtxCachedPS           = 0x1D00ULL;  // cached Dx11PixelShader*
+constexpr uintptr_t kOffDx11CtxCachedPS           = ru::frostbite::render::kOffDx11CtxCachedPS;  // cached Dx11PixelShader*
 
 // Exact Frostbite 3 Dx11SamplerDesc layout matched at 0x1405CB3EF..0x1405CB426 & 0x1405CB6B4..0x1405CB6EB
 struct alignas(4) FrostbiteSamplerDesc {
@@ -466,19 +467,41 @@ SRWLOCK g_frameLock = SRWLOCK_INIT;
 PendingT2xFrame g_pendingFrame{};
 ViewContinuityState g_viewContinuity[kMaxViewContinuitySlots]{};
 
+struct SmaaResources {
+    ID3D11PixelShader* edgePredPS    = nullptr;
+    ID3D11PixelShader* edgeNoPredPS  = nullptr;
+    ID3D11PixelShader* mvStdZPS      = nullptr;
+    ID3D11PixelShader* mvRevZPS      = nullptr;
+    ID3D11PixelShader* mvStdZReactPS = nullptr;
+    ID3D11PixelShader* mvRevZReactPS = nullptr;
+    ID3D11PixelShader* movingStdZPS  = nullptr;
+    ID3D11PixelShader* movingRevZPS  = nullptr;
+    ID3D11PixelShader* staticPS      = nullptr;
+    ID3D11PixelShader* cutPS         = nullptr;
+    ID3D11Buffer*      cb1           = nullptr;
+
+    ~SmaaResources() noexcept {
+        SafeRelease(cb1);
+        SafeRelease(cutPS);
+        SafeRelease(staticPS);
+        SafeRelease(movingRevZPS);
+        SafeRelease(movingStdZPS);
+        SafeRelease(mvRevZReactPS);
+        SafeRelease(mvStdZReactPS);
+        SafeRelease(mvRevZPS);
+        SafeRelease(mvStdZPS);
+        SafeRelease(edgeNoPredPS);
+        SafeRelease(edgePredPS);
+    }
+
+    SmaaResources() = default;
+    SmaaResources(const SmaaResources&) = delete;
+    SmaaResources& operator=(const SmaaResources&) = delete;
+};
+
 SRWLOCK g_d3dLock = SRWLOCK_INIT;
 ID3D11Device* g_cachedDevice = nullptr;
-ID3D11PixelShader* g_edgePredPS = nullptr;
-ID3D11PixelShader* g_edgeNoPredPS = nullptr;
-ID3D11PixelShader* g_mvStdZPS = nullptr;
-ID3D11PixelShader* g_mvRevZPS = nullptr;
-ID3D11PixelShader* g_mvStdZReactPS = nullptr;
-ID3D11PixelShader* g_mvRevZReactPS = nullptr;
-ID3D11PixelShader* g_movingStdZPS = nullptr;
-ID3D11PixelShader* g_movingRevZPS = nullptr;
-ID3D11PixelShader* g_staticPS = nullptr;
-ID3D11PixelShader* g_cutPS = nullptr;
-ID3D11Buffer* g_cb1 = nullptr;
+ru::NoDestruct<std::shared_ptr<const SmaaResources>> g_smaaRes{};
 bool g_shaderCompileFailed = false;
 
 ru::NoDestruct<SafetyHookMid>    g_captureSmaaT2xMidHook{};
@@ -598,10 +621,9 @@ bool ComputeReprojectionMatrixFromViewsSeh(
     // For RH DX11 reversed Z [1,0]: proj[3][2] = near*far/(far-near) > 0.
     outFrame.reversedZ    = (currProj[3][2] > 0.0);
 
-    MotionVectorViewResources mvRes = GetMotionVectorViewResources(viewIndex);
-    const bool mvReady = mvRes.valid && mvRes.mvSrv != nullptr &&
-                         mvRes.width == width && mvRes.height == height;
-    ReleaseMotionVectorViewResources(mvRes);
+    const MotionVectorViewStatus mvStatus = GetMotionVectorViewStatus(viewIndex);
+    const bool mvReady = mvStatus.valid && mvStatus.hasMvSrv &&
+                         mvStatus.width == width && mvStatus.height == height;
 
     bool isCut = (nativeCut != 0) || isOrtho;
     if (mvReady && !isCut) {
@@ -686,34 +708,8 @@ bool ComputeReprojectionMatrixFromViewsSeh(
             outFrame.reprojY[1] = 1.0f;
             outFrame.reprojW[2] = 1.0f;
         } else {
-            // Pre-bake M_uv = UvToNdc * currToPrev * ClipToUvW in double precision so the pixel shader
-            // computes [prevU*w, prevV*w, prevW] = u*reprojX + v*reprojY + depth*reprojZ + reprojW.
-            static constexpr double kUvToNdc[4][4] = {
-                { 2.0,  0.0, 0.0, 0.0},
-                { 0.0, -2.0, 0.0, 0.0},
-                { 0.0,  0.0, 1.0, 0.0},
-                {-1.0,  1.0, 0.0, 1.0},
-            };
-            static constexpr double kClipToUvW[4][4] = {
-                {0.5,  0.0, 0.0, 0.0},
-                {0.0, -0.5, 0.0, 0.0},
-                {0.0,  0.0, 0.0, 0.0},
-                {0.5,  0.5, 1.0, 0.0},
-            };
-            double uvTmp[4][4]{};
-            double uvToPrev[4][4]{};
-            MulMat4d(kUvToNdc, currToPrev, uvTmp);
-            MulMat4d(uvTmp, kClipToUvW, uvToPrev);
-            for (int c = 0; c < 3; ++c) {
-                outFrame.reprojX[c] = static_cast<float>(uvToPrev[0][c]);
-                outFrame.reprojY[c] = static_cast<float>(uvToPrev[1][c]);
-                outFrame.reprojZ[c] = static_cast<float>(uvToPrev[2][c]);
-                outFrame.reprojW[c] = static_cast<float>(uvToPrev[3][c]);
-            }
-            outFrame.reprojX[3] = 0.0f;
-            outFrame.reprojY[3] = 0.0f;
-            outFrame.reprojZ[3] = 0.0f;
-            outFrame.reprojW[3] = 0.0f;
+            BakeUvToPrevReprojRows(
+                currToPrev, outFrame.reprojX, outFrame.reprojY, outFrame.reprojZ, outFrame.reprojW);
         }
     }
 
@@ -832,33 +828,8 @@ bool TryGetBoundOmRt0TexSeh(
     }
 }
 
-void CopyOmRt0WithUnbind(
-    ID3D11DeviceContext* ctx,
-    ID3D11Texture2D*     dst,
-    ID3D11Texture2D*     src) noexcept {
-    ID3D11RenderTargetView* rtv0 = nullptr;
-    ID3D11DepthStencilView* dsv  = nullptr;
-    ctx->OMGetRenderTargets(1u, &rtv0, &dsv);
-    ID3D11RenderTargetView* nullRtv = nullptr;
-    ctx->OMSetRenderTargets(1u, &nullRtv, nullptr);
-    ctx->CopyResource(dst, src);
-    ctx->OMSetRenderTargets(1u, &rtv0, dsv);
-    SafeRelease(rtv0);
-    SafeRelease(dsv);
-}
-
-void ReleaseD3DResourcesLocked() noexcept {
-    SafeRelease(g_cb1);
-    SafeRelease(g_cutPS);
-    SafeRelease(g_staticPS);
-    SafeRelease(g_movingRevZPS);
-    SafeRelease(g_movingStdZPS);
-    SafeRelease(g_mvRevZReactPS);
-    SafeRelease(g_mvStdZReactPS);
-    SafeRelease(g_mvRevZPS);
-    SafeRelease(g_mvStdZPS);
-    SafeRelease(g_edgeNoPredPS);
-    SafeRelease(g_edgePredPS);
+void ReleaseD3DResourcesLocked(std::shared_ptr<const SmaaResources>& outStale) noexcept {
+    outStale = std::move(*g_smaaRes);
     ReleasePausedFreezeLocked(g_pausedFreeze);
     g_cachedDevice = nullptr;
 }
@@ -899,62 +870,86 @@ struct SmaaShaderSpec {
     const char*             name;
     const char*             entry;
     const D3D_SHADER_MACRO* defs;
-    ID3D11PixelShader**     dst;
+    ID3D11PixelShader*      SmaaResources::* dst;
 };
 
 const SmaaShaderSpec kSmaaShaders[] = {
-    {kSmaaEdgeDetectionHlsl,  sizeof(kSmaaEdgeDetectionHlsl) - 1,  "SmaaEdgeDetection.hlsl",   "main_pred",        nullptr,     &g_edgePredPS},
-    {kSmaaEdgeDetectionHlsl,  sizeof(kSmaaEdgeDetectionHlsl) - 1,  "SmaaEdgeDetection.hlsl",   "main_nopred",      nullptr,     &g_edgeNoPredPS},
-    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_stdz",     kSmaaReact0, &g_mvStdZPS},
-    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_revz",     kSmaaReact0, &g_mvRevZPS},
-    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_stdz",     kSmaaReact1, &g_mvStdZReactPS},
-    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_revz",     kSmaaReact1, &g_mvRevZReactPS},
-    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_moving_stdz", nullptr,     &g_movingStdZPS},
-    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_moving_revz", nullptr,     &g_movingRevZPS},
-    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_static",      nullptr,     &g_staticPS},
-    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_cut",         nullptr,     &g_cutPS},
+    {kSmaaEdgeDetectionHlsl,  sizeof(kSmaaEdgeDetectionHlsl) - 1,  "SmaaEdgeDetection.hlsl",   "main_pred",        nullptr,     &SmaaResources::edgePredPS},
+    {kSmaaEdgeDetectionHlsl,  sizeof(kSmaaEdgeDetectionHlsl) - 1,  "SmaaEdgeDetection.hlsl",   "main_nopred",      nullptr,     &SmaaResources::edgeNoPredPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_stdz",     kSmaaReact0, &SmaaResources::mvStdZPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_revz",     kSmaaReact0, &SmaaResources::mvRevZPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_stdz",     kSmaaReact1, &SmaaResources::mvStdZReactPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_mv_revz",     kSmaaReact1, &SmaaResources::mvRevZReactPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_moving_stdz", nullptr,     &SmaaResources::movingStdZPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_moving_revz", nullptr,     &SmaaResources::movingRevZPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_static",      nullptr,     &SmaaResources::staticPS},
+    {kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1, "SmaaT2xReprojection.hlsl", "main_cut",         nullptr,     &SmaaResources::cutPS},
 };
 
-bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noexcept {
+std::shared_ptr<const SmaaResources> AcquireSmaaResources(
+    ID3D11Device* device,
+    bool& outDeviceChanged) noexcept {
     outDeviceChanged = false;
     if (!device || g_shuttingDown.load(std::memory_order_acquire)) {
-        return false;
+        return nullptr;
     }
-    if (g_cachedDevice == device &&
-        g_edgePredPS && g_edgeNoPredPS &&
-        g_mvStdZPS && g_mvRevZPS && g_mvStdZReactPS && g_mvRevZReactPS &&
-        g_movingStdZPS && g_movingRevZPS && g_staticPS && g_cutPS &&
-        g_cb1) {
-        return true;
+
+    AcquireSRWLockShared(&g_d3dLock);
+    if (g_cachedDevice == device && *g_smaaRes) {
+        std::shared_ptr<const SmaaResources> snap = *g_smaaRes;
+        ReleaseSRWLockShared(&g_d3dLock);
+        return snap;
     }
     if (g_shaderCompileFailed && g_cachedDevice == device) {
-        return false;
+        ReleaseSRWLockShared(&g_d3dLock);
+        return nullptr;
+    }
+    ReleaseSRWLockShared(&g_d3dLock);
+
+    std::shared_ptr<const SmaaResources> stale;
+    std::shared_ptr<const SmaaResources> result;
+    AcquireSRWLockExclusive(&g_d3dLock);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_d3dLock);
+        return nullptr;
+    }
+    if (g_cachedDevice == device && *g_smaaRes) {
+        result = *g_smaaRes;
+        ReleaseSRWLockExclusive(&g_d3dLock);
+        return result;
+    }
+    if (g_shaderCompileFailed && g_cachedDevice == device) {
+        ReleaseSRWLockExclusive(&g_d3dLock);
+        return nullptr;
     }
 
     outDeviceChanged = (g_cachedDevice != device);
-    ReleaseD3DResourcesLocked();
+    ReleaseD3DResourcesLocked(stale);
     g_cachedDevice = device;
     g_shaderCompileFailed = false;
 
+    auto res = std::make_shared<SmaaResources>();
     for (const auto& s : kSmaaShaders) {
-        if (!CompileAndCreatePixelShader(device, "SmaaT2xFix", s.src, s.len, s.name, s.entry, *s.dst, s.defs)) {
-            ReleaseD3DResourcesLocked();
-            g_cachedDevice = device;
+        if (!CompileAndCreatePixelShader(device, "SmaaT2xFix", s.src, s.len, s.name, s.entry, res.get()->*s.dst, s.defs)) {
             g_shaderCompileFailed = true;
-            return false;
+            ReleaseSRWLockExclusive(&g_d3dLock);
+            return nullptr;
         }
     }
 
-    if (!CreateDynamicConstantBuffer(device, sizeof(SmaaT2xConstantBuffer), g_cb1)) {
+    if (!CreateDynamicConstantBuffer(device, sizeof(SmaaT2xConstantBuffer), res->cb1)) {
         log::Error("SmaaT2xFix: CreateBuffer(cb1) failed.");
-        ReleaseD3DResourcesLocked();
-        g_cachedDevice = device;
         g_shaderCompileFailed = true;
-        return false;
+        ReleaseSRWLockExclusive(&g_d3dLock);
+        return nullptr;
     }
 
+    *g_smaaRes = res;
+    result = std::move(res);
+    ReleaseSRWLockExclusive(&g_d3dLock);
+
     log::Debug("SmaaT2xFix: compiled SMAA edge detection and temporal resolve shaders.");
-    return true;
+    return result;
 }
 
 void ResetContinuityOnDeviceChange() noexcept {
@@ -966,53 +961,16 @@ void ResetContinuityOnDeviceChange() noexcept {
     SetPausedTemporalFrozen(false);
 }
 
-bool ExecuteCustomEdgeDetectionSeh(
+bool ExecuteCustomEdgeDetectionBodySeh(
     void* ppDrawCtx,
+    uintptr_t renderCtxAddr,
+    uintptr_t renderCtxVft,
+    ID3D11DeviceContext* d3dCtx,
+    const float rcpFrameVec[4],
     void* srcTex,
     void* depthTex,
-    uint8_t useStencil) noexcept {
-    if (!ppDrawCtx || !srcTex) {
-        return false;
-    }
-
-    uintptr_t renderCtxAddr = 0;
-    uintptr_t renderCtxVft  = 0;
-    ID3D11DeviceContext* d3dCtx = nullptr;
-    float rcpFrameVec[4]{};
-    if (!ReadPpDrawCtxSeh(ppDrawCtx, renderCtxAddr, renderCtxVft, d3dCtx, rcpFrameVec)) {
-        return false;
-    }
-
-    ID3D11Device* d3dDev = nullptr;
-    d3dCtx->GetDevice(&d3dDev);
-    if (!d3dDev) {
-        return false;
-    }
-
-    ID3D11PixelShader* psLocal = nullptr;
-    bool deviceChanged         = false;
-    AcquireSRWLockExclusive(&g_d3dLock);
-    const bool ready = EnsureD3DResourcesLocked(d3dDev, deviceChanged);
-    if (ready) {
-        psLocal = (depthTex != nullptr) ? g_edgePredPS : g_edgeNoPredPS;
-        if (psLocal) {
-            psLocal->AddRef();
-        }
-    }
-    ReleaseSRWLockExclusive(&g_d3dLock);
-    d3dDev->Release();
-
-    if (deviceChanged) {
-        ResetContinuityOnDeviceChange();
-    }
-
-    if (!ready || !psLocal) {
-        if (psLocal) {
-            psLocal->Release();
-        }
-        return false;
-    }
-
+    uint8_t useStencil,
+    ID3D11PixelShader* psLocal) noexcept {
     bool ok = false;
     bool swappedPs = false;
     FrostbiteSamplerDesc linearClamp{};
@@ -1068,8 +1026,48 @@ bool ExecuteCustomEdgeDetectionSeh(
         }
     }
 
-    psLocal->Release();
     return ok;
+}
+
+bool ExecuteCustomEdgeDetectionSeh(
+    void* ppDrawCtx,
+    void* srcTex,
+    void* depthTex,
+    uint8_t useStencil) noexcept {
+    if (!ppDrawCtx || !srcTex) {
+        return false;
+    }
+
+    uintptr_t renderCtxAddr = 0;
+    uintptr_t renderCtxVft  = 0;
+    ID3D11DeviceContext* d3dCtx = nullptr;
+    float rcpFrameVec[4]{};
+    if (!ReadPpDrawCtxSeh(ppDrawCtx, renderCtxAddr, renderCtxVft, d3dCtx, rcpFrameVec)) {
+        return false;
+    }
+
+    ID3D11Device* d3dDev = nullptr;
+    d3dCtx->GetDevice(&d3dDev);
+    if (!d3dDev) {
+        return false;
+    }
+
+    bool deviceChanged = false;
+    const std::shared_ptr<const SmaaResources> res = AcquireSmaaResources(d3dDev, deviceChanged);
+    d3dDev->Release();
+
+    if (deviceChanged) {
+        ResetContinuityOnDeviceChange();
+    }
+
+    ID3D11PixelShader* psLocal = res ? ((depthTex != nullptr) ? res->edgePredPS : res->edgeNoPredPS) : nullptr;
+    if (!psLocal) {
+        return false;
+    }
+
+    return ExecuteCustomEdgeDetectionBodySeh(
+        ppDrawCtx, renderCtxAddr, renderCtxVft, d3dCtx, rcpFrameVec,
+        srcTex, depthTex, useStencil, psLocal);
 }
 
 void __fastcall Hooked_DrawSmaaEdgeDetection(
@@ -1089,106 +1087,22 @@ void __fastcall Hooked_DrawSmaaEdgeDetection(
     }
 }
 
-bool ExecuteCustomTemporalReprojectionSeh(
+bool ExecuteCustomTemporalReprojectionBodySeh(
     void* ppDrawCtx,
+    uintptr_t renderCtxAddr,
+    uintptr_t renderCtxVft,
+    ID3D11DeviceContext* d3dCtx,
+    const float rcpFrameVec[4],
     void* currTex,
     void* prevTex,
     const PendingT2xFrame& frame,
-    bool& outEffectiveCameraCut) noexcept {
-    outEffectiveCameraCut = true;
-    if (!ppDrawCtx || !currTex || !prevTex || !frame.depthTexture) {
-        return false;
-    }
-
-    uintptr_t renderCtxAddr = 0;
-    uintptr_t renderCtxVft  = 0;
-    ID3D11DeviceContext* d3dCtx = nullptr;
-    float rcpFrameVec[4]{};
-    if (!ReadPpDrawCtxSeh(ppDrawCtx, renderCtxAddr, renderCtxVft, d3dCtx, rcpFrameVec)) {
-        return false;
-    }
-
-    MotionVectorViewResources mvRes = GetMotionVectorViewResources(frame.viewIndex);
-    const bool mvAvailable =
-        mvRes.valid &&
-        mvRes.mvSrv != nullptr &&
-        mvRes.width == frame.width &&
-        mvRes.height == frame.height;
-    const bool mvHistoryReset = mvRes.historyReset;
-
-    ID3D11ShaderResourceView* mvSrvLocal       = nullptr;
-    ID3D11ShaderResourceView* reactiveSrvLocal = nullptr;
-    if (mvAvailable) {
-        mvSrvLocal        = mvRes.mvSrv;
-        mvRes.mvSrv       = nullptr;
-        reactiveSrvLocal  = mvRes.reactiveSrv;
-        mvRes.reactiveSrv = nullptr;
-    }
-    ReleaseMotionVectorViewResources(mvRes);
-    const bool useMvPath = (mvSrvLocal != nullptr);
-
-    ID3D11Device* d3dDev = nullptr;
-    d3dCtx->GetDevice(&d3dDev);
-    if (!d3dDev) {
-        SafeRelease(mvSrvLocal);
-        SafeRelease(reactiveSrvLocal);
-        return false;
-    }
-
-    ID3D11PixelShader* psLocal = nullptr;
-    ID3D11Buffer* cbLocal      = nullptr;
-    bool deviceChanged         = false;
-    bool effectiveCut          = true;
-    bool useStaticFastPath     = false;
-
-    AcquireSRWLockExclusive(&g_d3dLock);
-    const bool ready = EnsureD3DResourcesLocked(d3dDev, deviceChanged);
-    if (ready) {
-        effectiveCut = (frame.isCameraCut || deviceChanged ||
-                        (useMvPath ? mvHistoryReset : !frame.hasReprojMatrix));
-        if (useMvPath) {
-            if (effectiveCut) {
-                psLocal = g_cutPS;
-            } else if (reactiveSrvLocal != nullptr) {
-                psLocal = frame.reversedZ ? g_mvRevZReactPS : g_mvStdZReactPS;
-            } else {
-                psLocal = frame.reversedZ ? g_mvRevZPS : g_mvStdZPS;
-            }
-        } else {
-            useStaticFastPath = (!effectiveCut && frame.isStaticCamera);
-            if (effectiveCut) {
-                psLocal = g_cutPS;
-            } else if (useStaticFastPath) {
-                psLocal = g_staticPS;
-            } else {
-                psLocal = frame.reversedZ ? g_movingRevZPS : g_movingStdZPS;
-            }
-        }
-        cbLocal = g_cb1;
-        if (psLocal) {
-            psLocal->AddRef();
-        }
-        if (cbLocal) {
-            cbLocal->AddRef();
-        }
-    }
-    ReleaseSRWLockExclusive(&g_d3dLock);
-    d3dDev->Release();
-
-    if (deviceChanged) {
-        ResetContinuityOnDeviceChange();
-    }
-
-    if (!ready || !psLocal || !cbLocal) {
-        SafeRelease(mvSrvLocal);
-        SafeRelease(reactiveSrvLocal);
-        if (psLocal) psLocal->Release();
-        if (cbLocal) cbLocal->Release();
-        return false;
-    }
-
-    outEffectiveCameraCut = effectiveCut;
-
+    bool effectiveCut,
+    bool useMvPath,
+    bool useStaticFastPath,
+    ID3D11ShaderResourceView* mvSrvLocal,
+    ID3D11ShaderResourceView* reactiveSrvLocal,
+    ID3D11PixelShader* psLocal,
+    ID3D11Buffer* cbLocal) noexcept {
     bool ok = false;
     bool boundDepthTex = false;
     bool swappedPs = false;
@@ -1358,11 +1272,106 @@ bool ExecuteCustomTemporalReprojectionSeh(
         }
     }
     prevPsCb1.Release();
+    return ok;
+}
+
+bool ExecuteCustomTemporalReprojectionSeh(
+    void* ppDrawCtx,
+    void* currTex,
+    void* prevTex,
+    const PendingT2xFrame& frame,
+    bool& outEffectiveCameraCut) noexcept {
+    outEffectiveCameraCut = true;
+    if (!ppDrawCtx || !currTex || !prevTex || !frame.depthTexture) {
+        return false;
+    }
+
+    uintptr_t renderCtxAddr = 0;
+    uintptr_t renderCtxVft  = 0;
+    ID3D11DeviceContext* d3dCtx = nullptr;
+    float rcpFrameVec[4]{};
+    if (!ReadPpDrawCtxSeh(ppDrawCtx, renderCtxAddr, renderCtxVft, d3dCtx, rcpFrameVec)) {
+        return false;
+    }
+
+    MotionVectorViewResources mvRes = GetMotionVectorViewResources(frame.viewIndex);
+    const bool mvAvailable =
+        mvRes.valid &&
+        mvRes.mvSrv != nullptr &&
+        mvRes.width == frame.width &&
+        mvRes.height == frame.height;
+    const bool mvHistoryReset = mvRes.historyReset;
+
+    ID3D11ShaderResourceView* mvSrvLocal       = nullptr;
+    ID3D11ShaderResourceView* reactiveSrvLocal = nullptr;
+    if (mvAvailable) {
+        mvSrvLocal        = mvRes.mvSrv;
+        mvRes.mvSrv       = nullptr;
+        reactiveSrvLocal  = mvRes.reactiveSrv;
+        mvRes.reactiveSrv = nullptr;
+    }
+    ReleaseMotionVectorViewResources(mvRes);
+    const bool useMvPath = (mvSrvLocal != nullptr);
+
+    ID3D11Device* d3dDev = nullptr;
+    d3dCtx->GetDevice(&d3dDev);
+    if (!d3dDev) {
+        SafeRelease(mvSrvLocal);
+        SafeRelease(reactiveSrvLocal);
+        return false;
+    }
+
+    bool deviceChanged = false;
+    const std::shared_ptr<const SmaaResources> res = AcquireSmaaResources(d3dDev, deviceChanged);
+    d3dDev->Release();
+
+    if (deviceChanged) {
+        ResetContinuityOnDeviceChange();
+    }
+
+    if (!res || !res->cb1) {
+        SafeRelease(mvSrvLocal);
+        SafeRelease(reactiveSrvLocal);
+        return false;
+    }
+
+    const bool effectiveCut = (frame.isCameraCut || deviceChanged ||
+                               (useMvPath ? mvHistoryReset : !frame.hasReprojMatrix));
+    bool useStaticFastPath = false;
+    ID3D11PixelShader* psLocal = nullptr;
+    if (useMvPath) {
+        if (effectiveCut) {
+            psLocal = res->cutPS;
+        } else if (reactiveSrvLocal != nullptr) {
+            psLocal = frame.reversedZ ? res->mvRevZReactPS : res->mvStdZReactPS;
+        } else {
+            psLocal = frame.reversedZ ? res->mvRevZPS : res->mvStdZPS;
+        }
+    } else {
+        useStaticFastPath = (!effectiveCut && frame.isStaticCamera);
+        if (effectiveCut) {
+            psLocal = res->cutPS;
+        } else if (useStaticFastPath) {
+            psLocal = res->staticPS;
+        } else {
+            psLocal = frame.reversedZ ? res->movingRevZPS : res->movingStdZPS;
+        }
+    }
+
+    if (!psLocal) {
+        SafeRelease(mvSrvLocal);
+        SafeRelease(reactiveSrvLocal);
+        return false;
+    }
+
+    outEffectiveCameraCut = effectiveCut;
+    const bool ok = ExecuteCustomTemporalReprojectionBodySeh(
+        ppDrawCtx, renderCtxAddr, renderCtxVft, d3dCtx, rcpFrameVec,
+        currTex, prevTex, frame, effectiveCut, useMvPath, useStaticFastPath,
+        mvSrvLocal, reactiveSrvLocal, psLocal, res->cb1);
 
     SafeRelease(mvSrvLocal);
     SafeRelease(reactiveSrvLocal);
-    psLocal->Release();
-    cbLocal->Release();
     return ok;
 }
 
@@ -1418,7 +1427,7 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
         } else if (pf.staticFrames >= 4u && pf.snapshotValid && pf.frozenOutTex != nullptr &&
                    rtDesc.SampleDesc.Count == 1u) {
             SetPausedTemporalFrozen(true);
-            CopyOmRt0WithUnbind(rtCtx, rtTex, pf.frozenOutTex);
+            CopyResourceWithOmUnbind<1u>(rtCtx, rtTex, pf.frozenOutTex);
             reusedFrozen = true;
         }
         ReleaseSRWLockExclusive(&g_d3dLock);
@@ -1498,7 +1507,7 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
                         }
                     }
                     if (pf.frozenOutTex != nullptr) {
-                        CopyOmRt0WithUnbind(rtCtx, pf.frozenOutTex, rtTex);
+                        CopyResourceWithOmUnbind<1u>(rtCtx, pf.frozenOutTex, rtTex);
                         pf.snapshotValid = true;
                     }
                 }
@@ -1523,8 +1532,9 @@ void ShutdownSmaaT2xFix() noexcept {
         log::Warn("SmaaT2xFix: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
         return;
     }
+    std::shared_ptr<const SmaaResources> stale;
     AcquireSRWLockExclusive(&g_d3dLock);
-    ReleaseD3DResourcesLocked();
+    ReleaseD3DResourcesLocked(stale);
     g_shaderCompileFailed = false;
     ReleaseSRWLockExclusive(&g_d3dLock);
 }

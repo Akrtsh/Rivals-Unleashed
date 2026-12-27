@@ -36,7 +36,7 @@ constexpr uint32_t kMaxUpscaleDim     = 16384u;
 // Constant Buffers & Embedded HLSL Shader (FSR 1 EASU)
 // ============================================================================
 
-struct alignas(16) Fsr1EasuCB {
+struct Fsr1EasuCB {
     float    con0[4]{};    // (srcW/dstW, srcH/dstH, 0.5*srcW/dstW - 0.5, 0.5*srcH/dstH - 0.5)
     float    con1[4]{};    // (1/srcW, 1/srcH, 1/srcW, -1/srcH)
     float    con2[4]{};    // (-1/srcW, 2/srcH, 1/srcW, 2/srcH)
@@ -342,7 +342,7 @@ float4 PS_Fsr1Rcas(float4 pos : SV_Position) : SV_Target0
 }
 )HLSL";
 
-struct alignas(16) Fsr1RcasCB {
+struct Fsr1RcasCB {
     float   rcasConst = 0.25f;
     int32_t maxCoord[2]{};
     float   pad = 0.0f;
@@ -368,6 +368,10 @@ struct Fsr1Assets {
     uint32_t                   easuTempW     = 0u;
     uint32_t                   easuTempH     = 0u;
     FullscreenPassStates       passStates{};
+    Fsr1EasuCB                 lastEasuCb{};
+    Fsr1RcasCB                 lastRcasCb{};
+    bool                       hasLastEasuCb = false;
+    bool                       hasLastRcasCb = false;
     bool                       compileFailed = false;
 };
 
@@ -450,6 +454,10 @@ void ReleaseAllFsr1Locked(Fsr1Assets& f) noexcept {
     SafeRelease(f.psEasu);
     SafeRelease(f.vs);
     SafeRelease(f.dev);
+    f.lastEasuCb    = {};
+    f.lastRcasCb    = {};
+    f.hasLastEasuCb = false;
+    f.hasLastRcasCb = false;
     f.compileFailed = false;
 }
 
@@ -628,6 +636,7 @@ void OnBeginRootView(
         ? cap.fsr4.supported
         : ((effectiveAa == AntiAliasingMode::Fsr3) ? cap.fsr3.supported : false);
     const uint32_t configuredPeriod = GetConfiguredHaltonPeriod();
+    const float currentAppliedBias  = GetAppliedMipmapBias();
 
     bool ratioOrModeChanged = false;
     AntiAliasingMode prevAa = AntiAliasingMode::None;
@@ -670,6 +679,9 @@ void OnBeginRootView(
     t.displayHeight           = displayHeight;
     t.effectiveScaleFactor    = effectiveScale;
     t.userSharpness           = userSharpness;
+    if (!ratioOrModeChanged) {
+        t.mipBiasApplied = currentAppliedBias;
+    }
     if (fsr1ConditionalActive) {
         t.builtInSharpeningActive = (userSharpness > 0.001f);
     } else if (!wantTemporalUpscaler) {
@@ -734,11 +746,6 @@ void OnBeginRootView(
                 displayHeight,
                 static_cast<double>(appliedBias));
         }
-    } else {
-        const float appliedBias = GetAppliedMipmapBias();
-        AcquireSRWLockExclusive(&g_upscaler->lock);
-        g_upscaler->telemetry.mipBiasApplied = appliedBias;
-        ReleaseSRWLockExclusive(&g_upscaler->lock);
     }
 }
 
@@ -980,6 +987,36 @@ bool DispatchFsr1Spatial(
     const float clampedSharp = std::isfinite(sharpness) ? std::clamp(sharpness, 0.0f, 1.0f) : 0.0f;
     bool useRcas = (clampedSharp > 0.001f);
 
+    Fsr1EasuCB cbData{};
+    {
+        const float fSrcW = static_cast<float>(srcW);
+        const float fSrcH = static_cast<float>(srcH);
+        const float fDstW = static_cast<float>(dstW);
+        const float fDstH = static_cast<float>(dstH);
+        const float sx = fSrcW / fDstW;
+        const float sy = fSrcH / fDstH;
+        const float rx = 1.0f / fSrcW;
+        const float ry = 1.0f / fSrcH;
+        cbData.con0[0]    = sx;
+        cbData.con0[1]    = sy;
+        cbData.con0[2]    = 0.5f * sx - 0.5f;
+        cbData.con0[3]    = 0.5f * sy - 0.5f;
+        cbData.con1[0]    = rx;
+        cbData.con1[1]    = ry;
+        cbData.con1[2]    = rx;
+        cbData.con1[3]    = -ry;
+        cbData.con2[0]    = -rx;
+        cbData.con2[1]    = 2.0f * ry;
+        cbData.con2[2]    = rx;
+        cbData.con2[3]    = 2.0f * ry;
+        cbData.con3[0]    = 0.0f;
+        cbData.con3[1]    = 4.0f * ry;
+        cbData.srcDims[0] = srcW;
+        cbData.srcDims[1] = srcH;
+        cbData.dstDims[0] = dstW;
+        cbData.dstDims[1] = dstH;
+    }
+
     ID3D11UnorderedAccessView* tempUav = nullptr;
     ID3D11ShaderResourceView*  tempSrv = nullptr;
     if (useRcas) {
@@ -990,6 +1027,27 @@ bool DispatchFsr1Spatial(
             tempSrv->AddRef();
         } else {
             useRcas = false;
+        }
+    }
+
+    const bool uploadEasuCb =
+        !f.hasLastEasuCb || std::memcmp(&f.lastEasuCb, &cbData, sizeof(cbData)) != 0;
+    if (uploadEasuCb) {
+        f.lastEasuCb    = cbData;
+        f.hasLastEasuCb = true;
+    }
+
+    Fsr1RcasCB rcasData{};
+    bool uploadRcasCb = false;
+    if (useRcas) {
+        rcasData.rcasConst   = std::exp2(-(2.0f - 2.0f * clampedSharp));
+        rcasData.maxCoord[0] = static_cast<int32_t>(dstW) - 1;
+        rcasData.maxCoord[1] = static_cast<int32_t>(dstH) - 1;
+        uploadRcasCb =
+            !f.hasLastRcasCb || std::memcmp(&f.lastRcasCb, &rcasData, sizeof(rcasData)) != 0;
+        if (uploadRcasCb) {
+            f.lastRcasCb    = rcasData;
+            f.hasLastRcasCb = true;
         }
     }
 
@@ -1040,41 +1098,40 @@ bool DispatchFsr1Spatial(
 
     NotifyTemporalGpuPass(d3dCtx, kPassKindFsr1Easu, true);
 
-    {
-        const float fSrcW = static_cast<float>(srcW);
-        const float fSrcH = static_cast<float>(srcH);
-        const float fDstW = static_cast<float>(dstW);
-        const float fDstH = static_cast<float>(dstH);
-        const float sx = fSrcW / fDstW;
-        const float sy = fSrcH / fDstH;
-        const float rx = 1.0f / fSrcW;
-        const float ry = 1.0f / fSrcH;
-
-        Fsr1EasuCB cbData{};
-        cbData.con0[0]    = sx;
-        cbData.con0[1]    = sy;
-        cbData.con0[2]    = 0.5f * sx - 0.5f;
-        cbData.con0[3]    = 0.5f * sy - 0.5f;
-        cbData.con1[0]    = rx;
-        cbData.con1[1]    = ry;
-        cbData.con1[2]    = rx;
-        cbData.con1[3]    = -ry;
-        cbData.con2[0]    = -rx;
-        cbData.con2[1]    = 2.0f * ry;
-        cbData.con2[2]    = rx;
-        cbData.con2[3]    = 2.0f * ry;
-        cbData.con3[0]    = 0.0f;
-        cbData.con3[1]    = 4.0f * ry;
-        cbData.srcDims[0] = srcW;
-        cbData.srcDims[1] = srcH;
-        cbData.dstDims[0] = dstW;
-        cbData.dstDims[1] = dstH;
-        UpdateDynamicConstantBuffer(d3dCtx, cb, cbData);
+    if (uploadEasuCb && !UpdateDynamicConstantBuffer(d3dCtx, cb, cbData)) {
+        AcquireSRWLockExclusive(&g_upscaler->lock);
+        g_upscaler->fsr1.hasLastEasuCb = false;
+        ReleaseSRWLockExclusive(&g_upscaler->lock);
     }
 
     const D3D11_VIEWPORT vp = MakeViewport(dstW, dstH);
     const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     ID3D11ShaderResourceView* nullSrv = nullptr;
+
+    auto drawFullscreen = [&](ID3D11PixelShader* ps,
+                              ID3D11Buffer* psCb,
+                              ID3D11ShaderResourceView* psSrv,
+                              ID3D11SamplerState* psSamp) noexcept {
+        d3dCtx->OMSetRenderTargets(1u, &dstRtv, nullptr);
+        d3dCtx->RSSetViewports(1u, &vp);
+        d3dCtx->RSSetState(rs);
+        d3dCtx->OMSetDepthStencilState(dss, 0u);
+        d3dCtx->OMSetBlendState(bs, blendFactor, 0xFFFFFFFFu);
+        d3dCtx->IASetInputLayout(nullptr);
+        d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d3dCtx->GSSetShader(nullptr, nullptr, 0u);
+        d3dCtx->HSSetShader(nullptr, nullptr, 0u);
+        d3dCtx->DSSetShader(nullptr, nullptr, 0u);
+        d3dCtx->VSSetShader(vs, nullptr, 0u);
+        d3dCtx->PSSetShader(ps, nullptr, 0u);
+        d3dCtx->PSSetConstantBuffers(0u, 1u, &psCb);
+        if (psSamp != nullptr) {
+            d3dCtx->PSSetSamplers(0u, 1u, &psSamp);
+        }
+        d3dCtx->PSSetShaderResources(0u, 1u, &psSrv);
+        d3dCtx->Draw(3u, 0u);
+        d3dCtx->PSSetShaderResources(0u, 1u, &nullSrv);
+    };
 
     if (useRcas) {
         {
@@ -1091,46 +1148,15 @@ bool DispatchFsr1Spatial(
             savedCs.Restore(d3dCtx);
         }
 
-        Fsr1RcasCB rcasData{};
-        rcasData.rcasConst   = std::exp2(-(2.0f - 2.0f * clampedSharp));
-        rcasData.maxCoord[0] = static_cast<int32_t>(dstW) - 1;
-        rcasData.maxCoord[1] = static_cast<int32_t>(dstH) - 1;
-        UpdateDynamicConstantBuffer(d3dCtx, cbRcas, rcasData);
+        if (uploadRcasCb && !UpdateDynamicConstantBuffer(d3dCtx, cbRcas, rcasData)) {
+            AcquireSRWLockExclusive(&g_upscaler->lock);
+            g_upscaler->fsr1.hasLastRcasCb = false;
+            ReleaseSRWLockExclusive(&g_upscaler->lock);
+        }
 
-        d3dCtx->OMSetRenderTargets(1u, &dstRtv, nullptr);
-        d3dCtx->RSSetViewports(1u, &vp);
-        d3dCtx->RSSetState(rs);
-        d3dCtx->OMSetDepthStencilState(dss, 0u);
-        d3dCtx->OMSetBlendState(bs, blendFactor, 0xFFFFFFFFu);
-        d3dCtx->IASetInputLayout(nullptr);
-        d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        d3dCtx->GSSetShader(nullptr, nullptr, 0u);
-        d3dCtx->HSSetShader(nullptr, nullptr, 0u);
-        d3dCtx->DSSetShader(nullptr, nullptr, 0u);
-        d3dCtx->VSSetShader(vs, nullptr, 0u);
-        d3dCtx->PSSetShader(psRcas, nullptr, 0u);
-        d3dCtx->PSSetConstantBuffers(0u, 1u, &cbRcas);
-        d3dCtx->PSSetShaderResources(0u, 1u, &tempSrv);
-        d3dCtx->Draw(3u, 0u);
-        d3dCtx->PSSetShaderResources(0u, 1u, &nullSrv);
+        drawFullscreen(psRcas, cbRcas, tempSrv, nullptr);
     } else {
-        d3dCtx->OMSetRenderTargets(1u, &dstRtv, nullptr);
-        d3dCtx->RSSetViewports(1u, &vp);
-        d3dCtx->RSSetState(rs);
-        d3dCtx->OMSetDepthStencilState(dss, 0u);
-        d3dCtx->OMSetBlendState(bs, blendFactor, 0xFFFFFFFFu);
-        d3dCtx->IASetInputLayout(nullptr);
-        d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        d3dCtx->GSSetShader(nullptr, nullptr, 0u);
-        d3dCtx->HSSetShader(nullptr, nullptr, 0u);
-        d3dCtx->DSSetShader(nullptr, nullptr, 0u);
-        d3dCtx->VSSetShader(vs, nullptr, 0u);
-        d3dCtx->PSSetShader(psEasu, nullptr, 0u);
-        d3dCtx->PSSetConstantBuffers(0u, 1u, &cb);
-        d3dCtx->PSSetSamplers(0u, 1u, &sampLin);
-        d3dCtx->PSSetShaderResources(0u, 1u, &srcSrv);
-        d3dCtx->Draw(3u, 0u);
-        d3dCtx->PSSetShaderResources(0u, 1u, &nullSrv);
+        drawFullscreen(psEasu, cb, srcSrv, sampLin);
     }
 
     NotifyTemporalGpuPass(d3dCtx, kPassKindFsr1Easu, false);

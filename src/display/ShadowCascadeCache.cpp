@@ -508,6 +508,8 @@ bool ShouldRefreshSliceLocked(
     return age >= static_cast<uint64_t>(interval);
 }
 
+std::atomic<int> g_cachedResScaleCfg{100};
+
 void OnBuildDrawPassesCsmMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
     if (g_shuttingDown.load(std::memory_order_acquire)) {
@@ -527,14 +529,13 @@ void OnBuildDrawPassesCsmMid(SafetyHookContext& ctx) {
     uint32_t skipMask = 0u;
     const TemporalAaKind taaKind = ru::display::GetActiveTemporalAaKind();
     const bool temporalAccum = ru::display::IsTemporalAccumulationActive();
-    const int resScaleCfg = Config::Get().resolutionScale;
-    const ScopedMotionVectorViewResources mvGuard{ ru::display::GetMotionVectorViewResources(0u) };
-    const MotionVectorViewResources& mvRes = mvGuard.res;
+    const int resScaleCfg = g_cachedResScaleCfg.load(std::memory_order_acquire);
+    const MotionVectorViewStatus mvStatus = ru::display::GetMotionVectorViewStatus(0u);
 
     AcquireSRWLockExclusive(&g_cacheLock);
     if (g_forceInvalidate.exchange(false, std::memory_order_acq_rel) ||
         bc.isCameraCut ||
-        (mvRes.valid && mvRes.historyReset) ||
+        (mvStatus.valid && mvStatus.historyReset) ||
         (g_lastResScale >= 0 && g_lastResScale != resScaleCfg) ||
         (g_lastInternalW != 0u && (g_lastInternalW != bc.internalW || g_lastInternalH != bc.internalH)) ||
         (g_lastTemporalAaKind != taaKind)) {
@@ -1608,9 +1609,7 @@ bool PrepareActiveDrawState(
     void* viewPtr,
     void* lightParamsPtr,
     void* drawListsPtr,
-    uint32_t scheduledSkipMask,
-    uint32_t& outValidatedSkipMask) noexcept {
-    outValidatedSkipMask = 0u;
+    uint32_t scheduledSkipMask) noexcept {
     DrawHeaderInfo hdr{};
     if (!ExtractDrawHeaderSeh(wrPtr, renderCtxPtr, viewPtr, lightParamsPtr, drawListsPtr, scheduledSkipMask, hdr)) {
         SafeRelease(hdr.dev);
@@ -1689,7 +1688,6 @@ bool PrepareActiveDrawState(
         }
     }
 
-    outValidatedSkipMask  = confirmedSkip;
     g_activeDraw.skipMask = confirmedSkip;
 
     uint32_t refreshMask = 0u;
@@ -1833,10 +1831,8 @@ void __fastcall Hooked_DrawOutdoorShadowmaps(
     }
     ReleaseSRWLockShared(&g_cacheLock);
 
-    uint32_t validatedSkip = 0u;
     const bool prepared = PrepareActiveDrawState(
-        wr, renderCtx, view, lightParams, drawLists, scheduledSkipMask, validatedSkip);
-    (void)validatedSkip;
+        wr, renderCtx, view, lightParams, drawLists, scheduledSkipMask);
 
     g_drawOutdoorShadowsHook->call<void>(wr, renderCtx, view, lightParams, drawLists);
 
@@ -1855,6 +1851,10 @@ void InstallShadowCascadeCache() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    g_cachedResScaleCfg.store(Config::Get().resolutionScale, std::memory_order_release);
+    ru::events::RegisterOnConfigChanged([](const Config& cfg) {
+        g_cachedResScaleCfg.store(cfg.resolutionScale, std::memory_order_release);
+    });
     ru::events::RegisterOnWorldRenderSettingsSync([](const ru::events::WorldRenderSyncEvent& evt) {
         if (evt.shadowTargetsChanged) {
             InvalidateShadowCascadeCache();

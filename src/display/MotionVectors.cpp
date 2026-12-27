@@ -12,6 +12,7 @@ std::atomic<uint32_t>                g_consumerMask{0u};
 std::atomic<bool>                    g_debugSrvsCaptureActive{false};
 std::atomic<StageBTagDebugHook>      g_stageBTagDebugHook{nullptr};
 std::atomic<MvGpuPassHook>           g_gpuPassHook{nullptr};
+std::atomic<uint64_t>                g_viewStatusPacked[kMaxViews]{};
 SRWLOCK                              g_pausedTrackLock = SRWLOCK_INIT;
 PausedMotionTrackParams              g_pausedTrackParams{};
 
@@ -147,186 +148,28 @@ bool ReadStage15_5InputsSeh(
 LocalPlayerVehInfo ReadLocalPlayerVehicleInfoSeh() noexcept {
     LocalPlayerVehInfo out{};
     __try {
-        const uintptr_t entityAddr = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehiclePtr);
-        if (!ru::seh::IsPlausibleUserPtr(entityAddr)) {
-            return out;
-        }
+        uintptr_t entityAddr = 0u;
+        uintptr_t compAddr   = 0u;
+        float carXf[16]{};
+        const bool hasXf = ReadLocalPlayerVehicleTransformUnchecked(entityAddr, compAddr, carXf);
         out.entityPtr = static_cast<uint64_t>(entityAddr);
-        const uintptr_t compAddr = *reinterpret_cast<const uintptr_t*>(entityAddr + kOffVehicleEntityComponent);
-        if (!ru::seh::IsPlausibleUserPtr(compAddr)) {
-            return out;
-        }
-        out.compPtr = static_cast<uint64_t>(compAddr);
-        float interpXf[16]{};
-        std::memcpy(interpXf, reinterpret_cast<const void*>(compAddr + kOffVehicleInterpolatedValue), sizeof(interpXf));
-        const float interpSq = interpXf[12] * interpXf[12] + interpXf[13] * interpXf[13] + interpXf[14] * interpXf[14];
-        if (std::isfinite(interpXf[12]) && std::isfinite(interpXf[13]) && std::isfinite(interpXf[14]) && interpSq > 1e-6f) {
-            out.pos[0] = interpXf[12];
-            out.pos[1] = interpXf[13];
-            out.pos[2] = interpXf[14];
-            out.hasPos = true;
-            return out;
-        }
-        float cacheXf[16]{};
-        std::memcpy(cacheXf, reinterpret_cast<const void*>(compAddr + kOffVehicleTransformCache), sizeof(cacheXf));
-        const float cacheSq = cacheXf[12] * cacheXf[12] + cacheXf[13] * cacheXf[13] + cacheXf[14] * cacheXf[14];
-        if (std::isfinite(cacheXf[12]) && std::isfinite(cacheXf[13]) && std::isfinite(cacheXf[14]) && cacheSq > 1e-6f) {
-            out.pos[0] = cacheXf[12];
-            out.pos[1] = cacheXf[13];
-            out.pos[2] = cacheXf[14];
+        out.compPtr   = static_cast<uint64_t>(compAddr);
+        if (hasXf) {
+            out.pos[0] = carXf[12];
+            out.pos[1] = carXf[13];
+            out.pos[2] = carXf[14];
             out.hasPos = true;
         }
     } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {}
     return out;
 }
 
-struct FrozenVehicleObb {
-    bool  hasFocus         = false;
-    bool  hasBox           = false;
-    bool  anyCornerInFront = false;
-    float dist             = 0.0f;
-    float planarZ          = 0.0f;
-    float zMin             = 0.0f;
-    float zMax             = 0.0f;
-    float uvMin[2]{};
-    float uvMax[2]{};
-};
-
-FrozenVehicleObb ProjectFrozenVehicleObb(
-    const float  carXf[16],
-    const float  camXf[16],
-    const double camProj[4][4]) noexcept {
-    FrozenVehicleObb res{};
-    const float rSq = carXf[0] * carXf[0] + carXf[1] * carXf[1] + carXf[2] * carXf[2];
-    const float uSq = carXf[4] * carXf[4] + carXf[5] * carXf[5] + carXf[6] * carXf[6];
-    const float fSq = carXf[8] * carXf[8] + carXf[9] * carXf[9] + carXf[10] * carXf[10];
-    const bool carBasisOk =
-        std::isfinite(rSq) && std::isfinite(uSq) && std::isfinite(fSq) &&
-        rSq > 0.5f && rSq < 2.0f && uSq > 0.5f && uSq < 2.0f && fSq > 0.5f && fSq < 2.0f;
-
-    const float cx = carXf[12] + (carBasisOk ? (0.65f * carXf[4]) : 0.0f);
-    const float cy = carXf[13] + (carBasisOk ? (0.65f * carXf[5]) : 0.65f);
-    const float cz = carXf[14] + (carBasisOk ? (0.65f * carXf[6]) : 0.0f);
-    const float dx = cx - camXf[12];
-    const float dy = cy - camXf[13];
-    const float dz = cz - camXf[14];
-    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (!std::isfinite(dist) || dist >= 500.0f) {
-        return res;
-    }
-
-    const float centerPlanarZ = -(dx * camXf[8] + dy * camXf[9] + dz * camXf[10]);
-    res.hasFocus = true;
-    res.dist     = dist;
-    res.planarZ  = (std::isfinite(centerPlanarZ) && centerPlanarZ > 0.25f) ? centerPlanarZ : dist;
-    if (!carBasisOk) {
-        return res;
-    }
-
-    constexpr float kClipNearW = 0.25f;
-    static constexpr float kLx[2] = { -1.05f, 1.05f };
-    static constexpr float kLy[2] = {  0.12f, 1.48f };
-    static constexpr float kLz[2] = { -2.45f, 2.45f };
-
-    float cX[8]{}, cY[8]{}, cW[8]{};
-    bool  cValid[8]{};
-    int cornerIdx = 0;
-    for (int ix = 0; ix < 2; ++ix) {
-        for (int iy = 0; iy < 2; ++iy) {
-            for (int iz = 0; iz < 2; ++iz) {
-                const float wx = carXf[12] + carXf[0] * kLx[ix] + carXf[4] * kLy[iy] + carXf[8]  * kLz[iz];
-                const float wy = carXf[13] + carXf[1] * kLx[ix] + carXf[5] * kLy[iy] + carXf[9]  * kLz[iz];
-                const float wz = carXf[14] + carXf[2] * kLx[ix] + carXf[6] * kLy[iy] + carXf[10] * kLz[iz];
-                const float px = wx - camXf[12];
-                const float py = wy - camXf[13];
-                const float pz = wz - camXf[14];
-                const double vx = static_cast<double>(px * camXf[0] + py * camXf[1] + pz * camXf[2]);
-                const double vy = static_cast<double>(px * camXf[4] + py * camXf[5] + pz * camXf[6]);
-                const double vz = static_cast<double>(px * camXf[8] + py * camXf[9] + pz * camXf[10]);
-                const float clipX = static_cast<float>(vx * camProj[0][0] + vy * camProj[1][0] + vz * camProj[2][0] + camProj[3][0]);
-                const float clipY = static_cast<float>(vx * camProj[0][1] + vy * camProj[1][1] + vz * camProj[2][1] + camProj[3][1]);
-                const float clipW = static_cast<float>(vx * camProj[0][3] + vy * camProj[1][3] + vz * camProj[2][3] + camProj[3][3]);
-                cX[cornerIdx] = clipX;
-                cY[cornerIdx] = clipY;
-                cW[cornerIdx] = clipW;
-                cValid[cornerIdx] = std::isfinite(clipX) && std::isfinite(clipY) && std::isfinite(clipW);
-                if (cValid[cornerIdx] && clipW > kClipNearW) {
-                    res.anyCornerInFront = true;
-                }
-                ++cornerIdx;
-            }
+void Mat4dToFloat16(const double src[4][4], float dst[16]) noexcept {
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            dst[r * 4 + c] = static_cast<float>(src[r][c]);
         }
     }
-
-    float uMin = 1.0f, vMin = 1.0f, uMax = 0.0f, vMax = 0.0f;
-    float zMin = 1e6f, zMax = 0.0f;
-    int projectedPoints = 0;
-    auto acceptClipPoint = [&](float clipX, float clipY, float clipW) noexcept {
-        if (!std::isfinite(clipW) || clipW < kClipNearW * 0.99f) {
-            return;
-        }
-        const float invW = 1.0f / clipW;
-        const float u = 0.5f + 0.5f * (clipX * invW);
-        const float v = 0.5f - 0.5f * (clipY * invW);
-        if (std::isfinite(u) && std::isfinite(v)) {
-            uMin = (std::min)(uMin, u);
-            vMin = (std::min)(vMin, v);
-            uMax = (std::max)(uMax, u);
-            vMax = (std::max)(vMax, v);
-            zMin = (std::min)(zMin, clipW);
-            zMax = (std::max)(zMax, clipW);
-            ++projectedPoints;
-        }
-    };
-
-    for (int i = 0; i < 8; ++i) {
-        if (cValid[i] && cW[i] > kClipNearW) {
-            acceptClipPoint(cX[i], cY[i], cW[i]);
-        }
-    }
-
-    static constexpr int kObbEdges[12][2] = {
-        {0, 1}, {2, 3}, {4, 5}, {6, 7},
-        {0, 2}, {1, 3}, {4, 6}, {5, 7},
-        {0, 4}, {1, 5}, {2, 6}, {3, 7},
-    };
-    for (const auto& e : kObbEdges) {
-        const int a = e[0];
-        const int b = e[1];
-        if (!cValid[a] || !cValid[b]) {
-            continue;
-        }
-        const bool aIn = (cW[a] > kClipNearW);
-        const bool bIn = (cW[b] > kClipNearW);
-        if (aIn != bIn) {
-            const float denom = cW[b] - cW[a];
-            if (std::fabs(denom) > 1e-6f) {
-                const float t = (kClipNearW - cW[a]) / denom;
-                acceptClipPoint(
-                    cX[a] + t * (cX[b] - cX[a]),
-                    cY[a] + t * (cY[b] - cY[a]),
-                    kClipNearW);
-            }
-        }
-    }
-
-    if (projectedPoints >= 2) {
-        const float cuMin = (std::clamp)(uMin, 0.02f, 0.98f);
-        const float cvMin = (std::clamp)(vMin, 0.02f, 0.98f);
-        const float cuMax = (std::clamp)(uMax, 0.02f, 0.98f);
-        const float cvMax = (std::clamp)(vMax, 0.02f, 0.98f);
-        if ((cuMax - cuMin) >= 0.012f && (cvMax - cvMin) >= 0.012f &&
-            std::isfinite(zMin) && std::isfinite(zMax) && zMax >= zMin) {
-            res.hasBox   = true;
-            res.uvMin[0] = cuMin;
-            res.uvMin[1] = cvMin;
-            res.uvMax[0] = cuMax;
-            res.uvMax[1] = cvMax;
-            res.zMin     = zMin;
-            res.zMax     = zMax;
-        }
-    }
-    return res;
 }
 
 bool PointInVehicleObb(const float pt[3], const float carXf[16], float& outCenterDistSq) noexcept {
@@ -411,12 +254,15 @@ void ResolvePhotoModeTrackDelta(
         return;
     }
 
+    float camProjF[16]{};
+    Mat4dToFloat16(currProjUnjit, camProjF);
+
     if (!tp.manualMode) {
         for (const FrozenVehicleMotion& fvm : v.frozenVehicles) {
             if (!fvm.isLocalPlayer) {
                 continue;
             }
-            const FrozenVehicleObb localBox = ProjectFrozenVehicleObb(fvm.currChassis, currXf, currProjUnjit);
+            const ProjectedVehicleBox localBox = ProjectVehicleObb(fvm.currChassis, currXf, camProjF, true);
             if (localBox.hasBox || (localBox.anyCornerInFront && localBox.dist < 1.2f)) {
                 outDelta[0] = fvm.deltaWorld[0];
                 outDelta[1] = fvm.deltaWorld[1];
@@ -433,7 +279,7 @@ void ResolvePhotoModeTrackDelta(
         float bestUvDist = 1e9f;
         float bestZErr   = 1e9f;
         for (const FrozenVehicleMotion& fvm : v.frozenVehicles) {
-            const FrozenVehicleObb box = ProjectFrozenVehicleObb(fvm.currChassis, currXf, currProjUnjit);
+            const ProjectedVehicleBox box = ProjectVehicleObb(fvm.currChassis, currXf, camProjF, true);
             if (!box.hasBox) {
                 continue;
             }
@@ -470,7 +316,7 @@ void ResolvePhotoModeTrackDelta(
     float bestP2ZErr = 1e9f;
 
     for (const FrozenVehicleMotion& fvm : v.frozenVehicles) {
-        const FrozenVehicleObb box = ProjectFrozenVehicleObb(fvm.currChassis, currXf, currProjUnjit);
+        const ProjectedVehicleBox box = ProjectVehicleObb(fvm.currChassis, currXf, camProjF, true);
         if (!box.hasBox) {
             continue;
         }
@@ -646,30 +492,11 @@ void ComputeReprojConstants(
     outCamCb.rcpFrame[0]  = 1.0f / static_cast<float>(width);
     outCamCb.rcpFrame[1]  = 1.0f / static_cast<float>(height);
     if (mathOk) {
-        const double uvToNdc[4][4] = {
-            { 2.0,  0.0, 0.0, 0.0},
-            { 0.0, -2.0, 0.0, 0.0},
-            { 0.0,  0.0, 1.0, 0.0},
-            {-1.0,  1.0, 0.0, 1.0},
-        };
-        double t0[4][4]{}, mUv[4][4]{};
-        MulMat4d(uvToNdc, currToPrev, t0);
-        MulMat4d(t0, kClipToUvW, mUv);
-        for (int c = 0; c < 3; ++c) {
-            outCamCb.reprojX[c] = static_cast<float>(mUv[0][c]);
-            outCamCb.reprojY[c] = static_cast<float>(mUv[1][c]);
-            outCamCb.reprojZ[c] = static_cast<float>(mUv[2][c]);
-            outCamCb.reprojW[c] = static_cast<float>(mUv[3][c]);
-        }
+        BakeUvToPrevReprojRows(
+            currToPrev, outCamCb.reprojX, outCamCb.reprojY, outCamCb.reprojZ, outCamCb.reprojW);
         if (skyMathOk) {
-            MulMat4d(uvToNdc, currSkyToPrev, t0);
-            MulMat4d(t0, kClipToUvW, mUv);
-            for (int c = 0; c < 3; ++c) {
-                outCamCb.reprojSkyX[c] = static_cast<float>(mUv[0][c]);
-                outCamCb.reprojSkyY[c] = static_cast<float>(mUv[1][c]);
-                outCamCb.reprojSkyZ[c] = static_cast<float>(mUv[2][c]);
-                outCamCb.reprojSkyW[c] = static_cast<float>(mUv[3][c]);
-            }
+            BakeUvToPrevReprojRows(
+                currSkyToPrev, outCamCb.reprojSkyX, outCamCb.reprojSkyY, outCamCb.reprojSkyZ, outCamCb.reprojSkyW);
         } else {
             for (int c = 0; c < 3; ++c) {
                 outCamCb.reprojSkyX[c] = outCamCb.reprojX[c];
@@ -964,7 +791,6 @@ void OnStage15_5DrawRootViewMid(SafetyHookContext& ctx) {
                 v.frozenCamDeltaWorld[2] = currCamPos[2] - prevCamPos[2];
                 std::memcpy(v.frozenCurrXf, in.currXf, sizeof(in.currXf));
                 std::memcpy(v.frozenPrevXf, in.prevXf, sizeof(in.prevXf));
-                std::memcpy(v.frozenCurrViewAtOrig, in.currViewAtOrig, sizeof(in.currViewAtOrig));
                 std::memcpy(v.frozenPrevViewAtOrig, in.prevViewAtOrig, sizeof(in.prevViewAtOrig));
                 for (int r = 0; r < 4; ++r) {
                     for (int c = 0; c < 4; ++c) {
@@ -1103,6 +929,13 @@ void OnStage15_5DrawRootViewMid(SafetyHookContext& ctx) {
 
     saved.Restore(in.d3dCtx);
     v.valid = true;
+    PublishViewStatusAtomic(
+        in.viewIdx,
+        true,
+        v.historyReset,
+        v.mvSrv[v.activeMvSlot] != nullptr,
+        v.width,
+        v.height);
     ReleaseSRWLockExclusive(&g_gpuLock);
     SafeRelease(dev);
     if (notifyPausedTrackDirty) {
@@ -1498,6 +1331,7 @@ void SetMvConsumerActive(MvConsumer consumer, bool active) noexcept {
     }
     const uint32_t bit = static_cast<uint32_t>(consumer);
     if (active) {
+        g_hasActiveResources.store(true, std::memory_order_release);
         g_consumerMask.fetch_or(bit, std::memory_order_acq_rel);
         StartAsyncShaderPrecompile();
     } else {
@@ -1533,6 +1367,41 @@ void NotifyDofPassthrough(uint32_t viewIndex, bool passthrough) noexcept {
     v.currFrameDofPassthrough = passthrough;
     v.lastDofPassthrough      = passthrough;
     ReleaseSRWLockExclusive(&g_gpuLock);
+}
+
+namespace mv_detail {
+void PublishViewStatusAtomic(
+    uint32_t viewIndex,
+    bool valid,
+    bool historyReset,
+    bool hasMvSrv,
+    uint32_t width,
+    uint32_t height) noexcept {
+    if (viewIndex >= kMaxViews) {
+        return;
+    }
+    const uint64_t packed =
+        (static_cast<uint64_t>(width & 0xFFFFu)) |
+        (static_cast<uint64_t>(height & 0xFFFFu) << 16u) |
+        (valid ? (1ULL << 32u) : 0ULL) |
+        (historyReset ? (1ULL << 33u) : 0ULL) |
+        (hasMvSrv ? (1ULL << 34u) : 0ULL);
+    g_viewStatusPacked[viewIndex].store(packed, std::memory_order_release);
+}
+} // namespace mv_detail
+
+MotionVectorViewStatus GetMotionVectorViewStatus(uint32_t viewIndex) noexcept {
+    MotionVectorViewStatus out{};
+    if (viewIndex >= kMaxViews || !IsMotionVectorsActive()) {
+        return out;
+    }
+    const uint64_t packed = g_viewStatusPacked[viewIndex].load(std::memory_order_acquire);
+    out.width        = static_cast<uint32_t>(packed & 0xFFFFu);
+    out.height       = static_cast<uint32_t>((packed >> 16u) & 0xFFFFu);
+    out.valid        = (packed & (1ULL << 32u)) != 0ULL && (packed & (1ULL << 34u)) != 0ULL;
+    out.historyReset = (packed & (1ULL << 33u)) != 0ULL;
+    out.hasMvSrv     = (packed & (1ULL << 34u)) != 0ULL;
+    return out;
 }
 
 // Caller must release every non-null returned SRV via ReleaseMotionVectorViewResources.

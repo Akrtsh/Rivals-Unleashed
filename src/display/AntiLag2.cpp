@@ -130,16 +130,6 @@ unsigned int ResolveAntiLag2MaxFps(const Config& cfg) noexcept {
     return ResolveDriverTargetFps(cfg);
 }
 
-bool IsProcessWindowActiveForeground() noexcept {
-    const HWND fg = GetForegroundWindow();
-    if (!fg || IsIconic(fg)) {
-        return false;
-    }
-    DWORD fgPid = 0u;
-    GetWindowThreadProcessId(fg, &fgPid);
-    return (fgPid == GetCurrentProcessId());
-}
-
 void FlushD3d11ContextFromSwapChainSeh(IUnknown* pSwapChainUnk) noexcept {
     if (!pSwapChainUnk) {
         return;
@@ -181,7 +171,7 @@ void SyncAntiLag2StateOnRenderThread(IUnknown* pSwapChain) noexcept {
     const unsigned int userMaxFps = ResolveAntiLag2MaxFps(cfg);
     const bool occluded           = g_presentOccluded.load(std::memory_order_acquire);
     const bool windowActive       = g_windowActive.load(std::memory_order_acquire);
-    const bool foregroundActive   = !occluded && windowActive && IsProcessWindowActiveForeground();
+    const bool foregroundActive   = !occluded && windowActive && ru::state::IsGameWindowForeground();
     const bool loadingCap         = ru::state::IsLoadingVisualCapActive();
 
     const bool userConfigChanged =
@@ -323,7 +313,7 @@ void StepAntiLag2BeforeInput() noexcept {
         g_presentOccluded.load(std::memory_order_acquire) ||
         !g_windowActive.load(std::memory_order_acquire) ||
         !Config::Get().antiLag2 ||
-        !IsProcessWindowActiveForeground()) {
+        !ru::state::IsGameWindowForeground()) {
         return;
     }
 
@@ -460,7 +450,7 @@ struct AsyncAntiLagInitParams {
 
 AsyncAntiLagInitParams g_asyncInitParams{};
 
-bool FinalizeAntiLag2Init(const AsyncAntiLagInitParams& params, bool notifySettingsSync) noexcept {
+bool FinalizeAntiLag2Init(const AsyncAntiLagInitParams& params) noexcept {
     if (g_shuttingDown.load(std::memory_order_acquire)) {
         return false;
     }
@@ -536,7 +526,7 @@ bool FinalizeAntiLag2Init(const AsyncAntiLagInitParams& params, bool notifySetti
         params.adapterName,
         params.vendorId,
         params.deviceId);
-    if (notifySettingsSync && !g_shuttingDown.load(std::memory_order_acquire)) {
+    if (!g_shuttingDown.load(std::memory_order_acquire)) {
         ru::frostbite::RequestImmediateSettingsSync();
     }
     return true;
@@ -546,7 +536,7 @@ DWORD WINAPI AntiLag2InitWorkerProc(LPVOID /*param*/) noexcept {
     if (g_shuttingDown.load(std::memory_order_acquire)) {
         return 0u;
     }
-    (void)FinalizeAntiLag2Init(g_asyncInitParams, true);
+    (void)FinalizeAntiLag2Init(g_asyncInitParams);
     return 0u;
 }
 
@@ -635,7 +625,7 @@ bool StartAsyncInitAntiLag2(IUnknown* pDevice) noexcept {
     }
     ReleaseSRWLockExclusive(&g_initLock);
 
-    return FinalizeAntiLag2Init(g_asyncInitParams, true);
+    return FinalizeAntiLag2Init(g_asyncInitParams);
 }
 
 bool IsAntiLag2Available() noexcept {

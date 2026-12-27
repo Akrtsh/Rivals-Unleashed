@@ -48,7 +48,7 @@ constexpr uintptr_t kAddrSetupViewsJitterDone      = 0x1406F6B94ULL;
 constexpr uintptr_t kAddrRenderViewSetViewportOff  = ru::frostbite::render::kAddrRenderViewSetViewportOffset;
 constexpr uintptr_t kAddrGlobalDxShaderSystem      = 0x141D35818ULL;
 
-constexpr size_t kOffWorldRendererFrameCount       = 0x200ULL;
+constexpr size_t kOffWorldRendererFrameCount       = ru::frostbite::render::kOffWorldRendererFrameCount;
 constexpr size_t kOffWrsAaMode                     = 0x244ULL;
 constexpr size_t kOffViewIndex                     = ru::frostbite::render::kOffViewIndex;
 constexpr size_t kOffViewCurrRenderView            = ru::frostbite::render::kOffViewCurrRenderView;
@@ -63,7 +63,7 @@ constexpr size_t kOffSettingsMipmapBias            = 0x34ULL;
 constexpr uint32_t kAaModeSmaaT2x                  = 5u;
 constexpr uint32_t kMinHaltonPeriod                = 8u;
 constexpr uint32_t kMaxHaltonPeriod                = 256u;
-constexpr uint32_t kMaxViews                       = 2u;
+constexpr uint32_t kMaxViews                       = static_cast<uint32_t>(ru::frostbite::render::kMaxViews);
 
 using FnSetViewportOffset = void(__fastcall*)(void* renderView, const float* offset2);
 

@@ -42,8 +42,8 @@ constexpr uintptr_t kRdataEnd   = ru::frostbite::kRdataEnd;
 
 // PostProcessSystem::drawTonemap (0x1405CE8B0..0x1405CF21A)
 //   void __fastcall drawTonemap(void* ppDrawCtx, const void* tonemapParams)
-constexpr uintptr_t kAddrDrawTonemap             = 0x1405CE8B0ULL;
-constexpr uintptr_t kAddrDrawTonemapEnd          = 0x1405CF21AULL;
+constexpr uintptr_t kAddrDrawTonemap             = ru::frostbite::render::kAddrDrawTonemapBegin;
+constexpr uintptr_t kAddrDrawTonemapEnd          = ru::frostbite::render::kAddrDrawTonemapEnd;
 constexpr uintptr_t kAddrDrawFinalPostTonemapRet = 0x1405C4F45ULL;
 
 constexpr uint8_t kSigDrawTonemap[16] = {
@@ -59,11 +59,10 @@ constexpr uint8_t kSigDrawTonemap[16] = {
 
 // Verified Frostbite PostProcessDrawContext / Dx11RenderContext / Dx11Texture offsets:
 constexpr uintptr_t kOffPpDrawCtxInvWidth      = 0x0010ULL; // float 1/W
-constexpr uintptr_t kOffPpDrawCtxInvHeight     = 0x0014ULL; // float 1/H
 constexpr uintptr_t kOffPpDrawCtxViewport      = 0x0020ULL; // float[4]: x, y, w, h
 constexpr uintptr_t kOffPpDrawCtxRenderContext = ru::frostbite::render::kOffPpDrawCtxRenderContext; // Dx11RenderContext*
 constexpr uintptr_t kOffDx11CtxD3dContext      = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
-constexpr uintptr_t kOffDx11CtxCurrentRt       = 0x0028ULL; // Dx11RenderTarget*
+constexpr uintptr_t kOffDx11CtxCurrentRt       = ru::frostbite::render::kOffDx11CtxCurrentRt; // Dx11RenderTarget*
 constexpr uintptr_t kOffDx11RtRtv0             = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView* rtv[0]
 constexpr uintptr_t kOffDx11TextureSrv         = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView* m_srv
 
@@ -713,54 +712,6 @@ void CommitFusedLutCache(
     }
 }
 
-struct ScopedD3D11ComputeState {
-    ID3D11DeviceContext*       ctx  = nullptr;
-    ID3D11ComputeShader*       cs   = nullptr;
-    SavedConstantBuffers<1>    cb1{};
-    ID3D11ShaderResourceView*  srv2 = nullptr;
-    ID3D11SamplerState*        smp1 = nullptr;
-    ID3D11UnorderedAccessView* uav0 = nullptr;
-
-    explicit ScopedD3D11ComputeState(ID3D11DeviceContext* c) noexcept : ctx(c) {
-        if (!ctx) {
-            return;
-        }
-        ctx->CSGetShader(&cs, nullptr, nullptr);
-        cb1.SaveCS(ctx, 1u);
-        ctx->CSGetShaderResources(2, 1, &srv2);
-        ctx->CSGetSamplers(1, 1, &smp1);
-        ctx->CSGetUnorderedAccessViews(0, 1, &uav0);
-    }
-
-    ~ScopedD3D11ComputeState() noexcept {
-        if (!ctx) {
-            return;
-        }
-        ID3D11UnorderedAccessView* const nullUav = nullptr;
-        ID3D11ShaderResourceView* const  nullSrv = nullptr;
-        constexpr UINT kKeepCount = ~0U;
-        ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, &kKeepCount);
-        ctx->CSSetShaderResources(2, 1, &nullSrv);
-
-        ctx->CSSetShader(cs, nullptr, 0);
-        cb1.RestoreCS(ctx, 1u);
-        ctx->CSSetShaderResources(2, 1, &srv2);
-        ctx->CSSetSamplers(1, 1, &smp1);
-        ctx->CSSetUnorderedAccessViews(0, 1, &uav0, &kKeepCount);
-
-        SafeRelease(uav0);
-        SafeRelease(smp1);
-        SafeRelease(srv2);
-        cb1.Release();
-        SafeRelease(cs);
-    }
-
-    ScopedD3D11ComputeState(const ScopedD3D11ComputeState&) = delete;
-    ScopedD3D11ComputeState& operator=(const ScopedD3D11ComputeState&) = delete;
-};
-
-using ScopedD3D11State = ScopedD3dState<SavedGraphicsState<1u, 6u, 3u, 1u>>;
-
 // POD struct extracted under SEH (zero non-trivial destructors inside __try).
 struct TonemapInputs {
     ID3D11DeviceContext*      d3dCtx = nullptr;
@@ -773,8 +724,7 @@ struct TonemapInputs {
     ID3D11ShaderResourceView* distortionSrv = nullptr;
     ID3D11ShaderResourceView* ironsightsSrv = nullptr;
 
-    float    invWidth  = 0.0f;
-    float    invHeight = 0.0f;
+    float    invWidth = 0.0f;
     float    vp[4]{};
 
     float    bloomScale[3]{};
@@ -826,8 +776,7 @@ bool ExtractTonemapInputsSeh(void* ppDrawCtx, const void* tonemapParams, Tonemap
                         out.d3dCtx   = d3dCtx;
                         out.dstRtv   = dstRtv;
                         out.mainSrv  = mainSrv;
-                        out.invWidth  = *reinterpret_cast<const float*>(ppAddr + kOffPpDrawCtxInvWidth);
-                        out.invHeight = *reinterpret_cast<const float*>(ppAddr + kOffPpDrawCtxInvHeight);
+                        out.invWidth = *reinterpret_cast<const float*>(ppAddr + kOffPpDrawCtxInvWidth);
                         std::memcpy(out.vp, reinterpret_cast<const void*>(ppAddr + kOffPpDrawCtxViewport), sizeof(out.vp));
 
                         out.bloomSrv      = ReadTextureSrvUnchecked(*reinterpret_cast<const uintptr_t*>(tmAddr + kOffTmBloomTexture));
@@ -1027,12 +976,6 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
         return false;
     }
 
-    ScopedD3D11State savedState(in.d3dCtx);
-
-    // Unbind PS SRVs first so g_fusedLutTex cannot be bound as an SRV during the optional CS bake.
-    ID3D11ShaderResourceView* const nullSrvs[6]{};
-    in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
-
     if (needsBake) {
         TonemapBakeCB bakeCb{};
         bakeCb.lutDim          = kFusedLutDim;
@@ -1044,9 +987,25 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
         if (!UpdateDynamicConstantBuffer(in.d3dCtx, snap->cbBake, bakeCb)) {
             return false;
         }
+    }
 
+    ID3D11DeviceContext1* ctx1 = nullptr;
+    if (FAILED(in.d3dCtx->QueryInterface(__uuidof(ID3D11DeviceContext1),
+                                         reinterpret_cast<void**>(&ctx1)))) {
+        ctx1 = nullptr;
+    }
+
+    SavedGraphicsState<1u, 6u, 3u, 1u> savedState{};
+    savedState.Save(in.d3dCtx, ctx1);
+
+    // Unbind PS SRVs first so g_fusedLutTex cannot be bound as an SRV during the optional CS bake.
+    ID3D11ShaderResourceView* const nullSrvs[6]{};
+    in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
+
+    if (needsBake) {
         {
-            ScopedD3D11ComputeState savedCs(in.d3dCtx);
+            SavedCsState<3u, 1u, 2u, 2u> savedCs{};
+            savedCs.Save(in.d3dCtx, ctx1);
             in.d3dCtx->CSSetShader(useAgx ? snap->csBakeAgx : snap->csBakeGt7, nullptr, 0);
             in.d3dCtx->CSSetConstantBuffers(1, 1, &snap->cbBake);
             in.d3dCtx->CSSetShaderResources(2, 1, &gameLutSrv);
@@ -1056,6 +1015,7 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
 
             constexpr UINT kGroups = (kFusedLutDim + 3U) / 4U;
             in.d3dCtx->Dispatch(kGroups, kGroups, kGroups);
+            savedCs.Restore(in.d3dCtx, ctx1);
         }
 
         CommitFusedLutCache(snap->epoch, mode, gameLutSrv, lutGen);
@@ -1108,6 +1068,9 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
     in.d3dCtx->PSSetShaderResources(0, 6, psSrvs);
 
     in.d3dCtx->Draw(3, 0);
+
+    savedState.Restore(in.d3dCtx, ctx1);
+    SafeRelease(ctx1);
 
     const int modeTag = static_cast<int>(mode);
     const int prevLogged = g_lastLoggedActiveMode.exchange(modeTag, std::memory_order_acq_rel);

@@ -5,6 +5,7 @@
 #include "display/MotionVectors.h"
 #include "display/RenderPipeline.h"
 #include "display/TemporalAa.h"
+#include "display/VehicleObbHelper.h"
 
 #include "core/Callbacks.h"
 
@@ -30,6 +31,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <type_traits>
 
 namespace ru::display {
@@ -106,17 +108,12 @@ constexpr uintptr_t kOffGppsBlurEnable          = 0x1E8ULL; // uint8_t GlobalPos
 
 // Verified WorldRendererView / RenderView / Player Vehicle offsets (WorldRenderer::drawView & SmaaT2xFix & PhotoModeCamera):
 constexpr uintptr_t kOffWrViewDofState          = 0x31DE0ULL; // DofComponentState inline inside WorldRendererView
-constexpr uintptr_t kOffWrViewLinearDepthTex    = 0x00518ULL; // Dx11Texture* linearDepthTex
+constexpr uintptr_t kOffWrViewLinearDepthTex    = ru::frostbite::render::kOffViewLinearDepthTex; // Dx11Texture* linearDepthTex
 constexpr uintptr_t kOffWrViewCurrRenderView    = ru::frostbite::render::kOffViewCurrRenderView; // RenderView inline inside WorldRendererView
 constexpr uintptr_t kOffWrViewIsCameraCut       = ru::frostbite::render::kOffViewIsCameraCut; // uint8_t isCameraCut (WorldViewParams + 0x12A0)
 constexpr uintptr_t kOffRenderViewTransform     = 0x00000ULL; // float[16], world position at +0x30
-constexpr uintptr_t kOffRenderViewNearPlane     = 0x0006CULL; // float nearPlane (RenderView::setNearPlane @ 0x1405AF460)
+constexpr uintptr_t kOffRenderViewNearPlane     = ru::frostbite::render::kOffRenderViewNearPlane; // float nearPlane
 constexpr uintptr_t kOffRenderViewProjMatrix    = ru::frostbite::render::kOffRenderViewProjMatrix; // float[16], m11 at +0x14 (index 5)
-
-constexpr uintptr_t kGlobalLocalPlayerVehiclePtr = ru::frostbite::kGlobalLocalPlayerVehicle;
-constexpr uintptr_t kOffVehicleEntityComponent   = 0x0618ULL;      // ClientRaceVehicleComponent*
-constexpr uintptr_t kOffVehicleTransformCache    = 0x1360ULL;      // fb::LinearTransform (pos at +0x30)
-constexpr uintptr_t kOffVehicleInterpolatedValue = 0x13F0ULL;      // fb::LinearTransform (pos at +0x30)
 
 constexpr uint32_t kMaxKernelTaps = 160U; // Max 6 concentric 7-blade rings = 1 + 7 + 14 + 21 + 28 + 35 + 42 = 148 taps
 constexpr uint32_t kPyramidMips   = 5U;   // Mips 0..4 (W/2..W/32) for gap-free solid bokeh discs.
@@ -173,9 +170,9 @@ struct RenderTargetPair {
     ID3D11ShaderResourceView* srv = nullptr;
 
     void Release() noexcept {
-        if (srv) { srv->Release(); srv = nullptr; }
-        if (rtv) { rtv->Release(); rtv = nullptr; }
-        if (tex) { tex->Release(); tex = nullptr; }
+        SafeRelease(srv);
+        SafeRelease(rtv);
+        SafeRelease(tex);
     }
 };
 
@@ -191,16 +188,16 @@ struct PyramidTarget {
     uint32_t                  mipH[kPyramidMips]{};
 
     void Release() noexcept {
-        if (srvFull) { srvFull->Release(); srvFull = nullptr; }
-        if (srvMip0) { srvMip0->Release(); srvMip0 = nullptr; }
-        if (rtv0)    { rtv0->Release();    rtv0    = nullptr; }
+        SafeRelease(srvFull);
+        SafeRelease(srvMip0);
+        SafeRelease(rtv0);
         for (uint32_t i = 0; i < kPyramidMips - 1; ++i) {
             scratch[i].Release();
         }
         for (uint32_t i = 0; i < kPyramidMips; ++i) {
             mipW[i] = mipH[i] = 0;
         }
-        if (tex) { tex->Release(); tex = nullptr; }
+        SafeRelease(tex);
     }
 };
 
@@ -229,9 +226,8 @@ ID3D11Buffer*             g_cbFrame       = nullptr;
 ID3D11Buffer*             g_cbKernel      = nullptr;
 ID3D11SamplerState*       g_sampLinear    = nullptr;
 ID3D11SamplerState*       g_sampPoint     = nullptr;
-ID3D11BlendState*         g_blendOpaque   = nullptr;
-ID3D11DepthStencilState*  g_dsDisabled    = nullptr;
-ID3D11RasterizerState*    g_rsNoCull      = nullptr;
+FullscreenPassStates      g_passStates{};
+bool                      g_cbFrameMatchesPrep = false;
 
 uint32_t                  g_rtFullW       = 0;
 uint32_t                  g_rtFullH       = 0;
@@ -441,21 +437,21 @@ void ReleaseTargetsLocked() noexcept {
 void ReleaseAllD3DResourcesLocked() noexcept {
     ReleaseDeferredDofLocked();
     ReleaseTargetsLocked();
-    if (g_vsFullscreen)    { g_vsFullscreen->Release();    g_vsFullscreen    = nullptr; }
-    if (g_psCopy)          { g_psCopy->Release();          g_psCopy          = nullptr; }
-    if (g_psPrefilter)        { g_psPrefilter->Release();        g_psPrefilter        = nullptr; }
-    if (g_psPrefilterFarOnly) { g_psPrefilterFarOnly->Release(); g_psPrefilterFarOnly = nullptr; }
-    if (g_psDownsamplePyr)    { g_psDownsamplePyr->Release();    g_psDownsamplePyr    = nullptr; }
-    if (g_psTileReduce)       { g_psTileReduce->Release();       g_psTileReduce       = nullptr; }
-    if (g_psTileMaxH)         { g_psTileMaxH->Release();         g_psTileMaxH         = nullptr; }
-    if (g_psTileMaxV)         { g_psTileMaxV->Release();         g_psTileMaxV         = nullptr; }
-    if (g_psGatherFar)        { g_psGatherFar->Release();        g_psGatherFar        = nullptr; }
-    if (g_psGatherNear)       { g_psGatherNear->Release();       g_psGatherNear       = nullptr; }
-    if (g_psNearTent)         { g_psNearTent->Release();         g_psNearTent         = nullptr; }
-    if (g_psComposite)        { g_psComposite->Release();        g_psComposite        = nullptr; }
-    if (g_psFocusMeter)       { g_psFocusMeter->Release();       g_psFocusMeter       = nullptr; }
+    SafeRelease(g_vsFullscreen);
+    SafeRelease(g_psCopy);
+    SafeRelease(g_psPrefilter);
+    SafeRelease(g_psPrefilterFarOnly);
+    SafeRelease(g_psDownsamplePyr);
+    SafeRelease(g_psTileReduce);
+    SafeRelease(g_psTileMaxH);
+    SafeRelease(g_psTileMaxV);
+    SafeRelease(g_psGatherFar);
+    SafeRelease(g_psGatherNear);
+    SafeRelease(g_psNearTent);
+    SafeRelease(g_psComposite);
+    SafeRelease(g_psFocusMeter);
     g_rtFocusMeter.Release();
-    for (auto*& st : g_stagingDepth) { if (st) { st->Release(); st = nullptr; } }
+    for (auto*& st : g_stagingDepth) { SafeRelease(st); }
     g_depthStagingFrameCount = 0;
     g_depthLastReadFrameIdx  = 0;
     g_depthHasRead           = false;
@@ -477,18 +473,17 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     g_liveAfBlend       = 0.0f;
     g_afLastQpcTicks    = 0;
     g_lastLoggedDofMode = 0;
-    if (g_cbFrame)      { g_cbFrame->Release();      g_cbFrame      = nullptr; }
-    if (g_cbKernel)     { g_cbKernel->Release();     g_cbKernel     = nullptr; }
-    if (g_sampLinear)   { g_sampLinear->Release();   g_sampLinear   = nullptr; }
-    if (g_sampPoint)    { g_sampPoint->Release();    g_sampPoint    = nullptr; }
-    if (g_blendOpaque)  { g_blendOpaque->Release();  g_blendOpaque  = nullptr; }
-    if (g_dsDisabled)   { g_dsDisabled->Release();   g_dsDisabled   = nullptr; }
-    if (g_rsNoCull)     { g_rsNoCull->Release();     g_rsNoCull     = nullptr; }
-    if (g_device)       { g_device->Release();       g_device       = nullptr; }
-    g_cachedKernelFStop = -1.0f;
-    g_cachedKernelRings = -1;
-    g_cachedTapCount    = 0;
-    g_cachedCatsEye     = -1.0f;
+    SafeRelease(g_cbFrame);
+    SafeRelease(g_cbKernel);
+    SafeRelease(g_sampLinear);
+    SafeRelease(g_sampPoint);
+    g_passStates.Release();
+    SafeRelease(g_device);
+    g_cbFrameMatchesPrep = false;
+    g_cachedKernelFStop  = -1.0f;
+    g_cachedKernelRings  = -1;
+    g_cachedTapCount     = 0;
+    g_cachedCatsEye      = -1.0f;
 }
 
 bool CreateRenderTargetPair(
@@ -497,30 +492,7 @@ bool CreateRenderTargetPair(
     uint32_t h,
     DXGI_FORMAT fmt,
     RenderTargetPair& out) noexcept {
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width              = w;
-    td.Height             = h;
-    td.MipLevels          = 1;
-    td.ArraySize          = 1;
-    td.Format             = fmt;
-    td.SampleDesc.Count   = 1;
-    td.SampleDesc.Quality = 0;
-    td.Usage              = D3D11_USAGE_DEFAULT;
-    td.BindFlags          = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-
-    if (FAILED(device->CreateTexture2D(&td, nullptr, &out.tex)) || !out.tex) {
-        out.Release();
-        return false;
-    }
-    if (FAILED(device->CreateRenderTargetView(out.tex, nullptr, &out.rtv)) || !out.rtv) {
-        out.Release();
-        return false;
-    }
-    if (FAILED(device->CreateShaderResourceView(out.tex, nullptr, &out.srv)) || !out.srv) {
-        out.Release();
-        return false;
-    }
-    return true;
+    return CreateTex2dRtSrv(device, w, h, fmt, out.tex, out.rtv, out.srv);
 }
 
 bool CreatePyramidTarget(
@@ -613,6 +585,15 @@ constexpr DofPsSpec kDofPsSpecs[] = {
     {"PS_SampleFocusMeter",    &g_psFocusMeter},
 };
 
+std::string BuildDofHlslPrefix() {
+    std::string prefix;
+    prefix.reserve(sizeof(kHlslSanitizeHdr) + sizeof(kHlslInterleavedGradientNoise) + sizeof(kHlslSrgbConversion));
+    prefix.append(kHlslSanitizeHdr, sizeof(kHlslSanitizeHdr) - 1u);
+    prefix.append(kHlslInterleavedGradientNoise, sizeof(kHlslInterleavedGradientNoise) - 1u);
+    prefix.append(kHlslSrgbConversion, sizeof(kHlslSrgbConversion) - 1u);
+    return prefix;
+}
+
 bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     if (!device) {
         return false;
@@ -644,9 +625,11 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
             g_vsFullscreen)) {
         return failCompile();
     }
+    const std::string hlslPrefix = BuildDofHlslPrefix();
     for (const auto& s : kDofPsSpecs) {
-        if (!CompileAndCreatePixelShader(
+        if (!CompileAndCreatePixelShaderWithPrefix(
                 device, "DiaphragmDof",
+                hlslPrefix.data(), hlslPrefix.size(),
                 kDiaphragmDofHlsl, sizeof(kDiaphragmDofHlsl) - 1u,
                 "DiaphragmDof.hlsl", s.entry, *s.dst)) {
             return failCompile();
@@ -673,9 +656,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         !CreateDynamicConstantBuffer(device, sizeof(DofKernelCB), g_cbKernel) ||
         !CreateClampSampler(device, true, g_sampLinear) ||
         !CreateClampSampler(device, false, g_sampPoint) ||
-        !CreateOpaqueBlendState(device, g_blendOpaque, 1u) ||
-        !CreateDepthStencilState(device, false, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_ALWAYS, g_dsDisabled) ||
-        !CreateCullNoneRasterizerState(device, true, g_rsNoCull)) {
+        !g_passStates.Create(device, true)) {
         return failCompile();
     }
 
@@ -743,7 +724,6 @@ struct SpriteDofCallInputs {
     float                     vanillaFarStart         = 5.0f;
     float                     vanillaFarEnd           = 20.0f;
     float                     vanillaBlurMaxPct       = 0.0f; // 0..100 (% of view height)
-    float                     vanillaBlurFactor       = 1.0f;
 
     // Live WorldRendererView / RenderView camera & player car focus / projected 3D OBB telemetry:
     uint8_t                   isCameraCut             = 0;
@@ -790,189 +770,25 @@ PendingDofState  g_pendingDof{};
 PreparedDofState g_preparedDof{};
 
 void ReleasePendingDofLocked() noexcept {
-    if (g_pendingDof.inputs.depthSrv) {
-        g_pendingDof.inputs.depthSrv->Release();
-        g_pendingDof.inputs.depthSrv = nullptr;
-    }
+    SafeRelease(g_pendingDof.inputs.depthSrv);
     g_pendingDof.valid  = false;
     g_pendingDof.inputs = SpriteDofCallInputs{};
 }
 
 void ReleasePreparedDofLocked() noexcept {
-    if (g_preparedDof.depthSrv) {
-        g_preparedDof.depthSrv->Release();
-        g_preparedDof.depthSrv = nullptr;
-    }
+    SafeRelease(g_preparedDof.depthSrv);
     g_preparedDof.valid         = false;
     g_preparedDof.skipNearField = false;
     g_preparedDof.maxMipNeeded  = 0U;
     g_preparedDof.fullW         = 0U;
     g_preparedDof.fullH         = 0U;
     g_preparedDof.targetRings   = 0;
+    g_cbFrameMatchesPrep        = false;
 }
 
 void ReleaseDeferredDofLocked() noexcept {
     ReleasePendingDofLocked();
     ReleasePreparedDofLocked();
-}
-
-struct ProjectedVehicleBox {
-    bool  hasFocus         = false;
-    bool  hasBox           = false;
-    bool  anyCornerInFront = false;
-    float center[3]{};
-    float dist             = 0.0f;
-    float planarZ          = 0.0f;
-    float uvMin[2]{0.0f, 0.0f};
-    float uvMax[2]{1.0f, 1.0f};
-    float zMin             = 0.35f;
-    float zMax             = 250.0f;
-};
-
-ProjectedVehicleBox ProjectVehicleObb(
-    const float carXf[16],
-    const float camXf[16],
-    const float camProj[16],
-    bool camProjValid) noexcept {
-    ProjectedVehicleBox res{};
-    const float rSq = carXf[0] * carXf[0] + carXf[1] * carXf[1] + carXf[2] * carXf[2];
-    const float uSq = carXf[4] * carXf[4] + carXf[5] * carXf[5] + carXf[6] * carXf[6];
-    const float fSq = carXf[8] * carXf[8] + carXf[9] * carXf[9] + carXf[10] * carXf[10];
-    const bool carBasisOk =
-        std::isfinite(rSq) && std::isfinite(uSq) && std::isfinite(fSq) &&
-        rSq > 0.5f && rSq < 2.0f && uSq > 0.5f && uSq < 2.0f && fSq > 0.5f && fSq < 2.0f;
-
-    const float cx = carXf[12] + (carBasisOk ? (0.65f * carXf[4]) : 0.0f);
-    const float cy = carXf[13] + (carBasisOk ? (0.65f * carXf[5]) : 0.65f);
-    const float cz = carXf[14] + (carBasisOk ? (0.65f * carXf[6]) : 0.0f);
-    const float dx = cx - camXf[12];
-    const float dy = cy - camXf[13];
-    const float dz = cz - camXf[14];
-    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (!std::isfinite(dist) || dist >= 500.0f) {
-        return res;
-    }
-
-    // View-space planar Z along camera LookDir (-camXf.row2) matches gLinearZ on off-center framing.
-    const float centerPlanarZ = -(dx * camXf[8] + dy * camXf[9] + dz * camXf[10]);
-
-    res.hasFocus  = true;
-    res.center[0] = cx;
-    res.center[1] = cy;
-    res.center[2] = cz;
-    res.dist      = dist;
-    res.planarZ   = (std::isfinite(centerPlanarZ) && centerPlanarZ > 0.25f) ? centerPlanarZ : dist;
-
-    if (!camProjValid || !carBasisOk) {
-        return res;
-    }
-
-    constexpr float kClipNearW = 0.25f;
-    static constexpr float kLx[2] = {-1.05f, 1.05f};
-    static constexpr float kLy[2] = { 0.12f, 1.48f};
-    static constexpr float kLz[2] = {-2.45f, 2.45f};
-
-    float cX[8]{}, cY[8]{}, cW[8]{};
-    bool  cValid[8]{};
-    int cornerIdx = 0;
-    for (int ix = 0; ix < 2; ++ix) {
-        for (int iy = 0; iy < 2; ++iy) {
-            for (int iz = 0; iz < 2; ++iz) {
-                const float wx = carXf[12] + carXf[0] * kLx[ix] + carXf[4] * kLy[iy] + carXf[8]  * kLz[iz];
-                const float wy = carXf[13] + carXf[1] * kLx[ix] + carXf[5] * kLy[iy] + carXf[9]  * kLz[iz];
-                const float wz = carXf[14] + carXf[2] * kLx[ix] + carXf[6] * kLy[iy] + carXf[10] * kLz[iz];
-                const float px = wx - camXf[12];
-                const float py = wy - camXf[13];
-                const float pz = wz - camXf[14];
-                const float vx = px * camXf[0] + py * camXf[1] + pz * camXf[2];
-                const float vy = px * camXf[4] + py * camXf[5] + pz * camXf[6];
-                const float vz = px * camXf[8] + py * camXf[9] + pz * camXf[10];
-                const float clipX = vx * camProj[0] + vy * camProj[4] + vz * camProj[8]  + camProj[12];
-                const float clipY = vx * camProj[1] + vy * camProj[5] + vz * camProj[9]  + camProj[13];
-                const float clipW = vx * camProj[3] + vy * camProj[7] + vz * camProj[11] + camProj[15];
-                cX[cornerIdx] = clipX;
-                cY[cornerIdx] = clipY;
-                cW[cornerIdx] = clipW;
-                cValid[cornerIdx] = std::isfinite(clipX) && std::isfinite(clipY) && std::isfinite(clipW);
-                if (cValid[cornerIdx] && clipW > kClipNearW) {
-                    res.anyCornerInFront = true;
-                }
-                ++cornerIdx;
-            }
-        }
-    }
-
-    float uMin = 1.0f, vMin = 1.0f, uMax = 0.0f, vMax = 0.0f;
-    float zMin = 1e6f, zMax = 0.0f;
-    int projectedPoints = 0;
-    auto acceptClipPoint = [&](float clipX, float clipY, float clipW) noexcept {
-        if (!std::isfinite(clipW) || clipW < kClipNearW * 0.99f) {
-            return;
-        }
-        const float invW = 1.0f / clipW;
-        const float u = 0.5f + 0.5f * (clipX * invW);
-        const float v = 0.5f - 0.5f * (clipY * invW);
-        if (std::isfinite(u) && std::isfinite(v)) {
-            uMin = (std::min)(uMin, u);
-            vMin = (std::min)(vMin, v);
-            uMax = (std::max)(uMax, u);
-            vMax = (std::max)(vMax, v);
-            zMin = (std::min)(zMin, clipW);
-            zMax = (std::max)(zMax, clipW);
-            ++projectedPoints;
-        }
-    };
-
-    for (int i = 0; i < 8; ++i) {
-        if (cValid[i] && cW[i] > kClipNearW) {
-            acceptClipPoint(cX[i], cY[i], cW[i]);
-        }
-    }
-
-    // Clip all 12 OBB edges against clipW == kClipNearW so close-up shots (where front/rear corners
-    // fall behind the camera) retain the exact near-plane screen footprint and zMin bracket.
-    static constexpr int kObbEdges[12][2] = {
-        {0, 1}, {2, 3}, {4, 5}, {6, 7},
-        {0, 2}, {1, 3}, {4, 6}, {5, 7},
-        {0, 4}, {1, 5}, {2, 6}, {3, 7},
-    };
-    for (const auto& e : kObbEdges) {
-        const int a = e[0];
-        const int b = e[1];
-        if (!cValid[a] || !cValid[b]) {
-            continue;
-        }
-        const bool aIn = (cW[a] > kClipNearW);
-        const bool bIn = (cW[b] > kClipNearW);
-        if (aIn != bIn) {
-            const float denom = cW[b] - cW[a];
-            if (std::fabs(denom) > 1e-6f) {
-                const float t = (kClipNearW - cW[a]) / denom;
-                acceptClipPoint(
-                    cX[a] + t * (cX[b] - cX[a]),
-                    cY[a] + t * (cY[b] - cY[a]),
-                    kClipNearW);
-            }
-        }
-    }
-
-    if (projectedPoints >= 2) {
-        const float cuMin = (std::clamp)(uMin, 0.02f, 0.98f);
-        const float cvMin = (std::clamp)(vMin, 0.02f, 0.98f);
-        const float cuMax = (std::clamp)(uMax, 0.02f, 0.98f);
-        const float cvMax = (std::clamp)(vMax, 0.02f, 0.98f);
-        if ((cuMax - cuMin) >= 0.012f && (cvMax - cvMin) >= 0.012f &&
-            std::isfinite(zMin) && std::isfinite(zMax) && zMax >= zMin) {
-            res.hasBox   = true;
-            res.uvMin[0] = cuMin;
-            res.uvMin[1] = cvMin;
-            res.uvMax[0] = cuMax;
-            res.uvMax[1] = cvMax;
-            res.zMin     = zMin;
-            res.zMax     = zMax;
-        }
-    }
-    return res;
 }
 
 bool ProjectWorldPointToUv(
@@ -1147,8 +963,8 @@ bool ExtractDrawSpriteDofInputsSeh(
                 out.vanillaFocusDist  = std::isfinite(focusDist)  ? (std::clamp)(focusDist,  0.2f, 5000.0f) : 10.0f;
                 out.vanillaFarStart   = std::isfinite(farStart)   ? (std::clamp)(farStart,   0.0f, 5000.0f) : 5.0f;
                 out.vanillaFarEnd     = std::isfinite(farEnd)     ? (std::clamp)(farEnd, out.vanillaFarStart + 0.05f, 10000.0f) : (out.vanillaFarStart + 10.0f);
-                out.vanillaBlurFactor = std::isfinite(blurFactor) ? (std::clamp)(blurFactor, 0.0f, 4.0f)    : 1.0f;
                 out.vanillaBlurMaxPct = std::isfinite(blurMaxPct) ? (std::clamp)(blurMaxPct, 0.0f, 100.0f)  : 0.0f;
+                (void)blurFactor;
 
                 if (dofStateAddr > kOffWrViewDofState) {
                     const uintptr_t wrViewAddr = dofStateAddr - kOffWrViewDofState;
@@ -1191,52 +1007,30 @@ bool ExtractDrawSpriteDofInputsSeh(
                                 std::memcpy(out.camProj, camProj, sizeof(out.camProj));
                             }
 
-                            const uintptr_t carEntity = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehiclePtr);
-                            if (ru::seh::IsPlausibleUserPtr(carEntity)) {
-                                const uintptr_t comp = *reinterpret_cast<const uintptr_t*>(carEntity + kOffVehicleEntityComponent);
-                                if (ru::seh::IsPlausibleUserPtr(comp)) {
-                                    out.localCarComp = comp;
-                                    float carXf[16]{};
-                                    bool gotCarXf = false;
-                                    float interpXf[16]{};
-                                    std::memcpy(interpXf, reinterpret_cast<const void*>(comp + kOffVehicleInterpolatedValue), sizeof(interpXf));
-                                    const float interpSq = interpXf[12] * interpXf[12] + interpXf[13] * interpXf[13] + interpXf[14] * interpXf[14];
-                                    if (std::isfinite(interpXf[12]) && std::isfinite(interpXf[13]) && std::isfinite(interpXf[14]) &&
-                                        interpSq > 1e-6f) {
-                                        std::memcpy(carXf, interpXf, sizeof(carXf));
-                                        gotCarXf = true;
-                                    } else {
-                                        float cacheXf[16]{};
-                                        std::memcpy(cacheXf, reinterpret_cast<const void*>(comp + kOffVehicleTransformCache), sizeof(cacheXf));
-                                        const float cacheSq = cacheXf[12] * cacheXf[12] + cacheXf[13] * cacheXf[13] + cacheXf[14] * cacheXf[14];
-                                        if (std::isfinite(cacheXf[12]) && std::isfinite(cacheXf[13]) && std::isfinite(cacheXf[14]) &&
-                                            cacheSq > 1e-6f) {
-                                            std::memcpy(carXf, cacheXf, sizeof(carXf));
-                                            gotCarXf = true;
-                                        }
-                                    }
-
-                                    if (gotCarXf && camPosValid) {
-                                        const ProjectedVehicleBox localBox =
-                                            ProjectVehicleObb(carXf, camXf, camProj, camProjValid);
-                                        if (localBox.hasFocus) {
-                                            out.hasLiveCarFocus     = true;
-                                            out.localCarCenter[0]   = localBox.center[0];
-                                            out.localCarCenter[1]   = localBox.center[1];
-                                            out.localCarCenter[2]   = localBox.center[2];
-                                            out.camToCarDist        = localBox.dist;
-                                            out.camToCarPlanarZ     = localBox.planarZ;
-                                            out.carAnyCornerInFront = localBox.anyCornerInFront;
-                                            if (localBox.hasBox) {
-                                                out.hasCarScreenBox = true;
-                                                out.carUvMin[0]     = localBox.uvMin[0];
-                                                out.carUvMin[1]     = localBox.uvMin[1];
-                                                out.carUvMax[0]     = localBox.uvMax[0];
-                                                out.carUvMax[1]     = localBox.uvMax[1];
-                                                out.carZMin         = localBox.zMin;
-                                                out.carZMax         = localBox.zMax;
-                                            }
-                                        }
+                            uintptr_t carEntity = 0u;
+                            uintptr_t carComp   = 0u;
+                            float carXf[16]{};
+                            const bool gotCarXf = ReadLocalPlayerVehicleTransformUnchecked(carEntity, carComp, carXf);
+                            out.localCarComp = carComp;
+                            if (gotCarXf && camPosValid) {
+                                const ProjectedVehicleBox localBox =
+                                    ProjectVehicleObb(carXf, camXf, camProj, camProjValid);
+                                if (localBox.hasFocus) {
+                                    out.hasLiveCarFocus     = true;
+                                    out.localCarCenter[0]   = localBox.center[0];
+                                    out.localCarCenter[1]   = localBox.center[1];
+                                    out.localCarCenter[2]   = localBox.center[2];
+                                    out.camToCarDist        = localBox.dist;
+                                    out.camToCarPlanarZ     = localBox.planarZ;
+                                    out.carAnyCornerInFront = localBox.anyCornerInFront;
+                                    if (localBox.hasBox) {
+                                        out.hasCarScreenBox = true;
+                                        out.carUvMin[0]     = localBox.uvMin[0];
+                                        out.carUvMin[1]     = localBox.uvMin[1];
+                                        out.carUvMax[0]     = localBox.uvMax[0];
+                                        out.carUvMax[1]     = localBox.uvMax[1];
+                                        out.carZMin         = localBox.zMin;
+                                        out.carZMax         = localBox.zMax;
                                     }
                                 }
                             }
@@ -1254,13 +1048,7 @@ bool ExtractDrawSpriteDofInputsSeh(
 }
 
 void SetViewport(ID3D11DeviceContext* ctx, uint32_t w, uint32_t h) noexcept {
-    D3D11_VIEWPORT vp{};
-    vp.TopLeftX = 0.0f;
-    vp.TopLeftY = 0.0f;
-    vp.Width    = static_cast<float>(w);
-    vp.Height   = static_cast<float>(h);
-    vp.MinDepth = 0.0f;
-    vp.MaxDepth = 1.0f;
+    const D3D11_VIEWPORT vp = MakeViewport(w, h);
     ctx->RSSetViewports(1, &vp);
 }
 
@@ -1308,10 +1096,7 @@ bool CopyHdrPassthroughLocked(
     }
 
     if (canCopy) {
-        ScopedD3D11State stateGuard(d3dCtx);
-        ID3D11RenderTargetView* const nullRtvs[3]{};
-        d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-        d3dCtx->CopyResource(dstRes, srcRes);
+        CopyResourceWithOmUnbind<3u>(d3dCtx, dstRes, srcRes);
         srcRes->Release();
         dstRes->Release();
         return true;
@@ -1326,34 +1111,33 @@ bool CopyHdrPassthroughLocked(
     }
     const bool ready = EnsureShadersAndStatesLocked(device);
     device->Release();
-    if (!ready || !g_vsFullscreen || !g_psCopy || !g_rsNoCull || !g_dsDisabled || !g_blendOpaque || !g_sampPoint) {
+    if (!ready || !g_vsFullscreen || !g_psCopy || !g_passStates.rs || !g_passStates.dss || !g_passStates.bs || !g_sampPoint) {
         return false;
     }
 
-    ScopedD3D11State stateGuard(d3dCtx);
-    ID3D11ShaderResourceView* const nullSrvs[16]{};
+    ScopedD3dState<SavedGraphicsState<3u, 1u, 2u, 0u, 0u, 0u, 0u, false, true, true, false, false>> stateGuard(d3dCtx);
+    ID3D11ShaderResourceView* const nullSrvs[1]{};
     ID3D11RenderTargetView*   const nullRtvs[3]{};
     ID3D11SamplerState*       const samplers[2] = {g_sampLinear, g_sampPoint};
     const float zeroFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-    d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
+    d3dCtx->PSSetShaderResources(0, 1, nullSrvs);
     d3dCtx->IASetInputLayout(nullptr);
     d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     d3dCtx->VSSetShader(g_vsFullscreen, nullptr, 0);
     d3dCtx->GSSetShader(nullptr, nullptr, 0);
     d3dCtx->HSSetShader(nullptr, nullptr, 0);
     d3dCtx->DSSetShader(nullptr, nullptr, 0);
-    d3dCtx->CSSetShader(nullptr, nullptr, 0);
-    d3dCtx->RSSetState(g_rsNoCull);
-    d3dCtx->OMSetDepthStencilState(g_dsDisabled, 0);
-    d3dCtx->OMSetBlendState(g_blendOpaque, zeroFactor, 0xFFFFFFFFU);
+    d3dCtx->RSSetState(g_passStates.rs);
+    d3dCtx->OMSetDepthStencilState(g_passStates.dss, 0);
+    d3dCtx->OMSetBlendState(g_passStates.bs, zeroFactor, 0xFFFFFFFFU);
     d3dCtx->PSSetSamplers(0, 2, samplers);
     d3dCtx->OMSetRenderTargets(1, &dstRtv, nullptr);
     SetViewport(d3dCtx, fullW, fullH);
     d3dCtx->PSSetShader(g_psCopy, nullptr, 0);
     d3dCtx->PSSetShaderResources(0, 1, &srcSrv);
     d3dCtx->Draw(3, 0);
-    d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
+    d3dCtx->PSSetShaderResources(0, 1, nullSrvs);
     d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
     return true;
 }
@@ -2075,9 +1859,6 @@ bool PrepareDeferredDofImpl(
         targetRings = 5; // 106 taps: lush wide-open f/1.4 ~0.85ms @ 4K
     }
 
-    const bool captureBoost    = pm.active && pm.captureBoost;
-    const bool temporalTaaActive = false;
-
     // Dynamic lossless tile dilation & pyramid mip depth covering actual active foreground/background CoC.
     const float nearMaxHalfPx = skipNearField ? 0.0f : (0.5f * nearMaxFullPx);
     const int tileDilateRadius = (std::clamp)(
@@ -2095,8 +1876,6 @@ bool PrepareDeferredDofImpl(
     fcb.dofPerfParams[2] = skipNearField ? 1.0f : 0.0f;
     fcb.dofPerfParams[3] = blendFloorPx;
 
-    (void)captureBoost;
-    (void)temporalTaaActive;
     fcb.temporalParams[0] = 0.0f;
     fcb.temporalParams[1] = 0.0f;
     fcb.temporalParams[2] = 0.0f;
@@ -2126,38 +1905,37 @@ bool PrepareDeferredDofImpl(
     fcb.rcpRingCount      = 1.0f / static_cast<float>((std::max)(targetRings, 1));
     fcb.bokehHighlightPop = 0.55f;
 
-    // Upload frame CB for Pass 6 FocusMeter (ExecuteDeferredDof re-uploads with sRGB flags).
+    // Upload frame CB for Pass 6 FocusMeter (reused directly by ExecuteDeferredDof on HDR path).
     if (!UpdateDynamicConstantBuffer(in.d3dCtx, g_cbFrame, fcb)) {
         in.depthSrv->Release();
         ReleaseSRWLockExclusive(&g_d3dLock);
         return false;
     }
+    g_cbFrameMatchesPrep = true;
 
     // Pass 6 (Always active on immediate contexts, 1x1 pixel): Stall-free center 3x3 median spot-focus (.r) + 5x5 Multi-Zone AF (.g)
     if (isImmediateCtx && g_psFocusMeter && g_rtFocusMeter.rtv && g_rtFocusMeter.tex &&
         g_stagingDepth[0] && g_stagingDepth[1] && g_stagingDepth[2]) {
-        ScopedD3D11State stateGuard(in.d3dCtx);
+        ScopedD3dState<SavedGraphicsState<1u, 2u, 2u, 1u, 0u, 0u, 0u, false, true, true, false, false>> stateGuard(in.d3dCtx);
 
-        ID3D11ShaderResourceView* const nullSrvs[16]{};
-        ID3D11RenderTargetView*   const nullRtvs[3]{};
+        ID3D11ShaderResourceView* const nullSrvs[2]{};
+        ID3D11RenderTargetView*   const nullRtvs[1]{};
         ID3D11SamplerState*       const samplers[2] = {g_sampLinear, g_sampPoint};
-        ID3D11Buffer*             const cbs[2]      = {g_cbFrame, g_cbKernel};
         const float zeroFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-        in.d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-        in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
+        in.d3dCtx->OMSetRenderTargets(1, nullRtvs, nullptr);
+        in.d3dCtx->PSSetShaderResources(0, 2, nullSrvs);
         in.d3dCtx->IASetInputLayout(nullptr);
         in.d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         in.d3dCtx->VSSetShader(g_vsFullscreen, nullptr, 0);
         in.d3dCtx->GSSetShader(nullptr, nullptr, 0);
         in.d3dCtx->HSSetShader(nullptr, nullptr, 0);
         in.d3dCtx->DSSetShader(nullptr, nullptr, 0);
-        in.d3dCtx->CSSetShader(nullptr, nullptr, 0);
-        in.d3dCtx->RSSetState(g_rsNoCull);
-        in.d3dCtx->OMSetDepthStencilState(g_dsDisabled, 0);
-        in.d3dCtx->OMSetBlendState(g_blendOpaque, zeroFactor, 0xFFFFFFFFU);
+        in.d3dCtx->RSSetState(g_passStates.rs);
+        in.d3dCtx->OMSetDepthStencilState(g_passStates.dss, 0);
+        in.d3dCtx->OMSetBlendState(g_passStates.bs, zeroFactor, 0xFFFFFFFFU);
         in.d3dCtx->PSSetSamplers(0, 2, samplers);
-        in.d3dCtx->PSSetConstantBuffers(0, 2, cbs);
+        in.d3dCtx->PSSetConstantBuffers(0, 1, &g_cbFrame);
 
         in.d3dCtx->OMSetRenderTargets(1, &g_rtFocusMeter.rtv, nullptr);
         SetViewport(in.d3dCtx, 1U, 1U);
@@ -2165,9 +1943,9 @@ bool PrepareDeferredDofImpl(
         in.d3dCtx->PSSetShaderResources(1, 1, &in.depthSrv);
         in.d3dCtx->Draw(3, 0);
 
-        // Unbind g_rtFocusMeter.rtv BEFORE CopyResource so AMD DX11 never copies from an actively bound RTV.
-        in.d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-        in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
+        // Unbind g_rtFocusMeter.rtv before CopyResource so DX11 never copies from an actively bound RTV.
+        in.d3dCtx->OMSetRenderTargets(1, nullRtvs, nullptr);
+        in.d3dCtx->PSSetShaderResources(0, 2, nullSrvs);
 
         const uint32_t writeSlot = static_cast<uint32_t>(g_depthStagingFrameCount % kFocusStagingSlots);
         if (g_stagingDepth[writeSlot]) {
@@ -2177,6 +1955,7 @@ bool PrepareDeferredDofImpl(
     }
 
     if (skipDofPassthrough) {
+        g_cbFrameMatchesPrep = false;
         in.depthSrv->Release();
         ReleaseSRWLockExclusive(&g_d3dLock);
         return false;
@@ -2212,8 +1991,10 @@ bool ExecuteDeferredDofImpl(
     }
 
     PreparedDofState prep = g_preparedDof;
+    const bool cbMatchesPrep = g_cbFrameMatchesPrep;
     g_preparedDof.valid    = false;
     g_preparedDof.depthSrv = nullptr;
+    g_cbFrameMatchesPrep   = false;
 
     // Verify dstRtv does not alias srcSrv or depthSrv (prevents D3D11 SRV/RTV simultaneous-bind hazard).
     {
@@ -2224,9 +2005,9 @@ bool ExecuteDeferredDofImpl(
         srcSrv->GetResource(&srcRes);
         prep.depthSrv->GetResource(&depthRes);
         const bool aliased = (dstRes != nullptr) && (dstRes == srcRes || dstRes == depthRes);
-        if (depthRes) depthRes->Release();
-        if (srcRes)   srcRes->Release();
-        if (dstRes)   dstRes->Release();
+        SafeRelease(depthRes);
+        SafeRelease(srcRes);
+        SafeRelease(dstRes);
         if (aliased) {
             prep.depthSrv->Release();
             ReleaseSRWLockExclusive(&g_d3dLock);
@@ -2234,12 +2015,15 @@ bool ExecuteDeferredDofImpl(
         }
     }
 
-    prep.fcb.temporalParams[2] = decodeSrgbInput ? 1.0f : 0.0f;
-    prep.fcb.temporalParams[3] = encodeSrgbOutput ? 1.0f : 0.0f;
-    if (!UpdateDynamicConstantBuffer(d3dCtx, g_cbFrame, prep.fcb)) {
-        prep.depthSrv->Release();
-        ReleaseSRWLockExclusive(&g_d3dLock);
-        return false;
+    const bool needCbUpload = decodeSrgbInput || encodeSrgbOutput || !cbMatchesPrep;
+    if (needCbUpload) {
+        prep.fcb.temporalParams[2] = decodeSrgbInput ? 1.0f : 0.0f;
+        prep.fcb.temporalParams[3] = encodeSrgbOutput ? 1.0f : 0.0f;
+        if (!UpdateDynamicConstantBuffer(d3dCtx, g_cbFrame, prep.fcb)) {
+            prep.depthSrv->Release();
+            ReleaseSRWLockExclusive(&g_d3dLock);
+            return false;
+        }
     }
 
     const bool skipNearField = prep.skipNearField;
@@ -2259,11 +2043,10 @@ bool ExecuteDeferredDofImpl(
         d3dCtx->GSSetShader(nullptr, nullptr, 0);
         d3dCtx->HSSetShader(nullptr, nullptr, 0);
         d3dCtx->DSSetShader(nullptr, nullptr, 0);
-        d3dCtx->CSSetShader(nullptr, nullptr, 0);
-        d3dCtx->RSSetState(g_rsNoCull);
-        d3dCtx->OMSetDepthStencilState(g_dsDisabled, 0);
+        d3dCtx->RSSetState(g_passStates.rs);
+        d3dCtx->OMSetDepthStencilState(g_passStates.dss, 0);
         const float zeroFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        d3dCtx->OMSetBlendState(g_blendOpaque, zeroFactor, 0xFFFFFFFFU);
+        d3dCtx->OMSetBlendState(g_passStates.bs, zeroFactor, 0xFFFFFFFFU);
         d3dCtx->PSSetSamplers(0, 2, samplers);
         d3dCtx->PSSetConstantBuffers(0, 2, cbs);
 
@@ -2500,9 +2283,11 @@ void InstallDiaphragmDof() noexcept {
 
     PrecompileHlslShaderAsync("DiaphragmDof", kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u,
                               "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", "vs_5_0", nullptr, kD3dCompileOptLevel3, false);
+    const std::string hlslPrefix = BuildDofHlslPrefix();
     for (const auto& s : kDofPsSpecs) {
-        PrecompileHlslShaderAsync("DiaphragmDof", kDiaphragmDofHlsl, sizeof(kDiaphragmDofHlsl) - 1u,
-                                  "DiaphragmDof.hlsl", s.entry, "ps_5_0", nullptr, kD3dCompileOptLevel3, false);
+        PrecompileHlslShaderWithPrefixAsync("DiaphragmDof", hlslPrefix.data(), hlslPrefix.size(),
+                                            kDiaphragmDofHlsl, sizeof(kDiaphragmDofHlsl) - 1u,
+                                            "DiaphragmDof.hlsl", s.entry, "ps_5_0", nullptr, kD3dCompileOptLevel3, false);
     }
 }
 

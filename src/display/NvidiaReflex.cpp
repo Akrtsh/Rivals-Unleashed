@@ -477,13 +477,14 @@ DWORD WINAPI PclStatsPingThreadProc(LPVOID param) noexcept {
         if (pingMsg == 0u) {
             break;
         }
-        const HWND fgHwnd = GetForegroundWindow();
+        if (!ru::state::IsGameWindowForeground()) {
+            continue;
+        }
+        const HWND fgHwnd = static_cast<HWND>(ru::state::GetGameWindowHwnd());
         if (!fgHwnd) {
             continue;
         }
-        DWORD fgPid = 0u;
-        (void)GetWindowThreadProcessId(fgHwnd, &fgPid);
-        if (fgPid == GetCurrentProcessId() && !g_shuttingDown.load(std::memory_order_acquire)) {
+        if (!g_shuttingDown.load(std::memory_order_acquire)) {
             TraceLoggingWrite(
                 g_pclStatsProvider,
                 "PCLStatsInput",
@@ -686,16 +687,7 @@ bool IsProcessWindowForegroundForDx11(uintptr_t scrAddr) noexcept {
     if (!ru::seh::SafeReadPtr(scrAddr, reinterpret_cast<uintptr_t&>(hwnd)) || !hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
         return false;
     }
-    const HWND fg = GetForegroundWindow();
-    if (!fg) {
-        return false;
-    }
-    if (fg == hwnd) {
-        return true;
-    }
-    DWORD fgPid = 0u;
-    GetWindowThreadProcessId(fg, &fgPid);
-    return (fgPid == GetCurrentProcessId());
+    return ru::state::IsGameWindowForeground();
 }
 
 bool HasPendingDisplayTransitionSeh(void* dx11RenderDevice, IUnknown*& outPrimarySwapChain) noexcept {

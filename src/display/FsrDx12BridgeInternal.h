@@ -3,7 +3,6 @@
 
 #include "display/FsrDx12Bridge.h"
 #include "display/D3d11Helpers.h"
-#include "display/FsrPrepCommon.h"
 
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -89,6 +88,41 @@ struct LastFsrDispatchSnapshot {
     uint64_t         signalD3d12      = 0ULL;
 };
 
+struct FsrPrepCB {
+    uint32_t internalDims[2]{};
+    float    rcpInternal[2]{};
+    float    nearPlane            = 0.1f;
+    float    farPlane             = 1000.0f;
+    uint32_t hasReactive          = 0u;
+    uint32_t stage24HalfRes       = 0u;
+    float    stage24DiffGain      = 5.0f;
+    float    stage24DiffThreshold = 0.015f;
+    float    stage24MaxClamp      = 1.0f;
+    uint32_t pad0                 = 0u;
+};
+static_assert(sizeof(FsrPrepCB) == 48, "FsrPrepCB size mismatch");
+
+struct FsrPrepObjects {
+    ID3D11ComputeShader* csVariants[32]{};
+    ID3D11Buffer*        cb         = nullptr;
+    ID3D11SamplerState*  sampLinear = nullptr;
+    ID3D11SamplerState*  sampPoint  = nullptr;
+    FsrPrepCB            lastCb{};
+    bool                 hasLastCb  = false;
+
+    void Release() noexcept {
+        SafeRelease(sampPoint);
+        SafeRelease(sampLinear);
+        SafeRelease(cb);
+        for (auto*& cs : csVariants) {
+            SafeRelease(cs);
+        }
+        lastCb    = FsrPrepCB{};
+        hasLastCb = false;
+    }
+};
+static_assert(std::is_trivially_destructible_v<FsrPrepObjects>);
+
 struct FsrBridgeState {
     SRWLOCK lock = SRWLOCK_INIT;
 
@@ -114,10 +148,12 @@ struct FsrBridgeState {
     bool                contextHasDebugViz   = false;
     bool                contextHasDebugCheck = false;
 
-    ID3D11Device*       d3d11Dev             = nullptr;
-    ID3D11Device5*      d3d11Dev5            = nullptr;
-    ID3D11Device*       cachedProbeD3d11Dev  = nullptr;
-    ID3D12Device*       cachedProbeD3d12Dev  = nullptr;
+    ID3D11Device*         d3d11Dev             = nullptr;
+    ID3D11Device5*        d3d11Dev5            = nullptr;
+    ID3D11DeviceContext*  cachedCtxKey         = nullptr;
+    ID3D11DeviceContext4* cachedCtx4           = nullptr;
+    ID3D11Device*         cachedProbeD3d11Dev  = nullptr;
+    ID3D12Device*         cachedProbeD3d12Dev  = nullptr;
     FsrPrepObjects      prep{};
     bool                useR11G11B10     = true;
     bool                colorFmtChecked  = false;
@@ -151,8 +187,7 @@ struct FsrBridgeState {
     uint32_t            dspW             = 0u;
     uint32_t            dspH             = 0u;
 
-    LARGE_INTEGER           qpcFreq{};
-    LARGE_INTEGER           lastQpc{};
+    int64_t                 lastQpc          = 0;
     bool                    hasLastQpc       = false;
     LastFsrDispatchSnapshot lastDispatch{};
 };

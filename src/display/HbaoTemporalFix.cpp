@@ -5,6 +5,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/Time.h"
 
 #include <windows.h>
 
@@ -33,18 +34,16 @@ ru::NoDestruct<SafetyHookMid> g_hbaoTempMaxFramesHook{};
 std::atomic<uint32_t>         g_activeCalls{0};
 std::atomic<int64_t>          g_hbaoLastQpc{0};
 std::atomic<uint32_t>         g_hbaoEmaDtBits{0x3D088889u}; // 1/30f
-double                        g_hbaoInvQpcFreq = 0.0;
 
 void OnHbaoTemporalMaxFramesMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
     const uint32_t baseFrames = static_cast<uint32_t>(ctx.rax);
-    if (baseFrames == 0u || baseFrames >= 64u || g_hbaoInvQpcFreq <= 0.0) {
+    if (baseFrames == 0u || baseFrames >= 64u || ru::time::QpcFreq() <= 0) {
         return;
     }
 
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    const int64_t prev = g_hbaoLastQpc.exchange(now.QuadPart, std::memory_order_relaxed);
+    const int64_t nowQpc = ru::time::NowQpc();
+    const int64_t prev = g_hbaoLastQpc.exchange(nowQpc, std::memory_order_relaxed);
     uint32_t emaBits = g_hbaoEmaDtBits.load(std::memory_order_relaxed);
     float emaDt = 1.0f / 30.0f;
     std::memcpy(&emaDt, &emaBits, sizeof(emaDt));
@@ -52,8 +51,8 @@ void OnHbaoTemporalMaxFramesMid(SafetyHookContext& ctx) {
         emaDt = 1.0f / 30.0f;
     }
 
-    if (prev > 0 && now.QuadPart > prev) {
-        const float dt = static_cast<float>(static_cast<double>(now.QuadPart - prev) * g_hbaoInvQpcFreq);
+    if (prev > 0 && nowQpc > prev) {
+        const float dt = static_cast<float>(ru::time::QpcToMs(nowQpc - prev) * 0.001);
         // Ignore sub-millisecond secondary views and long pause/load stalls.
         if (dt >= 0.001f && dt <= 0.25f) {
             emaDt = emaDt * 0.9f + dt * 0.1f;
@@ -81,11 +80,6 @@ void InstallHbaoTemporalFix() noexcept {
         0xF3, 0x0F, 0x11, 0x45, 0x84,                   // movss dword ptr [rbp - 0x7c], xmm0
         0x89, 0x45, 0x88,                               // mov dword ptr [rbp - 0x78], eax
     };
-
-    LARGE_INTEGER freq{};
-    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-        g_hbaoInvQpcFreq = 1.0 / static_cast<double>(freq.QuadPart);
-    }
 
     bool okHbaoTemp = false;
     if (ru::hooks::VerifyFunctionPdataContaining(

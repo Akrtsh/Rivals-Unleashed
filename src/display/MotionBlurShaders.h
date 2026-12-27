@@ -15,15 +15,13 @@ cbuffer MotionBlurCB : register(b0) {
     float2 g_velScalePx;
     float  g_maxBlurPx;
     float  g_centerBias;
-    float  g_ignTimeOffset;
     uint   g_maxTiles;
+    uint   g_colorFlags;
     float4 g_radialParams;
     float  g_radialOffsetScaled;
     float  g_pairThresh2Px;
     float  g_pairThresh4Px;
     float  g_pairThresh6Px;
-    uint   g_colorFlags;
-    uint3  g_padColor;
 };
 
 float ClampDepth(float d) {
@@ -461,27 +459,10 @@ TileQuadVelOut VS_TileQuadVel(uint vid : SV_VertexID, uint iid : SV_InstanceID) 
     return o;
 }
 
-float3 SanitizeHdr(float3 c) {
-    return min(max(c, float3(0.0f, 0.0f, 0.0f)), float3(65504.0f, 65504.0f, 65504.0f));
-}
-
-float3 SrgbToLinear(float3 c) {
-    c = saturate(c);
-    return c * (c * (c * 0.305306011f + 0.682171111f) + 0.012522878f);
-}
-
-float3 LinearToSrgb(float3 c) {
-    c = max(c, 0.0f);
-    float3 s1 = sqrt(c);
-    float3 s2 = sqrt(s1);
-    float3 s3 = sqrt(s2);
-    return saturate(0.662002687f * s1 + 0.684122060f * s2 - 0.323583601f * s3 - 0.0225411470f * c);
-}
-
 float3 ReadColor(float3 c) {
-    c = SanitizeHdr(c);
+    c = RuSanitizeHdr(c, 65504.0f);
 #if SRGB_MODE
-    return ((g_colorFlags & 1u) != 0u) ? SrgbToLinear(c) : c;
+    return ((g_colorFlags & 1u) != 0u) ? RuSrgbToLinear(c) : c;
 #else
     return c;
 #endif
@@ -489,14 +470,10 @@ float3 ReadColor(float3 c) {
 
 float3 WriteColor(float3 c) {
 #if SRGB_MODE
-    return ((g_colorFlags & 2u) != 0u) ? LinearToSrgb(c) : c;
+    return ((g_colorFlags & 2u) != 0u) ? RuLinearToSrgb(c) : c;
 #else
     return c;
 #endif
-}
-
-float InterleavedGradientNoise(float2 posPx) {
-    return frac(52.9829189f * frac(dot(posPx, float2(0.06711056f, 0.00583715f))));
 }
 
 float SoftDepthCompare(float zFront, float zBack, float invSoftZ) {
@@ -643,7 +620,7 @@ float4 PS_Tier1_Uniform(TileQuadOut input) : SV_Target0 {
 #endif
     }
 
-    float  j      = frac(InterleavedGradientNoise(input.svPos.xy) + g_ignTimeOffset);
+    float  j      = RuInterleavedGradientNoise(input.svPos.xy);
     float2 biasUv = (g_centerBias * vC) * g_rcpFrame;
     float2 halfUv = (0.5f * vC) * g_rcpFrame;
     float3 accum  = float3(0.0f, 0.0f, 0.0f);
@@ -675,8 +652,8 @@ float4 PS_Tier2_Boundary(TileQuadVelOut input) : SV_Target0 {
     float2 vC      = EvalClampedVelPxFromMv(g_mvTex.SampleLevel(g_ptClamp, uv, 0.0f), uv);
     float  lenC    = length(vC);
 
-    float  jTileX  = InterleavedGradientNoise(input.svPos.xy + float2(17.0f, 31.0f));
-    float  jTileY  = InterleavedGradientNoise(input.svPos.xy + float2(43.0f, 11.0f));
+    float  jTileX  = RuInterleavedGradientNoise(input.svPos.xy + float2(17.0f, 31.0f));
+    float  jTileY  = RuInterleavedGradientNoise(input.svPos.xy + float2(43.0f, 11.0f));
     int2   jitTile = clamp(int2(floor((input.svPos.xy + (float2(jTileX, jTileY) - 0.5f) * 8.0f) * (1.0f / 16.0f))),
                            int2(0, 0), int2(g_tileDims) - 1);
     float2 vDom    = g_scatterMaxTex.Load(int3(jitTile, 0));
@@ -704,7 +681,7 @@ float4 PS_Tier2_Boundary(TileQuadVelOut input) : SV_Target0 {
     float  mainLen  = max(length(mainVec), 1e-4f);
     float2 mainDir  = mainVec / mainLen;
 
-    float       j        = frac(InterleavedGradientNoise(input.svPos.xy) + g_ignTimeOffset);
+    float       j        = RuInterleavedGradientNoise(input.svPos.xy);
     float3      accum    = float3(0.0f, 0.0f, 0.0f);
     const float rcpPairs = 1.0f / float(PAIR_COUNT);
 

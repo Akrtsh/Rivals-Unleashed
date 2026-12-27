@@ -94,7 +94,7 @@ constexpr uint32_t kLutPhases     = 257U; // 0..256 inclusive for exact [0, 1] e
 // Constant Buffer & HLSL Shaders (1-Pass Same-Sign Bilinear Scaled Sinc)
 // ============================================================================
 
-struct alignas(16) ResampleCB {
+struct ResampleCB {
     float rcpSrcWidth  = 1.0f;
     float rcpSrcHeight = 1.0f;
     float srcPerDstX   = 1.0f;
@@ -393,6 +393,8 @@ struct ResampleLutResources {
 struct ResampleD3dState {
     ID3D11Device*                                  device        = nullptr;
     bool                                           compileFailed = false;
+    ResampleCB                                     lastCb{};
+    bool                                           hasLastCb     = false;
     std::shared_ptr<const ResampleStaticResources> stat{};
     std::shared_ptr<const ResampleLutResources>    lut{};
 };
@@ -451,6 +453,8 @@ bool EnsureStaticResourcesLocked(
     g_hasCachedLut.store(false, std::memory_order_release);
     g_d3d->device        = device;
     g_d3d->compileFailed = false;
+    g_d3d->lastCb        = ResampleCB{};
+    g_d3d->hasLastCb     = false;
 
     auto created = CreateStaticResources(device);
     if (!created) {
@@ -574,6 +578,7 @@ bool EnsureLutLocked(
 struct PipelineSnapshot {
     std::shared_ptr<const ResampleStaticResources> stat{};
     std::shared_ptr<const ResampleLutResources>    lut{};
+    bool                                           needCbUpload = true;
 };
 
 bool AcquirePipelineSnapshot(
@@ -582,6 +587,7 @@ bool AcquirePipelineSnapshot(
     uint32_t srcH,
     uint32_t dstW,
     uint32_t dstH,
+    const ResampleCB& cb,
     PipelineSnapshot& out) noexcept {
     std::shared_ptr<const ResampleStaticResources> staleStat;
     std::shared_ptr<const ResampleLutResources>    staleLut;
@@ -592,6 +598,12 @@ bool AcquirePipelineSnapshot(
             EnsureLutLocked(device, srcW, srcH, dstW, dstH, staleLut)) {
             out.stat = g_d3d->stat;
             out.lut  = g_d3d->lut;
+            out.needCbUpload = !g_d3d->hasLastCb ||
+                               std::memcmp(&g_d3d->lastCb, &cb, sizeof(cb)) != 0;
+            if (out.needCbUpload) {
+                g_d3d->lastCb    = cb;
+                g_d3d->hasLastCb = true;
+            }
             ok = true;
         }
     }
@@ -716,19 +728,22 @@ bool RenderSignedBilinearSinc(
         return false;
     }
 
-    PipelineSnapshot snap;
-    const bool acquired = AcquirePipelineSnapshot(device, srcW, srcH, dstW, dstH, snap);
-    device->Release();
-    if (!acquired) {
-        return false;
-    }
-
     ResampleCB cb{};
     cb.rcpSrcWidth  = 1.0f / static_cast<float>(srcW);
     cb.rcpSrcHeight = 1.0f / static_cast<float>(srcH);
     cb.srcPerDstX   = static_cast<float>(srcW) / static_cast<float>(dstW);
     cb.srcPerDstY   = static_cast<float>(srcH) / static_cast<float>(dstH);
-    if (!UpdateDynamicConstantBuffer(in.d3dCtx, snap.stat->cb0, cb)) {
+
+    PipelineSnapshot snap;
+    const bool acquired = AcquirePipelineSnapshot(device, srcW, srcH, dstW, dstH, cb, snap);
+    device->Release();
+    if (!acquired) {
+        return false;
+    }
+
+    if (snap.needCbUpload && !UpdateDynamicConstantBuffer(in.d3dCtx, snap.stat->cb0, cb)) {
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        g_d3d->hasLastCb = false;
         return false;
     }
 
@@ -824,8 +839,6 @@ struct Stage28_5Context {
     uint32_t                  viewIndex    = 0xFFFFFFFFu;
     uint32_t                  worldViewMode = 0xFFFFFFFFu;
     uint8_t                   useResample  = 0u;
-    uint32_t                  wInt         = 0u;
-    uint32_t                  hInt         = 0u;
     uintptr_t                 outputRtAddr = 0ULL;
     uintptr_t                 viewportAddr = 0ULL;
     ID3D11DeviceContext*      d3dCtx       = nullptr;
@@ -842,8 +855,6 @@ bool ReadStage28_5ContextSeh(uintptr_t viewAddr, uintptr_t renderCtxAddr, uintpt
         out.viewIndex     = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
         out.worldViewMode = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewWorldViewMode);
         out.useResample   = *reinterpret_cast<const uint8_t*>(viewAddr + kOffViewUseRenderScaleResample);
-        out.wInt          = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewInternalWidth);
-        out.hInt          = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewInternalHeight);
         out.outputRtAddr  = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewOutputRenderTarget);
         out.viewportAddr  = viewAddr + kOffViewOutputViewport;
         out.d3dCtx        = *reinterpret_cast<ID3D11DeviceContext* const*>(renderCtxAddr + kOffDx11CtxD3dContext);
@@ -1002,6 +1013,8 @@ void ShutdownResampleFix() noexcept {
         g_hasCachedLut.store(false, std::memory_order_release);
         g_d3d->device        = nullptr;
         g_d3d->compileFailed = false;
+        g_d3d->lastCb        = ResampleCB{};
+        g_d3d->hasLastCb     = false;
     }
 }
 

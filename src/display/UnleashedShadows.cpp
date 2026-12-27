@@ -28,6 +28,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <string>
 
 namespace ru::display {
 namespace {
@@ -95,8 +96,8 @@ constexpr uintptr_t kOffFrameSliceIndex           = 0x1518ULL; // [rbp + 0x1518]
 constexpr uintptr_t kOffFrameSliceCount           = 0x1520ULL; // [rbp + 0x1520] uint32_t param_9
 
 constexpr uintptr_t kOffDx11CtxD3dContext         = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
-constexpr uintptr_t kOffDx11CtxCachedPS           = 0x1D00ULL; // cached Dx11PixelShader*
-constexpr uintptr_t kOffDx11CtxCachedCS           = 0x1D18ULL; // cached Dx11ComputeShader*
+constexpr uintptr_t kOffDx11CtxCachedPS           = ru::frostbite::render::kOffDx11CtxCachedPS; // cached Dx11PixelShader*
+constexpr uintptr_t kOffDx11CtxCachedCS           = ru::frostbite::render::kOffDx11CtxCachedCS; // cached Dx11ComputeShader*
 constexpr uintptr_t kOffDx11CtxVtblClearSrvs      = 0x0048ULL; // Dx11RenderContext::clearShaderResources
 constexpr uintptr_t kOffDx11CtxVtblDrawImmediate  = 0x00E0ULL; // Dx11RenderContext::drawImmediate
 
@@ -411,8 +412,17 @@ bool CreateShadowPS(
     return CompileAndCreatePixelShader(dev, "UnleashedShadows", src, srcLen, entry, entry, outPs, defines);
 }
 
+std::string BuildPcssCommonPrefix() {
+    std::string prefix;
+    prefix.reserve(sizeof(kHlslInterleavedGradientNoise) + sizeof(kPcssCommonHlsl));
+    prefix.append(kHlslInterleavedGradientNoise, sizeof(kHlslInterleavedGradientNoise) - 1u);
+    prefix.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1u);
+    return prefix;
+}
+
 bool CreateShadowCS(
     ID3D11Device* dev,
+    const std::string& pcssPrefix,
     const char* body,
     size_t bodyLen,
     const char* entry,
@@ -426,7 +436,7 @@ bool CreateShadowCS(
     };
     return CompileAndCreateComputeShaderWithPrefix(
         dev, "UnleashedShadows",
-        kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1u,
+        pcssPrefix.data(), pcssPrefix.size(),
         body, bodyLen, entry, entry, outCs, defines);
 }
 
@@ -473,6 +483,7 @@ constexpr ShadowShaderSpec kPcssShadowSpecs[] = {
 };
 
 void PrecompileShadowSpecsAsync(const ShadowShaderSpec* specs, size_t count) noexcept {
+    const std::string pcssPrefix = BuildPcssCommonPrefix();
     for (size_t i = 0u; i < count; ++i) {
         const auto& s = specs[i];
         const D3D_SHADER_MACRO defines[3] = {
@@ -483,7 +494,7 @@ void PrecompileShadowSpecsAsync(const ShadowShaderSpec* specs, size_t count) noe
         if (s.hasCommonPrefix) {
             PrecompileHlslShaderWithPrefixAsync(
                 "UnleashedShadows",
-                kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1u,
+                pcssPrefix.data(), pcssPrefix.size(),
                 s.body, s.bodyLen, s.entry, s.entry, s.target, defines, kD3dCompileOptLevel3, true);
         } else {
             PrecompileHlslShaderAsync(
@@ -515,6 +526,7 @@ std::shared_ptr<ShadowCoreResources> CreateCoreResources(ID3D11Device* dev) noex
 
 std::shared_ptr<ShadowPcssShaders> CreatePcssShaders(ID3D11Device* dev) noexcept {
     auto p = std::make_shared<ShadowPcssShaders>();
+    const std::string pcssPrefix = BuildPcssCommonPrefix();
     auto psWithCommon = [&](const char* body, size_t len, const char* entry, bool hasTrans, bool temp, ID3D11PixelShader*& out) {
         const D3D_SHADER_MACRO defines[3] = {
             {"RU_HAS_TRANS_SLOT", hasTrans ? "1" : "0"},
@@ -523,7 +535,7 @@ std::shared_ptr<ShadowPcssShaders> CreatePcssShaders(ID3D11Device* dev) noexcept
         };
         return CompileAndCreatePixelShaderWithPrefix(
             dev, "UnleashedShadows",
-            kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1u,
+            pcssPrefix.data(), pcssPrefix.size(),
             body, len, entry, entry, out, defines);
     };
 
@@ -531,19 +543,19 @@ std::shared_ptr<ShadowPcssShaders> CreatePcssShaders(ID3D11Device* dev) noexcept
     for (int t = 0; t < 2 && ok; ++t) {
         const bool hasTrans = (t != 0);
         ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC3_1Tap", hasTrans, false, p->psFastC3[t]);
-        ok = ok && CreateShadowCS(dev, kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1u, "CS_ClassifyQtr5_Core", hasTrans, false, p->csClassify[t]);
+        ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1u, "CS_ClassifyQtr5_Core", hasTrans, false, p->csClassify[t]);
         for (int tm = 0; tm < 2 && ok; ++tm) {
             const bool temporalTaa = (tm != 0);
             ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC2_4Tap", hasTrans, temporalTaa, p->psFastC2[t][tm]);
             ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC1_GatePcss", hasTrans, temporalTaa, p->psFastC1[t][tm]);
             ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_C0_Reconstruct", hasTrans, temporalTaa, p->psReconstruct[t][tm]);
-            ok = ok && CreateShadowCS(dev, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfPcss", hasTrans, temporalTaa, p->csHalfPcss[t][tm]);
+            ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfPcss", hasTrans, temporalTaa, p->csHalfPcss[t][tm]);
         }
     }
-    ok = ok && CreateShadowCS(dev, kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1u, "CS_DilateTile3x3_Core", false, false, p->csDilate);
-    ok = ok && CreateShadowCS(dev, kPcssSolidBorderCsHlsl, sizeof(kPcssSolidBorderCsHlsl) - 1u, "CS_C0_SolidBorder", false, false, p->csSolidBorder);
-    ok = ok && CreateShadowCS(dev, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfBilateral", false, false, p->csHalfBilat[0]);
-    ok = ok && CreateShadowCS(dev, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfBilateral", false, true, p->csHalfBilat[1]);
+    ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1u, "CS_DilateTile3x3_Core", false, false, p->csDilate);
+    ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssSolidBorderCsHlsl, sizeof(kPcssSolidBorderCsHlsl) - 1u, "CS_C0_SolidBorder", false, false, p->csSolidBorder);
+    ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfBilateral", false, false, p->csHalfBilat[0]);
+    ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfBilateral", false, true, p->csHalfBilat[1]);
     return ok ? p : nullptr;
 }
 
@@ -849,12 +861,7 @@ bool ExecuteC0TieredDrawSeh(
     ID3D11Buffer*              psCb0           = nullptr;
     ID3D11ShaderResourceView*  psSrvs[3]{};
     ID3D11SamplerState*        psSamps[2]{};
-    ID3D11ComputeShader*       prevCs          = nullptr;
-    SavedConstantBuffers<1>    prevCsCb0{};
-    SavedConstantBuffers<1>    prevCsCb4{};
-    ID3D11SamplerState*        prevCsSamps[3]{};
-    ID3D11ShaderResourceView*  prevCsSrvs[7]{};
-    ID3D11UnorderedAccessView* prevCsUavs[4]{};
+    SavedCsState<7u, 4u, 3u, 5u> savedCs{};
     ID3D11ShaderResourceView*  prevPsSrvs35[3]{};
     SavedConstantBuffers<1>    prevCb4{};
     ID3D11SamplerState*        prevS2          = nullptr;
@@ -898,12 +905,7 @@ bool ExecuteC0TieredDrawSeh(
 
                     // Save raw D3D11 CS stage bindings around Passes 1-4 so Dx11RenderContext's CS
                     // shadow caches (SRVs/samplers/CBs/UAVs/CS) never drift after our compute work.
-                    sc.d3dCtx->CSGetShader(&prevCs, nullptr, nullptr);
-                    prevCsCb0.SaveCS(sc.d3dCtx, 0u, d3dCtx1);
-                    prevCsCb4.SaveCS(sc.d3dCtx, 4u, d3dCtx1);
-                    sc.d3dCtx->CSGetSamplers(0u, 3u, prevCsSamps);
-                    sc.d3dCtx->CSGetShaderResources(0u, 7u, prevCsSrvs);
-                    sc.d3dCtx->CSGetUnorderedAccessViews(0u, 4u, prevCsUavs);
+                    savedCs.Save(sc.d3dCtx, d3dCtx1);
                     swappedCs = true;
 
                     if (cb0FirstConst == 0u && (cb0NumConsts == 0u || cb0NumConsts >= 4096u)) {
@@ -971,16 +973,8 @@ bool ExecuteC0TieredDrawSeh(
                     sc.d3dCtx->CSSetShader(pcss.csHalfBilat[tm], nullptr, 0u);
                     sc.d3dCtx->DispatchIndirect(c0.indirectArgsBuf, 0u);
 
-                    // Restore prior CS stage bindings (unbind our UAVs first to avoid SRV/UAV hazards)
-                    // and invalidate Dx11RenderContext's cached CS pointer (+0x1D18).
-                    const UINT kKeepUavCount[4] = {~0u, ~0u, ~0u, ~0u};
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
-                    sc.d3dCtx->CSSetShaderResources(0u, 7u, prevCsSrvs);
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, prevCsUavs, kKeepUavCount);
-                    prevCsCb0.RestoreCS(sc.d3dCtx, 0u, d3dCtx1);
-                    prevCsCb4.RestoreCS(sc.d3dCtx, 4u, d3dCtx1);
-                    sc.d3dCtx->CSSetSamplers(0u, 3u, prevCsSamps);
-                    sc.d3dCtx->CSSetShader(prevCs, nullptr, 0u);
+                    // Restore prior CS stage bindings and invalidate Dx11RenderContext's cached CS pointer (+0x1D18).
+                    savedCs.Restore(sc.d3dCtx, d3dCtx1);
                     *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedCS) = nullptr;
                     swappedCs = false;
 
@@ -1025,15 +1019,7 @@ bool ExecuteC0TieredDrawSeh(
 
     if (swappedCs) {
         __try {
-            ID3D11UnorderedAccessView* const nullUavs4[4] = {nullptr, nullptr, nullptr, nullptr};
-            const UINT kKeepUavCount[4] = {~0u, ~0u, ~0u, ~0u};
-            sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
-            sc.d3dCtx->CSSetShaderResources(0u, 7u, prevCsSrvs);
-            sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, prevCsUavs, kKeepUavCount);
-            prevCsCb0.RestoreCS(sc.d3dCtx, 0u, d3dCtx1);
-            prevCsCb4.RestoreCS(sc.d3dCtx, 4u, d3dCtx1);
-            sc.d3dCtx->CSSetSamplers(0u, 3u, prevCsSamps);
-            sc.d3dCtx->CSSetShader(prevCs, nullptr, 0u);
+            savedCs.Restore(sc.d3dCtx, d3dCtx1);
             *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedCS) = nullptr;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
@@ -1064,18 +1050,7 @@ bool ExecuteC0TieredDrawSeh(
         }
     }
 
-    for (int i = 0; i < 4; ++i) {
-        SafeRelease(prevCsUavs[i]);
-    }
-    for (int i = 0; i < 7; ++i) {
-        SafeRelease(prevCsSrvs[i]);
-    }
-    for (int i = 0; i < 3; ++i) {
-        SafeRelease(prevCsSamps[i]);
-    }
-    prevCsCb4.Release();
-    prevCsCb0.Release();
-    SafeRelease(prevCs);
+    savedCs.Release();
     for (int i = 0; i < 3; ++i) {
         SafeRelease(prevPsSrvs35[i]);
         SafeRelease(psSrvs[i]);

@@ -11,6 +11,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
@@ -106,14 +107,8 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
 // ---------------------------------------------------------------------------
 
 constexpr uintptr_t kPrimaryWindowHwndGlobalPtr = ru::frostbite::kGlobalPrimaryWindowHwnd;
-constexpr uintptr_t kProfileOptionsMgrGlobalPtr = ru::frostbite::kGlobalProfileOptionsManager;
-constexpr uintptr_t kSettingsManagerSingleton   = ru::frostbite::kGlobalSettingsManager;
 constexpr uintptr_t kDx11RenderDeviceGlobalPtr  = ru::frostbite::kGlobalDx11DisplayManager;
-constexpr uintptr_t kAddrSettingsGetContainer   = ru::frostbite::kAddrSettingsGetContainer;
 constexpr uintptr_t kClassInfoDxDisplaySettings = 0x141F8A060ULL;
-
-constexpr uintptr_t kAddrProfileOptionGetFloat    = 0x1402A15B0ULL;
-constexpr uintptr_t kAddrProfileOptionGetFloatEnd = 0x1402A166CULL;
 
 // Vanilla Display Apply / Revert windowed MoveWindow helper (0x14098E650..0x14098E702):
 // Called at 0x14098976D when GstRender["FullscreenEnabled"] == 0, executing MoveWindow(hwnd, 0, 0, outerW, outerH, TRUE).
@@ -125,18 +120,14 @@ constexpr uintptr_t kAddrApplyWindowedMoveEnd = 0x14098E702ULL;
 // at 0x1405ECC92 / 0x1405ECC43, then jumps past RTV rebuild on success (0x1405ECCA7 / 0x1405ECC58).
 // DXGI Flip Model (DXGI_SWAP_EFFECT_FLIP_DISCARD) requires ResizeBuffers AFTER SetFullscreenState(TRUE);
 // calling 0x1405F44A0 right after SetFullscreenState(TRUE) succeeds prevents permanent freeze on Alt-Tab refocus.
-constexpr uintptr_t kAddrPresentScreens             = 0x1405EC9D0ULL;
-constexpr uintptr_t kAddrPresentScreensEnd          = 0x1405ECFA2ULL;
+constexpr uintptr_t kAddrPresentScreens             = ru::frostbite::render::kAddrPresentScreensBegin;
+constexpr uintptr_t kAddrPresentScreensEnd          = ru::frostbite::render::kAddrPresentScreensEnd;
 constexpr uintptr_t kAddrPostEnterFsCheck           = 0x1405ECCA5ULL;
 constexpr uintptr_t kAddrPostMonitorSwitchFsCheck   = 0x1405ECC56ULL;
 constexpr uintptr_t kAddrRebuildDefaultRenderTarget = 0x1405F44A0ULL;
 constexpr uintptr_t kAddrRebuildDefaultRenderTargetEnd = 0x1405F457FULL;
 constexpr uintptr_t kAddrDxRendererDriverError      = 0x1405EC080ULL;
 constexpr uintptr_t kAddrDxRendererDriverErrorEnd   = 0x1405EC51FULL;
-
-
-using ProfileOptionGetFloatFn = float(__fastcall*)(void* catMap, const char* key, float fallback);
-using SettingsGetContainerFn = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
 
 std::atomic<bool>     g_installed{false};
 ru::NoDestruct<SafetyHookInline> g_createDXGIFactoryHook{};
@@ -376,20 +367,13 @@ void RequestInitialBootFocusIfNeeded(HWND hwnd) noexcept {
 }
 
 
-bool IsGameWindowForeground(HWND hwnd) noexcept {
-    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
+bool IsWindowInCurrentProcess(HWND target) noexcept {
+    if (!target) {
         return false;
     }
-    const HWND fg = GetForegroundWindow();
-    if (!fg) {
-        return false;
-    }
-    if (fg == hwnd) {
-        return true;
-    }
-    DWORD fgPid = 0u;
-    GetWindowThreadProcessId(fg, &fgPid);
-    return (fgPid == GetCurrentProcessId());
+    DWORD pid = 0u;
+    GetWindowThreadProcessId(target, &pid);
+    return (pid == GetCurrentProcessId());
 }
 
 void ClearPendingAsyncWindowPos() noexcept;
@@ -510,7 +494,7 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 g_installed.load(std::memory_order_acquire) &&
                 IsWindow(hwnd) &&
                 !IsIconic(hwnd) &&
-                !IsGameWindowForeground(hwnd)) {
+                !ru::state::IsGameWindowForeground()) {
                 ClearPendingAsyncWindowPos();
                 EnsureFullscreenTaskbarStyleOnOwnerThread(hwnd);
                 ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
@@ -521,10 +505,12 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     switch (msg) {
         case WM_ACTIVATEAPP:
             if (wParam != FALSE) {
+                ru::state::SetGameWindowForeground(!IsIconic(hwnd));
                 NotifyAntiLag2WindowActive(true);
                 g_pendingFullscreenMinimize.store(false, std::memory_order_release);
                 g_initialBootFocusDone.store(true, std::memory_order_release);
             } else {
+                ru::state::SetGameWindowForeground(false);
                 NotifyAntiLag2WindowActive(false);
                 const Config cfg = ru::Config::Get();
                 if (cfg.windowMode == WindowMode::Fullscreen &&
@@ -535,6 +521,28 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                         PostMessageW(hwnd, WM_NULL, 0, 0);
                     }
                 }
+            }
+            break;
+        case WM_ACTIVATE: {
+            const bool minimized = (HIWORD(wParam) != 0u);
+            if (LOWORD(wParam) != WA_INACTIVE && !minimized) {
+                ru::state::SetGameWindowForeground(true);
+                NotifyAntiLag2WindowActive(true);
+            } else if (minimized || !IsWindowInCurrentProcess(reinterpret_cast<HWND>(lParam))) {
+                ru::state::SetGameWindowForeground(false);
+            }
+            break;
+        }
+        case WM_KILLFOCUS: {
+            const HWND nextHwnd = reinterpret_cast<HWND>(wParam);
+            if (nextHwnd != nullptr && !IsWindowInCurrentProcess(nextHwnd)) {
+                ru::state::SetGameWindowForeground(false);
+            }
+            break;
+        }
+        case WM_SIZE:
+            if (wParam == SIZE_MINIMIZED) {
+                ru::state::SetGameWindowForeground(false);
             }
             break;
         case WM_NCDESTROY: {
@@ -548,6 +556,7 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 g_subclassedHwnd    = nullptr;
                 g_origGameWndProc   = nullptr;
                 g_subclassedUnicode = false;
+                ru::state::SetGameWindowForeground(false);
                 NotifyAntiLag2WindowActive(true);
             }
             ReleaseSRWLockExclusive(&g_wndProcLock);
@@ -593,6 +602,9 @@ void EnsureGameWindowSubclassed(HWND hwnd) noexcept {
             g_origGameWndProc   = reinterpret_cast<WNDPROC>(prev);
             g_subclassedUnicode = isUnicode;
             ru::state::SetGameWindowHwnd(hwnd);
+            const HWND fg = GetForegroundWindow();
+            ru::state::SetGameWindowForeground(
+                !IsIconic(hwnd) && (fg == hwnd || IsWindowInCurrentProcess(fg)));
             ru::log::Debug(
                 "DisplayHub: Subclassed game HWND 0x%p WndProc (%s) for Photo Mode raw mouse input.",
                 static_cast<void*>(hwnd),
@@ -626,44 +638,13 @@ HWND ResolveGameWindowHwnd() noexcept {
 bool TryReadGstRenderResolutionSeh(uint32_t& outWidth, uint32_t& outHeight) noexcept {
     outWidth  = 0;
     outHeight = 0;
-    if (!ru::mem::IsMainExecutableRivalsX64()) {
-        return false;
-    }
-
-    static constexpr uint8_t kSigGetFloat[16] = {
-        0x40, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0xC7,
-        0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
-    };
-
-    if (!ru::hooks::VerifyFunctionPdata(kAddrProfileOptionGetFloat, kAddrProfileOptionGetFloatEnd, "ProfileOptionsCategory::getFloat", true) ||
-        !ru::mem::IsMemoryReadable(kAddrProfileOptionGetFloat, sizeof(kSigGetFloat)) ||
-        std::memcmp(reinterpret_cast<const void*>(kAddrProfileOptionGetFloat), kSigGetFloat, sizeof(kSigGetFloat)) != 0) {
-        return false;
-    }
-
-    // Validate ProfileOptionsManager and GstRender hash-table header BEFORE calling
-    // ProfileOptionsCategory::getFloat (acquires CS; SEH unwind skips unlock under /EHs).
-    uintptr_t mgr = 0;
-    if (!ru::seh::SafeReadPtr(kProfileOptionsMgrGlobalPtr, mgr) ||
-        !ru::seh::IsPlausibleAlignedPtr(mgr, 8u)) {
-        return false;
-    }
-    // Category 1 = GstRender (mgr + 1*0x60 + 0x10 = mgr + 0x70, verified @ 0x1402A984A & 0x140984337).
-    const uintptr_t gstRenderAddr = mgr + 0x70ULL;
-    uintptr_t bucketsPtr = 0;
-    uint32_t bucketCount = 0;
-    if (!ru::seh::SafeReadPtr(gstRenderAddr + 0x38ULL, bucketsPtr) ||
-        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
-        !ru::seh::SafeReadU32(gstRenderAddr + 0x40ULL, bucketCount) ||
-        bucketCount == 0u || bucketCount > 65536u) {
-        return false;
-    }
-
-    auto getFloat = reinterpret_cast<ProfileOptionGetFloatFn>(kAddrProfileOptionGetFloat);
-    void* const gstRenderMap = reinterpret_cast<void*>(gstRenderAddr);
-    const float w = getFloat(gstRenderMap, "ResolutionWidth", 0.0f);
-    const float h = getFloat(gstRenderMap, "ResolutionHeight", 0.0f);
-    if (std::isfinite(w) && std::isfinite(h) && w >= 320.0f && h >= 200.0f && w <= 16384.0f && h <= 16384.0f) {
+    float w = 0.0f;
+    float h = 0.0f;
+    if (ru::frostbite::QueryProfileOptionFloatSeh(
+            ru::frostbite::kOffProfileOptionsGstRender, "ResolutionWidth", 0.0f, w) &&
+        ru::frostbite::QueryProfileOptionFloatSeh(
+            ru::frostbite::kOffProfileOptionsGstRender, "ResolutionHeight", 0.0f, h) &&
+        std::isfinite(w) && std::isfinite(h) && w >= 320.0f && h >= 200.0f && w <= 16384.0f && h <= 16384.0f) {
         outWidth  = static_cast<uint32_t>(std::lround(w));
         outHeight = static_cast<uint32_t>(std::lround(h));
         return true;
@@ -675,25 +656,8 @@ bool SyncDxDisplaySettingsResolutionSeh(uint32_t& ioWidth, uint32_t& ioHeight, b
     if (!ru::mem::IsMainExecutableRivalsX64()) {
         return false;
     }
-    // Validate SettingsManager and its hash-table header (+0xA8 buckets, +0xB0 bucketCount)
-    // BEFORE calling SettingsManager::getContainer (acquires +0x40 CS; SEH unwind skips unlock under /EHs).
-    uintptr_t settingsMgr = 0;
-    uintptr_t bucketsPtr  = 0;
-    uint32_t bucketCount  = 0;
-    if (!ru::seh::SafeReadPtr(kSettingsManagerSingleton, settingsMgr) ||
-        !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
-        !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
-        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
-        !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
-        bucketCount == 0u || bucketCount > 65536u) {
-        return false;
-    }
-
-    auto getContainer = reinterpret_cast<SettingsGetContainerFn>(kAddrSettingsGetContainer);
-    auto* dxDisp = static_cast<uint8_t*>(
-        getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoDxDisplaySettings)));
-    const auto addr = reinterpret_cast<uintptr_t>(dxDisp);
-    if (!ru::seh::IsPlausibleAlignedPtr(addr, 8u)) {
+    const uintptr_t addr = ru::frostbite::QuerySettingsContainerSafe(kClassInfoDxDisplaySettings);
+    if (addr == 0u) {
         return false;
     }
 
@@ -1523,7 +1487,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         !g_isSwapChainExclusive.load(std::memory_order_acquire) &&
         g_pendingFullscreenMinimize.load(std::memory_order_acquire) &&
         cachedHwnd && IsWindow(cachedHwnd) && !IsIconic(cachedHwnd) &&
-        !IsGameWindowForeground(cachedHwnd)) {
+        !ru::state::IsGameWindowForeground()) {
         // Frostbite's presentScreens (0x1405ECCBD) just exited exclusive fullscreen on focus loss
         // without minimizing (MakeWindowAssociation(hwnd, 7) suppresses DXGI auto-minimize).
         // Wake Hooked_GameWndProc on the window owner thread to minimize cleanly to the taskbar.
@@ -1582,7 +1546,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         (Flags & DXGI_PRESENT_ALLOW_TEARING) == 0u &&
         g_swapChainAllowTearing.load(std::memory_order_acquire) &&
         !g_isSwapChainExclusive.load(std::memory_order_acquire) &&
-        IsGameWindowForeground(cachedHwnd)) {
+        ru::state::IsGameWindowForeground()) {
         Flags |= DXGI_PRESENT_ALLOW_TEARING;
         addedTearingFlag = true;
         if (!g_loggedTearingPresent.exchange(true, std::memory_order_relaxed)) {

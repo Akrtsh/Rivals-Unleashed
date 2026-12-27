@@ -3,6 +3,7 @@
 
 #include "core/Callbacks.h"
 #include "core/Logger.h"
+#include "core/Time.h"
 
 #include <windows.h>
 
@@ -18,6 +19,18 @@
 #include <vector>
 
 namespace ru::display {
+
+bool CompileHlslShader(
+    const char* logTag,
+    const char* source,
+    size_t sourceLen,
+    const char* sourceName,
+    const char* entryPoint,
+    const char* target,
+    ID3DBlob*& outBlob,
+    const D3D_SHADER_MACRO* defines = nullptr,
+    uint32_t flags = kD3dCompileOptLevel3) noexcept;
+
 namespace {
 
 using FnD3DCompile = HRESULT(WINAPI*)(
@@ -581,11 +594,8 @@ void LoadShaderCacheAtInit(ShaderCacheState* state) noexcept {
         return;
     }
 
-    LARGE_INTEGER freq{};
-    LARGE_INTEGER t0{};
-    LARGE_INTEGER t1{};
-    (void)QueryPerformanceFrequency(&freq);
-    (void)QueryPerformanceCounter(&t0);
+    const int64_t freq = ru::time::QpcFreq();
+    const int64_t t0 = ru::time::NowQpc();
 
     try {
         const std::wstring modPath = BuildShaderCachePathInModuleDir();
@@ -605,10 +615,10 @@ void LoadShaderCacheAtInit(ShaderCacheState* state) noexcept {
             }
         }
         if (ok && loaded > 0u) {
-            (void)QueryPerformanceCounter(&t1);
-            const double ms = (freq.QuadPart > 0)
-                                  ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
-                                     static_cast<double>(freq.QuadPart))
+            const int64_t t1 = ru::time::NowQpc();
+            const double ms = (freq > 0)
+                                  ? (static_cast<double>(t1 - t0) * 1000.0 /
+                                     static_cast<double>(freq))
                                   : 0.0;
             log::Debug("D3d11Helpers: loaded %u cached DXBC shader(s) from disk (%.2f ms).", loaded, ms);
         }
@@ -1849,6 +1859,40 @@ bool InvertMat4d(const double inM[4][4], double outInv[4][4]) noexcept {
         }
     }
     return true;
+}
+
+void BakeUvToPrevReprojRows(
+    const double currToPrev[4][4],
+    float outX[4],
+    float outY[4],
+    float outZ[4],
+    float outW[4]) noexcept {
+    static constexpr double kUvToNdc[4][4] = {
+        { 2.0,  0.0, 0.0, 0.0},
+        { 0.0, -2.0, 0.0, 0.0},
+        { 0.0,  0.0, 1.0, 0.0},
+        {-1.0,  1.0, 0.0, 1.0},
+    };
+    static constexpr double kClipToUvW[4][4] = {
+        {0.5,  0.0, 0.0, 0.0},
+        {0.0, -0.5, 0.0, 0.0},
+        {0.0,  0.0, 0.0, 0.0},
+        {0.5,  0.5, 1.0, 0.0},
+    };
+    double uvTmp[4][4]{};
+    double uvToPrev[4][4]{};
+    MulMat4d(kUvToNdc, currToPrev, uvTmp);
+    MulMat4d(uvTmp, kClipToUvW, uvToPrev);
+    for (int c = 0; c < 3; ++c) {
+        outX[c] = static_cast<float>(uvToPrev[0][c]);
+        outY[c] = static_cast<float>(uvToPrev[1][c]);
+        outZ[c] = static_cast<float>(uvToPrev[2][c]);
+        outW[c] = static_cast<float>(uvToPrev[3][c]);
+    }
+    outX[3] = 0.0f;
+    outY[3] = 0.0f;
+    outZ[3] = 0.0f;
+    outW[3] = 0.0f;
 }
 
 } // namespace ru::display

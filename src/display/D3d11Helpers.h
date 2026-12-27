@@ -37,6 +37,30 @@ RuVsFullscreenOut VS_FullscreenTriangleUv(uint vid : SV_VertexID) {
 }
 )";
 
+inline constexpr char kHlslSanitizeHdr[] = R"(
+float3 RuSanitizeHdr(float3 c, float maxVal) {
+    c = (isfinite(c)) ? c : 0.0f;
+    return clamp(c, 0.0f, maxVal);
+}
+)";
+
+inline constexpr char kHlslInterleavedGradientNoise[] = R"(
+float RuInterleavedGradientNoise(float2 pixelPos) {
+    return frac(52.9829189f * frac(dot(pixelPos, float2(0.06711056f, 0.00583715f))));
+}
+)";
+
+inline constexpr char kHlslSrgbConversion[] = R"(
+float3 RuSrgbToLinear(float3 c) {
+    c = max(c, 0.0f);
+    return lerp(c / 12.92f, pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f), step(0.04045f, c));
+}
+float3 RuLinearToSrgb(float3 c) {
+    c = max(c, 0.0f);
+    return lerp(c * 12.92f, 1.055f * pow(max(c, 0.0f), 1.0f / 2.4f) - 0.055f, step(0.0031308f, c));
+}
+)";
+
 inline D3D11_VIEWPORT MakeViewport(uint32_t width, uint32_t height) noexcept {
     D3D11_VIEWPORT vp{};
     vp.Width    = static_cast<float>(width);
@@ -48,6 +72,37 @@ inline D3D11_VIEWPORT MakeViewport(uint32_t width, uint32_t height) noexcept {
 // Double-precision 4x4 row-major matrix multiplication (C = A * B) and Gauss-Jordan inversion.
 void MulMat4d(const double A[4][4], const double B[4][4], double C[4][4]) noexcept;
 bool InvertMat4d(const double inM[4][4], double outInv[4][4]) noexcept;
+
+// Pre-bakes M_uv = UvToNdc * currToPrev * ClipToUvW into float4 rows so shaders compute
+// [prevU*w, prevV*w, prevW] = u*outX + v*outY + depth*outZ + outW.
+void BakeUvToPrevReprojRows(
+    const double currToPrev[4][4],
+    float outX[4],
+    float outY[4],
+    float outZ[4],
+    float outW[4]) noexcept;
+
+// Unbinds up to MaxRtvs OM render targets around CopyResource and restores them.
+template <UINT MaxRtvs = 3u>
+inline void CopyResourceWithOmUnbind(
+    ID3D11DeviceContext* ctx,
+    ID3D11Resource* dst,
+    ID3D11Resource* src) noexcept {
+    if (ctx == nullptr || dst == nullptr || src == nullptr) {
+        return;
+    }
+    ID3D11RenderTargetView* prevRtvs[MaxRtvs]{};
+    ID3D11DepthStencilView* prevDsv = nullptr;
+    ID3D11RenderTargetView* nullRtvs[MaxRtvs]{};
+    ctx->OMGetRenderTargets(MaxRtvs, prevRtvs, &prevDsv);
+    ctx->OMSetRenderTargets(MaxRtvs, nullRtvs, nullptr);
+    ctx->CopyResource(dst, src);
+    ctx->OMSetRenderTargets(MaxRtvs, prevRtvs, prevDsv);
+    for (UINT i = 0u; i < MaxRtvs; ++i) {
+        SafeRelease(prevRtvs[i]);
+    }
+    SafeRelease(prevDsv);
+}
 
 // Shortest Euclidean distance from UV point (u, v) to axis-aligned box [uvMin, uvMax].
 inline float UvDistToBox(float u, float v, const float uvMin[2], const float uvMax[2]) noexcept {
@@ -185,20 +240,6 @@ struct SavedConstantBuffers {
         }
     }
 };
-
-// Compiles an HLSL shader using dynamically resolved D3DCompile from d3dcompiler_47/46/43.dll.
-// Zero static d3dcompiler import dependency; caches DXBC bytecode in memory and deduplicates
-// in-flight background compilations.
-bool CompileHlslShader(
-    const char* logTag,
-    const char* source,
-    size_t sourceLen,
-    const char* sourceName,
-    const char* entryPoint,
-    const char* target,
-    ID3DBlob*& outBlob,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3) noexcept;
 
 // Enqueues an HLSL shader for background precompilation into the in-memory DXBC cache.
 void PrecompileHlslShaderAsync(

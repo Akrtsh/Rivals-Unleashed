@@ -84,15 +84,11 @@ float ComputeCascadeAlpha(float3 shadowPos) {
     return min(fade.z, min(fade.x, fade.y));
 }
 
-float InterleavedGradientNoise(float2 px) {
-    return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715))));
-}
-
 float TemporalIgnPhase(float2 px) {
 #if RU_TEMPORAL_TAA
-    return frac(InterleavedGradientNoise(px) + float(g_temporalPhase & 15u) * 0.61803399);
+    return frac(RuInterleavedGradientNoise(px) + float(g_temporalPhase & 15u) * 0.61803399);
 #else
-    return InterleavedGradientNoise(px);
+    return RuInterleavedGradientNoise(px);
 #endif
 }
 

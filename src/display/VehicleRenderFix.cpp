@@ -97,10 +97,8 @@ bool ReadVehicleShScaleInfoSeh(
     void* renderBatch,
     void* snap,
     uintptr_t& outShPtr,
-    float& outScale,
     float (&outSaved)[12]) noexcept {
     outShPtr = 0u;
-    outScale = 1.0f;
     const uintptr_t batchAddr = reinterpret_cast<uintptr_t>(renderBatch);
     const uintptr_t snapAddr  = reinterpret_cast<uintptr_t>(snap);
     if (!ru::seh::IsPlausibleUserPtr(batchAddr) || !ru::seh::IsPlausibleUserPtr(snapAddr)) {
@@ -125,11 +123,9 @@ bool ReadVehicleShScaleInfoSeh(
         }
         std::memcpy(outSaved, reinterpret_cast<const void*>(shPtr), sizeof(outSaved));
         outShPtr = shPtr;
-        outScale = scale;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         outShPtr = 0u;
-        outScale = 1.0f;
         return false;
     }
 }
@@ -167,12 +163,11 @@ void __fastcall Hooked_VehicleSubmit_SelectLod(
     // VehicleRenderHandler::selectLod scales *(float**)(snap+0x60) in place on every pass.
     // Deduplicate per frame epoch so multi-pass views (envmap/planar/main) do not apply scale^N.
     uintptr_t shPtr = 0u;
-    float shScale = 1.0f;
     float savedSh[12]{};
     bool restoreShAfter = false;
     bool checkRecordSh  = false;
     const uint64_t epoch = g_shDedupFrameEpoch.load(std::memory_order_acquire);
-    if (ReadVehicleShScaleInfoSeh(renderBatch, snap, shPtr, shScale, savedSh)) {
+    if (ReadVehicleShScaleInfoSeh(renderBatch, snap, shPtr, savedSh)) {
         bool alreadyScaled = false;
         {
             ru::SrwSharedLock lock(g_shDedupLock);

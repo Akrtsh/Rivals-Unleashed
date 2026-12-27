@@ -2,6 +2,8 @@
 #include "display/MotionVectorsInternal.h"
 #include "display/MotionVectorsShaders.h"
 
+#include <string>
+
 namespace ru::display::mv_detail {
 
 PrimEntityTable                      g_primTable{};
@@ -11,6 +13,7 @@ SRWLOCK                              g_gpuLock = SRWLOCK_INIT;
 ru::NoDestruct<ViewResourcePool>     g_viewPool{};
 ru::NoDestruct<ShaderAssets>         g_shaders{};
 std::atomic<bool>                    g_precompileStarted{false};
+std::atomic<bool>                    g_hasActiveResources{false};
 
 bool IsMotionVectorsActive() noexcept {
     return !g_shuttingDown.load(std::memory_order_acquire) &&
@@ -149,6 +152,10 @@ void ReleaseViewGpuResources(PerViewResources& v, bool clearFrozenSnapshot = tru
     v.height                  = 0u;
     v.valid                   = false;
     v.historyReset            = true;
+    const uint32_t viewIdx = static_cast<uint32_t>(&v - g_viewPool->views);
+    if (viewIdx < kMaxViews) {
+        PublishViewStatusAtomic(viewIdx, false, true, false, 0u, 0u);
+    }
     ReleaseDebugSrvs(v.debugSrvs);
     if (clearFrozenSnapshot) {
         v.hasFrozenSnapshot    = false;
@@ -197,6 +204,8 @@ void ReleaseAllShaderAssets() noexcept {
     }
     SafeRelease(g_shaders->cbCamMv);
     SafeRelease(g_shaders->cbReactive);
+    g_shaders->cachedReactiveCb    = ReactiveCB{};
+    g_shaders->hasCachedReactiveCb = false;
     SafeRelease(g_shaders->cbView);
     SafeRelease(g_shaders->cbComposite);
     SafeRelease(g_shaders->cbCompositeSmall);
@@ -220,6 +229,12 @@ void ReleaseAllShaderAssets() noexcept {
 }
 
 void ReleaseInactiveResources() noexcept {
+    if (!g_hasActiveResources.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!g_hasActiveResources.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
     ClearDrawCaptureRegistry();
     AcquireSRWLockExclusive(&g_gpuLock);
     for (uint32_t i = 0u; i < kMaxViews; ++i) {
@@ -294,26 +309,27 @@ void StartAsyncShaderPrecompile() noexcept {
             src, len, name, ep, "vs_5_0", defs);
     };
 
-    prePlain(kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u, "FullscreenVs.hlsl", "VS_FullscreenTriangle", "vs_5_0");
+    std::string reactivePrefix;
+    reactivePrefix.reserve(sizeof(kHlslSanitizeHdr) + sizeof(kHlslReactiveCommon));
+    reactivePrefix.append(kHlslSanitizeHdr, sizeof(kHlslSanitizeHdr) - 1u);
+    reactivePrefix.append(kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u);
+
     prePlain(kHlslCameraMv, sizeof(kHlslCameraMv) - 1u, "CamMvVs.hlsl", "VS_CameraMotionVectors", "vs_5_0");
     prePlain(kHlslCameraMv, sizeof(kHlslCameraMv) - 1u, "CamMvPs.hlsl", "PS_CameraMotionVectors", "ps_5_0");
     for (uint32_t half = 0u; half < 2u; ++half) {
         const D3D_SHADER_MACRO m[] = { {"HALF_RES", half ? "1" : "0"}, {nullptr, nullptr} };
         PrecompileHlslShaderWithPrefixAsync(
-            "MotionVectors", kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u,
+            "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
             kHlslReactiveSnapCs, sizeof(kHlslReactiveSnapCs) - 1u, "ReactiveSnapCs.hlsl", "CS_ReactiveSnapshot", "cs_5_0", m);
         PrecompileHlslShaderWithPrefixAsync(
-            "MotionVectors", kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u,
+            "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
             kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiff", "cs_5_0", m);
         PrecompileHlslShaderWithPrefixAsync(
-            "MotionVectors", kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u,
+            "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
             kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiffAndSnap", "cs_5_0", m);
         PrecompileHlslShaderWithPrefixAsync(
-            "MotionVectors", kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u,
+            "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
             kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveAccum", "cs_5_0", m);
-        PrecompileHlslShaderWithPrefixAsync(
-            "MotionVectors", kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u,
-            kHlslReactive, sizeof(kHlslReactive) - 1u, "ReactivePs.hlsl", "PS_ReactiveAccum", "ps_5_0", m);
     }
 
     for (uint32_t half = 0u; half < 2u; ++half) {
@@ -444,24 +460,20 @@ bool EnsureShadersReady(ID3D11Device* dev) noexcept {
     const D3D_SHADER_MACRO mShell0[] = { {"DEPTH_SHELL", "0"}, {nullptr, nullptr} };
     const D3D_SHADER_MACRO mShell1[] = { {"DEPTH_SHELL", "1"}, {nullptr, nullptr} };
 
+    std::string reactivePrefix;
+    reactivePrefix.reserve(sizeof(kHlslSanitizeHdr) + sizeof(kHlslReactiveCommon));
+    reactivePrefix.append(kHlslSanitizeHdr, sizeof(kHlslSanitizeHdr) - 1u);
+    reactivePrefix.append(kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u);
+
     bool ok = true;
-    ok = ok && CompileAndCreateVertexShader(
-        dev, "MotionVectors", kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u,
-        "FullscreenVs.hlsl", "VS_FullscreenTriangle", g_shaders->vsFullscreen);
     ok = ok && CompileAndCreateVertexShader(
         dev, "MotionVectors", kHlslCameraMv, sizeof(kHlslCameraMv) - 1u,
         "CamMvVs.hlsl", "VS_CameraMotionVectors", g_shaders->vsCamMv);
     ok = ok && ps(kHlslCameraMv, sizeof(kHlslCameraMv) - 1u, "CamMvPs.hlsl", "PS_CameraMotionVectors", g_shaders->psCamMv);
-    ok = ok && CompileAndCreatePixelShaderWithPrefix(
-        dev, "MotionVectors", kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u,
-        kHlslReactive, sizeof(kHlslReactive) - 1u, "ReactivePs.hlsl", "PS_ReactiveAccum", g_shaders->psReactiveAccum[0], mHalf0);
-    ok = ok && CompileAndCreatePixelShaderWithPrefix(
-        dev, "MotionVectors", kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u,
-        kHlslReactive, sizeof(kHlslReactive) - 1u, "ReactivePs.hlsl", "PS_ReactiveAccum", g_shaders->psReactiveAccum[1], mHalf1);
     auto csReact = [&](const char* src, size_t len, const char* name, const char* ep,
                        ID3D11ComputeShader*& out, const D3D_SHADER_MACRO* defs) noexcept {
         return CompileAndCreateComputeShaderWithPrefix(
-            dev, "MotionVectors", kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u,
+            dev, "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
             src, len, name, ep, out, defs);
     };
     ok = ok && csReact(kHlslReactiveSnapCs, sizeof(kHlslReactiveSnapCs) - 1u, "ReactiveSnapCs.hlsl", "CS_ReactiveSnapshot", g_shaders->csReactiveSnap[0], mHalf0);
@@ -491,30 +503,10 @@ bool EnsureShadersReady(ID3D11Device* dev) noexcept {
     ok = ok && CreateDepthStencilState(dev, true, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_LESS_EQUAL, g_shaders->dssEqualZero);
     ok = ok && CreateOpaqueBlendState(dev, g_shaders->bsOpaque, 2u);
     if (ok) {
-        D3D11_BLEND_DESC bsMaxDesc{};
-        bsMaxDesc.RenderTarget[0].BlendEnable           = TRUE;
-        bsMaxDesc.RenderTarget[0].SrcBlend              = D3D11_BLEND_ONE;
-        bsMaxDesc.RenderTarget[0].DestBlend             = D3D11_BLEND_ONE;
-        bsMaxDesc.RenderTarget[0].BlendOp               = D3D11_BLEND_OP_MAX;
-        bsMaxDesc.RenderTarget[0].SrcBlendAlpha         = D3D11_BLEND_ONE;
-        bsMaxDesc.RenderTarget[0].DestBlendAlpha        = D3D11_BLEND_ONE;
-        bsMaxDesc.RenderTarget[0].BlendOpAlpha          = D3D11_BLEND_OP_MAX;
-        bsMaxDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        ok = SUCCEEDED(dev->CreateBlendState(&bsMaxDesc, &g_shaders->bsMax));
-    }
-    if (ok) {
         // Small negative depth bias absorbs FP32/FP64 rounding against the G-Buffer
         // depth pass without pulling geometry across occluders. Cull none preserves
         // two-sided foliage, damaged car panels, and emitter quads.
-        D3D11_RASTERIZER_DESC rsDesc{};
-        rsDesc.FillMode              = D3D11_FILL_SOLID;
-        rsDesc.CullMode              = D3D11_CULL_NONE;
-        rsDesc.FrontCounterClockwise = TRUE;
-        rsDesc.DepthBias             = -32;
-        rsDesc.DepthBiasClamp        = -2e-4f;
-        rsDesc.SlopeScaledDepthBias  = -1.0f;
-        rsDesc.DepthClipEnable       = TRUE;
-        ok = SUCCEEDED(dev->CreateRasterizerState(&rsDesc, &g_shaders->rsCullNone));
+        ok = CreateCullNoneRasterizerState(dev, true, g_shaders->rsCullNone, -32, -2e-4f, -1.0f);
     }
     ok = ok && CreateClampSampler(dev, true, g_shaders->sampLinearClamp);
 
@@ -535,9 +527,38 @@ bool EnsureShadersReady(ID3D11Device* dev) noexcept {
         }
     }
 
+    if (!g_shaders->typedR8UavLoadSupported) {
+        ok = ok && CompileAndCreateVertexShader(
+            dev, "MotionVectors", kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u,
+            "FullscreenVs.hlsl", "VS_FullscreenTriangle", g_shaders->vsFullscreen);
+        ok = ok && CompileAndCreatePixelShaderWithPrefix(
+            dev, "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
+            kHlslReactive, sizeof(kHlslReactive) - 1u, "ReactivePs.hlsl", "PS_ReactiveAccum", g_shaders->psReactiveAccum[0], mHalf0);
+        ok = ok && CompileAndCreatePixelShaderWithPrefix(
+            dev, "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
+            kHlslReactive, sizeof(kHlslReactive) - 1u, "ReactivePs.hlsl", "PS_ReactiveAccum", g_shaders->psReactiveAccum[1], mHalf1);
+        if (ok) {
+            D3D11_BLEND_DESC bsMaxDesc{};
+            bsMaxDesc.RenderTarget[0].BlendEnable           = TRUE;
+            bsMaxDesc.RenderTarget[0].SrcBlend              = D3D11_BLEND_ONE;
+            bsMaxDesc.RenderTarget[0].DestBlend             = D3D11_BLEND_ONE;
+            bsMaxDesc.RenderTarget[0].BlendOp               = D3D11_BLEND_OP_MAX;
+            bsMaxDesc.RenderTarget[0].SrcBlendAlpha         = D3D11_BLEND_ONE;
+            bsMaxDesc.RenderTarget[0].DestBlendAlpha        = D3D11_BLEND_ONE;
+            bsMaxDesc.RenderTarget[0].BlendOpAlpha          = D3D11_BLEND_OP_MAX;
+            bsMaxDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            ok = SUCCEEDED(dev->CreateBlendState(&bsMaxDesc, &g_shaders->bsMax));
+        }
+        if (!ok) {
+            ReleaseAllShaderAssets();
+            return false;
+        }
+    }
+
     dev->AddRef();
     g_shaders->dev      = dev;
     g_shaders->compiled = true;
+    g_hasActiveResources.store(true, std::memory_order_release);
     return true;
 }
 
@@ -629,6 +650,7 @@ bool EnsurePerViewTargets(
         v.dev    = dev;
         v.width  = width;
         v.height = height;
+        g_hasActiveResources.store(true, std::memory_order_release);
     } else if (v.width != width || v.height != height) {
         // Keep CPU-side frozen pre-pause snapshot and transform map intact across pause resizes / SSAA captures.
         ReleaseViewGpuResources(v, false);
@@ -636,6 +658,7 @@ bool EnsurePerViewTargets(
         v.dev    = dev;
         v.width  = width;
         v.height = height;
+        g_hasActiveResources.store(true, std::memory_order_release);
     }
 
     const size_t slotCount = allowPingPong ? 2u : 1u;
@@ -2554,6 +2577,25 @@ bool ReadReactiveHdrSrvSeh(
 
 using SavedReactiveCsState = SavedCsState<2u, 2u, 1u, 1u, 1u>;
 
+void UploadReactiveCbIfChanged(ID3D11DeviceContext* d3dCtx, const PerViewResources& v) noexcept {
+    ReactiveCB rcb{};
+    rcb.rcpFullFrame[0] = (v.width > 0u) ? (1.0f / static_cast<float>(v.width)) : 0.0f;
+    rcb.rcpFullFrame[1] = (v.height > 0u) ? (1.0f / static_cast<float>(v.height)) : 0.0f;
+    rcb.diffGain        = v.reactiveHalfRes ? 5.0f : 4.0f;
+    rcb.diffThreshold   = v.reactiveHalfRes ? 0.015f : 0.02f;
+    rcb.maxClamp        = 1.0f;
+    rcb.isHalfRes       = v.reactiveHalfRes ? 1u : 0u;
+    rcb.reactiveDims[0] = v.reactiveWidth;
+    rcb.reactiveDims[1] = v.reactiveHeight;
+    if (!g_shaders->hasCachedReactiveCb ||
+        std::memcmp(&g_shaders->cachedReactiveCb, &rcb, sizeof(rcb)) != 0) {
+        if (UpdateDynamicConstantBuffer(d3dCtx, g_shaders->cbReactive, rcb)) {
+            g_shaders->cachedReactiveCb    = rcb;
+            g_shaders->hasCachedReactiveCb = true;
+        }
+    }
+}
+
 bool DispatchReactiveSnapshot(
     ID3D11DeviceContext*      d3dCtx,
     PerViewResources&         v,
@@ -2564,14 +2606,7 @@ bool DispatchReactiveSnapshot(
     }
 
     NotifyMvGpuPass(d3dCtx, 2u, true);
-
-    ReactiveCB rcb{};
-    rcb.rcpFullFrame[0] = (v.width > 0u) ? (1.0f / static_cast<float>(v.width)) : 0.0f;
-    rcb.rcpFullFrame[1] = (v.height > 0u) ? (1.0f / static_cast<float>(v.height)) : 0.0f;
-    rcb.isHalfRes       = v.reactiveHalfRes ? 1u : 0u;
-    rcb.reactiveDims[0] = v.reactiveWidth;
-    rcb.reactiveDims[1] = v.reactiveHeight;
-    UpdateDynamicConstantBuffer(d3dCtx, g_shaders->cbReactive, rcb);
+    UploadReactiveCbIfChanged(d3dCtx, v);
 
     {
         ScopedD3dState<SavedReactiveCsState> saved(d3dCtx);
@@ -2593,7 +2628,7 @@ void DrawReactiveAccumFallbackPs(
     ID3D11ShaderResourceView* preTmSrv,
     ID3D11ShaderResourceView* postSrv) noexcept {
     if (preTmSrv == nullptr || postSrv == nullptr || v.reactiveRtv == nullptr ||
-        g_shaders->vsFullscreen == nullptr) {
+        g_shaders->vsFullscreen == nullptr || g_shaders->bsMax == nullptr) {
         return;
     }
     const size_t halfIdx = v.reactiveHalfRes ? 1u : 0u;
@@ -2602,16 +2637,7 @@ void DrawReactiveAccumFallbackPs(
         return;
     }
 
-    ReactiveCB rcb{};
-    rcb.rcpFullFrame[0] = (v.width > 0u) ? (1.0f / static_cast<float>(v.width)) : 0.0f;
-    rcb.rcpFullFrame[1] = (v.height > 0u) ? (1.0f / static_cast<float>(v.height)) : 0.0f;
-    rcb.diffGain        = v.reactiveHalfRes ? 5.0f : 4.0f;
-    rcb.diffThreshold   = v.reactiveHalfRes ? 0.015f : 0.02f;
-    rcb.maxClamp        = 1.0f;
-    rcb.isHalfRes       = v.reactiveHalfRes ? 1u : 0u;
-    rcb.reactiveDims[0] = v.reactiveWidth;
-    rcb.reactiveDims[1] = v.reactiveHeight;
-    UpdateDynamicConstantBuffer(d3dCtx, g_shaders->cbReactive, rcb);
+    UploadReactiveCbIfChanged(d3dCtx, v);
 
     ID3D11ShaderResourceView* srvs[2] = { preTmSrv, postSrv };
     DrawFullscreenPsPass(
@@ -2651,16 +2677,7 @@ void DispatchReactivePass(
     if (useCs) {
         ScopedD3dState<SavedReactiveCsState> saved(d3dCtx);
 
-        ReactiveCB rcb{};
-        rcb.rcpFullFrame[0] = (v.width > 0u) ? (1.0f / static_cast<float>(v.width)) : 0.0f;
-        rcb.rcpFullFrame[1] = (v.height > 0u) ? (1.0f / static_cast<float>(v.height)) : 0.0f;
-        rcb.diffGain        = v.reactiveHalfRes ? 5.0f : 4.0f;
-        rcb.diffThreshold   = v.reactiveHalfRes ? 0.015f : 0.02f;
-        rcb.maxClamp        = 1.0f;
-        rcb.isHalfRes       = v.reactiveHalfRes ? 1u : 0u;
-        rcb.reactiveDims[0] = v.reactiveWidth;
-        rcb.reactiveDims[1] = v.reactiveHeight;
-        UpdateDynamicConstantBuffer(d3dCtx, g_shaders->cbReactive, rcb);
+        UploadReactiveCbIfChanged(d3dCtx, v);
 
         ID3D11ShaderResourceView* srvs[2] = { preTmSrv, postSrv };
         ID3D11UnorderedAccessView* uavs[2] = { v.reactiveUav, useMrtSnap ? v.preTm2Uav : nullptr };
@@ -2736,11 +2753,7 @@ void StampOpaqueEmittersIntoReactiveBody(
     vp.MaxDepth = 1.0f;
 
     if (v.reactiveHalfRes) {
-        ReactiveCB rcb{};
-        rcb.rcpFullFrame[0] = (v.width > 0u) ? (1.0f / static_cast<float>(v.width)) : 0.0f;
-        rcb.rcpFullFrame[1] = (v.height > 0u) ? (1.0f / static_cast<float>(v.height)) : 0.0f;
-        rcb.isHalfRes       = 1u;
-        UpdateDynamicConstantBuffer(d3dCtx, g_shaders->cbReactive, rcb);
+        UploadReactiveCbIfChanged(d3dCtx, v);
 
         d3dCtx->OMSetRenderTargets(1u, &v.reactiveRtv, nullptr);
         d3dCtx->OMSetDepthStencilState(g_shaders->dssDisabled, 0u);

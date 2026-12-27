@@ -17,8 +17,6 @@ struct FsrVersionSlot {
 };
 
 struct FsrDx12CapabilityReport {
-    bool           hasDx12Device  = false;
-    bool           hasUpscalerDll = false;
     FsrVersionSlot fsr3{};
     FsrVersionSlot fsr4{};
     char           reason[128]    = {};

@@ -6,6 +6,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "core/Time.h"
 
 #include <windows.h>
 
@@ -70,7 +71,6 @@ std::atomic<uint32_t>         g_activeHookCalls{0};
 std::atomic<bool>             g_loggedLensFlareScaleOnce{false};
 std::atomic<bool>             g_loggedSkyVisScaleOnce{false};
 
-std::atomic<int64_t>          g_qpcFreq{0};
 std::atomic<int64_t>          g_lastOccUpdateQpc{0};
 std::atomic<uint32_t>         g_idleRetireThreshold{100u};
 double                        g_emaRenderDtSec = 1.0 / 30.0;
@@ -131,23 +131,21 @@ void OnLensFlareOccluderViewport(SafetyHookContext& ctx) {
 }
 
 void UpdateOcclusionIdleThreshold() noexcept {
-    const int64_t freq = g_qpcFreq.load(std::memory_order_acquire);
-    if (freq <= 0) {
+    if (ru::time::QpcFreq() <= 0) {
         return;
     }
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
+    const int64_t nowQpc = ru::time::NowQpc();
     const int64_t prev = g_lastOccUpdateQpc.load(std::memory_order_relaxed);
     if (prev == 0) {
-        g_lastOccUpdateQpc.store(now.QuadPart, std::memory_order_relaxed);
+        g_lastOccUpdateQpc.store(nowQpc, std::memory_order_relaxed);
         return;
     }
-    const double dtSec = static_cast<double>(now.QuadPart - prev) / static_cast<double>(freq);
+    const double dtSec = ru::time::QpcToMs(nowQpc - prev) * 0.001;
     // Ignore sub-millisecond secondary view calls within the same frame.
     if (dtSec < 0.001) {
         return;
     }
-    g_lastOccUpdateQpc.store(now.QuadPart, std::memory_order_relaxed);
+    g_lastOccUpdateQpc.store(nowQpc, std::memory_order_relaxed);
     if (dtSec > 0.25) {
         return;
     }
@@ -262,10 +260,6 @@ void InstallOcclusionScaleFix() {
             "OcclusionScaleFix::SkyVisibilityViewport");
     }
 
-    LARGE_INTEGER freq{};
-    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-        g_qpcFreq.store(freq.QuadPart, std::memory_order_release);
-    }
     g_lastOccUpdateQpc.store(0, std::memory_order_relaxed);
     g_emaRenderDtSec = 1.0 / 30.0;
     g_idleRetireThreshold.store(100u, std::memory_order_release);

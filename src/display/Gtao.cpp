@@ -101,7 +101,7 @@ constexpr uint32_t kMaxSavedHbaoViews = 8u;
 using FnAssetRelease = void(__fastcall*)(void*);
 
 // Verified Frostbite WorldRendererView / Dx11RenderContext / Dx11RenderTarget / Dx11Texture offsets:
-constexpr uintptr_t kOffViewGB0Tex          = 0x0150ULL; // Dx11Texture* (world normal .xyz, smoothness .w)
+constexpr uintptr_t kOffViewGB0Tex          = ru::frostbite::render::kOffViewGBuffer0Tex; // Dx11Texture* (world normal .xyz, smoothness .w)
 constexpr uintptr_t kOffViewGB1Tex          = 0x0158ULL; // Dx11Texture* (sqrt diffuse albedo .xyz, spec .w)
 constexpr uintptr_t kOffViewIndex           = ru::frostbite::render::kOffViewIndex; // uint32_t viewIndex
 
@@ -264,10 +264,8 @@ struct GtaoStaticResources {
     ID3D11Buffer*             cbGtao            = nullptr;
     ID3D11SamplerState*       pointClamp        = nullptr;
     ID3D11SamplerState*       linearClamp       = nullptr;
-    ID3D11RasterizerState*    rs                = nullptr;
-    ID3D11DepthStencilState*  ds                = nullptr;
+    FullscreenPassStates      passStates{};
     ID3D11BlendState*         bsMultiply        = nullptr;
-    ID3D11BlendState*         bsOpaque          = nullptr;
     ID3D11Texture2D*          blackTex          = nullptr;
     ID3D11ShaderResourceView* blackSrv          = nullptr;
     ID3D11Texture2D*          hilbertLutTex     = nullptr;
@@ -278,10 +276,8 @@ struct GtaoStaticResources {
         SafeRelease(hilbertLutTex);
         SafeRelease(blackSrv);
         SafeRelease(blackTex);
-        SafeRelease(bsOpaque);
         SafeRelease(bsMultiply);
-        SafeRelease(ds);
-        SafeRelease(rs);
+        passStates.Release();
         SafeRelease(linearClamp);
         SafeRelease(pointClamp);
         SafeRelease(cbGtao);
@@ -424,9 +420,7 @@ std::shared_ptr<GtaoStaticResources> CreateStaticResources(ID3D11Device* dev) no
         CreateDynamicConstantBuffer(dev, sizeof(GtaoCB), s->cbGtao) &&
         CreateClampSampler(dev, false, s->pointClamp) &&
         CreateClampSampler(dev, true, s->linearClamp) &&
-        CreateCullNoneRasterizerState(dev, true, s->rs) &&
-        CreateDepthStencilState(dev, false, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_ALWAYS, s->ds) &&
-        CreateOpaqueBlendState(dev, s->bsOpaque, 1u);
+        s->passStates.Create(dev, true);
 
     if (ok) {
         // Hardware multiplicative composite onto m_hdrSceneRt (DestColor * SrcColor, preserving DestAlpha)
@@ -988,10 +982,10 @@ bool RenderGtao(const GtaoDrawInputs& in) noexcept {
     in.d3dCtx->DSSetShader(nullptr, nullptr, 0);
     in.d3dCtx->IASetInputLayout(nullptr);
     in.d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    in.d3dCtx->RSSetState(stat->rs);
-    in.d3dCtx->OMSetDepthStencilState(stat->ds, 0);
+    in.d3dCtx->RSSetState(stat->passStates.rs);
+    in.d3dCtx->OMSetDepthStencilState(stat->passStates.dss, 0);
     constexpr float kBlendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    in.d3dCtx->OMSetBlendState(in.multiplyBlend ? stat->bsMultiply : stat->bsOpaque, kBlendFactor, 0xFFFFFFFFU);
+    in.d3dCtx->OMSetBlendState(in.multiplyBlend ? stat->bsMultiply : stat->passStates.bs, kBlendFactor, 0xFFFFFFFFU);
 
     in.d3dCtx->VSSetShader(stat->vs, nullptr, 0);
     in.d3dCtx->PSSetShader(stat->psComposite, nullptr, 0);

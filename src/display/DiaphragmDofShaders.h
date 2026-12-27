@@ -67,30 +67,13 @@ float ComputeSignedRadiusPx(float rawZ)
 // Gentle HDR firefly & NaN clamp (keeps bright headlights/taillights/glints blazing while blocking Inf/NaN)
 float3 SanitizeHdr(float3 c)
 {
-    c = isfinite(c) ? clamp(c, 0.0, 65504.0) : float3(0.0, 0.0, 0.0);
+    c = RuSanitizeHdr(c, 65504.0);
     float peak = max(c.r, max(c.g, c.b));
     if (peak > 128.0)
     {
         c *= (128.0 / peak);
     }
     return c;
-}
-
-float3 SrgbToLinear(float3 c)
-{
-    c = saturate(c);
-    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
-}
-
-float3 LinearToSrgb(float3 c)
-{
-    return max(1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055, 0.0);
-}
-
-// Per-pixel Interleaved Gradient Noise [0..1) used only to break discrete ring stepping at large Near radii
-float InterleavedGradientNoise(float2 p)
-{
-    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
 }
 
 // ----------------------------------------------------------------------------
@@ -144,7 +127,7 @@ float4 EvalPrefilterCore(
         float3 rgb = SanitizeHdr(gSrcHdr.SampleLevel(gPointClamp, uvs[i], 0).rgb);
         if (gTemporalParams.z > 0.5)
         {
-            rgb = SrgbToLinear(rgb);
+            rgb = RuSrgbToLinear(rgb);
         }
         float z     = gLinearZ.SampleLevel(gPointClamp, uvs[i], 0).r;
         float rHalf = ComputeSignedRadiusPx(z) * 0.5;
@@ -347,26 +330,13 @@ float4 PS_DiaphragmGatherFar(VSOut inp) : SV_Target0
     float4 farAcc = float4(0.0, 0.0, 0.0, 0.0);
     float  tapSpacingPx = centerFarR * gRcpRingCount;
     float  farLod       = clamp(log2(max(tapSpacingPx * 1.18, 1.0)), 0.0, maxLod);
-
-    bool   useTempRotF = (gTemporalParams.y > 0.5) && (centerFarR > 1.0);
-    float  jitBlendF   = useTempRotF ? smoothstep(1.0, 2.5, centerFarR) : 0.0;
-    float  ignAF       = frac(InterleavedGradientNoise(inp.pos.xy) + gTemporalParams.x);
-    float  ignRF       = frac(InterleavedGradientNoise(inp.pos.xy + float2(17.0, 31.0)) + gTemporalParams.x * 1.61803399);
-    float  rotAngF     = (ignAF - 0.5) * (6.2831853 / 7.0) * 0.45 * jitBlendF;
-    float  sRotF       = sin(rotAngF);
-    float  cRotF       = cos(rotAngF);
-    float  radJitF     = 1.0 + (ignRF - 0.5) * (gRcpRingCount * 0.75) * jitBlendF;
-    float2 uvScale     = gRcpHalfSize * (centerFarR * radJitF);
+    float2 uvScale      = gRcpHalfSize * centerFarR;
 
     [loop]
     for (int i = 0; i < tapCount; ++i)
     {
-        float4 k       = gKernel[i];
-        float2 baseOff = k.xy;
-        float2 off     = useTempRotF
-            ? float2(baseOff.x * cRotF - baseOff.y * sRotF,
-                     baseOff.x * sRotF + baseOff.y * cRotF)
-            : baseOff;
+        float4 k   = gKernel[i];
+        float2 off = k.xy;
 
         float ceMask = 1.0;
         if (doCatsEye)
@@ -385,7 +355,7 @@ float4 PS_DiaphragmGatherFar(VSOut inp) : SV_Target0
         if (sR > 0.08)
         {
             float3 sRgb      = s.rgb / sR;
-            float  tapDistPx = length(off) * centerFarR * radJitF;
+            float  tapDistPx = length(off) * centerFarR;
             float  reach     = smoothstep(tapDistPx - 1.5, tapDistPx - 0.1, sR + 0.75);
             float  depthGate = saturate(sR / max(centerFarR * 0.65, 0.25));
             float  luma      = dot(sRgb, float3(0.2126, 0.7152, 0.0722));
@@ -446,16 +416,9 @@ float4 PS_DiaphragmGatherNear(VSOut inp) : SV_Target0
     float  nearLod   = clamp(log2(max(tapSpace * 1.15, 1.0)), 0.0, maxLod);
     float  reachSoft = max(1.5, tapSpace * 0.70);
 
-    bool   useTempRotN = (gTemporalParams.y > 0.5);
-    float  jitBlend    = useTempRotN
-        ? max(smoothstep(5.0, 12.0, dilNearR), smoothstep(1.0, 2.5, dilNearR) * 0.75)
-        : smoothstep(5.0, 12.0, dilNearR);
-    float  ignA     = useTempRotN
-        ? frac(InterleavedGradientNoise(inp.pos.xy) + gTemporalParams.x)
-        : InterleavedGradientNoise(inp.pos.xy);
-    float  ignR     = useTempRotN
-        ? frac(InterleavedGradientNoise(inp.pos.xy + float2(17.0, 31.0)) + gTemporalParams.x * 1.61803399)
-        : InterleavedGradientNoise(inp.pos.xy + float2(17.0, 31.0));
+    float  jitBlend = smoothstep(5.0, 12.0, dilNearR);
+    float  ignA     = RuInterleavedGradientNoise(inp.pos.xy);
+    float  ignR     = RuInterleavedGradientNoise(inp.pos.xy + float2(17.0, 31.0));
     float  rotAng   = (ignA - 0.5) * (6.2831853 / 7.0) * 0.55 * jitBlend;
     float  sRot     = sin(rotAng);
     float  cRot     = cos(rotAng);
@@ -574,7 +537,7 @@ float4 PS_Composite(VSOut inp) : SV_Target0
     sharp.rgb      = isfinite(sharp.rgb) ? max(sharp.rgb, 0.0) : float3(0.0, 0.0, 0.0);
     if (gTemporalParams.z > 0.5)
     {
-        sharp.rgb = SrgbToLinear(sharp.rgb);
+        sharp.rgb = RuSrgbToLinear(sharp.rgb);
     }
     float  z       = gLinearZ.SampleLevel(gPointClamp, inp.uv, 0).r;
     float  rFull   = ComputeSignedRadiusPx(z);
@@ -603,7 +566,7 @@ float4 PS_Composite(VSOut inp) : SV_Target0
 
     if (gTemporalParams.w > 0.5)
     {
-        col = LinearToSrgb(col);
+        col = RuLinearToSrgb(col);
     }
     return float4(col, isfinite(sharp.a) ? sharp.a : 1.0);
 }

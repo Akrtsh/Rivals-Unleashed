@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "display/WorldRenderPatches.h"
+#include "display/D3d11Helpers.h"
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -54,7 +56,7 @@ constexpr uint8_t kBytesPrepareViewDecalVolRoDepth[16] = {
     0x88, 0x85, 0x71, 0x02, 0x00, 0x00, // mov byte ptr [rbp + 0x271], al (readOnlyStencil)
 };
 constexpr size_t kOffWorldRendererSettings             = ru::frostbite::render::kOffWorldRendererSettings;
-constexpr size_t kOffWrsReadOnlyDepthEnable            = 0x115ULL;
+constexpr size_t kOffWrsReadOnlyDepthEnable            = ru::frostbite::render::kOffWrsReadOnlyDepthEnable;
 
 // Verified NFS14.exe v1.4.0.0 x64 WorldRenderer::prepareView (.pdata 0x1406CA210..0x1406CD418)
 // legacy SSAO half-res ping-pong allocation (0x1406CC055..0x1406CC336):
@@ -221,8 +223,8 @@ constexpr uint8_t kBytesGetPpsRadialBlurTex[5] = {
 constexpr size_t kOffWrRacingFeatures              = 0x0168ULL;
 constexpr size_t kOffWrDeltaTime                   = ru::frostbite::render::kOffWorldRendererDeltaTime;
 constexpr size_t kOffWrsMotionBlurMaxFrameTime     = 0x0094ULL;
-constexpr size_t kOffWrsMotionBlurEnable           = 0x0106ULL;
-constexpr size_t kOffViewHdr0Tex                   = 0x0108ULL;
+constexpr size_t kOffWrsMotionBlurEnable           = ru::frostbite::render::kOffWrsMotionBlurEnable;
+constexpr size_t kOffViewHdr0Tex                   = ru::frostbite::render::kOffViewHdr0Tex;
 constexpr size_t kOffViewHdr1Tex                   = 0x0110ULL;
 constexpr size_t kOffViewVelocityTex               = 0x01B8ULL;
 constexpr size_t kOffViewVelocityRts               = 0x01C0ULL;
@@ -467,11 +469,10 @@ void ReleaseRadialBlurViewScratch(RadialBlurViewScratch& s) noexcept {
 }
 
 void ReleaseAllRadialBlurScratch() noexcept {
-    AcquireSRWLockExclusive(&g_radialBlurScratch->lock);
+    ru::SrwExclusiveLock lock(g_radialBlurScratch->lock);
     for (uint32_t i = 0u; i < kMaxWorldRendererViews; ++i) {
         ReleaseRadialBlurViewScratch(g_radialBlurScratch->views[i]);
     }
-    ReleaseSRWLockExclusive(&g_radialBlurScratch->lock);
 }
 
 void OnPrepareViewVelocityTargetsMid(SafetyHookContext& ctx) {
@@ -703,19 +704,8 @@ void* PrepareHdr0CopyForRadialBlurSeh(const RadialBlurInvokeParams& p) noexcept 
     }
 
     if (dstD3dTex != nullptr && outDx11Tex != nullptr) {
-        // Briefly unbind OM targets around CopyResource from active HDR 0 RTV.
-        ID3D11RenderTargetView* rtv = nullptr;
-        ID3D11DepthStencilView* dsv = nullptr;
-        d3dCtx->OMGetRenderTargets(1u, &rtv, &dsv);
-        d3dCtx->OMSetRenderTargets(0u, nullptr, nullptr);
-        d3dCtx->CopyResource(dstD3dTex, srcD3dTex);
-        d3dCtx->OMSetRenderTargets(1u, &rtv, dsv);
-        if (rtv != nullptr) {
-            rtv->Release();
-        }
-        if (dsv != nullptr) {
-            dsv->Release();
-        }
+        // Unbind OM target briefly around CopyResource from active HDR 0 RTV.
+        CopyResourceWithOmUnbind<1u>(d3dCtx, dstD3dTex, srcD3dTex);
     } else {
         outDx11Tex = nullptr;
     }

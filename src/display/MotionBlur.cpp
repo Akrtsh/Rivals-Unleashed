@@ -6,6 +6,7 @@
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -21,6 +22,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <string>
 #include <type_traits>
 
 namespace ru::display {
@@ -37,7 +40,7 @@ constexpr size_t kOffWorldRendererRealDeltaTime = 0x0210ULL;
 constexpr size_t kOffWrsMotionBlurScale         = 0x0078ULL;
 constexpr size_t kOffWrsMotionBlurMax           = 0x0080ULL;
 constexpr size_t kOffWrsMotionBlurMaxFrameTime  = 0x0094ULL;
-constexpr size_t kOffWrsMotionBlurEnable        = 0x0106ULL;
+constexpr size_t kOffWrsMotionBlurEnable        = ru::frostbite::render::kOffWrsMotionBlurEnable;
 
 constexpr size_t kOffViewIndex                  = ru::frostbite::render::kOffViewIndex;
 constexpr size_t kOffViewIsCameraCut            = ru::frostbite::render::kOffViewIsCameraCut;
@@ -70,17 +73,15 @@ struct alignas(16) MotionBlurCB {
     float    velScalePx[2]{};
     float    maxBlurPx          = 57.6f;
     float    centerBias         = 0.0f;
-    float    ignTimeOffset      = 0.0f;
     uint32_t maxTiles           = 0u;
+    uint32_t colorFlags         = 0u;
     float    radialParams[4]{};
     float    radialOffsetScaled = 0.0f;
     float    pairThresh2Px      = 4.0f;
     float    pairThresh4Px      = 12.0f;
     float    pairThresh6Px      = 28.0f;
-    uint32_t colorFlags         = 0u;
-    uint32_t padColor[3]{};
 };
-static_assert(sizeof(MotionBlurCB) == 96u && (sizeof(MotionBlurCB) % 16u == 0u), "MotionBlurCB layout mismatch");
+static_assert(sizeof(MotionBlurCB) == 80u && (sizeof(MotionBlurCB) % 16u == 0u), "MotionBlurCB layout mismatch");
 
 struct ShaderAssets {
     ID3D11Device*            dev                = nullptr;
@@ -97,45 +98,110 @@ struct ShaderAssets {
     ID3D11Buffer*            tileArgsInitBuf    = nullptr;
     ID3D11SamplerState*      sampLinearClamp    = nullptr;
     ID3D11SamplerState*      sampPointClamp     = nullptr;
-    ID3D11RasterizerState*   rsCullNone         = nullptr;
-    ID3D11DepthStencilState* dssDisabled        = nullptr;
+    FullscreenPassStates     passStates{};
     ID3D11DepthStencilState* dssScatterLess     = nullptr;
-    ID3D11BlendState*        bsOpaque           = nullptr;
     bool                     compiled           = false;
+
+    void ReleaseAll() noexcept {
+        for (auto*& cs : csTileMinMax) SafeRelease(cs);
+        SafeRelease(vsScatter);
+        SafeRelease(psScatter);
+        SafeRelease(csTileClassify);
+        SafeRelease(vsTileQuad);
+        SafeRelease(vsTileQuadVel);
+        for (auto*& ps : psTier0Copy) SafeRelease(ps);
+        for (size_t p = 0u; p < 4u; ++p) {
+            for (size_t r = 0u; r < 2u; ++r) {
+                for (size_t sr = 0u; sr < 2u; ++sr) {
+                    SafeRelease(psTier1[p][r][sr]);
+                    for (size_t tr = 0u; tr < 2u; ++tr) {
+                        SafeRelease(psTier2[p][r][sr][tr]);
+                    }
+                }
+            }
+        }
+        SafeRelease(cbParams);
+        SafeRelease(tileArgsInitBuf);
+        SafeRelease(sampLinearClamp);
+        SafeRelease(sampPointClamp);
+        passStates.Release();
+        SafeRelease(dssScatterLess);
+        SafeRelease(dev);
+        compiled = false;
+    }
+
+    ~ShaderAssets() noexcept {
+        ReleaseAll();
+    }
+
+    ShaderAssets() = default;
+    ShaderAssets(const ShaderAssets&) = delete;
+    ShaderAssets& operator=(const ShaderAssets&) = delete;
+};
+
+struct ViewGpuTargets {
+    ID3D11Device*              dev             = nullptr;
+    uint32_t                   width           = 0u;
+    uint32_t                   height          = 0u;
+    uint32_t                   tileW           = 0u;
+    uint32_t                   tileH           = 0u;
+
+    ID3D11Texture2D*           tileMaxTex      = nullptr;
+    ID3D11UnorderedAccessView* tileMaxUav      = nullptr;
+    ID3D11ShaderResourceView*  tileMaxSrv      = nullptr;
+
+    ID3D11Texture2D*           tileBoundsTex   = nullptr;
+    ID3D11UnorderedAccessView* tileBoundsUav   = nullptr;
+    ID3D11ShaderResourceView*  tileBoundsSrv   = nullptr;
+
+    ID3D11Texture2D*           halfVelDepthTex = nullptr;
+    ID3D11UnorderedAccessView* halfVelDepthUav = nullptr;
+    ID3D11ShaderResourceView*  halfVelDepthSrv = nullptr;
+
+    ID3D11Texture2D*           scatterMaxTex   = nullptr;
+    ID3D11RenderTargetView*    scatterMaxRtv   = nullptr;
+    ID3D11ShaderResourceView*  scatterMaxSrv   = nullptr;
+
+    ID3D11Texture2D*           scatterDepthTex = nullptr;
+    ID3D11DepthStencilView*    scatterDepthDsv = nullptr;
+
+    ID3D11Buffer*              tileListBuf     = nullptr;
+    ID3D11UnorderedAccessView* tileListUav     = nullptr;
+    ID3D11ShaderResourceView*  tileListSrv[kTileBucketCount]{};
+
+    ID3D11Buffer*              tileArgsBuf     = nullptr;
+    ID3D11UnorderedAccessView* tileArgsUav     = nullptr;
+
+    ~ViewGpuTargets() noexcept {
+        SafeRelease(tileMaxSrv);
+        SafeRelease(tileMaxUav);
+        SafeRelease(tileMaxTex);
+        SafeRelease(tileBoundsSrv);
+        SafeRelease(tileBoundsUav);
+        SafeRelease(tileBoundsTex);
+        SafeRelease(halfVelDepthSrv);
+        SafeRelease(halfVelDepthUav);
+        SafeRelease(halfVelDepthTex);
+        SafeRelease(scatterMaxSrv);
+        SafeRelease(scatterMaxRtv);
+        SafeRelease(scatterMaxTex);
+        SafeRelease(scatterDepthDsv);
+        SafeRelease(scatterDepthTex);
+        for (auto*& srv : tileListSrv) SafeRelease(srv);
+        SafeRelease(tileListUav);
+        SafeRelease(tileListBuf);
+        SafeRelease(tileArgsUav);
+        SafeRelease(tileArgsBuf);
+        SafeRelease(dev);
+    }
+
+    ViewGpuTargets() = default;
+    ViewGpuTargets(const ViewGpuTargets&) = delete;
+    ViewGpuTargets& operator=(const ViewGpuTargets&) = delete;
 };
 
 struct PerViewResources {
-    ID3D11Device*             dev               = nullptr;
-    uint32_t                  width             = 0u;
-    uint32_t                  height            = 0u;
-    uint32_t                  tileW             = 0u;
-    uint32_t                  tileH             = 0u;
-
-    ID3D11Texture2D*          tileMaxTex        = nullptr;
-    ID3D11UnorderedAccessView* tileMaxUav       = nullptr;
-    ID3D11ShaderResourceView* tileMaxSrv        = nullptr;
-
-    ID3D11Texture2D*          tileBoundsTex     = nullptr;
-    ID3D11UnorderedAccessView* tileBoundsUav    = nullptr;
-    ID3D11ShaderResourceView* tileBoundsSrv     = nullptr;
-
-    ID3D11Texture2D*          halfVelDepthTex   = nullptr;
-    ID3D11UnorderedAccessView* halfVelDepthUav  = nullptr;
-    ID3D11ShaderResourceView* halfVelDepthSrv   = nullptr;
-
-    ID3D11Texture2D*          scatterMaxTex     = nullptr;
-    ID3D11RenderTargetView*   scatterMaxRtv     = nullptr;
-    ID3D11ShaderResourceView* scatterMaxSrv     = nullptr;
-
-    ID3D11Texture2D*          scatterDepthTex   = nullptr;
-    ID3D11DepthStencilView*   scatterDepthDsv   = nullptr;
-
-    ID3D11Buffer*             tileListBuf       = nullptr;
-    ID3D11UnorderedAccessView* tileListUav      = nullptr;
-    ID3D11ShaderResourceView* tileListSrv[kTileBucketCount]{};
-
-    ID3D11Buffer*             tileArgsBuf       = nullptr;
-    ID3D11UnorderedAccessView* tileArgsUav      = nullptr;
+    std::shared_ptr<const ViewGpuTargets> targets{};
 
     struct PendingMotionBlur {
         bool                      valid           = false;
@@ -167,9 +233,9 @@ struct PerViewResources {
 using MotionBlurFrameParams = PerViewResources::MotionBlurFrameParams;
 
 struct RuntimeState {
-    SRWLOCK          lock = SRWLOCK_INIT;
-    ShaderAssets     shaders{};
-    PerViewResources views[kMaxViews]{};
+    SRWLOCK                       lock = SRWLOCK_INIT;
+    std::shared_ptr<ShaderAssets> shaders{};
+    PerViewResources              views[kMaxViews]{};
 };
 
 ru::NoDestruct<RuntimeState> g_mb{};
@@ -179,6 +245,8 @@ std::atomic<bool>     g_installed{false};
 std::atomic<bool>     g_shuttingDown{false};
 std::atomic<bool>     g_precompileStarted{false};
 std::atomic<bool>     g_loggedFirstDraw{false};
+std::atomic<bool>     g_shadersCompiled{false};
+std::atomic<bool>     g_hasDeferredPending[kMaxViews]{};
 std::atomic<uint32_t> g_activeCalls{0u};
 SRWLOCK                   g_pmMbLock = SRWLOCK_INIT;
 PhotoModeMotionBlurParams g_pmMbParams{};
@@ -234,16 +302,31 @@ void FillFilterMacros(size_t pairIdx, size_t radIdx, size_t srgbIdx, size_t trai
     out[4] = { nullptr, nullptr };
 }
 
+std::string BuildMotionBlurCommonPrefix() {
+    std::string prefix;
+    prefix.reserve(
+        sizeof(kHlslSanitizeHdr) +
+        sizeof(kHlslInterleavedGradientNoise) +
+        sizeof(kHlslSrgbConversion) +
+        sizeof(kHlslMotionBlurCommon));
+    prefix.append(kHlslSanitizeHdr, sizeof(kHlslSanitizeHdr) - 1u);
+    prefix.append(kHlslInterleavedGradientNoise, sizeof(kHlslInterleavedGradientNoise) - 1u);
+    prefix.append(kHlslSrgbConversion, sizeof(kHlslSrgbConversion) - 1u);
+    prefix.append(kHlslMotionBlurCommon, sizeof(kHlslMotionBlurCommon) - 1u);
+    return prefix;
+}
+
 void StartAsyncShaderPrecompile() noexcept {
     bool expected = false;
     if (!g_precompileStarted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return;
     }
 
-    auto pre = [](const char* src, size_t len, const char* name, const char* ep,
-                  const char* tgt, const D3D_SHADER_MACRO* defs, bool high) noexcept {
+    const std::string commonPrefix = BuildMotionBlurCommonPrefix();
+    auto pre = [&](const char* src, size_t len, const char* name, const char* ep,
+                   const char* tgt, const D3D_SHADER_MACRO* defs, bool high) noexcept {
         PrecompileHlslShaderWithPrefixAsync(
-            "MotionBlur", kHlslMotionBlurCommon, sizeof(kHlslMotionBlurCommon) - 1u,
+            "MotionBlur", commonPrefix.data(), commonPrefix.size(),
             src, len, name, ep, tgt, defs, kD3dCompileOptLevel3, high);
     };
 
@@ -265,67 +348,22 @@ void StartAsyncShaderPrecompile() noexcept {
     }
 }
 
-void ReleaseShaderAssetsLocked(ShaderAssets& s) noexcept {
-    for (auto*& cs : s.csTileMinMax) SafeRelease(cs);
-    SafeRelease(s.vsScatter);
-    SafeRelease(s.psScatter);
-    SafeRelease(s.csTileClassify);
-    SafeRelease(s.vsTileQuad);
-    SafeRelease(s.vsTileQuadVel);
-    for (auto*& ps : s.psTier0Copy) SafeRelease(ps);
-    for (size_t p = 0u; p < 4u; ++p) {
-        for (size_t r = 0u; r < 2u; ++r) {
-            for (size_t sr = 0u; sr < 2u; ++sr) {
-                SafeRelease(s.psTier1[p][r][sr]);
-                for (size_t tr = 0u; tr < 2u; ++tr) {
-                    SafeRelease(s.psTier2[p][r][sr][tr]);
-                }
-            }
-        }
-    }
-    SafeRelease(s.cbParams);
-    SafeRelease(s.tileArgsInitBuf);
-    SafeRelease(s.sampLinearClamp);
-    SafeRelease(s.sampPointClamp);
-    SafeRelease(s.rsCullNone);
-    SafeRelease(s.dssDisabled);
-    SafeRelease(s.dssScatterLess);
-    SafeRelease(s.bsOpaque);
-    SafeRelease(s.dev);
-    s.compiled = false;
-}
-
 void ReleasePendingMotionBlurLocked(PerViewResources& v) noexcept {
     SafeRelease(v.pending.mvSrv);
     SafeRelease(v.pending.linearDepthSrv);
     v.pending.valid = false;
+    const uint32_t viewIdx = static_cast<uint32_t>(&v - g_mb->views);
+    if (viewIdx < kMaxViews) {
+        g_hasDeferredPending[viewIdx].store(false, std::memory_order_release);
+    }
 }
 
-void ReleaseViewResourcesLocked(PerViewResources& v, bool clearFrozen = true, bool clearPending = true) noexcept {
-    SafeRelease(v.tileMaxSrv);
-    SafeRelease(v.tileMaxUav);
-    SafeRelease(v.tileMaxTex);
-    SafeRelease(v.tileBoundsSrv);
-    SafeRelease(v.tileBoundsUav);
-    SafeRelease(v.tileBoundsTex);
-    SafeRelease(v.halfVelDepthSrv);
-    SafeRelease(v.halfVelDepthUav);
-    SafeRelease(v.halfVelDepthTex);
-    SafeRelease(v.scatterMaxSrv);
-    SafeRelease(v.scatterMaxRtv);
-    SafeRelease(v.scatterMaxTex);
-    SafeRelease(v.scatterDepthDsv);
-    SafeRelease(v.scatterDepthTex);
-    for (auto*& srv : v.tileListSrv) SafeRelease(srv);
-    SafeRelease(v.tileListUav);
-    SafeRelease(v.tileListBuf);
-    SafeRelease(v.tileArgsUav);
-    SafeRelease(v.tileArgsBuf);
-    SafeRelease(v.dev);
-    v.width  = 0u;
-    v.height = 0u;
-    v.tileW  = 0u;
-    v.tileH  = 0u;
+void ReleaseViewResourcesLocked(
+    PerViewResources&                      v,
+    std::shared_ptr<const ViewGpuTargets>& outStale,
+    bool                                   clearFrozen = true,
+    bool                                   clearPending = true) noexcept {
+    outStale = std::move(v.targets);
     if (clearFrozen) {
         v.hasFrozenParams = false;
     }
@@ -335,15 +373,16 @@ void ReleaseViewResourcesLocked(PerViewResources& v, bool clearFrozen = true, bo
 }
 
 bool EnsureVariantShadersLocked(
-    ID3D11Device* dev,
-    ShaderAssets& s,
-    size_t        tileCsIdx,
-    size_t        radIdx,
-    size_t        srgbIdx,
-    size_t        trailIdx) noexcept {
+    ID3D11Device*      dev,
+    ShaderAssets&      s,
+    const std::string& commonPrefix,
+    size_t             tileCsIdx,
+    size_t             radIdx,
+    size_t             srgbIdx,
+    size_t             trailIdx) noexcept {
     if (s.csTileMinMax[tileCsIdx] == nullptr) {
         if (!CompileAndCreateComputeShaderWithPrefix(
-                dev, "MotionBlur", kHlslMotionBlurCommon, sizeof(kHlslMotionBlurCommon) - 1u,
+                dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
                 kHlslMotionBlurTileMinMaxCs, sizeof(kHlslMotionBlurTileMinMaxCs) - 1u,
                 kTileMinMaxNames[tileCsIdx], "CS_TileMinMax", s.csTileMinMax[tileCsIdx], kTileMinMaxMacros[tileCsIdx])) {
             return false;
@@ -351,7 +390,7 @@ bool EnsureVariantShadersLocked(
     }
     if (s.psTier0Copy[srgbIdx] == nullptr) {
         if (!CompileAndCreatePixelShaderWithPrefix(
-                dev, "MotionBlur", kHlslMotionBlurCommon, sizeof(kHlslMotionBlurCommon) - 1u,
+                dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
                 kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u,
                 srgbIdx ? "MB_Tier0_Copy_S1" : "MB_Tier0_Copy_S0", "PS_Tier0_Copy",
                 s.psTier0Copy[srgbIdx], srgbIdx ? kMacrosTier0S1 : kMacrosTier0S0)) {
@@ -363,7 +402,7 @@ bool EnsureVariantShadersLocked(
         if (s.psTier1[p][radIdx][srgbIdx] == nullptr) {
             FillFilterMacros(p, radIdx, srgbIdx, 0u, defs);
             if (!CompileAndCreatePixelShaderWithPrefix(
-                    dev, "MotionBlur", kHlslMotionBlurCommon, sizeof(kHlslMotionBlurCommon) - 1u,
+                    dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
                     kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u,
                     kTier1Names[p][radIdx][srgbIdx], "PS_Tier1_Uniform",
                     s.psTier1[p][radIdx][srgbIdx], defs)) {
@@ -373,7 +412,7 @@ bool EnsureVariantShadersLocked(
         if (s.psTier2[p][radIdx][srgbIdx][trailIdx] == nullptr) {
             FillFilterMacros(p, radIdx, srgbIdx, trailIdx, defs);
             if (!CompileAndCreatePixelShaderWithPrefix(
-                    dev, "MotionBlur", kHlslMotionBlurCommon, sizeof(kHlslMotionBlurCommon) - 1u,
+                    dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
                     kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u,
                     kTier2Names[p][radIdx][srgbIdx][trailIdx], "PS_Tier2_Boundary",
                     s.psTier2[p][radIdx][srgbIdx][trailIdx], defs)) {
@@ -385,44 +424,49 @@ bool EnsureVariantShadersLocked(
 }
 
 bool EnsureShadersReadyLocked(
-    ID3D11Device* dev,
-    ShaderAssets& s,
-    size_t        tileCsIdx,
-    size_t        radIdx,
-    size_t        srgbIdx,
-    size_t        trailIdx) noexcept {
-    if (s.compiled && s.dev == dev) {
-        return EnsureVariantShadersLocked(dev, s, tileCsIdx, radIdx, srgbIdx, trailIdx);
+    ID3D11Device*                  dev,
+    std::shared_ptr<ShaderAssets>& outStale,
+    size_t                         tileCsIdx,
+    size_t                         radIdx,
+    size_t                         srgbIdx,
+    size_t                         trailIdx) noexcept {
+    const std::string commonPrefix = BuildMotionBlurCommonPrefix();
+    if (g_mb->shaders && g_mb->shaders->compiled && g_mb->shaders->dev == dev) {
+        return EnsureVariantShadersLocked(dev, *g_mb->shaders, commonPrefix, tileCsIdx, radIdx, srgbIdx, trailIdx);
     }
 
-    ReleaseShaderAssetsLocked(s);
+    outStale = std::move(g_mb->shaders);
+    g_shadersCompiled.store(false, std::memory_order_release);
     if (dev == nullptr) {
         return false;
     }
 
+    auto created = std::make_shared<ShaderAssets>();
+    ShaderAssets& s = *created;
+
     auto cs = [&](const char* src, size_t len, const char* name, const char* ep,
                   const D3D_SHADER_MACRO* defs, ID3D11ComputeShader*& out) noexcept {
         return CompileAndCreateComputeShaderWithPrefix(
-            dev, "MotionBlur", kHlslMotionBlurCommon, sizeof(kHlslMotionBlurCommon) - 1u,
+            dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
             src, len, name, ep, out, defs);
     };
     auto vs = [&](const char* src, size_t len, const char* name, const char* ep,
                   const D3D_SHADER_MACRO* defs, ID3D11VertexShader*& out) noexcept {
         return CompileAndCreateVertexShaderWithPrefix(
-            dev, "MotionBlur", kHlslMotionBlurCommon, sizeof(kHlslMotionBlurCommon) - 1u,
+            dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
             src, len, name, ep, out, nullptr, defs);
     };
 
     bool ok = true;
     ok = ok && vs(kHlslMotionBlurScatter, sizeof(kHlslMotionBlurScatter) - 1u, "MB_ScatterVS", "VS_VelocityScatter", nullptr, s.vsScatter);
     ok = ok && CompileAndCreatePixelShaderWithPrefix(
-        dev, "MotionBlur", kHlslMotionBlurCommon, sizeof(kHlslMotionBlurCommon) - 1u,
+        dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
         kHlslMotionBlurScatter, sizeof(kHlslMotionBlurScatter) - 1u,
         "MB_ScatterPS", "PS_VelocityScatter", s.psScatter, nullptr);
     ok = ok && cs(kHlslMotionBlurTileClassifyCs, sizeof(kHlslMotionBlurTileClassifyCs) - 1u, "MB_TileClassify", "CS_TileClassify", nullptr, s.csTileClassify);
     ok = ok && vs(kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u, "MB_TileQuadVS", "VS_TileQuad", kMacrosTier0S0, s.vsTileQuad);
     ok = ok && vs(kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u, "MB_TileQuadVelVS", "VS_TileQuadVel", kMacrosTier0S0, s.vsTileQuadVel);
-    ok = ok && EnsureVariantShadersLocked(dev, s, tileCsIdx, radIdx, srgbIdx, trailIdx);
+    ok = ok && EnsureVariantShadersLocked(dev, s, commonPrefix, tileCsIdx, radIdx, srgbIdx, trailIdx);
 
     ok = ok && CreateDynamicConstantBuffer(dev, sizeof(MotionBlurCB), s.cbParams);
     if (ok) {
@@ -440,54 +484,54 @@ bool EnsureShadersReadyLocked(
 
     ok = ok && CreateClampSampler(dev, true, s.sampLinearClamp);
     ok = ok && CreateClampSampler(dev, false, s.sampPointClamp);
-    ok = ok && CreateCullNoneRasterizerState(dev, true, s.rsCullNone);
-    ok = ok && CreateDepthStencilState(dev, false, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_ALWAYS, s.dssDisabled);
+    ok = ok && s.passStates.Create(dev, true);
     ok = ok && CreateDepthStencilState(dev, true, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS, s.dssScatterLess);
-    ok = ok && CreateOpaqueBlendState(dev, s.bsOpaque, 1u);
 
     if (!ok) {
-        ReleaseShaderAssetsLocked(s);
         return false;
     }
 
     dev->AddRef();
     s.dev      = dev;
     s.compiled = true;
+    g_mb->shaders = std::move(created);
+    g_shadersCompiled.store(true, std::memory_order_release);
     return true;
 }
 
 bool EnsureTileTargetsLocked(
-    PerViewResources& v,
-    ID3D11Device*     dev,
-    uint32_t          width,
-    uint32_t          height) noexcept {
+    PerViewResources&                      v,
+    ID3D11Device*                          dev,
+    uint32_t                               width,
+    uint32_t                               height,
+    std::shared_ptr<const ViewGpuTargets>& outStale) noexcept {
     const uint32_t tileW = (width + kTileSize - 1u) / kTileSize;
     const uint32_t tileH = (height + kTileSize - 1u) / kTileSize;
 
-    if (v.dev == dev && v.width == width && v.height == height &&
-        v.tileW == tileW && v.tileH == tileH &&
-        v.tileMaxTex != nullptr && v.tileBoundsTex != nullptr &&
-        v.halfVelDepthTex != nullptr &&
-        v.scatterMaxTex != nullptr && v.scatterDepthTex != nullptr &&
-        v.tileListBuf != nullptr && v.tileArgsBuf != nullptr) {
+    if (v.targets && v.targets->dev == dev &&
+        v.targets->width == width && v.targets->height == height &&
+        v.targets->tileW == tileW && v.targets->tileH == tileH) {
         return true;
     }
 
     // Preserve frozen shutter/scale scalars and active pending state across same-device resizes.
-    const bool deviceChanged = (v.dev != dev);
-    ReleaseViewResourcesLocked(v, deviceChanged, deviceChanged);
+    const bool deviceChanged = (v.targets && v.targets->dev != dev);
+    ReleaseViewResourcesLocked(v, outStale, deviceChanged, deviceChanged);
+
+    auto created = std::make_shared<ViewGpuTargets>();
+    ViewGpuTargets& t = *created;
     dev->AddRef();
-    v.dev    = dev;
-    v.width  = width;
-    v.height = height;
-    v.tileW  = tileW;
-    v.tileH  = tileH;
+    t.dev    = dev;
+    t.width  = width;
+    t.height = height;
+    t.tileW  = tileW;
+    t.tileH  = tileH;
 
     bool ok = true;
-    ok = ok && CreateTex2dUavSrv(dev, tileW, tileH, DXGI_FORMAT_R16G16_FLOAT, v.tileMaxTex, v.tileMaxUav, v.tileMaxSrv);
-    ok = ok && CreateTex2dUavSrv(dev, tileW, tileH, DXGI_FORMAT_R16G16B16A16_FLOAT, v.tileBoundsTex, v.tileBoundsUav, v.tileBoundsSrv);
-    ok = ok && CreateTex2dUavSrv(dev, (width + 1u) / 2u, (height + 1u) / 2u, DXGI_FORMAT_R16G16B16A16_FLOAT, v.halfVelDepthTex, v.halfVelDepthUav, v.halfVelDepthSrv);
-    ok = ok && CreateTex2dRtSrv(dev, tileW, tileH, DXGI_FORMAT_R16G16_FLOAT, v.scatterMaxTex, v.scatterMaxRtv, v.scatterMaxSrv);
+    ok = ok && CreateTex2dUavSrv(dev, tileW, tileH, DXGI_FORMAT_R16G16_FLOAT, t.tileMaxTex, t.tileMaxUav, t.tileMaxSrv);
+    ok = ok && CreateTex2dUavSrv(dev, tileW, tileH, DXGI_FORMAT_R16G16B16A16_FLOAT, t.tileBoundsTex, t.tileBoundsUav, t.tileBoundsSrv);
+    ok = ok && CreateTex2dUavSrv(dev, (width + 1u) / 2u, (height + 1u) / 2u, DXGI_FORMAT_R16G16B16A16_FLOAT, t.halfVelDepthTex, t.halfVelDepthUav, t.halfVelDepthSrv);
+    ok = ok && CreateTex2dRtSrv(dev, tileW, tileH, DXGI_FORMAT_R16G16_FLOAT, t.scatterMaxTex, t.scatterMaxRtv, t.scatterMaxSrv);
 
     if (ok) {
         D3D11_TEXTURE2D_DESC td{};
@@ -499,8 +543,8 @@ bool EnsureTileTargetsLocked(
         td.SampleDesc.Count = 1u;
         td.Usage            = D3D11_USAGE_DEFAULT;
         td.BindFlags        = D3D11_BIND_DEPTH_STENCIL;
-        ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &v.scatterDepthTex)) &&
-             SUCCEEDED(dev->CreateDepthStencilView(v.scatterDepthTex, nullptr, &v.scatterDepthDsv));
+        ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &t.scatterDepthTex)) &&
+             SUCCEEDED(dev->CreateDepthStencilView(t.scatterDepthTex, nullptr, &t.scatterDepthDsv));
     }
 
     if (ok) {
@@ -511,7 +555,7 @@ bool EnsureTileTargetsLocked(
         bd.ByteWidth = totalElems * sizeof(uint32_t);
         bd.Usage     = D3D11_USAGE_DEFAULT;
         bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-        ok = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &v.tileListBuf));
+        ok = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &t.tileListBuf));
 
         if (ok) {
             D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
@@ -519,7 +563,7 @@ bool EnsureTileTargetsLocked(
             ud.ViewDimension       = D3D11_UAV_DIMENSION_BUFFER;
             ud.Buffer.FirstElement = 0u;
             ud.Buffer.NumElements  = totalElems;
-            ok = SUCCEEDED(dev->CreateUnorderedAccessView(v.tileListBuf, &ud, &v.tileListUav));
+            ok = SUCCEEDED(dev->CreateUnorderedAccessView(t.tileListBuf, &ud, &t.tileListUav));
         }
 
         for (uint32_t b = 0u; b < kTileBucketCount && ok; ++b) {
@@ -528,7 +572,7 @@ bool EnsureTileTargetsLocked(
             sd.ViewDimension       = D3D11_SRV_DIMENSION_BUFFER;
             sd.Buffer.FirstElement = b * maxTiles;
             sd.Buffer.NumElements  = maxTiles;
-            ok = SUCCEEDED(dev->CreateShaderResourceView(v.tileListBuf, &sd, &v.tileListSrv[b]));
+            ok = SUCCEEDED(dev->CreateShaderResourceView(t.tileListBuf, &sd, &t.tileListSrv[b]));
         }
     }
 
@@ -538,7 +582,7 @@ bool EnsureTileTargetsLocked(
         bd.Usage     = D3D11_USAGE_DEFAULT;
         bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
         bd.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
-        ok = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &v.tileArgsBuf));
+        ok = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &t.tileArgsBuf));
 
         if (ok) {
             D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
@@ -546,14 +590,14 @@ bool EnsureTileTargetsLocked(
             ud.ViewDimension       = D3D11_UAV_DIMENSION_BUFFER;
             ud.Buffer.FirstElement = 0u;
             ud.Buffer.NumElements  = kTileBucketCount * 4u;
-            ok = SUCCEEDED(dev->CreateUnorderedAccessView(v.tileArgsBuf, &ud, &v.tileArgsUav));
+            ok = SUCCEEDED(dev->CreateUnorderedAccessView(t.tileArgsBuf, &ud, &t.tileArgsUav));
         }
     }
 
     if (!ok) {
-        ReleaseViewResourcesLocked(v, deviceChanged, deviceChanged);
         return false;
     }
+    v.targets = std::move(created);
     return true;
 }
 
@@ -631,91 +675,25 @@ bool ReadMotionBlurInputsSeh(
     }
 }
 
-template <typename T>
-T* RetainCom(T* ptr) noexcept {
-    if (ptr != nullptr) {
-        ptr->AddRef();
-    }
-    return ptr;
-}
-
 struct MotionBlurDispatchSnapshot {
-    ID3D11ComputeShader*       csTileMinMax    = nullptr;
-    ID3D11VertexShader*        vsScatter       = nullptr;
-    ID3D11PixelShader*         psScatter       = nullptr;
-    ID3D11ComputeShader*       csTileClassify  = nullptr;
-    ID3D11VertexShader*        vsTileQuad      = nullptr;
-    ID3D11VertexShader*        vsTileQuadVel   = nullptr;
-    ID3D11PixelShader*         psTier0Copy     = nullptr;
-    ID3D11PixelShader*         psTier1[4]{};
-    ID3D11PixelShader*         psTier2[4]{};
-    ID3D11Buffer*              cbParams        = nullptr;
-    ID3D11Buffer*              tileArgsInitBuf = nullptr;
-    ID3D11SamplerState*        sampLinearClamp = nullptr;
-    ID3D11SamplerState*        sampPointClamp  = nullptr;
-    ID3D11RasterizerState*     rsCullNone      = nullptr;
-    ID3D11DepthStencilState*   dssDisabled     = nullptr;
-    ID3D11DepthStencilState*   dssScatterLess  = nullptr;
-    ID3D11BlendState*          bsOpaque        = nullptr;
+    std::shared_ptr<const ShaderAssets>   shaders{};
+    std::shared_ptr<const ViewGpuTargets> targets{};
+    size_t                                tileCsIdx      = 0u;
+    size_t                                radIdx         = 0u;
+    size_t                                srgbIdx        = 0u;
+    size_t                                trailIdx       = 0u;
+    ID3D11ShaderResourceView*             mvSrv          = nullptr;
+    ID3D11ShaderResourceView*             linearDepthSrv = nullptr;
 
-    ID3D11UnorderedAccessView* tileMaxUav      = nullptr;
-    ID3D11ShaderResourceView*  tileMaxSrv      = nullptr;
-    ID3D11UnorderedAccessView* tileBoundsUav   = nullptr;
-    ID3D11ShaderResourceView*  tileBoundsSrv   = nullptr;
-    ID3D11UnorderedAccessView* halfVelDepthUav = nullptr;
-    ID3D11ShaderResourceView*  halfVelDepthSrv = nullptr;
-    ID3D11RenderTargetView*    scatterMaxRtv   = nullptr;
-    ID3D11ShaderResourceView*  scatterMaxSrv   = nullptr;
-    ID3D11DepthStencilView*    scatterDepthDsv = nullptr;
-    ID3D11UnorderedAccessView* tileListUav     = nullptr;
-    ID3D11ShaderResourceView*  tileListSrv[kTileBucketCount]{};
-    ID3D11Buffer*              tileArgsBuf     = nullptr;
-    ID3D11UnorderedAccessView* tileArgsUav     = nullptr;
-
-    ID3D11ShaderResourceView*  mvSrv           = nullptr;
-    ID3D11ShaderResourceView*  linearDepthSrv  = nullptr;
-
-    uint32_t                   tileW           = 0u;
-    uint32_t                   tileH           = 0u;
-
-    void Release() noexcept {
+    ~MotionBlurDispatchSnapshot() noexcept {
         SafeRelease(linearDepthSrv);
         SafeRelease(mvSrv);
-        SafeRelease(tileArgsUav);
-        SafeRelease(tileArgsBuf);
-        for (auto*& srv : tileListSrv) SafeRelease(srv);
-        SafeRelease(tileListUav);
-        SafeRelease(scatterDepthDsv);
-        SafeRelease(scatterMaxSrv);
-        SafeRelease(scatterMaxRtv);
-        SafeRelease(halfVelDepthSrv);
-        SafeRelease(halfVelDepthUav);
-        SafeRelease(tileBoundsSrv);
-        SafeRelease(tileBoundsUav);
-        SafeRelease(tileMaxSrv);
-        SafeRelease(tileMaxUav);
-        SafeRelease(bsOpaque);
-        SafeRelease(dssScatterLess);
-        SafeRelease(dssDisabled);
-        SafeRelease(rsCullNone);
-        SafeRelease(sampPointClamp);
-        SafeRelease(sampLinearClamp);
-        SafeRelease(tileArgsInitBuf);
-        SafeRelease(cbParams);
-        for (auto*& ps : psTier2) SafeRelease(ps);
-        for (auto*& ps : psTier1) SafeRelease(ps);
-        SafeRelease(psTier0Copy);
-        SafeRelease(vsTileQuadVel);
-        SafeRelease(vsTileQuad);
-        SafeRelease(csTileClassify);
-        SafeRelease(psScatter);
-        SafeRelease(vsScatter);
-        SafeRelease(csTileMinMax);
-        tileW = 0u;
-        tileH = 0u;
     }
+
+    MotionBlurDispatchSnapshot() = default;
+    MotionBlurDispatchSnapshot(const MotionBlurDispatchSnapshot&) = delete;
+    MotionBlurDispatchSnapshot& operator=(const MotionBlurDispatchSnapshot&) = delete;
 };
-static_assert(std::is_trivially_destructible_v<MotionBlurDispatchSnapshot>);
 
 bool AcquireMotionBlurSnapshot(
     ID3D11Device*                        dev,
@@ -726,121 +704,92 @@ bool AcquireMotionBlurSnapshot(
     bool                                 encodeSrgbOutput,
     MotionBlurDispatchSnapshot&          outSnap,
     PerViewResources::PendingMotionBlur& outPending) noexcept {
-    outSnap    = MotionBlurDispatchSnapshot{};
     outPending = PerViewResources::PendingMotionBlur{};
 
-    AcquireSRWLockExclusive(&g_mb->lock);
-    PerViewResources& v = g_mb->views[viewIndex];
-    ShaderAssets&     s = g_mb->shaders;
+    std::shared_ptr<ShaderAssets>         staleShaders;
+    std::shared_ptr<const ViewGpuTargets> staleTargets;
+    PerViewResources::PendingMotionBlur p{};
 
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
-        ReleasePendingMotionBlurLocked(v);
-        ReleaseSRWLockExclusive(&g_mb->lock);
-        return false;
-    }
+    {
+        ru::SrwExclusiveLock lock(g_mb->lock);
+        PerViewResources& v = g_mb->views[viewIndex];
 
-    PerViewResources::PendingMotionBlur p = v.pending;
-    v.pending = PerViewResources::PendingMotionBlur{};
-
-    if (!p.valid || p.mvSrv == nullptr || p.linearDepthSrv == nullptr) {
-        SafeRelease(p.mvSrv);
-        SafeRelease(p.linearDepthSrv);
-        ReleaseSRWLockExclusive(&g_mb->lock);
-        return false;
-    }
-
-    const size_t radIdx   = p.useRadial ? 1u : 0u;
-    const size_t srgbIdx  = (decodeSrgbInput || encodeSrgbOutput) ? 1u : 0u;
-    const size_t trailIdx = (p.centerBias > 0.25f) ? 1u : 0u;
-
-    size_t tileCsIdx = radIdx;
-    if (!p.useRadial) {
-        D3D11_TEXTURE2D_DESC mvDesc{};
-        D3D11_TEXTURE2D_DESC dpDesc{};
-        ID3D11Resource* mvRes = nullptr;
-        ID3D11Resource* dpRes = nullptr;
-        p.mvSrv->GetResource(&mvRes);
-        p.linearDepthSrv->GetResource(&dpRes);
-        if (mvRes != nullptr && dpRes != nullptr &&
-            QueryTexture2DDesc(mvRes, mvDesc) && QueryTexture2DDesc(dpRes, dpDesc) &&
-            mvDesc.Width == dpDesc.Width && mvDesc.Height == dpDesc.Height) {
-            if (mvDesc.Width == colorWidth && mvDesc.Height == colorHeight) {
-                tileCsIdx = 2u;
-            } else if (mvDesc.Width * 2u == colorWidth && mvDesc.Height * 2u == colorHeight) {
-                tileCsIdx = 3u;
-            }
+        if (g_shuttingDown.load(std::memory_order_acquire)) {
+            ReleasePendingMotionBlurLocked(v);
+            return false;
         }
-        SafeRelease(dpRes);
-        SafeRelease(mvRes);
+
+        p = v.pending;
+        v.pending = PerViewResources::PendingMotionBlur{};
+        g_hasDeferredPending[viewIndex].store(false, std::memory_order_release);
+
+        if (!p.valid || p.mvSrv == nullptr || p.linearDepthSrv == nullptr) {
+            SafeRelease(p.mvSrv);
+            SafeRelease(p.linearDepthSrv);
+            return false;
+        }
+
+        const size_t radIdx   = p.useRadial ? 1u : 0u;
+        const size_t srgbIdx  = (decodeSrgbInput || encodeSrgbOutput) ? 1u : 0u;
+        const size_t trailIdx = (p.centerBias > 0.25f) ? 1u : 0u;
+
+        size_t tileCsIdx = radIdx;
+        if (!p.useRadial) {
+            D3D11_TEXTURE2D_DESC mvDesc{};
+            D3D11_TEXTURE2D_DESC dpDesc{};
+            ID3D11Resource* mvRes = nullptr;
+            ID3D11Resource* dpRes = nullptr;
+            p.mvSrv->GetResource(&mvRes);
+            p.linearDepthSrv->GetResource(&dpRes);
+            if (mvRes != nullptr && dpRes != nullptr &&
+                QueryTexture2DDesc(mvRes, mvDesc) && QueryTexture2DDesc(dpRes, dpDesc) &&
+                mvDesc.Width == dpDesc.Width && mvDesc.Height == dpDesc.Height) {
+                if (mvDesc.Width == colorWidth && mvDesc.Height == colorHeight) {
+                    tileCsIdx = 2u;
+                } else if (mvDesc.Width * 2u == colorWidth && mvDesc.Height * 2u == colorHeight) {
+                    tileCsIdx = 3u;
+                }
+            }
+            SafeRelease(dpRes);
+            SafeRelease(mvRes);
+        }
+
+        const bool ready =
+            EnsureShadersReadyLocked(dev, staleShaders, tileCsIdx, radIdx, srgbIdx, trailIdx) &&
+            EnsureTileTargetsLocked(v, dev, colorWidth, colorHeight, staleTargets);
+
+        if (!ready) {
+            SafeRelease(p.mvSrv);
+            SafeRelease(p.linearDepthSrv);
+            return false;
+        }
+
+        outSnap.shaders        = g_mb->shaders;
+        outSnap.targets        = v.targets;
+        outSnap.tileCsIdx      = tileCsIdx;
+        outSnap.radIdx         = radIdx;
+        outSnap.srgbIdx        = srgbIdx;
+        outSnap.trailIdx       = trailIdx;
+        outSnap.mvSrv          = p.mvSrv;
+        outSnap.linearDepthSrv = p.linearDepthSrv;
+        p.mvSrv                = nullptr;
+        p.linearDepthSrv       = nullptr;
+        outPending             = p;
     }
-
-    const bool ready =
-        EnsureShadersReadyLocked(dev, s, tileCsIdx, radIdx, srgbIdx, trailIdx) &&
-        EnsureTileTargetsLocked(v, dev, colorWidth, colorHeight);
-
-    if (!ready) {
-        SafeRelease(p.mvSrv);
-        SafeRelease(p.linearDepthSrv);
-        ReleaseSRWLockExclusive(&g_mb->lock);
-        return false;
-    }
-
-    outSnap.csTileMinMax    = RetainCom(s.csTileMinMax[tileCsIdx]);
-    outSnap.vsScatter       = RetainCom(s.vsScatter);
-    outSnap.psScatter       = RetainCom(s.psScatter);
-    outSnap.csTileClassify  = RetainCom(s.csTileClassify);
-    outSnap.vsTileQuad      = RetainCom(s.vsTileQuad);
-    outSnap.vsTileQuadVel   = RetainCom(s.vsTileQuadVel);
-    outSnap.psTier0Copy     = RetainCom(s.psTier0Copy[srgbIdx]);
-    for (uint32_t pair = 0u; pair < 4u; ++pair) {
-        outSnap.psTier1[pair] = RetainCom(s.psTier1[pair][radIdx][srgbIdx]);
-        outSnap.psTier2[pair] = RetainCom(s.psTier2[pair][radIdx][srgbIdx][trailIdx]);
-    }
-    outSnap.cbParams        = RetainCom(s.cbParams);
-    outSnap.tileArgsInitBuf = RetainCom(s.tileArgsInitBuf);
-    outSnap.sampLinearClamp = RetainCom(s.sampLinearClamp);
-    outSnap.sampPointClamp  = RetainCom(s.sampPointClamp);
-    outSnap.rsCullNone      = RetainCom(s.rsCullNone);
-    outSnap.dssDisabled     = RetainCom(s.dssDisabled);
-    outSnap.dssScatterLess  = RetainCom(s.dssScatterLess);
-    outSnap.bsOpaque        = RetainCom(s.bsOpaque);
-
-    outSnap.tileMaxUav      = RetainCom(v.tileMaxUav);
-    outSnap.tileMaxSrv      = RetainCom(v.tileMaxSrv);
-    outSnap.tileBoundsUav   = RetainCom(v.tileBoundsUav);
-    outSnap.tileBoundsSrv   = RetainCom(v.tileBoundsSrv);
-    outSnap.halfVelDepthUav = RetainCom(v.halfVelDepthUav);
-    outSnap.halfVelDepthSrv = RetainCom(v.halfVelDepthSrv);
-    outSnap.scatterMaxRtv   = RetainCom(v.scatterMaxRtv);
-    outSnap.scatterMaxSrv   = RetainCom(v.scatterMaxSrv);
-    outSnap.scatterDepthDsv = RetainCom(v.scatterDepthDsv);
-    outSnap.tileListUav     = RetainCom(v.tileListUav);
-    for (uint32_t b = 0u; b < kTileBucketCount; ++b) {
-        outSnap.tileListSrv[b] = RetainCom(v.tileListSrv[b]);
-    }
-    outSnap.tileArgsBuf     = RetainCom(v.tileArgsBuf);
-    outSnap.tileArgsUav     = RetainCom(v.tileArgsUav);
-    outSnap.tileW           = v.tileW;
-    outSnap.tileH           = v.tileH;
-
-    // Transfer ownership of the AddRef'd pending SRVs into the snapshot.
-    outSnap.mvSrv           = p.mvSrv;
-    outSnap.linearDepthSrv  = p.linearDepthSrv;
-    p.mvSrv                 = nullptr;
-    p.linearDepthSrv        = nullptr;
-    outPending              = p;
-
-    ReleaseSRWLockExclusive(&g_mb->lock);
     return true;
 }
 
 void ReleaseMotionBlurResources() noexcept {
-    AcquireSRWLockExclusive(&g_mb->lock);
-    for (uint32_t i = 0u; i < kMaxViews; ++i) {
-        ReleaseViewResourcesLocked(g_mb->views[i]);
+    std::shared_ptr<ShaderAssets>         staleShaders;
+    std::shared_ptr<const ViewGpuTargets> staleTargets[kMaxViews]{};
+    {
+        ru::SrwExclusiveLock lock(g_mb->lock);
+        for (uint32_t i = 0u; i < kMaxViews; ++i) {
+            ReleaseViewResourcesLocked(g_mb->views[i], staleTargets[i]);
+        }
+        staleShaders = std::move(g_mb->shaders);
+        g_shadersCompiled.store(false, std::memory_order_release);
     }
-    ReleaseShaderAssetsLocked(g_mb->shaders);
-    ReleaseSRWLockExclusive(&g_mb->lock);
 }
 
 void OnCleanExitMotionBlur() noexcept {
@@ -882,37 +831,35 @@ MotionBlurTileSnapshot GetMotionBlurTileSnapshot(uint32_t viewIndex) noexcept {
     if (g_shuttingDown.load(std::memory_order_acquire) || viewIndex >= kMaxViews) {
         return out;
     }
-    AcquireSRWLockShared(&g_mb->lock);
-    const PerViewResources& v = g_mb->views[viewIndex];
-    bool hasAll = (v.tileArgsBuf != nullptr && v.tileW > 0u && v.tileH > 0u && v.width > 0u && v.height > 0u);
+    ru::SrwSharedLock lock(g_mb->lock);
+    const std::shared_ptr<const ViewGpuTargets>& tp = g_mb->views[viewIndex].targets;
+    bool hasAll = (tp && tp->tileArgsBuf != nullptr && tp->tileW > 0u && tp->tileH > 0u && tp->width > 0u && tp->height > 0u);
     for (uint32_t b = 0u; b < kTileBucketCount && hasAll; ++b) {
-        hasAll = (v.tileListSrv[b] != nullptr);
+        hasAll = (tp->tileListSrv[b] != nullptr);
     }
     if (hasAll) {
         for (uint32_t b = 0u; b < kTileBucketCount; ++b) {
-            v.tileListSrv[b]->AddRef();
-            out.tileListSrv[b] = v.tileListSrv[b];
+            tp->tileListSrv[b]->AddRef();
+            out.tileListSrv[b] = tp->tileListSrv[b];
         }
-        v.tileArgsBuf->AddRef();
-        out.tileArgsBuf = v.tileArgsBuf;
-        out.width       = v.width;
-        out.height      = v.height;
-        out.tileW       = v.tileW;
-        out.tileH       = v.tileH;
+        tp->tileArgsBuf->AddRef();
+        out.tileArgsBuf = tp->tileArgsBuf;
+        out.width       = tp->width;
+        out.height      = tp->height;
+        out.tileW       = tp->tileW;
+        out.tileH       = tp->tileH;
         out.valid       = true;
     }
-    ReleaseSRWLockShared(&g_mb->lock);
     return out;
 }
 
 void ResetDeferredMotionBlur(uint32_t viewIndex) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
-    if (viewIndex >= kMaxViews) {
+    if (viewIndex >= kMaxViews || !g_hasDeferredPending[viewIndex].load(std::memory_order_acquire)) {
         return;
     }
-    AcquireSRWLockExclusive(&g_mb->lock);
+    ru::SrwExclusiveLock lock(g_mb->lock);
     ReleasePendingMotionBlurLocked(g_mb->views[viewIndex]);
-    ReleaseSRWLockExclusive(&g_mb->lock);
 }
 
 void CaptureMotionBlurForView(
@@ -935,7 +882,7 @@ void CaptureMotionBlurForView(
     }
 
     if (in.wrsEnable == 0u) {
-        if (g_mb->shaders.compiled) {
+        if (g_shadersCompiled.load(std::memory_order_acquire)) {
             ReleaseMotionBlurResources();
         } else {
             ResetDeferredMotionBlur(0u);
@@ -1039,35 +986,36 @@ void CaptureMotionBlurForView(
         return;
     }
 
-    AcquireSRWLockExclusive(&g_mb->lock);
-    PerViewResources& pv = g_mb->views[in.viewIdx];
-    ReleasePendingMotionBlurLocked(pv);
-    pv.pending.valid           = true;
-    pv.pending.useRadial       = useRadial;
-    pv.pending.velScaleUv      = velScaleUv;
-    pv.pending.maxBlurUv       = maxBlurUv;
-    pv.pending.centerBias      = (eff.vemCentered != 0u) ? 0.0f : 0.5f;
-    pv.pending.radialCenter[0] = eff.radialCenter[0];
-    pv.pending.radialCenter[1] = eff.radialCenter[1];
-    pv.pending.radialOffset    = eff.radialOffset;
-    pv.pending.radialScale     = eff.radialScale;
-    pv.pending.mvSrv           = activeMvSrv;
-    pv.pending.linearDepthSrv  = mvRes.linearDepthSrv;
-    pv.pending.mvSrv->AddRef();
-    pv.pending.linearDepthSrv->AddRef();
-    ReleaseSRWLockExclusive(&g_mb->lock);
+    {
+        ru::SrwExclusiveLock lock(g_mb->lock);
+        PerViewResources& pv = g_mb->views[in.viewIdx];
+        ReleasePendingMotionBlurLocked(pv);
+        pv.pending.valid           = true;
+        pv.pending.useRadial       = useRadial;
+        pv.pending.velScaleUv      = velScaleUv;
+        pv.pending.maxBlurUv       = maxBlurUv;
+        pv.pending.centerBias      = (eff.vemCentered != 0u) ? 0.0f : 0.5f;
+        pv.pending.radialCenter[0] = eff.radialCenter[0];
+        pv.pending.radialCenter[1] = eff.radialCenter[1];
+        pv.pending.radialOffset    = eff.radialOffset;
+        pv.pending.radialScale     = eff.radialScale;
+        pv.pending.mvSrv           = activeMvSrv;
+        pv.pending.linearDepthSrv  = mvRes.linearDepthSrv;
+        pv.pending.mvSrv->AddRef();
+        pv.pending.linearDepthSrv->AddRef();
+        g_hasDeferredPending[in.viewIdx].store(true, std::memory_order_release);
+    }
 }
 
 bool HasPendingDeferredMotionBlur(uint32_t viewIndex) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
-    if (g_shuttingDown.load(std::memory_order_acquire) || viewIndex >= kMaxViews) {
+    if (g_shuttingDown.load(std::memory_order_acquire) || viewIndex >= kMaxViews ||
+        !g_hasDeferredPending[viewIndex].load(std::memory_order_acquire)) {
         return false;
     }
-    AcquireSRWLockShared(&g_mb->lock);
+    ru::SrwSharedLock lock(g_mb->lock);
     const PerViewResources& pv = g_mb->views[viewIndex];
-    const bool ready = pv.pending.valid && pv.pending.mvSrv != nullptr && pv.pending.linearDepthSrv != nullptr;
-    ReleaseSRWLockShared(&g_mb->lock);
-    return ready;
+    return pv.pending.valid && pv.pending.mvSrv != nullptr && pv.pending.linearDepthSrv != nullptr;
 }
 
 bool ExecuteDeferredMotionBlur(
@@ -1098,10 +1046,6 @@ bool ExecuteDeferredMotionBlur(
     }
 
     MotionBlurDispatchSnapshot snap{};
-    struct SnapshotGuard {
-        MotionBlurDispatchSnapshot& s;
-        ~SnapshotGuard() noexcept { s.Release(); }
-    } snapGuard{snap};
     PerViewResources::PendingMotionBlur p{};
 
     const bool ready = AcquireMotionBlurSnapshot(
@@ -1111,6 +1055,9 @@ bool ExecuteDeferredMotionBlur(
         return false;
     }
 
+    const ShaderAssets&   s = *snap.shaders;
+    const ViewGpuTargets& t = *snap.targets;
+
     const float frameWf   = static_cast<float>(colorWidth);
     const float frameHf   = static_cast<float>(colorHeight);
     const float maxBlurPx = std::clamp(p.maxBlurUv * frameWf, 4.0f, 384.0f);
@@ -1118,16 +1065,15 @@ bool ExecuteDeferredMotionBlur(
     MotionBlurCB cb{};
     cb.frameDims[0]  = colorWidth;
     cb.frameDims[1]  = colorHeight;
-    cb.tileDims[0]   = snap.tileW;
-    cb.tileDims[1]   = snap.tileH;
+    cb.tileDims[0]   = t.tileW;
+    cb.tileDims[1]   = t.tileH;
     cb.rcpFrame[0]   = 1.0f / frameWf;
     cb.rcpFrame[1]   = 1.0f / frameHf;
     cb.velScalePx[0] = p.velScaleUv * frameWf;
     cb.velScalePx[1] = p.velScaleUv * frameHf;
     cb.maxBlurPx     = maxBlurPx;
     cb.centerBias    = p.centerBias;
-    cb.ignTimeOffset = 0.0f;
-    cb.maxTiles      = snap.tileW * snap.tileH;
+    cb.maxTiles      = t.tileW * t.tileH;
     cb.pairThresh2Px = std::max(3.0f, kPairThresh2Frac * frameWf);
     cb.pairThresh4Px = std::max(6.0f, kPairThresh4Frac * frameWf);
     cb.pairThresh6Px = std::max(14.0f, kPairThresh6Frac * frameWf);
@@ -1148,7 +1094,7 @@ bool ExecuteDeferredMotionBlur(
     SavedMotionBlurState saved{};
     saved.Save(ctx);
 
-    UpdateDynamicConstantBuffer(ctx, snap.cbParams, cb);
+    UpdateDynamicConstantBuffer(ctx, s.cbParams, cb);
 
     ID3D11RenderTargetView*    nullRtvs[2]{};
     ID3D11ShaderResourceView*  nullSrvs[5]{};
@@ -1162,84 +1108,84 @@ bool ExecuteDeferredMotionBlur(
     ctx->DSSetShader(nullptr, nullptr, 0u);
 
     // Pass 1: CS_TileMinMax (16x16 tiles via 8x8 single-wave threadgroups, also packs half-res vel+Z).
-    ctx->CSSetShader(snap.csTileMinMax, nullptr, 0u);
-    ctx->CSSetConstantBuffers(0u, 1u, &snap.cbParams);
-    ctx->CSSetSamplers(0u, 1u, &snap.sampPointClamp);
+    ctx->CSSetShader(s.csTileMinMax[snap.tileCsIdx], nullptr, 0u);
+    ctx->CSSetConstantBuffers(0u, 1u, &s.cbParams);
+    ctx->CSSetSamplers(0u, 1u, &s.sampPointClamp);
     ID3D11ShaderResourceView*  p1Srvs[2] = { snap.mvSrv, snap.linearDepthSrv };
     ctx->CSSetShaderResources(0u, 2u, p1Srvs);
-    ID3D11UnorderedAccessView* p1Uavs[3] = { snap.tileMaxUav, snap.tileBoundsUav, snap.halfVelDepthUav };
+    ID3D11UnorderedAccessView* p1Uavs[3] = { t.tileMaxUav, t.tileBoundsUav, t.halfVelDepthUav };
     ctx->CSSetUnorderedAccessViews(0u, 3u, p1Uavs, nullptr);
-    ctx->Dispatch(snap.tileW, snap.tileH, 1u);
+    ctx->Dispatch(t.tileW, t.tileH, 1u);
     ctx->CSSetUnorderedAccessViews(0u, 3u, nullUavs, nullptr);
     ctx->CSSetShaderResources(0u, 2u, nullSrvs);
     ctx->CSSetSamplers(0u, 1u, &nullCsSamp);
 
     // Pass 2: Hardware VS/PS_VelocityScatter into tile-resolution RG16F + D16.
     const float clearVel[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    ctx->ClearRenderTargetView(snap.scatterMaxRtv, clearVel);
-    ctx->ClearDepthStencilView(snap.scatterDepthDsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
+    ctx->ClearRenderTargetView(t.scatterMaxRtv, clearVel);
+    ctx->ClearDepthStencilView(t.scatterDepthDsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
 
-    const D3D11_VIEWPORT tileVp = MakeViewport(snap.tileW, snap.tileH);
+    const D3D11_VIEWPORT tileVp = MakeViewport(t.tileW, t.tileH);
 
-    ctx->OMSetRenderTargets(1u, &snap.scatterMaxRtv, snap.scatterDepthDsv);
+    ctx->OMSetRenderTargets(1u, &t.scatterMaxRtv, t.scatterDepthDsv);
     ctx->RSSetViewports(1u, &tileVp);
-    ctx->RSSetState(snap.rsCullNone);
-    ctx->OMSetDepthStencilState(snap.dssScatterLess, 0u);
-    ctx->OMSetBlendState(snap.bsOpaque, blendFactor, 0xFFFFFFFFu);
+    ctx->RSSetState(s.passStates.rs);
+    ctx->OMSetDepthStencilState(s.dssScatterLess, 0u);
+    ctx->OMSetBlendState(s.passStates.bs, blendFactor, 0xFFFFFFFFu);
     ctx->IASetInputLayout(nullptr);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-    ctx->VSSetShader(snap.vsScatter, nullptr, 0u);
-    ctx->PSSetShader(snap.psScatter, nullptr, 0u);
-    ctx->VSSetConstantBuffers(0u, 1u, &snap.cbParams);
-    ctx->VSSetShaderResources(0u, 1u, &snap.tileMaxSrv);
-    ctx->DrawInstanced(4u, snap.tileW * snap.tileH, 0u, 0u);
+    ctx->VSSetShader(s.vsScatter, nullptr, 0u);
+    ctx->PSSetShader(s.psScatter, nullptr, 0u);
+    ctx->VSSetConstantBuffers(0u, 1u, &s.cbParams);
+    ctx->VSSetShaderResources(0u, 1u, &t.tileMaxSrv);
+    ctx->DrawInstanced(4u, t.tileW * t.tileH, 0u, 0u);
 
     ctx->VSSetShaderResources(0u, 2u, nullSrvs);
     ctx->OMSetRenderTargets(1u, nullRtvs, nullptr);
 
     // Pass 2.5: CS_TileClassify (discontinuity DDA walk + group-compacted 9-bucket indirect tile lists).
-    ctx->CopyResource(snap.tileArgsBuf, snap.tileArgsInitBuf);
-    ID3D11ShaderResourceView*  p25Srvs[2] = { snap.scatterMaxSrv, snap.tileBoundsSrv };
-    ID3D11UnorderedAccessView* p25Uavs[2] = { snap.tileListUav, snap.tileArgsUav };
-    ctx->CSSetShader(snap.csTileClassify, nullptr, 0u);
-    ctx->CSSetConstantBuffers(0u, 1u, &snap.cbParams);
+    ctx->CopyResource(t.tileArgsBuf, s.tileArgsInitBuf);
+    ID3D11ShaderResourceView*  p25Srvs[2] = { t.scatterMaxSrv, t.tileBoundsSrv };
+    ID3D11UnorderedAccessView* p25Uavs[2] = { t.tileListUav, t.tileArgsUav };
+    ctx->CSSetShader(s.csTileClassify, nullptr, 0u);
+    ctx->CSSetConstantBuffers(0u, 1u, &s.cbParams);
     ctx->CSSetShaderResources(0u, 2u, p25Srvs);
     ctx->CSSetUnorderedAccessViews(0u, 2u, p25Uavs, nullptr);
-    ctx->Dispatch((snap.tileW + 7u) / 8u, (snap.tileH + 7u) / 8u, 1u);
+    ctx->Dispatch((t.tileW + 7u) / 8u, (t.tileH + 7u) / 8u, 1u);
     ctx->CSSetUnorderedAccessViews(0u, 2u, nullUavs, nullptr);
     ctx->CSSetShaderResources(0u, 2u, nullSrvs);
     ctx->CSSetShader(nullptr, nullptr, 0u);
 
     // Pass 3: 9-bucket DrawInstancedIndirect tile quads (srcColorSrv -> dstColorRtv, 1:1 coverage).
     const D3D11_VIEWPORT fullVp = MakeViewport(colorWidth, colorHeight);
-    ID3D11SamplerState* p3Samps[2] = { snap.sampLinearClamp, snap.sampPointClamp };
+    ID3D11SamplerState* p3Samps[2] = { s.sampLinearClamp, s.sampPointClamp };
 
     ctx->OMSetRenderTargets(1u, &dstColorRtv, nullptr);
     ctx->RSSetViewports(1u, &fullVp);
-    ctx->RSSetState(snap.rsCullNone);
-    ctx->OMSetDepthStencilState(snap.dssDisabled, 0u);
-    ctx->OMSetBlendState(snap.bsOpaque, blendFactor, 0xFFFFFFFFu);
+    ctx->RSSetState(s.passStates.rs);
+    ctx->OMSetDepthStencilState(s.passStates.dss, 0u);
+    ctx->OMSetBlendState(s.passStates.bs, blendFactor, 0xFFFFFFFFu);
     ctx->IASetInputLayout(nullptr);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-    ctx->VSSetConstantBuffers(0u, 1u, &snap.cbParams);
-    ctx->PSSetConstantBuffers(0u, 1u, &snap.cbParams);
+    ctx->VSSetConstantBuffers(0u, 1u, &s.cbParams);
+    ctx->PSSetConstantBuffers(0u, 1u, &s.cbParams);
     ctx->PSSetSamplers(0u, 2u, p3Samps);
 
     // Bucket 0: Tier 0 static copy.
-    ctx->VSSetShader(snap.vsTileQuad, nullptr, 0u);
-    ctx->VSSetShaderResources(0u, 1u, &snap.tileListSrv[0]);
-    ctx->PSSetShader(snap.psTier0Copy, nullptr, 0u);
+    ctx->VSSetShader(s.vsTileQuad, nullptr, 0u);
+    ctx->VSSetShaderResources(0u, 1u, &t.tileListSrv[0]);
+    ctx->PSSetShader(s.psTier0Copy[snap.srgbIdx], nullptr, 0u);
     ctx->PSSetShaderResources(0u, 1u, &srcColorSrv);
-    ctx->DrawInstancedIndirect(snap.tileArgsBuf, 0u);
+    ctx->DrawInstancedIndirect(t.tileArgsBuf, 0u);
 
     // Buckets 1..4: Tier 1 uniform unrolled 2/4/6/8-pair gather (color + MV only).
     ID3D11ShaderResourceView* t1Srvs[2] = { srcColorSrv, snap.mvSrv };
     ctx->PSSetShaderResources(0u, 2u, t1Srvs);
     for (uint32_t pair = 0u; pair < 4u; ++pair) {
         const uint32_t bucket = 1u + pair;
-        ctx->VSSetShaderResources(0u, 1u, &snap.tileListSrv[bucket]);
-        ctx->PSSetShader(snap.psTier1[pair], nullptr, 0u);
-        ctx->DrawInstancedIndirect(snap.tileArgsBuf, bucket * 16u);
+        ctx->VSSetShaderResources(0u, 1u, &t.tileListSrv[bucket]);
+        ctx->PSSetShader(s.psTier1[pair][snap.radIdx][snap.srgbIdx], nullptr, 0u);
+        ctx->DrawInstancedIndirect(t.tileArgsBuf, bucket * 16u);
     }
 
     // Buckets 5..8: Tier 2 boundary 2/4/6/8-pair Soft-Z + Guertin dual-direction reconstruction.
@@ -1247,17 +1193,17 @@ bool ExecuteDeferredMotionBlur(
         srcColorSrv,
         snap.mvSrv,
         snap.linearDepthSrv,
-        snap.scatterMaxSrv,
-        snap.halfVelDepthSrv,
+        t.scatterMaxSrv,
+        t.halfVelDepthSrv,
     };
-    ctx->VSSetShader(snap.vsTileQuadVel, nullptr, 0u);
-    ctx->VSSetShaderResources(1u, 1u, &snap.scatterMaxSrv);
+    ctx->VSSetShader(s.vsTileQuadVel, nullptr, 0u);
+    ctx->VSSetShaderResources(1u, 1u, &t.scatterMaxSrv);
     ctx->PSSetShaderResources(0u, 5u, t2PsSrvs);
     for (uint32_t pair = 0u; pair < 4u; ++pair) {
         const uint32_t bucket = 5u + pair;
-        ctx->VSSetShaderResources(0u, 1u, &snap.tileListSrv[bucket]);
-        ctx->PSSetShader(snap.psTier2[pair], nullptr, 0u);
-        ctx->DrawInstancedIndirect(snap.tileArgsBuf, bucket * 16u);
+        ctx->VSSetShaderResources(0u, 1u, &t.tileListSrv[bucket]);
+        ctx->PSSetShader(s.psTier2[pair][snap.radIdx][snap.srgbIdx][snap.trailIdx], nullptr, 0u);
+        ctx->DrawInstancedIndirect(t.tileArgsBuf, bucket * 16u);
     }
 
     ctx->VSSetShaderResources(0u, 2u, nullSrvs);
@@ -1271,7 +1217,7 @@ bool ExecuteDeferredMotionBlur(
     if (!g_loggedFirstDraw.exchange(true, std::memory_order_acq_rel)) {
         log::Info(
             "MotionBlur: active (%ux%u, tiles=%ux%u, maxPx=%.1f).",
-            colorWidth, colorHeight, snap.tileW, snap.tileH, maxBlurPx);
+            colorWidth, colorHeight, t.tileW, t.tileH, maxBlurPx);
     }
     return true;
 }

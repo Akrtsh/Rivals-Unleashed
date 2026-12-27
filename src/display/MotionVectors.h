@@ -78,6 +78,17 @@ struct StageBTagDebugTargets {
 using StageBTagDebugHook = StageBTagDebugTargets (*)(void* d3dDevice, uint32_t width, uint32_t height) noexcept;
 void SetStageBTagDebugHook(StageBTagDebugHook hook) noexcept;
 
+struct MotionVectorViewStatus {
+    bool     valid        = false;
+    bool     historyReset = false;
+    bool     hasMvSrv     = false;
+    uint32_t width        = 0u;
+    uint32_t height       = 0u;
+};
+
+// Lock-free atomic metadata query (zero SRWLOCK, zero COM AddRef/Release).
+MotionVectorViewStatus GetMotionVectorViewStatus(uint32_t viewIndex = 0u) noexcept;
+
 // Both getters AddRef every non-null returned SRV while holding the internal lock.
 // Callers must release returned structs with the matching Release* function.
 MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex = 0u) noexcept;

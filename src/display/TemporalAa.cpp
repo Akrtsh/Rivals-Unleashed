@@ -10,6 +10,7 @@
 #include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -49,8 +50,8 @@ constexpr uint8_t   kSigDrawRootView[16] = {
     0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24,
 };
 
-constexpr uintptr_t kAddrDrawFinalPost    = 0x1405C38C0ULL;
-constexpr uintptr_t kAddrDrawFinalPostEnd = 0x1405C5513ULL;
+constexpr uintptr_t kAddrDrawFinalPost    = ru::frostbite::render::kAddrDrawFinalPostBegin;
+constexpr uintptr_t kAddrDrawFinalPostEnd = ru::frostbite::render::kAddrDrawFinalPostEnd;
 constexpr uint8_t   kSigDrawFinalPost[16] = {
     0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54,
     0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D,
@@ -62,16 +63,16 @@ constexpr uint8_t   kSigWorldOverlayMid[12] = {
 };
 
 constexpr size_t kOffViewIndex                 = ru::frostbite::render::kOffViewIndex;
-constexpr size_t kOffViewWorldViewMode         = 0x00588ULL;
+constexpr size_t kOffViewWorldViewMode         = ru::frostbite::render::kOffViewWorldViewMode;
 constexpr size_t kOffViewCurrRenderView        = ru::frostbite::render::kOffViewCurrRenderView;
 constexpr size_t kOffViewIsCameraCut           = ru::frostbite::render::kOffViewIsCameraCut;
 constexpr size_t kOffViewInternalWidth         = ru::frostbite::render::kOffViewInternalWidth;
 constexpr size_t kOffViewInternalHeight        = ru::frostbite::render::kOffViewInternalHeight;
-constexpr size_t kOffViewOutputRenderTarget    = 0x329C0ULL;
-constexpr size_t kOffViewOutputViewport        = 0x329D0ULL;
+constexpr size_t kOffViewOutputRenderTarget    = ru::frostbite::render::kOffViewOutputRenderTarget;
+constexpr size_t kOffViewOutputViewport        = ru::frostbite::render::kOffViewOutputViewport;
 
 constexpr size_t kOffRenderViewViewportOffset  = ru::frostbite::render::kOffRenderViewViewportOff;
-constexpr size_t kOffRenderViewNearPlane       = 0x006CULL;
+constexpr size_t kOffRenderViewNearPlane       = ru::frostbite::render::kOffRenderViewNearPlane;
 constexpr size_t kOffRenderViewFarPlane        = 0x0070ULL;
 constexpr size_t kOffRenderViewProjMatrix      = ru::frostbite::render::kOffRenderViewProjMatrix;
 
@@ -113,31 +114,25 @@ constexpr uint32_t kFbTextureFormatArgb8888    = 0x0Bu;
 constexpr uint32_t kFbTextureFormatAbgr16f     = 0x0Fu;
 constexpr uint32_t kFbTextureFormatR11G11B10F  = 0x24u;
 
-constexpr uint32_t kMaxViews                   = 2u;
+constexpr uint32_t kMaxViews                   = static_cast<uint32_t>(ru::frostbite::render::kMaxViews);
 
 // ============================================================================
-// Constant Buffers & Embedded HLSL Shaders
+// Embedded HLSL Shaders
 // ============================================================================
-
-struct alignas(16) CopyCB {
-    float rcpDims[2]{};
-    float pad[2]{};
-};
-static_assert(sizeof(CopyCB) == 16, "CopyCB size mismatch");
 
 constexpr char kHlslCopyPs[] = R"HLSL(
 Texture2D<float4> g_srcTex : register(t0);
 SamplerState g_linearClamp : register(s0);
 
-cbuffer CopyParams : register(b0)
+struct CopyPsIn
 {
-    float2 g_rcpDims;
-    float2 g_pad;
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
 };
 
-float4 PS_Copy(float4 pos : SV_Position) : SV_Target0
+float4 PS_Copy(CopyPsIn input) : SV_Target0
 {
-    return g_srcTex.SampleLevel(g_linearClamp, pos.xy * g_rcpDims, 0.0f);
+    return g_srcTex.SampleLevel(g_linearClamp, input.uv, 0.0f);
 }
 )HLSL";
 
@@ -224,7 +219,6 @@ struct BlitResources {
     ID3D11Device*             dev              = nullptr;
     ID3D11VertexShader*       vs               = nullptr;
     ID3D11PixelShader*        psCopy           = nullptr;
-    ID3D11Buffer*             cb               = nullptr;
     ID3D11SamplerState*       sampLinear       = nullptr;
     FullscreenPassStates      passStates{};
     bool                      compileFailed    = false;
@@ -310,6 +304,7 @@ std::atomic<uint32_t>              g_temporalFrameIndex{ 0u };
 std::atomic<bool>                  g_pausedTemporalFrozen{ false };
 std::atomic<uint32_t>              g_settledFrames{ 0u };
 std::atomic<bool>                  g_hasSettledHistory{ false };
+std::atomic<bool>                  g_hasLastRenderedJitterAtomic{ false };
 std::atomic<bool>                  g_probedCapabilitiesInFinalPost{ false };
 
 ru::seh::FaultSite g_sehFault{"TemporalAa::MemoryAccess"};
@@ -331,7 +326,6 @@ void ReleaseDisplayLdrLocked(DisplayLdrTargets& d) noexcept {
 void ReleaseBlitLocked(BlitResources& r) noexcept {
     r.passStates.Release();
     SafeRelease(r.sampLinear);
-    SafeRelease(r.cb);
     SafeRelease(r.psCopy);
     SafeRelease(r.vs);
     SafeRelease(r.dev);
@@ -661,7 +655,7 @@ bool EnsureBlitResourcesLocked(ID3D11Device* dev, BlitResources& r) noexcept {
         return false;
     }
     if (r.dev == dev && r.vs != nullptr && r.psCopy != nullptr &&
-        r.cb != nullptr && r.sampLinear != nullptr &&
+        r.sampLinear != nullptr &&
         r.passStates.rs != nullptr && r.passStates.dss != nullptr && r.passStates.bs != nullptr) {
         return true;
     }
@@ -674,8 +668,8 @@ bool EnsureBlitResourcesLocked(ID3D11Device* dev, BlitResources& r) noexcept {
     r.dev = dev;
 
     if (!CompileAndCreateVertexShader(
-            dev, "TemporalAa", kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u,
-            "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", r.vs) ||
+            dev, "TemporalAa", kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u,
+            "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", r.vs) ||
         !CompileAndCreatePixelShader(
             dev, "TemporalAa", kHlslCopyPs, sizeof(kHlslCopyPs) - 1u,
             "Copy.hlsl", "PS_Copy", r.psCopy)) {
@@ -686,8 +680,7 @@ bool EnsureBlitResourcesLocked(ID3D11Device* dev, BlitResources& r) noexcept {
         return false;
     }
 
-    if (!CreateDynamicConstantBuffer(dev, sizeof(CopyCB), r.cb) ||
-        !CreateClampSampler(dev, true, r.sampLinear) ||
+    if (!CreateClampSampler(dev, true, r.sampLinear) ||
         !r.passStates.Create(dev, false)) {
         ReleaseBlitLocked(r);
         return false;
@@ -695,8 +688,6 @@ bool EnsureBlitResourcesLocked(ID3D11Device* dev, BlitResources& r) noexcept {
 
     return true;
 }
-
-using SavedFullPassState = SavedCombinedD3dState<2u, 8u, 2u, 2u, 8u, 4u, 2u, 2u, 2u, 4u>;
 
 // ============================================================================
 // Frostbite Proxy Builders & SEH Readers
@@ -1301,13 +1292,15 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
 
     const bool opaqueOverlayBypass = ru::state::IsOpaqueLoadingOverlayActive();
     if (opaqueOverlayBypass) {
-        AcquireSRWLockExclusive(&g_state->lock);
-        g_state->bypassedForOpaqueLoading = true;
-        g_state->pausedStaticFrames       = 0u;
-        g_state->lastRenderedJitterPxX    = 0.0f;
-        g_state->lastRenderedJitterPxY    = 0.0f;
-        g_state->hasLastRenderedJitter    = false;
-        ReleaseSRWLockExclusive(&g_state->lock);
+        {
+            ru::SrwExclusiveLock lock(g_state->lock);
+            g_state->bypassedForOpaqueLoading = true;
+            g_state->pausedStaticFrames       = 0u;
+            g_state->lastRenderedJitterPxX    = 0.0f;
+            g_state->lastRenderedJitterPxY    = 0.0f;
+            g_state->hasLastRenderedJitter    = false;
+        }
+        g_hasLastRenderedJitterAtomic.store(false, std::memory_order_release);
         g_pausedTemporalFrozen.store(false, std::memory_order_release);
 
         SafeRelease(dev);
@@ -1329,6 +1322,20 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
     }
 
     const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
+    if (del == nullptr || del->tryRunTemporalUpscale == nullptr ||
+        !IsFidelityFxTemporalUpscaler(aa.effectiveAa) || aa.effectiveScale > 1.001f) {
+        if (g_hasLastRenderedJitterAtomic.exchange(false, std::memory_order_acq_rel)) {
+            ru::SrwExclusiveLock lock(g_state->lock);
+            g_state->lastRenderedJitterPxX = 0.0f;
+            g_state->lastRenderedJitterPxY = 0.0f;
+            g_state->hasLastRenderedJitter = false;
+        }
+        SafeRelease(dev);
+        if (*g_drawFinalPostHook) {
+            g_drawFinalPostHook->call<void>(ppSystem, dx11RenderCtx, finalPostParams);
+        }
+        return;
+    }
     const ScopedMotionVectorViewResources mvGuard{ GetMotionVectorViewResources(0u) };
     const MotionVectorViewResources& mvRes = mvGuard.res;
     const JitterViewState jit = GetJitterViewState(0u);
@@ -1472,15 +1479,9 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
         upIn.captureDebug           = captureDbg;
         upIn.cameraFovAngleVertical = rootCtx.cameraFovAngleVertical;
 
-        SavedFullPassState saved{};
-        saved.Save(fpIn.d3dCtx);
-        ID3D11RenderTargetView* nullRtvs[2]{};
-        fpIn.d3dCtx->OMSetRenderTargets(2u, nullRtvs, nullptr);
-
+        // DispatchFsrPrepPass saves, unbinds, and restores OM RTVs 0..1 and all touched CS state.
         UpscalerFinalPostOutput upOut{};
         const bool handled = del->tryRunTemporalUpscale(upIn, upOut);
-
-        saved.Restore(fpIn.d3dCtx);
 
         if (handled && upOut.upscaledHdrSrv != nullptr) {
             ID3D11Resource* upRes = nullptr;
@@ -1524,6 +1525,7 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
                 g_state->lastRenderedJitterPxX    = frameJxPx;
                 g_state->lastRenderedJitterPxY    = frameJyPx;
                 g_state->hasLastRenderedJitter    = true;
+                g_hasLastRenderedJitterAtomic.store(true, std::memory_order_release);
                 if (pausedStaticBase) {
                     g_state->pausedStaticFrames = (std::min)(g_state->pausedStaticFrames + 1u, 1000u);
                 }
@@ -1554,11 +1556,13 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
         }
     }
 
-    AcquireSRWLockExclusive(&g_state->lock);
-    g_state->lastRenderedJitterPxX = 0.0f;
-    g_state->lastRenderedJitterPxY = 0.0f;
-    g_state->hasLastRenderedJitter = false;
-    ReleaseSRWLockExclusive(&g_state->lock);
+    {
+        ru::SrwExclusiveLock lock(g_state->lock);
+        g_state->lastRenderedJitterPxX = 0.0f;
+        g_state->lastRenderedJitterPxY = 0.0f;
+        g_state->hasLastRenderedJitter = false;
+    }
+    g_hasLastRenderedJitterAtomic.store(false, std::memory_order_release);
 
     SafeRelease(dev);
     if (*g_drawFinalPostHook) {
@@ -1608,6 +1612,7 @@ void ShutdownTemporalAa() noexcept {
 
     g_settledFrames.store(0u, std::memory_order_release);
     g_hasSettledHistory.store(false, std::memory_order_release);
+    g_hasLastRenderedJitterAtomic.store(false, std::memory_order_release);
     g_pausedTemporalFrozen.store(false, std::memory_order_release);
 }
 
@@ -1672,41 +1677,41 @@ bool BlitDisplayTexture(
         return false;
     }
 
-    AcquireSRWLockExclusive(&g_state->lock);
-    const bool shadersReady = EnsureBlitResourcesLocked(dev, g_state->blit);
+    ID3D11VertexShader*      vs      = nullptr;
+    ID3D11PixelShader*       ps      = nullptr;
+    ID3D11SamplerState*      sampLin = nullptr;
+    ID3D11RasterizerState*   rs      = nullptr;
+    ID3D11DepthStencilState* dss     = nullptr;
+    ID3D11BlendState*        bs      = nullptr;
+    bool shadersReady = false;
+    {
+        ru::SrwExclusiveLock lock(g_state->lock);
+        shadersReady = EnsureBlitResourcesLocked(dev, g_state->blit);
+        if (shadersReady) {
+            vs      = g_state->blit.vs;
+            ps      = g_state->blit.psCopy;
+            sampLin = g_state->blit.sampLinear;
+            rs      = g_state->blit.passStates.rs;
+            dss     = g_state->blit.passStates.dss;
+            bs      = g_state->blit.passStates.bs;
+
+            vs->AddRef();
+            ps->AddRef();
+            sampLin->AddRef();
+            rs->AddRef();
+            dss->AddRef();
+            bs->AddRef();
+        }
+    }
+    SafeRelease(dev);
     if (!shadersReady) {
-        ReleaseSRWLockExclusive(&g_state->lock);
-        SafeRelease(dev);
         SafeRelease(srcRes);
         SafeRelease(dstRes);
         return false;
     }
 
-    ID3D11VertexShader*      vs      = g_state->blit.vs;
-    ID3D11PixelShader*       ps      = g_state->blit.psCopy;
-    ID3D11Buffer*            cb      = g_state->blit.cb;
-    ID3D11SamplerState*      sampLin = g_state->blit.sampLinear;
-    ID3D11RasterizerState*   rs      = g_state->blit.passStates.rs;
-    ID3D11DepthStencilState* dss     = g_state->blit.passStates.dss;
-    ID3D11BlendState*        bs      = g_state->blit.passStates.bs;
-
-    vs->AddRef();
-    ps->AddRef();
-    cb->AddRef();
-    sampLin->AddRef();
-    rs->AddRef();
-    dss->AddRef();
-    bs->AddRef();
-    ReleaseSRWLockExclusive(&g_state->lock);
-    SafeRelease(dev);
-
-    SavedGraphicsState<1u, 1u, 1u, 1u> saved{};
+    SavedGraphicsState<1u, 1u, 1u, 0u> saved{};
     saved.Save(d3dCtx);
-
-    CopyCB cbData{};
-    cbData.rcpDims[0] = 1.0f / static_cast<float>(width);
-    cbData.rcpDims[1] = 1.0f / static_cast<float>(height);
-    UpdateDynamicConstantBuffer(d3dCtx, cb, cbData);
 
     const D3D11_VIEWPORT vp = MakeViewport(width, height);
     ID3D11ShaderResourceView* nullSrv = nullptr;
@@ -1725,7 +1730,6 @@ bool BlitDisplayTexture(
     d3dCtx->DSSetShader(nullptr, nullptr, 0u);
     d3dCtx->VSSetShader(vs, nullptr, 0u);
     d3dCtx->PSSetShader(ps, nullptr, 0u);
-    d3dCtx->PSSetConstantBuffers(0u, 1u, &cb);
     d3dCtx->PSSetSamplers(0u, 1u, &sampLin);
     d3dCtx->PSSetShaderResources(0u, 1u, &srcSrv);
     d3dCtx->Draw(3u, 0u);
@@ -1736,7 +1740,6 @@ bool BlitDisplayTexture(
     SafeRelease(dss);
     SafeRelease(rs);
     SafeRelease(sampLin);
-    SafeRelease(cb);
     SafeRelease(ps);
     SafeRelease(vs);
     SafeRelease(srcRes);
@@ -1862,22 +1865,13 @@ void ExecuteDeferredPostAaOnLdr(
     const bool decodeIn  = needSrgb && !hwDecodeSrgb;
     const bool encodeOut = needSrgb && !hwEncodeSrgb;
 
-    ID3D11RenderTargetView* savedRtv = nullptr;
-    ID3D11DepthStencilView* savedDsv = nullptr;
-    const bool needCopyOmGuard = (targetSrvOrNull == nullptr) || (targetRtvOrNull == nullptr);
-    if (needCopyOmGuard) {
-        d3dCtx->OMGetRenderTargets(1u, &savedRtv, &savedDsv);
-    }
-
     ID3D11ShaderResourceView* srcSrv = (targetSrvOrNull == nullptr)
         ? srcCopySrv
         : ((targetSrgbSrv != nullptr) ? targetSrgbSrv : targetSrvOrNull);
     ID3D11RenderTargetView* finalRtv = (targetRtvOrNull != nullptr) ? targetRtvOrNull : dstScratchRtv;
 
     if (targetSrvOrNull == nullptr && srcCopyTex != nullptr) {
-        ID3D11RenderTargetView* nullRtv = nullptr;
-        d3dCtx->OMSetRenderTargets(1u, &nullRtv, nullptr);
-        d3dCtx->CopyResource(srcCopyTex, targetTex);
+        CopyResourceWithOmUnbind<1u>(d3dCtx, srcCopyTex, targetTex);
     }
 
     bool wroteFinal = false;
@@ -1902,24 +1896,15 @@ void ExecuteDeferredPostAaOnLdr(
             dstScratchSrv != nullptr &&
             !ru::state::IsPhotoModeCaptureBusy();
         if (handoff) {
-            AcquireSRWLockExclusive(&g_state->lock);
+            ru::SrwExclusiveLock lock(g_state->lock);
             SafeRelease(g_state->postAaResampleSrv);
             dstScratchSrv->AddRef();
             g_state->postAaResampleSrv = dstScratchSrv;
             g_state->postAaResampleW   = td.Width;
             g_state->postAaResampleH   = td.Height;
-            ReleaseSRWLockExclusive(&g_state->lock);
         } else {
-            ID3D11RenderTargetView* nullRtv = nullptr;
-            d3dCtx->OMSetRenderTargets(1u, &nullRtv, nullptr);
-            d3dCtx->CopyResource(targetTex, dstScratchTex);
+            CopyResourceWithOmUnbind<1u>(d3dCtx, targetTex, dstScratchTex);
         }
-    }
-
-    if (needCopyOmGuard) {
-        d3dCtx->OMSetRenderTargets(1u, &savedRtv, savedDsv);
-        SafeRelease(savedDsv);
-        SafeRelease(savedRtv);
     }
 
     ResetDeferredDof(0u);
@@ -2133,8 +2118,8 @@ void InitTemporalAa() noexcept {
     tx.Commit();
 
     PrecompileHlslShaderAsync(
-        "TemporalAa", kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u,
-        "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", "vs_5_0", nullptr, kD3dCompileOptLevel3, false);
+        "TemporalAa", kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u,
+        "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", "vs_5_0", nullptr, kD3dCompileOptLevel3, false);
     PrecompileHlslShaderAsync(
         "TemporalAa", kHlslCopyPs, sizeof(kHlslCopyPs) - 1u,
         "Copy.hlsl", "PS_Copy", "ps_5_0", nullptr, kD3dCompileOptLevel3, false);

@@ -3,6 +3,7 @@
 #include "display/JitterController.h"
 
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -106,7 +107,6 @@ struct SamplerFixResult {
 
 struct DbSliceInfo {
     uintptr_t begin       = 0ULL;
-    uintptr_t end         = 0ULL;
     size_t    count       = 0u;
     uint64_t  fingerprint = 0ULL;
 };
@@ -140,7 +140,6 @@ bool ComputeDbSliceInfoUnchecked(uintptr_t selfAddr, DbSliceInfo& outInfo) noexc
     }
 
     outInfo.begin       = dbBeg;
-    outInfo.end         = dbEnd;
     outInfo.count       = count;
     outInfo.fingerprint = hash;
     return true;
@@ -267,17 +266,21 @@ void SyncPrebakedSamplers(uintptr_t selfAddr, float appliedBias) noexcept {
 
     uintptr_t knownDbs[kMaxShaderDatabases]{};
     size_t knownDbCount = 0u;
-    AcquireSRWLockShared(&g_samplerSyncLock);
-    const bool     hasBaked = g_hasBakedBias;
-    const float    lastBias = g_lastBakedBias;
-    const uint64_t lastFp   = g_lastDbFingerprint;
-    if (hasBaked && g_syncedDbs->size() <= kMaxShaderDatabases) {
-        knownDbCount = g_syncedDbs->size();
-        for (size_t i = 0u; i < knownDbCount; ++i) {
-            knownDbs[i] = (*g_syncedDbs)[i];
+    bool     hasBaked = false;
+    float    lastBias = 0.0f;
+    uint64_t lastFp   = 0ULL;
+    {
+        ru::SrwSharedLock lock(g_samplerSyncLock);
+        hasBaked = g_hasBakedBias;
+        lastBias = g_lastBakedBias;
+        lastFp   = g_lastDbFingerprint;
+        if (hasBaked && g_syncedDbs->size() <= kMaxShaderDatabases) {
+            knownDbCount = g_syncedDbs->size();
+            for (size_t i = 0u; i < knownDbCount; ++i) {
+                knownDbs[i] = (*g_syncedDbs)[i];
+            }
         }
     }
-    ReleaseSRWLockShared(&g_samplerSyncLock);
 
     const bool biasChanged =
         (!hasBaked && appliedBias != 0.0f) ||
@@ -290,12 +293,11 @@ void SyncPrebakedSamplers(uintptr_t selfAddr, float appliedBias) noexcept {
     }
 
     if (!biasChanged && appliedBias == 0.0f) {
-        AcquireSRWLockExclusive(&g_samplerSyncLock);
+        ru::SrwExclusiveLock lock(g_samplerSyncLock);
         g_hasBakedBias      = true;
         g_lastBakedBias     = appliedBias;
         g_lastDbFingerprint = slice.fingerprint;
         g_syncedDbs->clear();
-        ReleaseSRWLockExclusive(&g_samplerSyncLock);
         return;
     }
 
@@ -318,12 +320,13 @@ void SyncPrebakedSamplers(uintptr_t selfAddr, float appliedBias) noexcept {
             liveCount,
             rebuiltCount,
             postFingerprint)) {
-        AcquireSRWLockExclusive(&g_samplerSyncLock);
-        g_hasBakedBias      = true;
-        g_lastBakedBias     = appliedBias;
-        g_lastDbFingerprint = postFingerprint;
-        g_syncedDbs->assign(liveDbs, liveDbs + liveCount);
-        ReleaseSRWLockExclusive(&g_samplerSyncLock);
+        {
+            ru::SrwExclusiveLock lock(g_samplerSyncLock);
+            g_hasBakedBias      = true;
+            g_lastBakedBias     = appliedBias;
+            g_lastDbFingerprint = postFingerprint;
+            g_syncedDbs->assign(liveDbs, liveDbs + liveCount);
+        }
 
         if (rebuiltCount > 0u && !g_loggedFirstRebuild.exchange(true, std::memory_order_acq_rel)) {
             log::Debug(

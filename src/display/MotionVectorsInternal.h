@@ -3,6 +3,7 @@
 
 #include "display/MotionVectors.h"
 #include "display/D3d11Helpers.h"
+#include "display/VehicleObbHelper.h"
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
@@ -139,26 +140,23 @@ constexpr uint8_t   kBytesStage24Pre[11]            = { 0x49, 0x83, 0xBC, 0x24, 
 constexpr uintptr_t kAddrDrawRootViewStage24Post    = 0x1406E1B76ULL;
 constexpr uint8_t   kBytesStage24Post[12]           = { 0x49, 0x8B, 0x8F, 0xA8, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x74, 0x7C };
 constexpr uintptr_t kGlobalLocalPlayerVehiclePtr    = ru::frostbite::kGlobalLocalPlayerVehicle;
-constexpr size_t    kOffVehicleEntityComponent      = 0x0618ULL;
-constexpr size_t    kOffVehicleTransformCache       = 0x1360ULL;
-constexpr size_t    kOffVehicleInterpolatedValue    = 0x13F0ULL;
 constexpr uintptr_t kAddrRenderViewUpdateMatrices   = ru::frostbite::render::kAddrRenderViewUpdateMatrices;
 
 // Verified engine structure offsets.
 constexpr size_t kOffWorldRendererSettings          = ru::frostbite::render::kOffWorldRendererSettings;
 constexpr size_t kOffWorldRendererDeltaTime         = ru::frostbite::render::kOffWorldRendererDeltaTime;
-constexpr size_t kOffWrsMotionBlurEnable            = 0x0106ULL;
-constexpr size_t kOffWrsReadOnlyDepthEnable         = 0x0115ULL;
+constexpr size_t kOffWrsMotionBlurEnable            = ru::frostbite::render::kOffWrsMotionBlurEnable;
+constexpr size_t kOffWrsReadOnlyDepthEnable         = ru::frostbite::render::kOffWrsReadOnlyDepthEnable;
 constexpr size_t kOffWrsAaMode                      = 0x0244ULL;
 
-constexpr size_t kOffViewHdr0Tex                    = 0x0108ULL;
+constexpr size_t kOffViewHdr0Tex                    = ru::frostbite::render::kOffViewHdr0Tex;
 constexpr size_t kOffViewDepthTexReadOnly           = ru::frostbite::render::kOffViewDepthTexReadOnly;
-constexpr size_t kOffViewGBuffer0Tex                = 0x0150ULL;
-constexpr size_t kOffViewDepthTexFallback           = 0x0508ULL;
-constexpr size_t kOffViewLinearDepthTex             = 0x0518ULL;
+constexpr size_t kOffViewGBuffer0Tex                = ru::frostbite::render::kOffViewGBuffer0Tex;
+constexpr size_t kOffViewDepthTexFallback           = ru::frostbite::render::kOffViewDepthTexFallback;
+constexpr size_t kOffViewLinearDepthTex             = ru::frostbite::render::kOffViewLinearDepthTex;
 constexpr size_t kOffViewIndex                      = ru::frostbite::render::kOffViewIndex;
 constexpr size_t kOffViewCurrRenderView             = ru::frostbite::render::kOffViewCurrRenderView;
-constexpr size_t kOffViewPrevRenderView             = 0x0EF0ULL;
+constexpr size_t kOffViewPrevRenderView             = ru::frostbite::render::kOffViewPrevRenderView;
 constexpr size_t kOffViewIsCameraCut                = ru::frostbite::render::kOffViewIsCameraCut;
 constexpr size_t kOffViewMotionBlurEnabled          = 0x3279FULL;
 constexpr size_t kOffViewSpriteDofEnabled           = 0x327A0ULL;
@@ -167,8 +165,8 @@ constexpr size_t kOffViewInternalHeight             = ru::frostbite::render::kOf
 
 constexpr size_t kOffRenderViewTransform            = 0x0000ULL;
 constexpr size_t kOffRenderViewJitterOffset         = ru::frostbite::render::kOffRenderViewViewportOff;
-constexpr size_t kOffRenderViewProjType             = 0x0060ULL;
-constexpr size_t kOffRenderViewDirtyFlags           = 0x0090ULL;
+constexpr size_t kOffRenderViewProjType             = ru::frostbite::render::kOffRenderViewProjType;
+constexpr size_t kOffRenderViewDirtyFlags           = ru::frostbite::render::kOffRenderViewDirtyFlags;
 constexpr size_t kOffRenderViewProjMatrix           = ru::frostbite::render::kOffRenderViewProjMatrix;
 constexpr size_t kOffRenderViewViewMatAtOrigin      = 0x0310ULL;
 
@@ -993,7 +991,6 @@ struct PerViewResources {
     double                    frozenCamDeltaWorld[3]{};
     float                     frozenCurrXf[16]{};
     float                     frozenPrevXf[16]{};
-    float                     frozenCurrViewAtOrig[16]{};
     float                     frozenPrevViewAtOrig[16]{};
     float                     frozenCurrProjUnjit[16]{};
     float                     frozenPrevProjUnjit[16]{};
@@ -1096,6 +1093,8 @@ struct ShaderAssets {
 
     ID3D11Buffer*             cbCamMv           = nullptr;
     ID3D11Buffer*             cbReactive        = nullptr;
+    ReactiveCB                cachedReactiveCb{};
+    bool                      hasCachedReactiveCb = false;
     ID3D11Buffer*             cbView            = nullptr;
     ID3D11Buffer*             cbComposite       = nullptr;
     ID3D11Buffer*             cbCompositeSmall  = nullptr;
@@ -1144,6 +1143,7 @@ extern SRWLOCK                              g_gpuLock;
 extern ru::NoDestruct<ViewResourcePool>     g_viewPool;
 extern ru::NoDestruct<ShaderAssets>         g_shaders;
 extern std::atomic<bool>                    g_precompileStarted;
+extern std::atomic<bool>                    g_hasActiveResources;
 
 // Shared capture-tracking globals (defined in MotionVectorsCapture.cpp).
 extern std::atomic<uint64_t>            g_drawEpoch;
@@ -1168,6 +1168,7 @@ using SavedD3dState = SavedGraphicsState<2u, 2u, 1u, 1u, 2u, 2u, 1u, true, true,
 void ReleaseCapturedDrawResources(CapturedDraw& draw) noexcept;
 void ReleaseCapturedEmitterDrawResources(CapturedEmitterDraw& draw) noexcept;
 void ReleaseDebugSrvs(DebugBufferSrvs& s) noexcept;
+void PublishViewStatusAtomic(uint32_t viewIndex, bool valid, bool historyReset, bool hasMvSrv, uint32_t width, uint32_t height) noexcept;
 void ClearPrevTransformMap(std::unordered_map<uint64_t, PrevTransformEntry>& m) noexcept;
 void EraseStalePrevTransforms(std::unordered_map<uint64_t, PrevTransformEntry>& m, uint32_t curF) noexcept;
 void ReleaseInactiveResources() noexcept;
