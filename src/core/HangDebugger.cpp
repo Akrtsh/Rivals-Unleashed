@@ -7,6 +7,8 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
+#include "core/Time.h"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -20,7 +22,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <type_traits>
 #include <vector>
 
 namespace ru::diag {
@@ -39,13 +40,11 @@ std::atomic<bool>     g_installed{false};
 std::atomic<uint64_t> g_presentCount{0};
 std::atomic<int64_t>  g_lastPresentQpc{0};
 std::atomic<uintptr_t> g_gameHwnd{0};
-int64_t               g_qpcFreq = 0;
 
 SRWLOCK                                g_watchdogLock               = SRWLOCK_INIT;
 bool                                    g_watchdogShutdownStarted    = false;
 HANDLE                                  g_stopEvent                  = nullptr;
 HANDLE                                  g_watchdogThread             = nullptr;
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline>        g_uefHook{};
 std::atomic<bool>                       g_crashLogged{false};
 
@@ -117,24 +116,12 @@ struct ThreadCpuSample {
     uint64_t user100ns;
 };
 
-bool SafeReadBytesSeh(uintptr_t addr, void* outBuf, size_t len) noexcept {
-    if (addr < 0x10000ULL || addr > 0x00007FFFFFFEFFFFULL) {
-        return false;
-    }
-    __try {
-        std::memcpy(outBuf, reinterpret_cast<const void*>(addr), len);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 size_t SafeCopyStackWordsSeh(uintptr_t rsp, uintptr_t* outWords, size_t maxWords) noexcept {
-    if (rsp < 0x10000ULL || rsp > 0x00007FFFFFFEFFFFULL || outWords == nullptr || maxWords == 0) {
+    if (!ru::seh::IsPlausibleUserPtr(rsp) || outWords == nullptr || maxWords == 0) {
         return 0;
     }
     const uintptr_t alignedRsp = (rsp + 7ULL) & ~7ULL;
-    if (alignedRsp < 0x10000ULL || alignedRsp > 0x00007FFFFFFEFFFFULL) {
+    if (!ru::seh::IsPlausibleUserPtr(alignedRsp)) {
         return 0;
     }
     volatile size_t copied = 0;
@@ -161,7 +148,7 @@ void UnwindContextFramesSeh(const CONTEXT* initialCtx, UnwindResult* out) noexce
         CONTEXT ctx = *initialCtx;
         for (size_t i = 0; i < kMaxUnwindFrames; ++i) {
             const DWORD64 rip = ctx.Rip;
-            if (rip < 0x10000ULL || rip > 0x00007FFFFFFEFFFFULL) {
+            if (!ru::seh::IsPlausibleUserPtr(static_cast<uintptr_t>(rip))) {
                 break;
             }
             out->frames[out->count++] = static_cast<uintptr_t>(rip);
@@ -170,7 +157,7 @@ void UnwindContextFramesSeh(const CONTEXT* initialCtx, UnwindResult* out) noexce
             RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(rip, &imageBase, nullptr);
             if (!rf) {
                 // Leaf function: return address sits at [RSP].
-                if (ctx.Rsp < 0x10000ULL || ctx.Rsp > 0x00007FFFFFFEFFFFULL || (ctx.Rsp & 0x7ULL) != 0) {
+                if (!ru::seh::IsPlausibleAlignedPtr(static_cast<uintptr_t>(ctx.Rsp), sizeof(DWORD64))) {
                     break;
                 }
                 const DWORD64 retAddr = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
@@ -221,7 +208,7 @@ struct VirtualRegionCache {
         outIsExec      = false;
         outIsExecImage = false;
         outRegionBase  = 0;
-        if (addr < 0x10000ULL || addr > 0x00007FFFFFFEFFFFULL) {
+        if (!ru::seh::IsPlausibleUserPtr(addr)) {
             return false;
         }
         for (size_t i = 0; i < count; ++i) {
@@ -281,7 +268,7 @@ bool IsPrecededByCallSeh(
         return false;
     }
     uint8_t buf[15]{};
-    if (!SafeReadBytesSeh(retAddr - avail, buf, static_cast<size_t>(avail))) {
+    if (!ru::seh::SafeReadBytes(retAddr - avail, buf, static_cast<size_t>(avail))) {
         return false;
     }
 
@@ -433,7 +420,7 @@ void DecodeInstructionAtRip(uintptr_t rip, char* outBuf, size_t outSize) noexcep
         return;
     }
     uint8_t codeBytes[16]{};
-    if (!SafeReadBytesSeh(rip, codeBytes, sizeof(codeBytes))) {
+    if (!ru::seh::SafeReadBytes(rip, codeBytes, sizeof(codeBytes))) {
         std::snprintf(outBuf, outSize, "<unreadable>");
         return;
     }
@@ -561,11 +548,11 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
                     uint8_t prev2[2]{};
                     const bool atSyscallBoundary =
                         (rip >= g_ntdllBase + 2) &&
-                        SafeReadBytesSeh(rip - 2, prev2, sizeof(prev2)) &&
+                        ru::seh::SafeReadBytes(rip - 2, prev2, sizeof(prev2)) &&
                         ((prev2[0] == 0x0F && prev2[1] == 0x05) || (prev2[0] == 0xCD && prev2[1] == 0x2E));
                     if (atSyscallBoundary) {
                         uintptr_t callerRip = 0u;
-                        if (SafeReadBytesSeh(static_cast<uintptr_t>(ctx.Rsp), &callerRip, sizeof(callerRip)) &&
+                        if (ru::seh::SafeReadBytes(static_cast<uintptr_t>(ctx.Rsp), &callerRip, sizeof(callerRip)) &&
                             callerRip != 0u) {
                             unwound.frames[1] = callerRip;
                             unwound.count     = 2;
@@ -842,7 +829,7 @@ DWORD WINAPI HangWatchdogThreadProc(LPVOID) {
 
     while (WaitForSingleObject(g_stopEvent, 500) == WAIT_TIMEOUT) {
         const uint64_t frames = g_presentCount.load(std::memory_order_acquire);
-        if (frames < 30 || g_qpcFreq <= 0) {
+        if (frames < 30) {
             continue;
         }
 
@@ -857,20 +844,17 @@ DWORD WINAPI HangWatchdogThreadProc(LPVOID) {
         const HWND hwnd = reinterpret_cast<HWND>(g_gameHwnd.load(std::memory_order_relaxed));
         if (hwnd && (!IsWindow(hwnd) || IsIconic(hwnd))) {
             // Minimized / occluded swapchain legitimately pauses Present; reset heartbeat baseline.
-            LARGE_INTEGER now{};
-            QueryPerformanceCounter(&now);
-            g_lastPresentQpc.store(now.QuadPart, std::memory_order_relaxed);
+            g_lastPresentQpc.store(ru::time::NowQpc(), std::memory_order_relaxed);
             continue;
         }
 
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
+        const int64_t nowQpc = ru::time::NowQpc();
         const int64_t lastQpc = g_lastPresentQpc.load(std::memory_order_acquire);
-        if (lastQpc <= 0 || now.QuadPart <= lastQpc) {
+        if (lastQpc <= 0 || nowQpc <= lastQpc) {
             continue;
         }
 
-        const double elapsedSec = static_cast<double>(now.QuadPart - lastQpc) / static_cast<double>(g_qpcFreq);
+        const double elapsedSec = ru::time::QpcToMs(nowQpc - lastQpc) / 1000.0;
         if (elapsedSec >= kStallSecondsThreshold) {
             reportedCurrentEpisode = true;
             armedAtFrame = frames;
@@ -932,10 +916,7 @@ void InstallHangDebugger() {
 
     CacheKnownModuleRanges();
 
-    LARGE_INTEGER freq{};
-    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-        g_qpcFreq = freq.QuadPart;
-    }
+    (void)ru::time::QpcFreq();
 
     const bool crashHooked = InstallUnhandledCrashFilterHook();
 
@@ -968,9 +949,7 @@ void NotifyPresentFrame(void* hwnd) noexcept {
     if (hwnd != nullptr) {
         g_gameHwnd.store(reinterpret_cast<uintptr_t>(hwnd), std::memory_order_relaxed);
     }
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    g_lastPresentQpc.store(now.QuadPart, std::memory_order_release);
+    g_lastPresentQpc.store(ru::time::NowQpc(), std::memory_order_release);
     g_presentCount.fetch_add(1, std::memory_order_release);
 }
 

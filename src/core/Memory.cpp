@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "core/Memory.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 
 #include <windows.h>
@@ -189,14 +190,6 @@ namespace {
 
 SRWLOCK g_patchLock = SRWLOCK_INIT;
 
-class ScopedPatchLock {
-public:
-    ScopedPatchLock() noexcept { AcquireSRWLockExclusive(&g_patchLock); }
-    ~ScopedPatchLock() noexcept { ReleaseSRWLockExclusive(&g_patchLock); }
-    ScopedPatchLock(const ScopedPatchLock&) = delete;
-    ScopedPatchLock& operator=(const ScopedPatchLock&) = delete;
-};
-
 } // namespace
 
 bool PatchBytes(uintptr_t address, const void* data, size_t size) {
@@ -204,7 +197,7 @@ bool PatchBytes(uintptr_t address, const void* data, size_t size) {
         return false;
     }
 
-    ScopedPatchLock lock;
+    ru::SrwExclusiveLock lock(g_patchLock);
     DWORD oldProtect = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(address), size, PAGE_EXECUTE_READWRITE, &oldProtect)) {
         log::Error(
@@ -300,7 +293,7 @@ bool PatchVtableSlot(uintptr_t slotAddr, void* newFunc, void** outOrigFunc) {
         return false;
     }
 
-    ScopedPatchLock lock;
+    ru::SrwExclusiveLock lock(g_patchLock);
     DWORD oldProtect = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_READWRITE, &oldProtect) &&
         !VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect)) {
@@ -339,7 +332,7 @@ bool PatchVtableSlotVerified(
         return false;
     }
 
-    ScopedPatchLock lock;
+    ru::SrwExclusiveLock lock(g_patchLock);
     void* const expectedPtr = reinterpret_cast<void*>(expectedFunc);
     void* const curPtr = *reinterpret_cast<void* const*>(slotAddr);
     if (curPtr == newFunc) {

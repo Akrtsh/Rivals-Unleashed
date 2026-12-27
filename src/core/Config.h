@@ -59,17 +59,6 @@ constexpr float GetUpscalerPresetRatio(UpscalerPreset preset) noexcept {
     }
 }
 
-constexpr float GetUpscalerPresetScaleFactor(UpscalerPreset preset) noexcept {
-    switch (preset) {
-    case UpscalerPreset::NativeAA:         return 1.0f;
-    case UpscalerPreset::Quality:          return 1.0f / 1.5f;
-    case UpscalerPreset::Balanced:         return 1.0f / 1.7f;
-    case UpscalerPreset::Performance:      return 0.5f;
-    case UpscalerPreset::UltraPerformance: return 1.0f / 3.0f;
-    default:                               return 1.0f;
-    }
-}
-
 constexpr int GetUpscalerPresetScalePercent(UpscalerPreset preset) noexcept {
     switch (preset) {
     case UpscalerPreset::NativeAA:         return 100;
@@ -169,7 +158,7 @@ inline UpscalerPreset NormalizeFidelityFxPreset(UpscalerPreset preset) noexcept 
 
 inline float GetEffectiveRenderScale(const Config& cfg) noexcept {
     if (IsFidelityFxTemporalUpscaler(cfg.antiAliasing)) {
-        return GetUpscalerPresetScaleFactor(NormalizeFidelityFxPreset(cfg.upscalerPreset));
+        return 1.0f / GetUpscalerPresetRatio(NormalizeFidelityFxPreset(cfg.upscalerPreset));
     }
     const int minPct = GetMinManualResolutionScale(cfg.antiAliasing);
     return std::clamp(

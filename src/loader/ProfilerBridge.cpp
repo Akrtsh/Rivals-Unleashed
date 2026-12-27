@@ -57,22 +57,6 @@ events::WndProcResult WndProcBridgeThunk(void* hwnd, uint32_t msg, uintptr_t wPa
     return out;
 }
 
-void HostRegisterSubsystemPreInit(RuProfilerVoidCallback fn) noexcept {
-    events::RegisterSubsystemPreInit(fn);
-}
-
-void HostRegisterSubsystemPostInit(RuProfilerVoidCallback fn) noexcept {
-    events::RegisterSubsystemPostInit(fn);
-}
-
-void HostRegisterOnCleanExit(RuProfilerVoidCallback fn) noexcept {
-    events::RegisterOnCleanExit(fn);
-}
-
-void HostRegisterPresentSwapChainObserver(RuProfilerPresentSwapChainCallback fn) noexcept {
-    events::RegisterPresentSwapChainObserver(fn);
-}
-
 void HostRegisterWndProcObserver(RuProfilerWndProcObserver fn) noexcept {
     const auto prev = g_wndProcBridgeTarget.exchange(fn, std::memory_order_acq_rel);
     if (fn != nullptr && prev == nullptr) {
@@ -80,56 +64,8 @@ void HostRegisterWndProcObserver(RuProfilerWndProcObserver fn) noexcept {
     }
 }
 
-void HostSetMidHookWrapCallback(RuProfilerMidHookWrapCallback fn) noexcept {
-    events::SetMidHookWrapCallback(fn);
-}
-
-void HostSetHookRecordCallback(RuProfilerHookRecordCallback fn) noexcept {
-    events::SetHookRecordCallback(fn);
-}
-
-void HostSetAntiLagWaitWrapCallback(RuProfilerScopedRegionWrapCallback fn) noexcept {
-    events::SetAntiLagWaitWrapCallback(fn);
-}
-
-bool HostIsPhotoModeActive() noexcept {
-    return state::IsPhotoModeActive();
-}
-
-bool HostIsInGarageOrHideout() noexcept {
-    return state::IsInGarageOrHideout();
-}
-
-bool HostIsSimulationPaused() noexcept {
-    return state::IsSimulationPaused();
-}
-
-bool HostIsGameWindowForeground() noexcept {
-    return state::IsGameWindowForeground();
-}
-
 void HostLogMessage(uint8_t level, const char* text) noexcept {
     log::WriteMessage(static_cast<log::LogLevel>(level), text);
-}
-
-void HostLogFlush() noexcept {
-    log::Flush();
-}
-
-void HostLogCrashLine(const char* text) noexcept {
-    log::WriteCrashLine(text);
-}
-
-void HostSetMvGpuPassHook(RuProfilerGpuPassHook hook) noexcept {
-    display::SetMvGpuPassHook(hook);
-}
-
-void HostSetTemporalGpuPassHook(RuProfilerGpuPassHook hook) noexcept {
-    display::SetTemporalGpuPassHook(hook);
-}
-
-void HostSetEnvmapGpuPassHook(RuProfilerGpuPassHook hook) noexcept {
-    display::SetEnvmapGpuPassHook(hook);
 }
 
 display::StageBTagDebugTargets StageBTagBridgeThunk(
@@ -155,28 +91,12 @@ void HostSetStageBTagDebugHook(RuProfilerStageBTagHook hook) noexcept {
     display::SetStageBTagDebugHook(hook != nullptr ? &StageBTagBridgeThunk : nullptr);
 }
 
-void HostSetDebugSrvsCaptureActive(bool active) noexcept {
-    display::SetDebugSrvsCaptureActive(active);
-}
-
-void HostSetTemporalDebugSrvsCaptureActive(bool active) noexcept {
-    display::SetTemporalDebugSrvsCaptureActive(active);
-}
-
-void HostSetFsrDebugViewActive(bool active) noexcept {
-    display::SetFsrDebugViewActive(active);
-}
-
 void HostSetMvConsumerActive(uint32_t consumerMask, bool active) noexcept {
     display::SetMvConsumerActive(static_cast<display::MvConsumer>(consumerMask), active);
 }
 
 void HostSetJitterModeOverride(uint8_t mode) noexcept {
     display::SetJitterModeOverride(static_cast<display::JitterMode>(mode));
-}
-
-void HostClearJitterModeOverride() noexcept {
-    display::ClearJitterModeOverride();
 }
 
 void HostGetJitterViewState(uint32_t viewIndex, RuProfilerJitterViewState* out) noexcept {
@@ -404,30 +324,30 @@ const char* HostGetFsrDisplayName(uint8_t aaMode) noexcept {
 constexpr RuProfilerHostApi kHostApi = {
     kProfilerBridgeAbiVersion,
     static_cast<uint32_t>(sizeof(RuProfilerHostApi)),
-    &HostRegisterSubsystemPreInit,
-    &HostRegisterSubsystemPostInit,
-    &HostRegisterOnCleanExit,
-    &HostRegisterPresentSwapChainObserver,
+    &events::RegisterSubsystemPreInit,
+    &events::RegisterSubsystemPostInit,
+    &events::RegisterOnCleanExit,
+    &events::RegisterPresentSwapChainObserver,
     &HostRegisterWndProcObserver,
-    &HostSetMidHookWrapCallback,
-    &HostSetHookRecordCallback,
-    &HostSetAntiLagWaitWrapCallback,
-    &HostIsPhotoModeActive,
-    &HostIsInGarageOrHideout,
-    &HostIsSimulationPaused,
-    &HostIsGameWindowForeground,
+    &events::SetMidHookWrapCallback,
+    &events::SetHookRecordCallback,
+    &events::SetAntiLagWaitWrapCallback,
+    &state::IsPhotoModeActive,
+    &state::IsInGarageOrHideout,
+    &state::IsSimulationPaused,
+    &state::IsGameWindowForeground,
     &HostLogMessage,
-    &HostLogFlush,
-    &HostLogCrashLine,
-    &HostSetMvGpuPassHook,
-    &HostSetTemporalGpuPassHook,
+    &log::Flush,
+    &log::WriteCrashLine,
+    &display::SetMvGpuPassHook,
+    &display::SetTemporalGpuPassHook,
     &HostSetStageBTagDebugHook,
-    &HostSetDebugSrvsCaptureActive,
-    &HostSetTemporalDebugSrvsCaptureActive,
-    &HostSetFsrDebugViewActive,
+    &display::SetDebugSrvsCaptureActive,
+    &display::SetTemporalDebugSrvsCaptureActive,
+    &display::SetFsrDebugViewActive,
     &HostSetMvConsumerActive,
     &HostSetJitterModeOverride,
-    &HostClearJitterModeOverride,
+    &display::ClearJitterModeOverride,
     &HostGetJitterViewState,
     &HostGetLastRenderedJitterPx,
     &HostGetMotionVectorViewResources,
@@ -439,7 +359,7 @@ constexpr RuProfilerHostApi kHostApi = {
     &HostReleaseUpscalerDebugSrvs,
     &HostGetUpscalerTelemetry,
     &HostGetFsrDisplayName,
-    &HostSetEnvmapGpuPassHook,
+    &display::SetEnvmapGpuPassHook,
     &HostReleaseMotionVectorViewResources,
     &HostReleaseViewDebugSrvs,
 };

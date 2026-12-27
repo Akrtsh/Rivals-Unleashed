@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "core/Config.h"
 #include "core/Callbacks.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -39,13 +40,19 @@ struct IniLoadReport {
     char           warnings[kMaxWarnings][256]{};
 };
 
+struct LoadContext {
+    Config        cfg{};
+    IniLoadReport report{};
+    bool          hasAmbientOcclusionKey = false;
+    bool          hasLogLevelKey         = false;
+};
+
 SRWLOCK g_configLock = SRWLOCK_INIT;
 SRWLOCK g_saveLock = SRWLOCK_INIT;
 Config g_config{};
 IniLoadReport g_loadReport{};
 std::atomic<bool> g_singlePlayerPauseEnabled{true};
 ru::NoDestruct<std::filesystem::path> g_iniPath{};
-static_assert(std::is_trivially_destructible_v<decltype(g_iniPath)>);
 
 void RecordLoadWarning(
     IniLoadReport& rep,
@@ -132,6 +139,129 @@ std::string StripInlineComment(std::string_view line) {
     return Trim(line);
 }
 
+template <typename T>
+struct EnumAlias {
+    const char* token;
+    T           value;
+    const char* canonical = nullptr;
+};
+
+template <typename T, size_t N>
+bool TryParseEnum(std::string_view raw, T& outVal, const EnumAlias<T> (&table)[N]) {
+    const std::string tok = NormalizeToken(raw);
+    for (const auto& entry : table) {
+        if (tok == entry.token) {
+            outVal = entry.value;
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename T, size_t N>
+const char* FormatEnum(T val, const EnumAlias<T> (&table)[N], const char* fallback) noexcept {
+    for (const auto& entry : table) {
+        if (entry.value == val && entry.canonical != nullptr) {
+            return entry.canonical;
+        }
+    }
+    return fallback;
+}
+
+template <typename T>
+void ClampEnum(T& val, T minVal, T maxVal, T defaultVal) noexcept {
+    if (static_cast<int>(val) < static_cast<int>(minVal) ||
+        static_cast<int>(val) > static_cast<int>(maxVal)) {
+        val = defaultVal;
+    }
+}
+
+constexpr EnumAlias<LogLevel> kLogLevelAliases[] = {
+    {"off", LogLevel::Off}, {"none", LogLevel::Off}, {"disabled", LogLevel::Off}, {"false", LogLevel::Off}, {"0", LogLevel::Off},
+    {"error", LogLevel::Error}, {"err", LogLevel::Error}, {"fatal", LogLevel::Error}, {"1", LogLevel::Error},
+    {"warn", LogLevel::Warn}, {"warning", LogLevel::Warn}, {"2", LogLevel::Warn},
+    {"info", LogLevel::Info}, {"normal", LogLevel::Info}, {"default", LogLevel::Info}, {"3", LogLevel::Info},
+    {"debug", LogLevel::Debug}, {"verbose", LogLevel::Debug}, {"trace", LogLevel::Debug}, {"all", LogLevel::Debug}, {"4", LogLevel::Debug},
+};
+
+constexpr EnumAlias<WindowMode> kWindowModeAliases[] = {
+    {"windowed", WindowMode::Windowed, "windowed"}, {"window", WindowMode::Windowed}, {"0", WindowMode::Windowed},
+    {"borderless", WindowMode::Borderless, "borderless"}, {"borderlessfullscreen", WindowMode::Borderless},
+    {"borderlesswindowed", WindowMode::Borderless}, {"1", WindowMode::Borderless},
+    {"fullscreen", WindowMode::Fullscreen, "fullscreen"}, {"exclusive", WindowMode::Fullscreen},
+    {"exclusivefullscreen", WindowMode::Fullscreen}, {"2", WindowMode::Fullscreen},
+};
+
+constexpr EnumAlias<AntiAliasingMode> kAntiAliasingAliases[] = {
+    {"none", AntiAliasingMode::None, "none"}, {"off", AntiAliasingMode::None}, {"false", AntiAliasingMode::None}, {"0", AntiAliasingMode::None},
+    {"fxaalow", AntiAliasingMode::FxaaLow, "fxaalow"}, {"1", AntiAliasingMode::FxaaLow},
+    {"fxaamedium", AntiAliasingMode::FxaaMedium, "fxaamedium"}, {"2", AntiAliasingMode::FxaaMedium},
+    {"fxaa", AntiAliasingMode::Fxaa, "fxaa"}, {"fxaahigh", AntiAliasingMode::Fxaa}, {"3", AntiAliasingMode::Fxaa},
+    {"smaa", AntiAliasingMode::Smaa, "smaa"}, {"smaa1x", AntiAliasingMode::Smaa}, {"4", AntiAliasingMode::Smaa},
+    {"smaat2x", AntiAliasingMode::SmaaT2x, "smaat2x"}, {"t2x", AntiAliasingMode::SmaaT2x}, {"5", AntiAliasingMode::SmaaT2x},
+    {"fsr3", AntiAliasingMode::Fsr3, "fsr3"}, {"fsr31", AntiAliasingMode::Fsr3}, {"fsr3n", AntiAliasingMode::Fsr3}, {"6", AntiAliasingMode::Fsr3},
+    {"fsr4", AntiAliasingMode::Fsr4, "fsr4"}, {"fsr4n", AntiAliasingMode::Fsr4}, {"7", AntiAliasingMode::Fsr4},
+};
+
+constexpr EnumAlias<UpscalerPreset> kUpscalerPresetAliases[] = {
+    {"nativeaa", UpscalerPreset::NativeAA, "NativeAA"}, {"native", UpscalerPreset::NativeAA}, {"0", UpscalerPreset::NativeAA},
+    {"quality", UpscalerPreset::Quality, "Quality"}, {"1", UpscalerPreset::Quality},
+    {"balanced", UpscalerPreset::Balanced, "Balanced"}, {"2", UpscalerPreset::Balanced},
+    {"performance", UpscalerPreset::Performance, "Performance"}, {"perf", UpscalerPreset::Performance}, {"3", UpscalerPreset::Performance},
+    {"ultraperformance", UpscalerPreset::UltraPerformance, "UltraPerformance"},
+    {"ultraperf", UpscalerPreset::UltraPerformance}, {"ultra", UpscalerPreset::UltraPerformance}, {"4", UpscalerPreset::UltraPerformance},
+};
+
+constexpr EnumAlias<AudioSpeakersMode> kAudioSpeakersAliases[] = {
+    {"stereo", AudioSpeakersMode::Stereo, "Stereo"}, {"2.0", AudioSpeakersMode::Stereo},
+    {"2ch", AudioSpeakersMode::Stereo}, {"0", AudioSpeakersMode::Stereo},
+    {"headphones", AudioSpeakersMode::Headphones, "Headphones"}, {"headphone", AudioSpeakersMode::Headphones},
+    {"binaural", AudioSpeakersMode::Headphones}, {"hrtf", AudioSpeakersMode::Headphones}, {"1", AudioSpeakersMode::Headphones},
+    {"5.1", AudioSpeakersMode::Surround51, "5.1"}, {"5.1surround", AudioSpeakersMode::Surround51},
+    {"surround5.1", AudioSpeakersMode::Surround51}, {"surround51", AudioSpeakersMode::Surround51},
+    {"51surround", AudioSpeakersMode::Surround51}, {"51", AudioSpeakersMode::Surround51},
+    {"6ch", AudioSpeakersMode::Surround51}, {"2", AudioSpeakersMode::Surround51},
+    {"7.1", AudioSpeakersMode::Surround71, "7.1"}, {"7.1surround", AudioSpeakersMode::Surround71},
+    {"surround7.1", AudioSpeakersMode::Surround71}, {"surround71", AudioSpeakersMode::Surround71},
+    {"71surround", AudioSpeakersMode::Surround71}, {"71", AudioSpeakersMode::Surround71},
+    {"8ch", AudioSpeakersMode::Surround71}, {"3", AudioSpeakersMode::Surround71},
+};
+
+constexpr EnumAlias<ReflexMode> kReflexModeAliases[] = {
+    {"off", ReflexMode::Off, "Off"}, {"false", ReflexMode::Off}, {"0", ReflexMode::Off}, {"no", ReflexMode::Off}, {"disabled", ReflexMode::Off},
+    {"on", ReflexMode::On, "On"}, {"true", ReflexMode::On}, {"1", ReflexMode::On}, {"yes", ReflexMode::On}, {"enabled", ReflexMode::On},
+    {"boost", ReflexMode::Boost, "Boost"}, {"on+boost", ReflexMode::Boost}, {"onboost", ReflexMode::Boost}, {"2", ReflexMode::Boost},
+};
+
+constexpr EnumAlias<TonemapperMode> kTonemapperAliases[] = {
+    {"default", TonemapperMode::Default, "Default"}, {"vanilla", TonemapperMode::Default},
+    {"frostbite", TonemapperMode::Default}, {"filmicneutral", TonemapperMode::Default}, {"off", TonemapperMode::Default}, {"0", TonemapperMode::Default},
+    {"agx", TonemapperMode::AgX, "AgX"}, {"1", TonemapperMode::AgX},
+    {"gt7", TonemapperMode::GT7, "GT7"}, {"granturismo7", TonemapperMode::GT7}, {"granturismo", TonemapperMode::GT7}, {"2", TonemapperMode::GT7},
+};
+
+constexpr EnumAlias<AmbientOcclusionMode> kAmbientOcclusionAliases[] = {
+    {"default", AmbientOcclusionMode::Default, "Default"}, {"stock", AmbientOcclusionMode::Default},
+    {"vanilla", AmbientOcclusionMode::Default}, {"off", AmbientOcclusionMode::Default}, {"hbao", AmbientOcclusionMode::Default}, {"0", AmbientOcclusionMode::Default},
+    {"hbaofull", AmbientOcclusionMode::HbaoFull, "HbaoFull"}, {"full", AmbientOcclusionMode::HbaoFull},
+    {"fullhbao", AmbientOcclusionMode::HbaoFull}, {"1", AmbientOcclusionMode::HbaoFull},
+    {"gtao", AmbientOcclusionMode::Gtao, "GTAO"}, {"2", AmbientOcclusionMode::Gtao},
+};
+
+constexpr EnumAlias<LightingQualityMode> kLightingQualityAliases[] = {
+    {"default", LightingQualityMode::Default, "Default"}, {"stock", LightingQualityMode::Default},
+    {"vanilla", LightingQualityMode::Default}, {"off", LightingQualityMode::Default}, {"ultra", LightingQualityMode::Default}, {"0", LightingQualityMode::Default},
+    {"unleashed", LightingQualityMode::Unleashed, "Unleashed"}, {"pcss", LightingQualityMode::Unleashed},
+    {"on", LightingQualityMode::Unleashed}, {"true", LightingQualityMode::Unleashed}, {"1", LightingQualityMode::Unleashed},
+};
+
+constexpr EnumAlias<ReflectionQualityMode> kReflectionQualityAliases[] = {
+    {"default", ReflectionQualityMode::Default, "Default"}, {"stock", ReflectionQualityMode::Default},
+    {"vanilla", ReflectionQualityMode::Default}, {"off", ReflectionQualityMode::Default}, {"ultra", ReflectionQualityMode::Default}, {"0", ReflectionQualityMode::Default},
+    {"unleashed", ReflectionQualityMode::Unleashed, "Unleashed"}, {"1024", ReflectionQualityMode::Unleashed},
+    {"on", ReflectionQualityMode::Unleashed}, {"true", ReflectionQualityMode::Unleashed}, {"1", ReflectionQualityMode::Unleashed},
+};
+
 bool TryParseBool(std::string_view raw, bool& outVal) {
     const std::string v = ToLowerAscii(Unquote(raw));
     if (v == "1" || v == "true" || v == "yes" || v == "on") {
@@ -159,111 +289,13 @@ bool TryParseInt(std::string_view raw, int& outVal) {
     return true;
 }
 
-bool TryParseLogLevel(std::string_view raw, LogLevel& outLevel) {
-    const std::string tok = NormalizeToken(raw);
-    if (tok == "off" || tok == "none" || tok == "disabled" || tok == "false" || tok == "0") {
-        outLevel = LogLevel::Off;
-        return true;
-    }
-    if (tok == "error" || tok == "err" || tok == "fatal" || tok == "1") {
-        outLevel = LogLevel::Error;
-        return true;
-    }
-    if (tok == "warn" || tok == "warning" || tok == "2") {
-        outLevel = LogLevel::Warn;
-        return true;
-    }
-    if (tok == "info" || tok == "normal" || tok == "default" || tok == "3") {
-        outLevel = LogLevel::Info;
-        return true;
-    }
-    if (tok == "debug" || tok == "verbose" || tok == "trace" || tok == "all" || tok == "4") {
-        outLevel = LogLevel::Debug;
-        return true;
-    }
-    return false;
-}
-
-bool TryParseWindowMode(std::string_view raw, WindowMode& outMode) {
-    const std::string tok = NormalizeToken(raw);
-    if (tok == "windowed" || tok == "window" || tok == "0") {
-        outMode = WindowMode::Windowed;
-        return true;
-    }
-    if (tok == "borderless" || tok == "borderlessfullscreen" || tok == "borderlesswindowed" || tok == "1") {
-        outMode = WindowMode::Borderless;
-        return true;
-    }
-    if (tok == "fullscreen" || tok == "exclusive" || tok == "exclusivefullscreen" || tok == "2") {
-        outMode = WindowMode::Fullscreen;
-        return true;
-    }
-    return false;
-}
-
-bool TryParseAntiAliasing(std::string_view raw, AntiAliasingMode& outMode) {
-    const std::string tok = NormalizeToken(raw);
-    if (tok == "none" || tok == "off" || tok == "false" || tok == "0") {
-        outMode = AntiAliasingMode::None;
-        return true;
-    }
-    if (tok == "fxaalow" || tok == "1") {
-        outMode = AntiAliasingMode::FxaaLow;
-        return true;
-    }
-    if (tok == "fxaamedium" || tok == "2") {
-        outMode = AntiAliasingMode::FxaaMedium;
-        return true;
-    }
-    if (tok == "fxaa" || tok == "fxaahigh" || tok == "3") {
-        outMode = AntiAliasingMode::Fxaa;
-        return true;
-    }
-    if (tok == "smaa" || tok == "smaa1x" || tok == "4") {
-        outMode = AntiAliasingMode::Smaa;
-        return true;
-    }
-    if (tok == "smaat2x" || tok == "t2x" || tok == "5") {
-        outMode = AntiAliasingMode::SmaaT2x;
-        return true;
-    }
-    if (tok == "fsr3" || tok == "fsr31" || tok == "fsr3n" || tok == "6") {
-        outMode = AntiAliasingMode::Fsr3;
-        return true;
-    }
-    if (tok == "fsr4" || tok == "fsr4n" || tok == "7") {
-        outMode = AntiAliasingMode::Fsr4;
-        return true;
-    }
-    return false;
-}
-
-bool TryParseUpscalerPreset(std::string_view raw, UpscalerPreset& outPreset) {
-    const std::string tok = NormalizeToken(raw);
-    if (tok == "nativeaa" || tok == "native" || tok == "0") {
-        outPreset = UpscalerPreset::NativeAA;
-        return true;
-    }
-    if (tok == "quality" || tok == "1") {
-        outPreset = UpscalerPreset::Quality;
-        return true;
-    }
-    if (tok == "balanced" || tok == "2") {
-        outPreset = UpscalerPreset::Balanced;
-        return true;
-    }
-    if (tok == "performance" || tok == "perf" || tok == "3") {
-        outPreset = UpscalerPreset::Performance;
-        return true;
-    }
-    if (tok == "ultraperformance" || tok == "ultraperf" || tok == "ultra" || tok == "4") {
-        outPreset = UpscalerPreset::UltraPerformance;
-        return true;
-    }
-    return false;
-}
-
-bool TryParseUnitSharpness(std::string_view raw, float& outSharpness) {
+// Parses a floating-point value with optional trailing '%' (divides by 100 when present).
+bool TryParseScaledFloat(
+    std::string_view raw,
+    float& outVal,
+    float minVal,
+    float maxVal,
+    bool allowZero) {
     std::string v = Unquote(raw);
     bool isPercent = false;
     if (!v.empty() && v.back() == '%') {
@@ -275,149 +307,25 @@ bool TryParseUnitSharpness(std::string_view raw, float& outSharpness) {
     }
     char* endPtr = nullptr;
     const double d = std::strtod(v.c_str(), &endPtr);
-    if (endPtr == v.c_str() || *endPtr != '\0' || !std::isfinite(d) || d < 0.0) {
+    const bool signOk = allowZero ? (d >= 0.0) : (d > 0.0);
+    if (endPtr == v.c_str() || *endPtr != '\0' || !std::isfinite(d) || !signOk) {
         return false;
     }
     const double val = isPercent ? (d / 100.0) : d;
-    outSharpness = std::clamp(static_cast<float>(val), 0.0f, 1.0f);
+    outVal = std::clamp(static_cast<float>(val), minVal, maxVal);
     return true;
 }
 
-bool TryParseAudioSpeakers(std::string_view raw, AudioSpeakersMode& outMode) {
-    const std::string tok = NormalizeToken(raw);
-    if (tok == "stereo" || tok == "2.0" || tok == "2ch" || tok == "0") {
-        outMode = AudioSpeakersMode::Stereo;
-        return true;
-    }
-    if (tok == "headphones" || tok == "headphone" || tok == "binaural" || tok == "hrtf" || tok == "1") {
-        outMode = AudioSpeakersMode::Headphones;
-        return true;
-    }
-    if (tok == "5.1" || tok == "5.1surround" || tok == "surround5.1" ||
-        tok == "surround51" || tok == "51surround" || tok == "51" || tok == "6ch" || tok == "2") {
-        outMode = AudioSpeakersMode::Surround51;
-        return true;
-    }
-    if (tok == "7.1" || tok == "7.1surround" || tok == "surround7.1" ||
-        tok == "surround71" || tok == "71surround" || tok == "71" || tok == "8ch" || tok == "3") {
-        outMode = AudioSpeakersMode::Surround71;
-        return true;
-    }
-    return false;
-}
-
-bool TryParseReflexMode(std::string_view raw, ReflexMode& outMode) {
-    const std::string tok = NormalizeToken(raw);
-    if (tok == "off" || tok == "false" || tok == "0" || tok == "no" || tok == "disabled") {
-        outMode = ReflexMode::Off;
-        return true;
-    }
-    if (tok == "on" || tok == "true" || tok == "1" || tok == "yes" || tok == "enabled") {
-        outMode = ReflexMode::On;
-        return true;
-    }
-    if (tok == "boost" || tok == "on+boost" || tok == "onboost" || tok == "2") {
-        outMode = ReflexMode::Boost;
-        return true;
-    }
-    return false;
-}
-
-bool TryParseTonemapper(std::string_view raw, TonemapperMode& outMode) {
-    const std::string tok = NormalizeToken(raw);
-    if (tok == "default" || tok == "vanilla" || tok == "frostbite" || tok == "filmicneutral" || tok == "off" || tok == "0") {
-        outMode = TonemapperMode::Default;
-        return true;
-    }
-    if (tok == "agx" || tok == "1") {
-        outMode = TonemapperMode::AgX;
-        return true;
-    }
-    if (tok == "gt7" || tok == "granturismo7" || tok == "granturismo" || tok == "2") {
-        outMode = TonemapperMode::GT7;
-        return true;
-    }
-    return false;
-}
-
-const char* FormatTonemapperValue(TonemapperMode mode) {
-    switch (mode) {
-    case TonemapperMode::AgX: return "AgX";
-    case TonemapperMode::GT7: return "GT7";
-    case TonemapperMode::Default:
-    default:                  return "Default";
-    }
-}
-
-bool TryParseAmbientOcclusion(std::string_view raw, AmbientOcclusionMode& outMode) {
-    const std::string tok = NormalizeToken(raw);
-    if (tok == "default" || tok == "stock" || tok == "vanilla" || tok == "off" || tok == "hbao" || tok == "0") {
-        outMode = AmbientOcclusionMode::Default;
-        return true;
-    }
-    if (tok == "hbaofull" || tok == "full" || tok == "fullhbao" || tok == "1") {
-        outMode = AmbientOcclusionMode::HbaoFull;
-        return true;
-    }
-    if (tok == "gtao" || tok == "2") {
-        outMode = AmbientOcclusionMode::Gtao;
-        return true;
-    }
-    return false;
-}
-
-const char* FormatAmbientOcclusionValue(AmbientOcclusionMode mode) noexcept {
-    switch (mode) {
-    case AmbientOcclusionMode::HbaoFull: return "HbaoFull";
-    case AmbientOcclusionMode::Gtao:     return "GTAO";
-    case AmbientOcclusionMode::Default:
-    default:                             return "Default";
-    }
-}
-
-bool TryParseLightingQuality(std::string_view raw, LightingQualityMode& outMode) {
-    const std::string tok = NormalizeToken(raw);
-    if (tok == "default" || tok == "stock" || tok == "vanilla" || tok == "off" || tok == "ultra" || tok == "0") {
-        outMode = LightingQualityMode::Default;
-        return true;
-    }
-    if (tok == "unleashed" || tok == "pcss" || tok == "on" || tok == "true" || tok == "1") {
-        outMode = LightingQualityMode::Unleashed;
-        return true;
-    }
-    return false;
-}
-
-const char* FormatLightingQualityValue(LightingQualityMode mode) noexcept {
-    switch (mode) {
-    case LightingQualityMode::Unleashed: return "Unleashed";
-    case LightingQualityMode::Default:
-    default:                             return "Default";
-    }
-}
-
-bool TryParseReflectionQuality(std::string_view raw, ReflectionQualityMode& outMode) {
-    const std::string tok = NormalizeToken(raw);
-    if (tok == "default" || tok == "stock" || tok == "vanilla" || tok == "off" || tok == "ultra" || tok == "0") {
-        outMode = ReflectionQualityMode::Default;
-        return true;
-    }
-    if (tok == "unleashed" || tok == "1024" || tok == "on" || tok == "true" || tok == "1") {
-        outMode = ReflectionQualityMode::Unleashed;
-        return true;
-    }
-    return false;
-}
-
-const char* FormatReflectionQualityValue(ReflectionQualityMode mode) noexcept {
-    switch (mode) {
-    case ReflectionQualityMode::Unleashed: return "Unleashed";
-    case ReflectionQualityMode::Default:
-    default:                               return "Default";
-    }
-}
-
-bool TryParseMasterVolume(std::string_view raw, int& outVol) {
+// Parses an integer or decimal value with optional trailing '%'.
+// floatSignMode: 0 = any finite float, 1 = require >= 0, 2 = require > 0.
+// When floatScaleThreshold >= 0, floats <= threshold are multiplied by 100.
+bool TryParsePercentInt(
+    std::string_view raw,
+    int& outVal,
+    int minVal,
+    int maxVal,
+    double floatScaleThreshold,
+    int floatSignMode) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
         v = Trim(std::string_view(v).substr(0, v.size() - 1));
@@ -428,98 +336,21 @@ bool TryParseMasterVolume(std::string_view raw, int& outVol) {
     if (v.find('.') != std::string::npos) {
         char* endPtr = nullptr;
         const double d = std::strtod(v.c_str(), &endPtr);
-        if (endPtr != v.c_str() && *endPtr == '\0' && std::isfinite(d)) {
-            outVol = std::clamp(static_cast<int>(std::lround(d)), 0, 100);
-            return true;
+        const bool signOk = (floatSignMode == 0) ||
+                            (floatSignMode == 1 ? d >= 0.0 : d > 0.0);
+        if (endPtr == v.c_str() || *endPtr != '\0' || !std::isfinite(d) || !signOk) {
+            return false;
         }
-        return false;
+        const double scaled = (floatScaleThreshold >= 0.0 && d <= floatScaleThreshold) ? (d * 100.0) : d;
+        outVal = std::clamp(static_cast<int>(std::lround(scaled)), minVal, maxVal);
+        return true;
     }
     char* endPtr = nullptr;
     const long parsed = std::strtol(v.c_str(), &endPtr, 10);
     if (endPtr == v.c_str() || *endPtr != '\0') {
         return false;
     }
-    outVol = std::clamp(static_cast<int>(parsed), 0, 100);
-    return true;
-}
-
-bool TryParseStickDeadzone(std::string_view raw, int& outDeadzone) {
-    std::string v = Unquote(raw);
-    if (!v.empty() && v.back() == '%') {
-        v = Trim(std::string_view(v).substr(0, v.size() - 1));
-    }
-    if (v.empty()) {
-        return false;
-    }
-    if (v.find('.') != std::string::npos) {
-        char* endPtr = nullptr;
-        const double d = std::strtod(v.c_str(), &endPtr);
-        if (endPtr != v.c_str() && *endPtr == '\0' && std::isfinite(d) && d >= 0.0) {
-            const int pct = (d <= 1.0)
-                                ? static_cast<int>(std::lround(d * 100.0))
-                                : static_cast<int>(std::lround(d));
-            outDeadzone = std::clamp(pct, 0, 30);
-            return true;
-        }
-        return false;
-    }
-    char* endPtr = nullptr;
-    const long parsed = std::strtol(v.c_str(), &endPtr, 10);
-    if (endPtr == v.c_str() || *endPtr != '\0') {
-        return false;
-    }
-    outDeadzone = std::clamp(static_cast<int>(parsed), 0, 30);
-    return true;
-}
-
-bool TryParsePhotoModeMouseSensitivity(std::string_view raw, float& outSens) {
-    std::string v = Unquote(raw);
-    bool isPercent = false;
-    if (!v.empty() && v.back() == '%') {
-        isPercent = true;
-        v = Trim(std::string_view(v).substr(0, v.size() - 1));
-    }
-    if (v.empty()) {
-        return false;
-    }
-    char* endPtr = nullptr;
-    const double d = std::strtod(v.c_str(), &endPtr);
-    if (endPtr == v.c_str() || *endPtr != '\0' || !std::isfinite(d) || d <= 0.0) {
-        return false;
-    }
-    const double val = isPercent ? (d / 100.0) : d;
-    outSens = std::clamp(static_cast<float>(val), 0.1f, 5.0f);
-    return true;
-}
-
-bool TryParseResolutionScale(std::string_view raw, int& outScale) {
-    std::string v = Unquote(raw);
-    if (!v.empty() && v.back() == '%') {
-        v = Trim(std::string_view(v).substr(0, v.size() - 1));
-    }
-    if (v.empty()) {
-        return false;
-    }
-
-    if (v.find('.') != std::string::npos) {
-        char* endPtr = nullptr;
-        const double d = std::strtod(v.c_str(), &endPtr);
-        if (endPtr != v.c_str() && *endPtr == '\0' && std::isfinite(d) && d > 0.0) {
-            const int pct = (d <= 5.0)
-                                ? static_cast<int>(std::lround(d * 100.0))
-                                : static_cast<int>(std::lround(d));
-            outScale = std::clamp(pct, 50, 150);
-            return true;
-        }
-        return false;
-    }
-
-    char* endPtr = nullptr;
-    const long parsed = std::strtol(v.c_str(), &endPtr, 10);
-    if (endPtr == v.c_str() || *endPtr != '\0') {
-        return false;
-    }
-    outScale = std::clamp(static_cast<int>(parsed), 50, 150);
+    outVal = std::clamp(static_cast<int>(parsed), minVal, maxVal);
     return true;
 }
 
@@ -530,23 +361,11 @@ bool TryParsePhotoModeKeyboardKey(std::string_view raw, int& outKey) {
     }
     char* endPtr = nullptr;
     const long parsed = std::strtol(v.c_str(), &endPtr, 0);
-    if (endPtr == v.c_str() || *endPtr != '\0') {
-        return false;
-    }
-    if (parsed < 2 || parsed > 0xFE) {
+    if (endPtr == v.c_str() || *endPtr != '\0' || parsed < 2 || parsed > 0xFE) {
         return false;
     }
     outKey = static_cast<int>(parsed);
     return true;
-}
-
-std::string FormatHexByteValue(int value) {
-    static constexpr char kHex[] = "0123456789ABCDEF";
-    const unsigned int u = static_cast<unsigned int>(value) & 0xFFu;
-    std::string out = "0x00";
-    out[2] = kHex[(u >> 4) & 0x0Fu];
-    out[3] = kHex[u & 0x0Fu];
-    return out;
 }
 
 bool TryParsePhotoModeCaptureScale(std::string_view raw, int& outScale) {
@@ -574,134 +393,27 @@ bool TryParsePhotoModeCaptureScale(std::string_view raw, int& outScale) {
     return false;
 }
 
-Config SanitizeConfig(Config cfg) noexcept {
-    if (cfg.maxFps < 0) {
-        cfg.maxFps = -1;
-    } else if (cfg.maxFps == 0) {
-        cfg.maxFps = 0;
-    } else {
-        cfg.maxFps = std::clamp(cfg.maxFps, 30, 10000);
+int ClampMaxFps(int fps) noexcept {
+    if (fps < 0) {
+        return -1;
     }
-
-    const int rx = static_cast<int>(cfg.nvidiaReflex);
-    if (rx < static_cast<int>(ReflexMode::Off) || rx > static_cast<int>(ReflexMode::Boost)) {
-        cfg.nvidiaReflex = ReflexMode::On;
+    if (fps == 0) {
+        return 0;
     }
-
-    const int wm = static_cast<int>(cfg.windowMode);
-    if (wm < static_cast<int>(WindowMode::Windowed) || wm > static_cast<int>(WindowMode::Fullscreen)) {
-        cfg.windowMode = WindowMode::Borderless;
-    }
-
-    const int aa = static_cast<int>(cfg.antiAliasing);
-    if (aa < static_cast<int>(AntiAliasingMode::None) || aa > static_cast<int>(AntiAliasingMode::Fsr4)) {
-        cfg.antiAliasing = AntiAliasingMode::Smaa;
-    }
-
-    const uint8_t up = static_cast<uint8_t>(cfg.upscalerPreset);
-    if (up > static_cast<uint8_t>(UpscalerPreset::UltraPerformance)) {
-        cfg.upscalerPreset = UpscalerPreset::Quality;
-    }
-
-    if (!std::isfinite(cfg.upscalerSharpness)) {
-        cfg.upscalerSharpness = 0.50f;
-    } else {
-        cfg.upscalerSharpness = std::clamp(cfg.upscalerSharpness, 0.0f, 1.0f);
-    }
-
-    const int tm = static_cast<int>(cfg.tonemapper);
-    if (tm < static_cast<int>(TonemapperMode::Default) || tm > static_cast<int>(TonemapperMode::GT7)) {
-        cfg.tonemapper = TonemapperMode::Default;
-    }
-
-    const int ao = static_cast<int>(cfg.ambientOcclusion);
-    if (ao < static_cast<int>(AmbientOcclusionMode::Default) || ao > static_cast<int>(AmbientOcclusionMode::Gtao)) {
-        cfg.ambientOcclusion = AmbientOcclusionMode::Default;
-    }
-
-    const int lq = static_cast<int>(cfg.lightingQuality);
-    if (lq < static_cast<int>(LightingQualityMode::Default) || lq > static_cast<int>(LightingQualityMode::Unleashed)) {
-        cfg.lightingQuality = LightingQualityMode::Default;
-    }
-
-    const int rq = static_cast<int>(cfg.reflectionQuality);
-    if (rq < static_cast<int>(ReflectionQualityMode::Default) || rq > static_cast<int>(ReflectionQualityMode::Unleashed)) {
-        cfg.reflectionQuality = ReflectionQualityMode::Default;
-    }
-
-    cfg.resolutionScale = std::clamp(cfg.resolutionScale, GetMinManualResolutionScale(cfg.antiAliasing), 150);
-    cfg.masterVolume = std::clamp(cfg.masterVolume, 0, 100);
-    cfg.stickDeadzone = std::clamp(cfg.stickDeadzone, 0, 30);
-    if (!std::isfinite(cfg.photoModeMouseSensitivity)) {
-        cfg.photoModeMouseSensitivity = 1.0f;
-    } else {
-        cfg.photoModeMouseSensitivity = std::clamp(cfg.photoModeMouseSensitivity, 0.1f, 5.0f);
-    }
-
-    const int spk = static_cast<int>(cfg.speakers);
-    if (spk < static_cast<int>(AudioSpeakersMode::Stereo) ||
-        spk > static_cast<int>(AudioSpeakersMode::Surround71)) {
-        cfg.speakers = AudioSpeakersMode::Stereo;
-    }
-
-    if (cfg.photoModeKeyboardKey < 2 || cfg.photoModeKeyboardKey > 0xFE) {
-        cfg.photoModeKeyboardKey = 0x3C; // DIK_F2
-    }
-    const int ll = static_cast<int>(cfg.logLevel);
-    if (ll < static_cast<int>(LogLevel::Off) || ll > static_cast<int>(LogLevel::Debug)) {
-        cfg.logLevel = LogLevel::Info;
-    }
-
-    cfg.photoModeCaptureScale = std::clamp(cfg.photoModeCaptureScale, 0, 2);
-    return cfg;
-}
-
-const char* FormatAudioSpeakersValue(AudioSpeakersMode mode) noexcept {
-    switch (mode) {
-        case AudioSpeakersMode::Stereo:     return "Stereo";
-        case AudioSpeakersMode::Headphones: return "Headphones";
-        case AudioSpeakersMode::Surround51: return "5.1";
-        case AudioSpeakersMode::Surround71: return "7.1";
-        default:                            return "Stereo";
-    }
-}
-
-const char* FormatWindowModeValue(WindowMode mode) noexcept {
-    switch (mode) {
-        case WindowMode::Windowed:   return "windowed";
-        case WindowMode::Borderless: return "borderless";
-        case WindowMode::Fullscreen: return "fullscreen";
-        default:                     return "borderless";
-    }
-}
-
-const char* FormatAntiAliasingValue(AntiAliasingMode mode) noexcept {
-    switch (mode) {
-        case AntiAliasingMode::None:       return "none";
-        case AntiAliasingMode::FxaaLow:    return "fxaalow";
-        case AntiAliasingMode::FxaaMedium: return "fxaamedium";
-        case AntiAliasingMode::Fxaa:       return "fxaa";
-        case AntiAliasingMode::Smaa:       return "smaa";
-        case AntiAliasingMode::SmaaT2x:    return "smaat2x";
-        case AntiAliasingMode::Fsr3:       return "fsr3";
-        case AntiAliasingMode::Fsr4:       return "fsr4";
-        default:                           return "smaa";
-    }
-}
-
-const char* FormatUpscalerPresetValue(UpscalerPreset preset) noexcept {
-    switch (preset) {
-        case UpscalerPreset::NativeAA:         return "NativeAA";
-        case UpscalerPreset::Quality:          return "Quality";
-        case UpscalerPreset::Balanced:         return "Balanced";
-        case UpscalerPreset::Performance:      return "Performance";
-        case UpscalerPreset::UltraPerformance: return "UltraPerformance";
-        default:                               return "Quality";
-    }
+    return std::clamp(fps, 30, 10000);
 }
 
 const char* FormatBoolValue(bool v) noexcept {
     return v ? "true" : "false";
+}
+
+std::string FormatHexByteValue(int value) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    const unsigned int u = static_cast<unsigned int>(value) & 0xFFu;
+    std::string out = "0x00";
+    out[2] = kHex[(u >> 4) & 0x0Fu];
+    out[3] = kHex[u & 0x0Fu];
+    return out;
 }
 
 std::string FormatFixedFloatValue(float v) {
@@ -724,14 +436,246 @@ std::string FormatFixedFloatValue(float v) {
     return out;
 }
 
-const char* FormatReflexModeValue(ReflexMode mode) noexcept {
-    switch (mode) {
-        case ReflexMode::Off:   return "Off";
-        case ReflexMode::Boost: return "Boost";
-        case ReflexMode::On:
-        default:                return "On";
+Config SanitizeConfig(Config cfg) noexcept {
+    cfg.maxFps = ClampMaxFps(cfg.maxFps);
+
+    ClampEnum(cfg.nvidiaReflex, ReflexMode::Off, ReflexMode::Boost, ReflexMode::On);
+    ClampEnum(cfg.windowMode, WindowMode::Windowed, WindowMode::Fullscreen, WindowMode::Borderless);
+    ClampEnum(cfg.antiAliasing, AntiAliasingMode::None, AntiAliasingMode::Fsr4, AntiAliasingMode::Smaa);
+    ClampEnum(cfg.upscalerPreset, UpscalerPreset::NativeAA, UpscalerPreset::UltraPerformance, UpscalerPreset::Quality);
+    ClampEnum(cfg.tonemapper, TonemapperMode::Default, TonemapperMode::GT7, TonemapperMode::Default);
+    ClampEnum(cfg.ambientOcclusion, AmbientOcclusionMode::Default, AmbientOcclusionMode::Gtao, AmbientOcclusionMode::Default);
+    ClampEnum(cfg.lightingQuality, LightingQualityMode::Default, LightingQualityMode::Unleashed, LightingQualityMode::Default);
+    ClampEnum(cfg.reflectionQuality, ReflectionQualityMode::Default, ReflectionQualityMode::Unleashed, ReflectionQualityMode::Default);
+    ClampEnum(cfg.speakers, AudioSpeakersMode::Stereo, AudioSpeakersMode::Surround71, AudioSpeakersMode::Stereo);
+    ClampEnum(cfg.logLevel, LogLevel::Off, LogLevel::Debug, LogLevel::Info);
+
+    cfg.upscalerSharpness = std::isfinite(cfg.upscalerSharpness)
+                                ? std::clamp(cfg.upscalerSharpness, 0.0f, 1.0f)
+                                : 0.50f;
+    cfg.resolutionScale = std::clamp(cfg.resolutionScale, GetMinManualResolutionScale(cfg.antiAliasing), 150);
+    cfg.masterVolume = std::clamp(cfg.masterVolume, 0, 100);
+    cfg.stickDeadzone = std::clamp(cfg.stickDeadzone, 0, 30);
+    cfg.photoModeMouseSensitivity = std::isfinite(cfg.photoModeMouseSensitivity)
+                                        ? std::clamp(cfg.photoModeMouseSensitivity, 0.1f, 5.0f)
+                                        : 1.0f;
+
+    if (cfg.photoModeKeyboardKey < 2 || cfg.photoModeKeyboardKey > 0xFE) {
+        cfg.photoModeKeyboardKey = 0x3C; // DIK_F2
+    }
+    cfg.photoModeCaptureScale = std::clamp(cfg.photoModeCaptureScale, 0, 2);
+    return cfg;
+}
+
+enum class SectionScope : uint8_t {
+    DisplayGraphicsOrFramerate,
+    Framerate,
+    Audio,
+    DisplayAndInput,
+    Gameplay,
+    Discord,
+    PhotoMode,
+    Diagnostics,
+};
+
+enum class InsertTarget : uint8_t {
+    None, // INI-only key; never written during Save.
+    Framerate,
+    DisplayAndInput,
+    GraphicsOrDisplayAndInput,
+    Audio,
+    Gameplay,
+    Discord,
+    PhotoMode,
+};
+
+bool SectionMatches(SectionScope scope, std::string_view section) noexcept {
+    if (section.empty()) {
+        return true;
+    }
+    switch (scope) {
+        case SectionScope::DisplayGraphicsOrFramerate:
+            return section == "displayandinput" || section == "display" ||
+                   section == "graphics" || section == "framerate";
+        case SectionScope::Framerate:       return section == "framerate";
+        case SectionScope::Audio:           return section == "audio";
+        case SectionScope::DisplayAndInput: return section == "displayandinput";
+        case SectionScope::Gameplay:        return section == "gameplay";
+        case SectionScope::Discord:         return section == "discord";
+        case SectionScope::PhotoMode:       return section == "photomode";
+        case SectionScope::Diagnostics:     return section == "diagnostics";
+        default:                            return false;
     }
 }
+
+template <bool Config::* Member>
+bool ParseBoolField(std::string_view raw, LoadContext& ctx) {
+    return TryParseBool(raw, ctx.cfg.*Member);
+}
+
+template <bool Config::* Member>
+std::string FormatBoolField(const Config& cfg) {
+    return FormatBoolValue(cfg.*Member);
+}
+
+template <int Config::* Member>
+std::string FormatIntField(const Config& cfg) {
+    return std::to_string(cfg.*Member);
+}
+
+struct ConfigFieldDesc {
+    const char*  canonicalKey;
+    const char*  keyLower;
+    const char*  aliasKeyLower;
+    SectionScope scope;
+    InsertTarget insertTarget;
+    const char*  expectedHint;
+    const char*  insertComment;
+    bool (*parse)(std::string_view raw, LoadContext& ctx);
+    std::string (*format)(const Config& cfg);
+};
+
+// Ordered to match canonical Save insertion order across sections.
+constexpr ConfigFieldDesc kConfigFields[] = {
+    {"MaxFps", "maxfps", nullptr, SectionScope::Framerate, InsertTarget::Framerate,
+     "expected -1, 0, >=30, auto, or unlimited", nullptr,
+     [](std::string_view raw, LoadContext& ctx) {
+         const std::string lowVal = ToLowerAscii(Unquote(raw));
+         if (lowVal == "auto" || lowVal == "display" || lowVal == "monitor" ||
+             lowVal == "refresh" || lowVal == "refreshrate" || lowVal == "native") {
+             ctx.cfg.maxFps = -1;
+             return true;
+         }
+         if (lowVal == "unlimited" || lowVal == "uncapped" || lowVal == "none" || lowVal == "off") {
+             ctx.cfg.maxFps = 0;
+             return true;
+         }
+         int fps = 0;
+         if (!TryParseInt(raw, fps)) {
+             return false;
+         }
+         ctx.cfg.maxFps = ClampMaxFps(fps);
+         return true;
+     },
+     &FormatIntField<&Config::maxFps>},
+    {"VSync", "vsync", nullptr, SectionScope::Framerate, InsertTarget::Framerate,
+     "expected true|false|1|0", nullptr,
+     [](std::string_view raw, LoadContext& ctx) {
+         if (TryParseBool(raw, ctx.cfg.vsync)) {
+             return true;
+         }
+         int legacyVs = 0;
+         if (TryParseInt(raw, legacyVs) && legacyVs == -1) {
+             // Legacy -1 ("game default (on)") migrates silently to true.
+             ctx.cfg.vsync = true;
+             return true;
+         }
+         return false;
+     },
+     &FormatBoolField<&Config::vsync>},
+    {"AntiLag2", "antilag2", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::Framerate,
+     "expected true|false", nullptr, &ParseBoolField<&Config::antiLag2>, &FormatBoolField<&Config::antiLag2>},
+    {"Reflex", "reflex", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::Framerate,
+     "expected Off|On|Boost", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.nvidiaReflex, kReflexModeAliases); },
+     [](const Config& c) { return std::string(FormatEnum(c.nvidiaReflex, kReflexModeAliases, "On")); }},
+    {"WindowMode", "windowmode", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::DisplayAndInput,
+     "expected windowed|borderless|fullscreen", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.windowMode, kWindowModeAliases); },
+     [](const Config& c) { return std::string(FormatEnum(c.windowMode, kWindowModeAliases, "borderless")); }},
+    {"AntiAliasing", "antialiasing", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
+     "expected none|fxaalow|fxaamedium|fxaa|smaa|smaat2x|fsr3|fsr4", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.antiAliasing, kAntiAliasingAliases); },
+     [](const Config& c) { return std::string(FormatEnum(c.antiAliasing, kAntiAliasingAliases, "smaa")); }},
+    {"ResolutionScale", "resolutionscale", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
+     "expected 50..150 or 0.50..1.50", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParsePercentInt(r, c.cfg.resolutionScale, 50, 150, 5.0, 2); },
+     &FormatIntField<&Config::resolutionScale>},
+    {"UpscalerPreset", "upscalerpreset", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
+     "expected NativeAA|Quality|Balanced|Performance|UltraPerformance", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.upscalerPreset, kUpscalerPresetAliases); },
+     [](const Config& c) { return std::string(FormatEnum(c.upscalerPreset, kUpscalerPresetAliases, "Quality")); }},
+    {"UpscalerSharpness", "upscalersharpness", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
+     "expected 0.0..1.0", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParseScaledFloat(r, c.cfg.upscalerSharpness, 0.0f, 1.0f, true); },
+     [](const Config& c) { return FormatFixedFloatValue(c.upscalerSharpness); }},
+    {"AmbientOcclusion", "ambientocclusion", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
+     "expected Default|HbaoFull|GTAO", nullptr,
+     [](std::string_view r, LoadContext& c) {
+         if (!TryParseEnum(r, c.cfg.ambientOcclusion, kAmbientOcclusionAliases)) return false;
+         c.hasAmbientOcclusionKey = true;
+         return true;
+     },
+     [](const Config& c) { return std::string(FormatEnum(c.ambientOcclusion, kAmbientOcclusionAliases, "Default")); }},
+    {"LightingQuality", "lightingquality", "shadowquality", SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
+     "expected Default|Unleashed", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.lightingQuality, kLightingQualityAliases); },
+     [](const Config& c) { return std::string(FormatEnum(c.lightingQuality, kLightingQualityAliases, "Default")); }},
+    {"ReflectionQuality", "reflectionquality", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
+     "expected Default|Unleashed", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.reflectionQuality, kReflectionQualityAliases); },
+     [](const Config& c) { return std::string(FormatEnum(c.reflectionQuality, kReflectionQualityAliases, "Default")); }},
+    {"Tonemapper", "tonemapper", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
+     "expected Default|AgX|GT7", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.tonemapper, kTonemapperAliases); },
+     [](const Config& c) { return std::string(FormatEnum(c.tonemapper, kTonemapperAliases, "Default")); }},
+    {"MasterVolume", "mastervolume", nullptr, SectionScope::Audio, InsertTarget::Audio,
+     "expected 0..100", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParsePercentInt(r, c.cfg.masterVolume, 0, 100, -1.0, 0); },
+     &FormatIntField<&Config::masterVolume>},
+    {"Speakers", "speakers", nullptr, SectionScope::Audio, InsertTarget::Audio,
+     "expected Stereo|Headphones|5.1|7.1", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.speakers, kAudioSpeakersAliases); },
+     [](const Config& c) { return std::string(FormatEnum(c.speakers, kAudioSpeakersAliases, "Stereo")); }},
+    {"EnableImpulseTriggers", "enableimpulsetriggers", nullptr, SectionScope::DisplayAndInput, InsertTarget::DisplayAndInput,
+     "expected true|false", nullptr, &ParseBoolField<&Config::enableImpulseTriggers>, &FormatBoolField<&Config::enableImpulseTriggers>},
+    {"StickDeadzone", "stickdeadzone", nullptr, SectionScope::DisplayAndInput, InsertTarget::DisplayAndInput,
+     "expected 0..30", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParsePercentInt(r, c.cfg.stickDeadzone, 0, 30, 1.0, 1); },
+     &FormatIntField<&Config::stickDeadzone>},
+    {"SkipServerShutdownPopups", "skipservershutdownpopups", nullptr, SectionScope::Gameplay, InsertTarget::Gameplay,
+     "expected true|false",
+     " ; When true, skips dead official EA Blaze sign-in at boot unless gosredirector.ea.com resolves to an active custom server",
+     &ParseBoolField<&Config::skipServerShutdownPopups>, &FormatBoolField<&Config::skipServerShutdownPopups>},
+    {"SkipIntro", "skipintro", nullptr, SectionScope::Gameplay, InsertTarget::Gameplay,
+     "expected true|false", nullptr, &ParseBoolField<&Config::skipIntro>, &FormatBoolField<&Config::skipIntro>},
+    {"SinglePlayerPause", "singleplayerpause", nullptr, SectionScope::Gameplay, InsertTarget::Gameplay,
+     "expected true|false", nullptr, &ParseBoolField<&Config::singlePlayerPause>, &FormatBoolField<&Config::singlePlayerPause>},
+    {"EnableDiscordRichPresence", "enablediscordrichpresence", nullptr, SectionScope::Discord, InsertTarget::Discord,
+     "expected true|false", nullptr, &ParseBoolField<&Config::enableDiscordRichPresence>, &FormatBoolField<&Config::enableDiscordRichPresence>},
+    {"EnablePhotoMode", "enablephotomode", nullptr, SectionScope::PhotoMode, InsertTarget::PhotoMode,
+     "expected true|false", nullptr, &ParseBoolField<&Config::enablePhotoMode>, &FormatBoolField<&Config::enablePhotoMode>},
+    {"PhotoModeKeyboardKey", "photomodekeyboardkey", nullptr, SectionScope::PhotoMode, InsertTarget::PhotoMode,
+     "expected DIK scancode 0x02..0xFE", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParsePhotoModeKeyboardKey(r, c.cfg.photoModeKeyboardKey); },
+     [](const Config& c) { return FormatHexByteValue(c.photoModeKeyboardKey); }},
+    {"PhotoModeCaptureScale", "photomodecapturescale", nullptr, SectionScope::PhotoMode, InsertTarget::PhotoMode,
+     "expected 0|1|2 or 100|150|200", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParsePhotoModeCaptureScale(r, c.cfg.photoModeCaptureScale); },
+     &FormatIntField<&Config::photoModeCaptureScale>},
+    {"PhotoModeCropToGuide", "photomodecroptoguide", nullptr, SectionScope::PhotoMode, InsertTarget::PhotoMode,
+     "expected true|false", nullptr, &ParseBoolField<&Config::photoModeCropToGuide>, &FormatBoolField<&Config::photoModeCropToGuide>},
+    {"PhotoModeMouseSensitivity", "photomodemousesensitivity", nullptr, SectionScope::PhotoMode, InsertTarget::PhotoMode,
+     "expected 0.1..5.0", nullptr,
+     [](std::string_view r, LoadContext& c) { return TryParseScaledFloat(r, c.cfg.photoModeMouseSensitivity, 0.1f, 5.0f, false); },
+     [](const Config& c) { return FormatFixedFloatValue(c.photoModeMouseSensitivity); }},
+    // INI-only keys: parsed on Load, never written out by Save.
+    {"UseFlipModel", "useflipmodel", nullptr, SectionScope::DisplayAndInput, InsertTarget::None,
+     "expected true|false", nullptr, &ParseBoolField<&Config::useFlipModel>, nullptr},
+    {"MuteControllerRumbleOnKeyboard", "mutecontrollerrumbleonkeyboard", nullptr, SectionScope::DisplayAndInput, InsertTarget::None,
+     "expected true|false", nullptr, &ParseBoolField<&Config::muteControllerRumbleOnKeyboard>, nullptr},
+    {"LogLevel", "loglevel", nullptr, SectionScope::Diagnostics, InsertTarget::None,
+     "expected Off|Error|Warn|Info|Debug", nullptr,
+     [](std::string_view r, LoadContext& c) {
+         if (!TryParseEnum(r, c.cfg.logLevel, kLogLevelAliases)) return false;
+         c.hasLogLevelKey = true;
+         c.report.usedLegacyDebugLog = false;
+         return true;
+     },
+     nullptr},
+    {"HangWatchdog", "hangwatchdog", nullptr, SectionScope::Diagnostics, InsertTarget::None,
+     "expected true|false", nullptr, &ParseBoolField<&Config::hangWatchdog>, nullptr},
+};
 
 std::filesystem::path ResolveDefaultIniPath() {
     HMODULE selfMod = nullptr;
@@ -782,25 +726,11 @@ std::string ReplaceKeyLineValue(std::string_view rawLine, std::string_view canon
     return rebuilt;
 }
 
-struct ScopedExclusiveSrwLock {
-    SRWLOCK* lock;
-    explicit ScopedExclusiveSrwLock(SRWLOCK* l) noexcept : lock(l) {
-        AcquireSRWLockExclusive(lock);
-    }
-    ~ScopedExclusiveSrwLock() {
-        ReleaseSRWLockExclusive(lock);
-    }
-    ScopedExclusiveSrwLock(const ScopedExclusiveSrwLock&) = delete;
-    ScopedExclusiveSrwLock& operator=(const ScopedExclusiveSrwLock&) = delete;
-};
-
 } // namespace
 
 Config Config::Get() {
-    AcquireSRWLockShared(&g_configLock);
-    const Config snap = g_config;
-    ReleaseSRWLockShared(&g_configLock);
-    return snap;
+    SrwSharedLock lock(g_configLock);
+    return g_config;
 }
 
 Config Config::GetShippedDefaults() {
@@ -808,17 +738,17 @@ Config Config::GetShippedDefaults() {
 }
 
 void Config::SetIniPath(const std::filesystem::path& iniPath) {
-    AcquireSRWLockExclusive(&g_configLock);
+    SrwExclusiveLock lock(g_configLock);
     *g_iniPath = iniPath;
-    ReleaseSRWLockExclusive(&g_configLock);
 }
 
 void Config::Update(const Config& updated) {
     const Config sanitized = SanitizeConfig(updated);
-    AcquireSRWLockExclusive(&g_configLock);
-    g_config = sanitized;
-    g_singlePlayerPauseEnabled.store(sanitized.singlePlayerPause, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_configLock);
+    {
+        SrwExclusiveLock lock(g_configLock);
+        g_config = sanitized;
+        g_singlePlayerPauseEnabled.store(sanitized.singlePlayerPause, std::memory_order_release);
+    }
     ru::state::NotifyPausedSceneDirty();
     events::DispatchConfigChanged(sanitized);
 }
@@ -828,10 +758,9 @@ bool Config::IsSinglePlayerPauseEnabled() noexcept {
 }
 
 void Config::SetSinglePlayerPauseEnabled(bool enabled) noexcept {
-    AcquireSRWLockExclusive(&g_configLock);
+    SrwExclusiveLock lock(g_configLock);
     g_config.singlePlayerPause = enabled;
     g_singlePlayerPauseEnabled.store(enabled, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_configLock);
 }
 
 void Config::FlushLoadDiagnostics() noexcept {
@@ -839,7 +768,7 @@ void Config::FlushLoadDiagnostics() noexcept {
     Config snap{};
     std::filesystem::path iniPathSnap{};
     {
-        AcquireSRWLockExclusive(&g_configLock);
+        SrwExclusiveLock lock(g_configLock);
         report = g_loadReport;
         snap   = g_config;
         try {
@@ -849,7 +778,6 @@ void Config::FlushLoadDiagnostics() noexcept {
         g_loadReport.warningCount       = 0u;
         g_loadReport.droppedWarnings    = 0u;
         g_loadReport.usedLegacyDebugLog = false;
-        ReleaseSRWLockExclusive(&g_configLock);
     }
 
     std::string pathUtf8;
@@ -891,50 +819,44 @@ void Config::FlushLoadDiagnostics() noexcept {
 }
 
 bool Config::Load(const std::filesystem::path& iniPath) {
-    Config loaded{};
-    IniLoadReport report{};
+    LoadContext loadCtx{};
 
     std::error_code ec;
     const bool fileExists = std::filesystem::exists(iniPath, ec) && !ec;
 
     {
-        AcquireSRWLockExclusive(&g_configLock);
+        SrwExclusiveLock lock(g_configLock);
         if (fileExists || g_iniPath->empty()) {
             *g_iniPath = iniPath;
         }
-        ReleaseSRWLockExclusive(&g_configLock);
     }
 
     if (!fileExists) {
-        report.outcome = IniLoadOutcome::NotFound;
-        AcquireSRWLockExclusive(&g_configLock);
-        g_config     = loaded;
-        g_loadReport = report;
-        g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_configLock);
+        loadCtx.report.outcome = IniLoadOutcome::NotFound;
+        SrwExclusiveLock lock(g_configLock);
+        g_config     = loadCtx.cfg;
+        g_loadReport = loadCtx.report;
+        g_singlePlayerPauseEnabled.store(loadCtx.cfg.singlePlayerPause, std::memory_order_release);
         return false;
     }
 
     std::ifstream file(iniPath, std::ios::in | std::ios::binary);
     if (!file.is_open()) {
-        report.outcome   = IniLoadOutcome::OpenFailed;
-        report.openError = GetLastError();
-        AcquireSRWLockExclusive(&g_configLock);
-        g_config     = loaded;
-        g_loadReport = report;
-        g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_configLock);
+        loadCtx.report.outcome   = IniLoadOutcome::OpenFailed;
+        loadCtx.report.openError = GetLastError();
+        SrwExclusiveLock lock(g_configLock);
+        g_config     = loadCtx.cfg;
+        g_loadReport = loadCtx.report;
+        g_singlePlayerPauseEnabled.store(loadCtx.cfg.singlePlayerPause, std::memory_order_release);
         return false;
     }
 
-    report.outcome = IniLoadOutcome::Loaded;
+    loadCtx.report.outcome = IniLoadOutcome::Loaded;
 
     std::string section;
     std::string line;
     size_t lineNum = 0;
     bool firstLine = true;
-    bool hasAmbientOcclusionKey = false;
-    bool hasLogLevelKey = false;
 
     while (std::getline(file, line)) {
         ++lineNum;
@@ -969,421 +891,85 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         const std::string key = ToLowerAscii(Trim(std::string_view(cleaned).substr(0, eqPos)));
         const std::string val = Trim(std::string_view(cleaned).substr(eqPos + 1));
 
-        const bool isDisplayGraphicsOrFramerate =
-            (section == "displayandinput" || section == "display" || section == "graphics" ||
-             section == "framerate" || section.empty());
+        bool handled = false;
+        for (const auto& desc : kConfigFields) {
+            if (!SectionMatches(desc.scope, section)) {
+                continue;
+            }
+            if (key == desc.keyLower || (desc.aliasKeyLower != nullptr && key == desc.aliasKeyLower)) {
+                if (!desc.parse(val, loadCtx)) {
+                    RecordLoadWarning(loadCtx.report, lineNum, desc.canonicalKey, val, desc.expectedHint);
+                }
+                handled = true;
+                break;
+            }
+        }
+        if (handled) {
+            continue;
+        }
 
-        if (isDisplayGraphicsOrFramerate) {
-            if (key == "windowmode") {
-                WindowMode parsedMode = loaded.windowMode;
-                if (TryParseWindowMode(val, parsedMode)) {
-                    loaded.windowMode = parsedMode;
-                } else {
-                    RecordLoadWarning(report, lineNum, "WindowMode", val, "expected windowed|borderless|fullscreen");
-                }
-                continue;
-            }
-            if (key == "antialiasing") {
-                AntiAliasingMode parsedAa = loaded.antiAliasing;
-                if (TryParseAntiAliasing(val, parsedAa)) {
-                    loaded.antiAliasing = parsedAa;
-                } else {
-                    RecordLoadWarning(report, lineNum, "AntiAliasing", val, "expected none|fxaalow|fxaamedium|fxaa|smaa|smaat2x|fsr3|fsr4");
-                }
-                continue;
-            }
-            if (key == "resolutionscale") {
-                int parsedScale = loaded.resolutionScale;
-                if (TryParseResolutionScale(val, parsedScale)) {
-                    loaded.resolutionScale = parsedScale;
-                } else {
-                    RecordLoadWarning(report, lineNum, "ResolutionScale", val, "expected 50..150 or 0.50..1.50");
-                }
-                continue;
-            }
-            if (key == "upscalerpreset") {
-                UpscalerPreset parsedPreset = loaded.upscalerPreset;
-                if (TryParseUpscalerPreset(val, parsedPreset)) {
-                    loaded.upscalerPreset = parsedPreset;
-                } else {
-                    RecordLoadWarning(report, lineNum, "UpscalerPreset", val, "expected NativeAA|Quality|Balanced|Performance|UltraPerformance");
-                }
-                continue;
-            }
-            if (key == "upscalersharpness") {
-                float parsedSharp = loaded.upscalerSharpness;
-                if (TryParseUnitSharpness(val, parsedSharp)) {
-                    loaded.upscalerSharpness = parsedSharp;
-                } else {
-                    RecordLoadWarning(report, lineNum, "UpscalerSharpness", val, "expected 0.0..1.0");
-                }
-                continue;
-            }
+        if (SectionMatches(SectionScope::DisplayGraphicsOrFramerate, section)) {
             if (key == "fsr1sharpness" || key == "fsr3sharpness" || key == "fsr4sharpness") {
                 continue;
             }
-            if (key == "ambientocclusion") {
-                AmbientOcclusionMode parsedAo = loaded.ambientOcclusion;
-                if (TryParseAmbientOcclusion(val, parsedAo)) {
-                    loaded.ambientOcclusion = parsedAo;
-                    hasAmbientOcclusionKey = true;
-                } else {
-                    RecordLoadWarning(report, lineNum, "AmbientOcclusion", val, "expected Default|HbaoFull|GTAO");
-                }
-                continue;
-            }
             if (key == "hbaofull") {
-                if (!hasAmbientOcclusionKey) {
+                if (!loadCtx.hasAmbientOcclusionKey) {
                     bool legacyFull = false;
                     if (TryParseBool(val, legacyFull)) {
-                        loaded.ambientOcclusion = legacyFull ? AmbientOcclusionMode::HbaoFull : AmbientOcclusionMode::Default;
+                        loadCtx.cfg.ambientOcclusion =
+                            legacyFull ? AmbientOcclusionMode::HbaoFull : AmbientOcclusionMode::Default;
                     } else {
-                        RecordLoadWarning(report, lineNum, "HbaoFull", val, "expected true|false");
-                    }
-                }
-                continue;
-            }
-            if (key == "tonemapper") {
-                TonemapperMode parsedTm = loaded.tonemapper;
-                if (TryParseTonemapper(val, parsedTm)) {
-                    loaded.tonemapper = parsedTm;
-                } else {
-                    RecordLoadWarning(report, lineNum, "Tonemapper", val, "expected Default|AgX|GT7");
-                }
-                continue;
-            }
-            if (key == "lightingquality" || key == "shadowquality") {
-                LightingQualityMode parsedLq = loaded.lightingQuality;
-                if (TryParseLightingQuality(val, parsedLq)) {
-                    loaded.lightingQuality = parsedLq;
-                } else {
-                    RecordLoadWarning(report, lineNum, "LightingQuality", val, "expected Default|Unleashed");
-                }
-                continue;
-            }
-            if (key == "reflectionquality") {
-                ReflectionQualityMode parsedRq = loaded.reflectionQuality;
-                if (TryParseReflectionQuality(val, parsedRq)) {
-                    loaded.reflectionQuality = parsedRq;
-                } else {
-                    RecordLoadWarning(report, lineNum, "ReflectionQuality", val, "expected Default|Unleashed");
-                }
-                continue;
-            }
-            if (key == "antilag2") {
-                bool b = loaded.antiLag2;
-                if (TryParseBool(val, b)) {
-                    loaded.antiLag2 = b;
-                } else {
-                    RecordLoadWarning(report, lineNum, "AntiLag2", val, "expected true|false");
-                }
-                continue;
-            }
-            if (key == "reflex") {
-                ReflexMode parsedReflex = loaded.nvidiaReflex;
-                if (TryParseReflexMode(val, parsedReflex)) {
-                    loaded.nvidiaReflex = parsedReflex;
-                } else {
-                    RecordLoadWarning(report, lineNum, "Reflex", val, "expected Off|On|Boost");
-                }
-                continue;
-            }
-        }
-
-        if (section == "framerate" || section.empty()) {
-            if (key == "maxfps") {
-                const std::string lowVal = ToLowerAscii(Unquote(val));
-                if (lowVal == "auto" || lowVal == "display" || lowVal == "monitor" ||
-                    lowVal == "refresh" || lowVal == "refreshrate" || lowVal == "native") {
-                    loaded.maxFps = -1;
-                    continue;
-                }
-                if (lowVal == "unlimited" || lowVal == "uncapped" || lowVal == "none" || lowVal == "off") {
-                    loaded.maxFps = 0;
-                    continue;
-                }
-
-                int fps = 0;
-                if (TryParseInt(val, fps)) {
-                    if (fps < 0) {
-                        fps = -1;
-                    } else if (fps == 0) {
-                        fps = 0;
-                    } else if (fps < 30) {
-                        fps = 30;
-                    } else if (fps > 10000) {
-                        fps = 10000;
-                    }
-                    loaded.maxFps = fps;
-                } else {
-                    RecordLoadWarning(report, lineNum, "MaxFps", val, "expected -1, 0, >=30, auto, or unlimited");
-                }
-                continue;
-            }
-            if (key == "vsync") {
-                bool parsedVsync = loaded.vsync;
-                if (TryParseBool(val, parsedVsync)) {
-                    loaded.vsync = parsedVsync;
-                } else {
-                    int legacyVs = 0;
-                    if (TryParseInt(val, legacyVs) && legacyVs == -1) {
-                        // Legacy -1 ("game default (on)") migrates silently to true.
-                        loaded.vsync = true;
-                    } else {
-                        RecordLoadWarning(report, lineNum, "VSync", val, "expected true|false|1|0");
+                        RecordLoadWarning(loadCtx.report, lineNum, "HbaoFull", val, "expected true|false");
                     }
                 }
                 continue;
             }
         }
 
-        if (section == "audio" || section.empty()) {
-            if (key == "mastervolume") {
-                int vol = loaded.masterVolume;
-                if (TryParseMasterVolume(val, vol)) {
-                    loaded.masterVolume = vol;
+        if (SectionMatches(SectionScope::Diagnostics, section) && key == "debuglog") {
+            if (!loadCtx.hasLogLevelKey) {
+                bool dbg = false;
+                if (TryParseBool(val, dbg)) {
+                    loadCtx.cfg.logLevel = dbg ? LogLevel::Debug : LogLevel::Info;
+                    loadCtx.report.usedLegacyDebugLog = true;
                 } else {
-                    RecordLoadWarning(report, lineNum, "MasterVolume", val, "expected 0..100");
+                    RecordLoadWarning(loadCtx.report, lineNum, "DebugLog", val, "expected true|false");
                 }
-                continue;
             }
-            if (key == "speakers") {
-                AudioSpeakersMode parsedSpeakers = loaded.speakers;
-                if (TryParseAudioSpeakers(val, parsedSpeakers)) {
-                    loaded.speakers = parsedSpeakers;
-                } else {
-                    RecordLoadWarning(report, lineNum, "Speakers", val, "expected Stereo|Headphones|5.1|7.1");
-                }
-                continue;
-            }
-        }
-
-        if (section == "displayandinput" || section.empty()) {
-            if (key == "useflipmodel") {
-                bool b = loaded.useFlipModel;
-                if (TryParseBool(val, b)) {
-                    loaded.useFlipModel = b;
-                } else {
-                    RecordLoadWarning(report, lineNum, "UseFlipModel", val, "expected true|false");
-                }
-                continue;
-            }
-            if (key == "enableimpulsetriggers") {
-                bool b = loaded.enableImpulseTriggers;
-                if (TryParseBool(val, b)) {
-                    loaded.enableImpulseTriggers = b;
-                } else {
-                    RecordLoadWarning(report, lineNum, "EnableImpulseTriggers", val, "expected true|false");
-                }
-                continue;
-            }
-            if (key == "mutecontrollerrumbleonkeyboard") {
-                bool b = loaded.muteControllerRumbleOnKeyboard;
-                if (TryParseBool(val, b)) {
-                    loaded.muteControllerRumbleOnKeyboard = b;
-                } else {
-                    RecordLoadWarning(report, lineNum, "MuteControllerRumbleOnKeyboard", val, "expected true|false");
-                }
-                continue;
-            }
-            if (key == "stickdeadzone") {
-                int dz = loaded.stickDeadzone;
-                if (TryParseStickDeadzone(val, dz)) {
-                    loaded.stickDeadzone = dz;
-                } else {
-                    RecordLoadWarning(report, lineNum, "StickDeadzone", val, "expected 0..30");
-                }
-                continue;
-            }
-        }
-
-        if (section == "gameplay" || section.empty()) {
-            if (key == "skipservershutdownpopups") {
-                bool b = loaded.skipServerShutdownPopups;
-                if (TryParseBool(val, b)) {
-                    loaded.skipServerShutdownPopups = b;
-                } else {
-                    RecordLoadWarning(report, lineNum, "SkipServerShutdownPopups", val, "expected true|false");
-                }
-                continue;
-            }
-            if (key == "skipintro") {
-                bool b = loaded.skipIntro;
-                if (TryParseBool(val, b)) {
-                    loaded.skipIntro = b;
-                } else {
-                    RecordLoadWarning(report, lineNum, "SkipIntro", val, "expected true|false");
-                }
-                continue;
-            }
-            if (key == "singleplayerpause") {
-                bool b = loaded.singlePlayerPause;
-                if (TryParseBool(val, b)) {
-                    loaded.singlePlayerPause = b;
-                } else {
-                    RecordLoadWarning(report, lineNum, "SinglePlayerPause", val, "expected true|false");
-                }
-                continue;
-            }
-        }
-
-        if (section == "discord" || section.empty()) {
-            if (key == "enablediscordrichpresence") {
-                bool b = loaded.enableDiscordRichPresence;
-                if (TryParseBool(val, b)) {
-                    loaded.enableDiscordRichPresence = b;
-                } else {
-                    RecordLoadWarning(report, lineNum, "EnableDiscordRichPresence", val, "expected true|false");
-                }
-                continue;
-            }
-        }
-
-        if (section == "photomode" || section.empty()) {
-            if (key == "enablephotomode") {
-                bool b = loaded.enablePhotoMode;
-                if (TryParseBool(val, b)) {
-                    loaded.enablePhotoMode = b;
-                } else {
-                    RecordLoadWarning(report, lineNum, "EnablePhotoMode", val, "expected true|false");
-                }
-                continue;
-            }
-            if (key == "photomodekeyboardkey") {
-                int k = loaded.photoModeKeyboardKey;
-                if (TryParsePhotoModeKeyboardKey(val, k)) {
-                    loaded.photoModeKeyboardKey = k;
-                } else {
-                    RecordLoadWarning(report, lineNum, "PhotoModeKeyboardKey", val, "expected DIK scancode 0x02..0xFE");
-                }
-                continue;
-            }
-            if (key == "photomodecapturescale") {
-                int cs = loaded.photoModeCaptureScale;
-                if (TryParsePhotoModeCaptureScale(val, cs)) {
-                    loaded.photoModeCaptureScale = cs;
-                } else {
-                    RecordLoadWarning(report, lineNum, "PhotoModeCaptureScale", val, "expected 0|1|2 or 100|150|200");
-                }
-                continue;
-            }
-            if (key == "photomodecroptoguide") {
-                bool b = loaded.photoModeCropToGuide;
-                if (TryParseBool(val, b)) {
-                    loaded.photoModeCropToGuide = b;
-                } else {
-                    RecordLoadWarning(report, lineNum, "PhotoModeCropToGuide", val, "expected true|false");
-                }
-                continue;
-            }
-            if (key == "photomodemousesensitivity") {
-                float sens = loaded.photoModeMouseSensitivity;
-                if (TryParsePhotoModeMouseSensitivity(val, sens)) {
-                    loaded.photoModeMouseSensitivity = sens;
-                } else {
-                    RecordLoadWarning(report, lineNum, "PhotoModeMouseSensitivity", val, "expected 0.1..5.0");
-                }
-                continue;
-            }
-        }
-
-        if (section == "diagnostics" || section.empty()) {
-            if (key == "loglevel") {
-                LogLevel parsedLevel = loaded.logLevel;
-                if (TryParseLogLevel(val, parsedLevel)) {
-                    loaded.logLevel = parsedLevel;
-                    hasLogLevelKey = true;
-                    report.usedLegacyDebugLog = false;
-                } else {
-                    RecordLoadWarning(report, lineNum, "LogLevel", val, "expected Off|Error|Warn|Info|Debug");
-                }
-                continue;
-            }
-            if (key == "debuglog") {
-                if (!hasLogLevelKey) {
-                    bool dbg = false;
-                    if (TryParseBool(val, dbg)) {
-                        loaded.logLevel = dbg ? LogLevel::Debug : LogLevel::Info;
-                        report.usedLegacyDebugLog = true;
-                    } else {
-                        RecordLoadWarning(report, lineNum, "DebugLog", val, "expected true|false");
-                    }
-                }
-                continue;
-            }
-            if (key == "hangwatchdog") {
-                bool b = loaded.hangWatchdog;
-                if (TryParseBool(val, b)) {
-                    loaded.hangWatchdog = b;
-                } else {
-                    RecordLoadWarning(report, lineNum, "HangWatchdog", val, "expected true|false");
-                }
-                continue;
-            }
+            continue;
         }
     }
 
-    loaded = SanitizeConfig(loaded);
+    loadCtx.cfg = SanitizeConfig(loadCtx.cfg);
 
-    AcquireSRWLockExclusive(&g_configLock);
-    g_config     = loaded;
-    g_loadReport = report;
-    g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_configLock);
+    SrwExclusiveLock lock(g_configLock);
+    g_config     = loadCtx.cfg;
+    g_loadReport = loadCtx.report;
+    g_singlePlayerPauseEnabled.store(loadCtx.cfg.singlePlayerPause, std::memory_order_release);
     return true;
 }
 
 bool Config::Save() {
-    ScopedExclusiveSrwLock saveGuard(&g_saveLock);
+    SrwExclusiveLock saveGuard(g_saveLock);
 
     Config snap{};
     std::filesystem::path targetPath{};
     {
-        AcquireSRWLockShared(&g_configLock);
+        SrwSharedLock lock(g_configLock);
         snap = g_config;
         targetPath = *g_iniPath;
-        ReleaseSRWLockShared(&g_configLock);
     }
 
     snap = SanitizeConfig(snap);
     if (targetPath.empty()) {
         targetPath = ResolveDefaultIniPath();
-        AcquireSRWLockExclusive(&g_configLock);
+        SrwExclusiveLock lock(g_configLock);
         if (g_iniPath->empty()) {
             *g_iniPath = targetPath;
         } else {
             targetPath = *g_iniPath;
         }
-        ReleaseSRWLockExclusive(&g_configLock);
     }
-
-    const std::string valMaxFps          = std::to_string(snap.maxFps);
-    const std::string valVsync           = FormatBoolValue(snap.vsync);
-    const std::string valAntiLag2        = FormatBoolValue(snap.antiLag2);
-    const std::string valNvidiaReflex    = FormatReflexModeValue(snap.nvidiaReflex);
-    const std::string valWindowMode      = FormatWindowModeValue(snap.windowMode);
-    const std::string valAntiAliasing    = FormatAntiAliasingValue(snap.antiAliasing);
-    const std::string valResolutionScale  = std::to_string(snap.resolutionScale);
-    const std::string valUpscalerPreset    = FormatUpscalerPresetValue(snap.upscalerPreset);
-    const std::string valUpscalerSharpness = FormatFixedFloatValue(snap.upscalerSharpness);
-    const std::string valAmbientOcclusion = FormatAmbientOcclusionValue(snap.ambientOcclusion);
-    const std::string valLegacyHbaoFull   = FormatBoolValue(snap.ambientOcclusion == AmbientOcclusionMode::HbaoFull);
-    const std::string valLightingQuality    = FormatLightingQualityValue(snap.lightingQuality);
-    const std::string valReflectionQuality  = FormatReflectionQualityValue(snap.reflectionQuality);
-    const std::string valTonemapper       = FormatTonemapperValue(snap.tonemapper);
-    const std::string valMasterVolume    = std::to_string(snap.masterVolume);
-    const std::string valSpeakers        = FormatAudioSpeakersValue(snap.speakers);
-    const std::string valImpulseTriggers         = FormatBoolValue(snap.enableImpulseTriggers);
-    const std::string valStickDeadzone           = std::to_string(snap.stickDeadzone);
-    const std::string valSkipServerShutdownPopups = FormatBoolValue(snap.skipServerShutdownPopups);
-    const std::string valSkipIntro               = FormatBoolValue(snap.skipIntro);
-    const std::string valSinglePlayerPause       = FormatBoolValue(snap.singlePlayerPause);
-    const std::string valEnableDiscordRP         = FormatBoolValue(snap.enableDiscordRichPresence);
-    const std::string valEnablePhotoMode          = FormatBoolValue(snap.enablePhotoMode);
-    const std::string valPhotoModeKeyboardKey     = FormatHexByteValue(snap.photoModeKeyboardKey);
-    const std::string valPhotoModeCaptureScale    = std::to_string(snap.photoModeCaptureScale);
-    const std::string valPhotoModeCropToGuide     = FormatBoolValue(snap.photoModeCropToGuide);
-    const std::string valPhotoModeMouseSensitivity = FormatFixedFloatValue(snap.photoModeMouseSensitivity);
 
     std::string rawContent;
     {
@@ -1454,138 +1040,53 @@ bool Config::Save() {
         }
     }
 
-    bool updatedMaxFps          = false;
-    bool updatedVsync           = false;
-    bool updatedAntiLag2        = false;
-    bool updatedNvidiaReflex    = false;
-    bool updatedWindowMode      = false;
-    bool updatedAntiAliasing    = false;
-    bool updatedResolutionScale  = false;
-    bool updatedUpscalerPreset    = false;
-    bool updatedUpscalerSharpness = false;
-    bool updatedAmbientOcclusion = false;
-    bool updatedLightingQuality    = false;
-    bool updatedReflectionQuality  = false;
-    bool updatedTonemapper       = false;
-    bool updatedMasterVolume    = false;
-    bool updatedSpeakers        = false;
-    bool updatedImpulseTriggers          = false;
-    bool updatedStickDeadzone            = false;
-    bool updatedSkipServerShutdownPopups = false;
-    bool updatedSkipIntro                = false;
-    bool updatedSinglePlayerPause      = false;
-    bool updatedEnableDiscordRP        = false;
-    bool updatedEnablePhotoMode          = false;
-    bool updatedPhotoModeKeyboardKey     = false;
-    bool updatedPhotoModeCaptureScale    = false;
-    bool updatedPhotoModeCropToGuide     = false;
-    bool updatedPhotoModeMouseSensitivity = false;
-    bool hasGraphicsSection            = false;
+    bool updated[std::size(kConfigFields)]{};
+    bool hasGraphicsSection = false;
+    const std::string valLegacyHbaoFull = FormatBoolValue(snap.ambientOcclusion == AmbientOcclusionMode::HbaoFull);
 
     std::string section;
     std::vector<size_t> legacyLinesToStrip;
     for (size_t lineIdx = 0; lineIdx < lines.size(); ++lineIdx) {
         std::string& line = lines[lineIdx];
         const std::string cleaned = StripInlineComment(line);
-        if (!cleaned.empty()) {
-            if (cleaned.front() == '[' && cleaned.back() == ']') {
-                section = ToLowerAscii(Trim(std::string_view(cleaned).substr(1, cleaned.size() - 2)));
-                if (section == "graphics") {
-                    hasGraphicsSection = true;
-                }
-            } else if (const size_t eqPos = cleaned.find('='); eqPos != std::string::npos) {
-                const std::string rawKey = Trim(std::string_view(cleaned).substr(0, eqPos));
-                const std::string key    = ToLowerAscii(rawKey);
-                const bool isDisplayGraphicsOrFramerate =
-                    (section == "displayandinput" || section == "display" || section == "graphics" ||
-                     section == "framerate" || section.empty());
+        if (cleaned.empty()) {
+            continue;
+        }
+        if (cleaned.front() == '[' && cleaned.back() == ']') {
+            section = ToLowerAscii(Trim(std::string_view(cleaned).substr(1, cleaned.size() - 2)));
+            if (section == "graphics") {
+                hasGraphicsSection = true;
+            }
+            continue;
+        }
+        const size_t eqPos = cleaned.find('=');
+        if (eqPos == std::string::npos) {
+            continue;
+        }
 
-                if ((section == "framerate" || section.empty()) && key == "maxfps") {
-                    line = ReplaceKeyLineValue(line, "MaxFps", valMaxFps);
-                    updatedMaxFps = true;
-                } else if ((section == "framerate" || section.empty()) && key == "vsync") {
-                    line = ReplaceKeyLineValue(line, "VSync", valVsync);
-                    updatedVsync = true;
-                } else if (isDisplayGraphicsOrFramerate && key == "antilag2") {
-                    line = ReplaceKeyLineValue(line, "AntiLag2", valAntiLag2);
-                    updatedAntiLag2 = true;
-                } else if (isDisplayGraphicsOrFramerate && key == "reflex") {
-                    line = ReplaceKeyLineValue(line, "Reflex", valNvidiaReflex);
-                    updatedNvidiaReflex = true;
-                } else if (isDisplayGraphicsOrFramerate && key == "windowmode") {
-                    line = ReplaceKeyLineValue(line, "WindowMode", valWindowMode);
-                    updatedWindowMode = true;
-                } else if (isDisplayGraphicsOrFramerate && key == "antialiasing") {
-                    line = ReplaceKeyLineValue(line, "AntiAliasing", valAntiAliasing);
-                    updatedAntiAliasing = true;
-                } else if (isDisplayGraphicsOrFramerate && key == "resolutionscale") {
-                    line = ReplaceKeyLineValue(line, "ResolutionScale", valResolutionScale);
-                    updatedResolutionScale = true;
-                } else if (isDisplayGraphicsOrFramerate &&
-                           (key == "upscalerbackend" || key == "upscaler" || key == "taasharpness" ||
-                            key == "fsr1sharpness" || key == "fsr3sharpness" || key == "fsr4sharpness")) {
-                    legacyLinesToStrip.push_back(lineIdx);
-                } else if (isDisplayGraphicsOrFramerate && key == "upscalerpreset") {
-                    line = ReplaceKeyLineValue(line, "UpscalerPreset", valUpscalerPreset);
-                    updatedUpscalerPreset = true;
-                } else if (isDisplayGraphicsOrFramerate && key == "upscalersharpness") {
-                    line = ReplaceKeyLineValue(line, "UpscalerSharpness", valUpscalerSharpness);
-                    updatedUpscalerSharpness = true;
-                } else if (isDisplayGraphicsOrFramerate && key == "ambientocclusion") {
-                    line = ReplaceKeyLineValue(line, "AmbientOcclusion", valAmbientOcclusion);
-                    updatedAmbientOcclusion = true;
-                } else if (isDisplayGraphicsOrFramerate && key == "hbaofull") {
-                    line = ReplaceKeyLineValue(line, "HbaoFull", valLegacyHbaoFull);
-                } else if (isDisplayGraphicsOrFramerate && (key == "lightingquality" || key == "shadowquality")) {
-                    line = ReplaceKeyLineValue(line, "LightingQuality", valLightingQuality);
-                    updatedLightingQuality = true;
-                } else if (isDisplayGraphicsOrFramerate && key == "reflectionquality") {
-                    line = ReplaceKeyLineValue(line, "ReflectionQuality", valReflectionQuality);
-                    updatedReflectionQuality = true;
-                } else if (isDisplayGraphicsOrFramerate && key == "tonemapper") {
-                    line = ReplaceKeyLineValue(line, "Tonemapper", valTonemapper);
-                    updatedTonemapper = true;
-                } else if ((section == "displayandinput" || section.empty()) && key == "enableimpulsetriggers") {
-                    line = ReplaceKeyLineValue(line, "EnableImpulseTriggers", valImpulseTriggers);
-                    updatedImpulseTriggers = true;
-                } else if ((section == "displayandinput" || section.empty()) && key == "stickdeadzone") {
-                    line = ReplaceKeyLineValue(line, "StickDeadzone", valStickDeadzone);
-                    updatedStickDeadzone = true;
-                } else if ((section == "audio" || section.empty()) && key == "mastervolume") {
-                    line = ReplaceKeyLineValue(line, "MasterVolume", valMasterVolume);
-                    updatedMasterVolume = true;
-                } else if ((section == "audio" || section.empty()) && key == "speakers") {
-                    line = ReplaceKeyLineValue(line, "Speakers", valSpeakers);
-                    updatedSpeakers = true;
-                } else if ((section == "gameplay" || section.empty()) && key == "skipservershutdownpopups") {
-                    line = ReplaceKeyLineValue(
-                        line, "SkipServerShutdownPopups", valSkipServerShutdownPopups);
-                    updatedSkipServerShutdownPopups = true;
-                } else if ((section == "gameplay" || section.empty()) && key == "skipintro") {
-                    line = ReplaceKeyLineValue(line, "SkipIntro", valSkipIntro);
-                    updatedSkipIntro = true;
-                } else if ((section == "gameplay" || section.empty()) && key == "singleplayerpause") {
-                    line = ReplaceKeyLineValue(line, "SinglePlayerPause", valSinglePlayerPause);
-                    updatedSinglePlayerPause = true;
-                } else if ((section == "discord" || section.empty()) && key == "enablediscordrichpresence") {
-                    line = ReplaceKeyLineValue(line, "EnableDiscordRichPresence", valEnableDiscordRP);
-                    updatedEnableDiscordRP = true;
-                } else if ((section == "photomode" || section.empty()) && key == "enablephotomode") {
-                    line = ReplaceKeyLineValue(line, "EnablePhotoMode", valEnablePhotoMode);
-                    updatedEnablePhotoMode = true;
-                } else if ((section == "photomode" || section.empty()) && key == "photomodekeyboardkey") {
-                    line = ReplaceKeyLineValue(line, "PhotoModeKeyboardKey", valPhotoModeKeyboardKey);
-                    updatedPhotoModeKeyboardKey = true;
-                } else if ((section == "photomode" || section.empty()) && key == "photomodecapturescale") {
-                    line = ReplaceKeyLineValue(line, "PhotoModeCaptureScale", valPhotoModeCaptureScale);
-                    updatedPhotoModeCaptureScale = true;
-                } else if ((section == "photomode" || section.empty()) && key == "photomodecroptoguide") {
-                    line = ReplaceKeyLineValue(line, "PhotoModeCropToGuide", valPhotoModeCropToGuide);
-                    updatedPhotoModeCropToGuide = true;
-                } else if ((section == "photomode" || section.empty()) && key == "photomodemousesensitivity") {
-                    line = ReplaceKeyLineValue(line, "PhotoModeMouseSensitivity", valPhotoModeMouseSensitivity);
-                    updatedPhotoModeMouseSensitivity = true;
-                }
+        const std::string key = ToLowerAscii(Trim(std::string_view(cleaned).substr(0, eqPos)));
+
+        if (SectionMatches(SectionScope::DisplayGraphicsOrFramerate, section)) {
+            if (key == "upscalerbackend" || key == "upscaler" || key == "taasharpness" ||
+                key == "fsr1sharpness" || key == "fsr3sharpness" || key == "fsr4sharpness") {
+                legacyLinesToStrip.push_back(lineIdx);
+                continue;
+            }
+            if (key == "hbaofull") {
+                line = ReplaceKeyLineValue(line, "HbaoFull", valLegacyHbaoFull);
+                continue;
+            }
+        }
+
+        for (size_t i = 0; i < std::size(kConfigFields); ++i) {
+            const auto& desc = kConfigFields[i];
+            if (desc.insertTarget == InsertTarget::None || !SectionMatches(desc.scope, section)) {
+                continue;
+            }
+            if (key == desc.keyLower || (desc.aliasKeyLower != nullptr && key == desc.aliasKeyLower)) {
+                line = ReplaceKeyLineValue(line, desc.canonicalKey, desc.format(snap));
+                updated[i] = true;
+                break;
             }
         }
     }
@@ -1636,122 +1137,50 @@ bool Config::Save() {
         lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(*it));
     }
 
-    if (!updatedMaxFps) {
-        insertUnderSection("Framerate", "framerate", "MaxFps = " + valMaxFps);
-    }
-    if (!updatedVsync) {
-        insertUnderSection("Framerate", "framerate", "VSync = " + valVsync);
-    }
-    if (!updatedAntiLag2) {
-        insertUnderSection("Framerate", "framerate", "AntiLag2 = " + valAntiLag2);
-    }
-    if (!updatedNvidiaReflex) {
-        insertUnderSection("Framerate", "framerate", "Reflex = " + valNvidiaReflex);
-    }
-    if (!updatedWindowMode) {
-        insertUnderSection("DisplayAndInput", "displayandinput", "WindowMode = " + valWindowMode);
-    }
-    if (!updatedAntiAliasing) {
-        if (hasGraphicsSection) {
-            insertUnderSection("Graphics", "graphics", "AntiAliasing = " + valAntiAliasing);
-        } else {
-            insertUnderSection("DisplayAndInput", "displayandinput", "AntiAliasing = " + valAntiAliasing);
+    for (size_t i = 0; i < std::size(kConfigFields); ++i) {
+        const auto& desc = kConfigFields[i];
+        if (desc.insertTarget == InsertTarget::None || updated[i]) {
+            continue;
         }
-    }
-    if (!updatedResolutionScale) {
-        if (hasGraphicsSection) {
-            insertUnderSection("Graphics", "graphics", "ResolutionScale = " + valResolutionScale);
-        } else {
-            insertUnderSection("DisplayAndInput", "displayandinput", "ResolutionScale = " + valResolutionScale);
+        std::string_view sectionTitle;
+        std::string_view sectionLower;
+        switch (desc.insertTarget) {
+            case InsertTarget::Framerate:
+                sectionTitle = "Framerate";
+                sectionLower = "framerate";
+                break;
+            case InsertTarget::DisplayAndInput:
+                sectionTitle = "DisplayAndInput";
+                sectionLower = "displayandinput";
+                break;
+            case InsertTarget::GraphicsOrDisplayAndInput:
+                sectionTitle = hasGraphicsSection ? "Graphics" : "DisplayAndInput";
+                sectionLower = hasGraphicsSection ? "graphics" : "displayandinput";
+                break;
+            case InsertTarget::Audio:
+                sectionTitle = "Audio";
+                sectionLower = "audio";
+                break;
+            case InsertTarget::Gameplay:
+                sectionTitle = "Gameplay";
+                sectionLower = "gameplay";
+                break;
+            case InsertTarget::Discord:
+                sectionTitle = "Discord";
+                sectionLower = "discord";
+                break;
+            case InsertTarget::PhotoMode:
+                sectionTitle = "PhotoMode";
+                sectionLower = "photomode";
+                break;
+            default:
+                continue;
         }
-    }
-    if (!updatedUpscalerPreset) {
-        if (hasGraphicsSection) {
-            insertUnderSection("Graphics", "graphics", "UpscalerPreset = " + valUpscalerPreset);
-        } else {
-            insertUnderSection("DisplayAndInput", "displayandinput", "UpscalerPreset = " + valUpscalerPreset);
+        std::string kvLine = std::string(desc.canonicalKey) + " = " + desc.format(snap);
+        if (desc.insertComment != nullptr) {
+            kvLine += desc.insertComment;
         }
-    }
-    if (!updatedUpscalerSharpness) {
-        if (hasGraphicsSection) {
-            insertUnderSection("Graphics", "graphics", "UpscalerSharpness = " + valUpscalerSharpness);
-        } else {
-            insertUnderSection("DisplayAndInput", "displayandinput", "UpscalerSharpness = " + valUpscalerSharpness);
-        }
-    }
-    if (!updatedAmbientOcclusion) {
-        if (hasGraphicsSection) {
-            insertUnderSection("Graphics", "graphics", "AmbientOcclusion = " + valAmbientOcclusion);
-        } else {
-            insertUnderSection("DisplayAndInput", "displayandinput", "AmbientOcclusion = " + valAmbientOcclusion);
-        }
-    }
-    if (!updatedLightingQuality) {
-        if (hasGraphicsSection) {
-            insertUnderSection("Graphics", "graphics", "LightingQuality = " + valLightingQuality);
-        } else {
-            insertUnderSection("DisplayAndInput", "displayandinput", "LightingQuality = " + valLightingQuality);
-        }
-    }
-    if (!updatedReflectionQuality) {
-        if (hasGraphicsSection) {
-            insertUnderSection("Graphics", "graphics", "ReflectionQuality = " + valReflectionQuality);
-        } else {
-            insertUnderSection("DisplayAndInput", "displayandinput", "ReflectionQuality = " + valReflectionQuality);
-        }
-    }
-    if (!updatedTonemapper) {
-        if (hasGraphicsSection) {
-            insertUnderSection("Graphics", "graphics", "Tonemapper = " + valTonemapper);
-        } else {
-            insertUnderSection("DisplayAndInput", "displayandinput", "Tonemapper = " + valTonemapper);
-        }
-    }
-    if (!updatedMasterVolume) {
-        insertUnderSection("Audio", "audio", "MasterVolume = " + valMasterVolume);
-    }
-    if (!updatedSpeakers) {
-        insertUnderSection("Audio", "audio", "Speakers = " + valSpeakers);
-    }
-    if (!updatedImpulseTriggers) {
-        insertUnderSection("DisplayAndInput", "displayandinput", "EnableImpulseTriggers = " + valImpulseTriggers);
-    }
-    if (!updatedStickDeadzone) {
-        insertUnderSection("DisplayAndInput", "displayandinput", "StickDeadzone = " + valStickDeadzone);
-    }
-    // Persist SkipServerShutdownPopups under [Gameplay]; when true, dead official EA
-    // Blaze sign-in at boot is skipped automatically unless gosredirector.ea.com
-    // resolves to an active custom server.
-    if (!updatedSkipServerShutdownPopups) {
-        insertUnderSection(
-            "Gameplay",
-            "gameplay",
-            "SkipServerShutdownPopups = " + valSkipServerShutdownPopups +
-                " ; When true, skips dead official EA Blaze sign-in at boot unless gosredirector.ea.com resolves to an active custom server");
-    }
-    if (!updatedSkipIntro) {
-        insertUnderSection("Gameplay", "gameplay", "SkipIntro = " + valSkipIntro);
-    }
-    if (!updatedSinglePlayerPause) {
-        insertUnderSection("Gameplay", "gameplay", "SinglePlayerPause = " + valSinglePlayerPause);
-    }
-    if (!updatedEnableDiscordRP) {
-        insertUnderSection("Discord", "discord", "EnableDiscordRichPresence = " + valEnableDiscordRP);
-    }
-    if (!updatedEnablePhotoMode) {
-        insertUnderSection("PhotoMode", "photomode", "EnablePhotoMode = " + valEnablePhotoMode);
-    }
-    if (!updatedPhotoModeKeyboardKey) {
-        insertUnderSection("PhotoMode", "photomode", "PhotoModeKeyboardKey = " + valPhotoModeKeyboardKey);
-    }
-    if (!updatedPhotoModeCaptureScale) {
-        insertUnderSection("PhotoMode", "photomode", "PhotoModeCaptureScale = " + valPhotoModeCaptureScale);
-    }
-    if (!updatedPhotoModeCropToGuide) {
-        insertUnderSection("PhotoMode", "photomode", "PhotoModeCropToGuide = " + valPhotoModeCropToGuide);
-    }
-    if (!updatedPhotoModeMouseSensitivity) {
-        insertUnderSection("PhotoMode", "photomode", "PhotoModeMouseSensitivity = " + valPhotoModeMouseSensitivity);
+        insertUnderSection(sectionTitle, sectionLower, kvLine);
     }
 
     std::string outBytes;

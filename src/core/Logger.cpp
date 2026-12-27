@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "core/Logger.h"
+#include "core/Locks.h"
 
 #include <windows.h>
 #include <io.h>
@@ -35,15 +36,16 @@ LogLevel ClampLogLevel(LogLevel level) noexcept {
 class ScopedLogLock {
 public:
     ScopedLogLock() noexcept {
-        AcquireSRWLockExclusive(&g_logLock);
         g_logOwnerTid.store(GetCurrentThreadId(), std::memory_order_release);
     }
     ~ScopedLogLock() noexcept {
         g_logOwnerTid.store(0, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_logLock);
     }
     ScopedLogLock(const ScopedLogLock&) = delete;
     ScopedLogLock& operator=(const ScopedLogLock&) = delete;
+
+private:
+    ru::SrwExclusiveLock m_guard{g_logLock};
 };
 
 const char* LevelTag(LogLevel level) noexcept {
