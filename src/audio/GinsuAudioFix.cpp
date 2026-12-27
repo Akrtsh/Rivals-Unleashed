@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 
 namespace ru::audio {
 namespace {
@@ -513,10 +514,6 @@ constexpr uint8_t kExpectedSlewRemaining[8] = { 0x8B, 0x83, 0x24, 0x02, 0x00, 0x
 constexpr uint8_t kExpectedSampleClampR8[8] = { 0xE8, 0x60, 0x20, 0x00, 0x00, 0x4D, 0x8B, 0xC6 };
 constexpr uint8_t kExpectedSampleClampRcx[8]= { 0x89, 0x8C, 0x24, 0xF0, 0x00, 0x00, 0x00, 0x44 };
 
-constexpr bool IsPlausibleUserAddr(uintptr_t addr) noexcept {
-    return ru::seh::IsPlausibleUserPtr(addr);
-}
-
 void OnListenerOffsetUpdaterRegister(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     // Move ClientListenerOffsetEntity from UpdatePass_PreSim (0, 30 Hz) to UpdatePass_PostFrame (2, every render frame).
@@ -545,7 +542,7 @@ void OnSoundManagerCommitListenerOffset(SafetyHookContext& ctx) {
     if (!g_listenerOffsetStagingArmed.load(std::memory_order_acquire)) {
         return;
     }
-    if (IsPlausibleUserAddr(ctx.rsi)) {
+    if (ru::seh::IsPlausibleUserPtr(ctx.rsi)) {
         auto* const dst = reinterpret_cast<float*>(ctx.rsi + kOffSoundManagerListenerOffset);
         dst[0] = g_stagedListenerMgr.listenerOffset[0];
         dst[1] = g_stagedListenerMgr.listenerOffset[1];
@@ -620,7 +617,7 @@ void InstallListenerOffsetPostFrameFix() {
         mem::IsMemoryReadable(kGlobalListenerOffsetUpdater, sizeof(uintptr_t))) {
         auto* const existing = *reinterpret_cast<uint8_t* const*>(kGlobalListenerOffsetUpdater);
         const uintptr_t existingAddr = reinterpret_cast<uintptr_t>(existing);
-        if (IsPlausibleUserAddr(existingAddr) &&
+        if (ru::seh::IsPlausibleUserPtr(existingAddr) &&
             mem::IsMemoryReadable(existingAddr + kOffSimpleUpdaterUpdatePass, sizeof(int32_t))) {
             auto* const passPtr = reinterpret_cast<int32_t*>(existing + kOffSimpleUpdaterUpdatePass);
             if (*passPtr == static_cast<int32_t>(fb::UpdatePass_PreSim)) {
@@ -637,11 +634,11 @@ void InstallListenerOffsetPostFrameFix() {
 }
 
 bool TryReadWheelOverrideTransform(const void* entity, size_t off, fb::LinearTransform& outT) noexcept {
-    if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(entity))) {
         return false;
     }
     const auto propAddr = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(entity) + off);
-    if (!IsPlausibleUserAddr(propAddr) || (propAddr & 0x7ULL) != 0) {
+    if (!ru::seh::IsPlausibleUserPtr(propAddr) || (propAddr & 0x7ULL) != 0) {
         return false;
     }
     const uintptr_t rawWord = *reinterpret_cast<const uintptr_t*>(propAddr);
@@ -649,7 +646,7 @@ bool TryReadWheelOverrideTransform(const void* entity, size_t off, fb::LinearTra
         return false;
     }
     const uintptr_t dstAddr = rawWord & ~3ULL;
-    if (!IsPlausibleUserAddr(dstAddr) || (dstAddr & 0xFULL) != 0) {
+    if (!ru::seh::IsPlausibleUserPtr(dstAddr) || (dstAddr & 0xFULL) != 0) {
         return false;
     }
     outT = *reinterpret_cast<const fb::LinearTransform*>(dstAddr);
@@ -657,17 +654,17 @@ bool TryReadWheelOverrideTransform(const void* entity, size_t off, fb::LinearTra
 }
 
 void WriteWheelOverrideTransform(void* entity, size_t off, const fb::LinearTransform& val) {
-    if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(entity))) {
         return;
     }
     const auto propAddr = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(entity) + off);
-    if (!IsPlausibleUserAddr(propAddr) || (propAddr & 0x7ULL) != 0) {
+    if (!ru::seh::IsPlausibleUserPtr(propAddr) || (propAddr & 0x7ULL) != 0) {
         return;
     }
     auto* const propHeader = reinterpret_cast<uintptr_t*>(propAddr);
     const uintptr_t rawWord = *propHeader;
     const uintptr_t dstAddr = rawWord & ~3ULL;
-    if (!IsPlausibleUserAddr(dstAddr) || (dstAddr & 0xFULL) != 0) {
+    if (!ru::seh::IsPlausibleUserPtr(dstAddr) || (dstAddr & 0xFULL) != 0) {
         return;
     }
     *propHeader = rawWord | 3ULL;
@@ -690,7 +687,7 @@ void PublishInterpolatedWheelTransforms(void* entity, const WheelAudioInterpStat
 }
 
 void RegisterVehAudioUpdaterPostFrame(void* updater) {
-    if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(updater)) || fb::g_updateManagers == nullptr) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(updater)) || fb::g_updateManagers == nullptr) {
         return;
     }
     void* expected = nullptr;
@@ -723,7 +720,7 @@ void* __fastcall Hooked_VehAudioUpdater_Dtor(void* self, uintptr_t flags) {
 bool ValidateSimpleUpdaterSpan(void** begin, void** end) noexcept {
     const uintptr_t beginAddr = reinterpret_cast<uintptr_t>(begin);
     const uintptr_t endAddr   = reinterpret_cast<uintptr_t>(end);
-    if (!IsPlausibleUserAddr(beginAddr) || !IsPlausibleUserAddr(endAddr) ||
+    if (!ru::seh::IsPlausibleUserPtr(beginAddr) || !ru::seh::IsPlausibleUserPtr(endAddr) ||
         (beginAddr & 7ULL) != 0 || (endAddr & 7ULL) != 0 || end < begin) {
         return false;
     }
@@ -762,7 +759,7 @@ void __fastcall Hooked_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* 
 
         for (void** it = begin; it != end; ++it) {
             void* const entity = *it;
-            if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(entity))) {
                 continue;
             }
             fb::Vec3 rawPos[4]{};
@@ -822,7 +819,7 @@ void __fastcall Hooked_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* 
 
         for (void** it = begin; it != end; ++it) {
             void* const entity = *it;
-            if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(entity))) {
                 continue;
             }
             WheelAudioInterpState snapshot{};
@@ -860,21 +857,16 @@ void InstallVehicleAudioLogicWheelInterpFix() {
     g_origVehAudioUpdaterUpdate.store(reinterpret_cast<FnVehAudioUpdaterUpdate>(origUpdaterUpdate), std::memory_order_release);
     g_origVehAudioEntityDtor.store(reinterpret_cast<FnVehAudioEntityDtor>(origEntityDtor), std::memory_order_release);
 
+    const ru::hooks::VtablePatchSpec vtSpecs[] = {
+        {kVtableSlotVehAudioUpdaterDtor,   kExpectedVehAudioUpdaterDtor,   reinterpret_cast<void*>(&Hooked_VehAudioUpdater_Dtor),   &origUpdaterDtor,   "VehAudioUpdater::dtor"},
+        {kVtableSlotVehAudioUpdaterUpdate, kExpectedVehAudioUpdaterUpdate, reinterpret_cast<void*>(&Hooked_VehAudioUpdater_Update), &origUpdaterUpdate, "VehAudioUpdater::update"},
+        {kVtableSlotVehAudioEntityDtor,    kExpectedVehAudioEntityDtor,    reinterpret_cast<void*>(&Hooked_VehAudioEntity_Dtor),    &origEntityDtor,    "VehAudioEntity::dtor"},
+    };
+
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
     if (!tx.AddMid(g_vehAudioUpdaterRegHook, kAddrVehAudioLogicUpdaterRegHook, &OnVehAudioUpdaterCreated, "VehAudioLogicUpdaterReg") ||
-        !tx.AddVtablePatch(kVtableSlotVehAudioUpdaterDtor,
-                           reinterpret_cast<void*>(&Hooked_VehAudioUpdater_Dtor),
-                           &origUpdaterDtor,
-                           "VehAudioUpdater::dtor") ||
-        !tx.AddVtablePatch(kVtableSlotVehAudioUpdaterUpdate,
-                           reinterpret_cast<void*>(&Hooked_VehAudioUpdater_Update),
-                           &origUpdaterUpdate,
-                           "VehAudioUpdater::update") ||
-        !tx.AddVtablePatch(kVtableSlotVehAudioEntityDtor,
-                           reinterpret_cast<void*>(&Hooked_VehAudioEntity_Dtor),
-                           &origEntityDtor,
-                           "VehAudioEntity::dtor")) {
+        !tx.AddVtablePatchTable(vtSpecs, std::size(vtSpecs))) {
         tx.Rollback();
         g_origVehAudioEntityDtor.store(nullptr, std::memory_order_release);
         g_origVehAudioUpdaterUpdate.store(nullptr, std::memory_order_release);
@@ -889,7 +881,7 @@ void InstallVehicleAudioLogicWheelInterpFix() {
 
     if (mem::IsMemoryReadable(kGlobalVehAudioLogicUpdater, sizeof(uintptr_t))) {
         void* const existing = *reinterpret_cast<void* const*>(kGlobalVehAudioLogicUpdater);
-        if (IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(existing))) {
+        if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(existing))) {
             RegisterVehAudioUpdaterPostFrame(existing);
         }
     }
@@ -1009,7 +1001,7 @@ void OnLfoNodeSampleRate(SafetyHookContext& ctx) {
 void OnEventDelayShiftRegister(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     uintptr_t regArray = 0ULL;
-    if (!seh::SafeReadPtr(ctx.rsi, regArray) || !IsPlausibleUserAddr(regArray)) {
+    if (!seh::SafeReadPtr(ctx.rsi, regArray) || !ru::seh::IsPlausibleUserPtr(regArray)) {
         return;
     }
     const uint64_t idx = ctx.rbx & 0xFFFFFFFFULL;
@@ -1084,7 +1076,7 @@ void OnDeltaNodeWriteOutput(SafetyHookContext& ctx) {
     uintptr_t prevArray = 0ULL;
     uint8_t isFirst = 0u;
     if (!seh::SafeReadPtr(ctx.rsi, prevArray) ||
-        !IsPlausibleUserAddr(prevArray) ||
+        !ru::seh::IsPlausibleUserPtr(prevArray) ||
         !seh::SafeReadU8(ctx.rsi + 8ULL, isFirst)) {
         return;
     }
@@ -1190,171 +1182,53 @@ void InstallWallTrackerLerpDtFix() {
 }
 
 void InstallRaceAudioGraphDtFixes() {
-    bool dynamicsOk = false;
-    {
+    auto installMidGroup = [](const ru::hooks::MidHookSpec* specs, size_t count, const char* warnLabel) {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (ru::hooks::VerifyFunctionPdataContaining(kAddrDynamicsGainLerpHook, kAddrDynamicsGainBegin, kAddrDynamicsGainEnd, "GinsuAudioFix", true) &&
-            tx.AddMidVerified(g_dynamicsGainLerpHook,
-                              kAddrDynamicsGainLerpHook,
-                              kExpectedDynamicsGainLerpBytes,
-                              sizeof(kExpectedDynamicsGainLerpBytes),
-                              &OnDynamicsGainLerp,
-                              "DynamicsGainNode::Lerp")) {
+        if (tx.AddMidTable(specs, count)) {
             tx.Commit();
-            dynamicsOk = true;
-        } else {
-            tx.Rollback();
-            log::Warn("GinsuAudioFix: DynamicsGainNode::update verification/hook failed; skipping.");
+            return true;
         }
-    }
+        tx.Rollback();
+        log::Warn("GinsuAudioFix: %s verification/hook failed; skipping.", warnLabel);
+        return false;
+    };
 
-    bool autoNormOk = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (ru::hooks::VerifyFunctionPdataContaining(kAddrAutoNormBipolarDecayHook, kAddrAutoNormBegin, kAddrAutoNormEnd, "GinsuAudioFix", true) &&
-            ru::hooks::VerifyFunctionPdataContaining(kAddrAutoNormMinWeightHook, kAddrAutoNormBegin, kAddrAutoNormEnd, "GinsuAudioFix", true) &&
-            ru::hooks::VerifyFunctionPdataContaining(kAddrAutoNormMaxWeightHook, kAddrAutoNormBegin, kAddrAutoNormEnd, "GinsuAudioFix", true) &&
-            tx.AddMidVerified(g_autoNormBipolarDecayHook,
-                              kAddrAutoNormBipolarDecayHook,
-                              kExpectedAutoNormBipolarDecayBytes,
-                              sizeof(kExpectedAutoNormBipolarDecayBytes),
-                              &OnAutoNormBipolarDecay,
-                              "ParameterAutoNormalizeNode::BipolarDecay") &&
-            tx.AddMidVerified(g_autoNormMinWeightHook,
-                              kAddrAutoNormMinWeightHook,
-                              kExpectedAutoNormMinWeightBytes,
-                              sizeof(kExpectedAutoNormMinWeightBytes),
-                              &OnAutoNormMinWeight,
-                              "ParameterAutoNormalizeNode::WeightMin") &&
-            tx.AddMidVerified(g_autoNormMaxWeightHook,
-                              kAddrAutoNormMaxWeightHook,
-                              kExpectedAutoNormMaxWeightBytes,
-                              sizeof(kExpectedAutoNormMaxWeightBytes),
-                              &OnAutoNormMaxWeight,
-                              "ParameterAutoNormalizeNode::WeightMax")) {
-            tx.Commit();
-            autoNormOk = true;
-        } else {
-            tx.Rollback();
-            log::Warn("GinsuAudioFix: ParameterAutoNormalizeNode::update verification/hook failed; skipping.");
-        }
-    }
+    const ru::hooks::MidHookSpec kDynamicsSpecs[] = {
+        {&g_dynamicsGainLerpHook, kAddrDynamicsGainLerpHook, kAddrDynamicsGainBegin, kAddrDynamicsGainEnd, kExpectedDynamicsGainLerpBytes, sizeof(kExpectedDynamicsGainLerpBytes), &OnDynamicsGainLerp, "DynamicsGainNode::Lerp", true},
+    };
+    const ru::hooks::MidHookSpec kAutoNormSpecs[] = {
+        {&g_autoNormBipolarDecayHook, kAddrAutoNormBipolarDecayHook, kAddrAutoNormBegin, kAddrAutoNormEnd, kExpectedAutoNormBipolarDecayBytes, sizeof(kExpectedAutoNormBipolarDecayBytes), &OnAutoNormBipolarDecay, "ParameterAutoNormalizeNode::BipolarDecay", true},
+        {&g_autoNormMinWeightHook,    kAddrAutoNormMinWeightHook,    kAddrAutoNormBegin, kAddrAutoNormEnd, kExpectedAutoNormMinWeightBytes,    sizeof(kExpectedAutoNormMinWeightBytes),    &OnAutoNormMinWeight,    "ParameterAutoNormalizeNode::WeightMin",    true},
+        {&g_autoNormMaxWeightHook,    kAddrAutoNormMaxWeightHook,    kAddrAutoNormBegin, kAddrAutoNormEnd, kExpectedAutoNormMaxWeightBytes,    sizeof(kExpectedAutoNormMaxWeightBytes),    &OnAutoNormMaxWeight,    "ParameterAutoNormalizeNode::WeightMax",    true},
+    };
+    const ru::hooks::MidHookSpec kSpikeFilterSpecs[] = {
+        {&g_spikeFilterWeightHook, kAddrSpikeFilterWeightHook, kAddrSpikeFilterBegin, kAddrSpikeFilterEnd, kExpectedSpikeFilterWeightBytes, sizeof(kExpectedSpikeFilterWeightBytes), &OnSpikeFilterWeightAndMaxDelta, "ParameterSpikeFilterNode::WeightAndMaxDelta", true},
+    };
+    const ru::hooks::MidHookSpec kParamFilterLpSpecs[] = {
+        {&g_paramFilterLpRateHook, kAddrParamFilterLpHook, kAddrParamFilterLpBegin, kAddrParamFilterLpEnd, kExpectedParamFilterLpBytes, sizeof(kExpectedParamFilterLpBytes), &OnParamFilterLpSampleRate, "ParameterFilterLpNode::SampleRateCap", true},
+    };
+    const ru::hooks::MidHookSpec kLfoNodeSpecs[] = {
+        {&g_lfoNodeRateHook, kAddrLfoNodeHook, kAddrLfoNodeBegin, kAddrLfoNodeEnd, kExpectedLfoNodeBytes, sizeof(kExpectedLfoNodeBytes), &OnLfoNodeSampleRate, "LfoNode::SampleRateCap", true},
+    };
+    const ru::hooks::MidHookSpec kEventDelaySpecs[] = {
+        {&g_eventDelayShiftHook, kAddrEventDelayShiftHook, kAddrEventDelayChunkBegin, kAddrEventDelayChunkEnd, kExpectedEventDelayShiftBytes, sizeof(kExpectedEventDelayShiftBytes), &OnEventDelayShiftRegister, "EventDelayNode::ShiftRegister30Hz", true},
+    };
+    const ru::hooks::MidHookSpec kDeltaNodeSpecs[] = {
+        {&g_deltaNodeWriteHook, kAddrDeltaNodeWriteHook, kAddrDeltaNodeChunkBegin, kAddrDeltaNodeChunkEnd, kExpectedDeltaNodeWriteBytes, sizeof(kExpectedDeltaNodeWriteBytes), &OnDeltaNodeWriteOutput, "DeltaNode::Hold30Hz", true},
+    };
+    const ru::hooks::MidHookSpec kDopplerSpecs[] = {
+        {&g_dopplerSmoothHook, kAddrSoundDopplerSmoothHook, kAddrSoundDopplerChunkBegin, kAddrSoundDopplerChunkEnd, kExpectedSoundDopplerSmoothBytes, sizeof(kExpectedSoundDopplerSmoothBytes), &OnSoundDopplerSmoothFactor, "Sound::updateDopplerSmooth", true},
+    };
 
-    bool spikeFilterOk = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (ru::hooks::VerifyFunctionPdataContaining(kAddrSpikeFilterWeightHook, kAddrSpikeFilterBegin, kAddrSpikeFilterEnd, "GinsuAudioFix", true) &&
-            tx.AddMidVerified(g_spikeFilterWeightHook,
-                              kAddrSpikeFilterWeightHook,
-                              kExpectedSpikeFilterWeightBytes,
-                              sizeof(kExpectedSpikeFilterWeightBytes),
-                              &OnSpikeFilterWeightAndMaxDelta,
-                              "ParameterSpikeFilterNode::WeightAndMaxDelta")) {
-            tx.Commit();
-            spikeFilterOk = true;
-        } else {
-            tx.Rollback();
-            log::Warn("GinsuAudioFix: ParameterSpikeFilterNode::update verification/hook failed; skipping.");
-        }
-    }
-
-    bool paramFilterLpOk = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (ru::hooks::VerifyFunctionPdataContaining(kAddrParamFilterLpHook, kAddrParamFilterLpBegin, kAddrParamFilterLpEnd, "GinsuAudioFix", true) &&
-            tx.AddMidVerified(g_paramFilterLpRateHook,
-                              kAddrParamFilterLpHook,
-                              kExpectedParamFilterLpBytes,
-                              sizeof(kExpectedParamFilterLpBytes),
-                              &OnParamFilterLpSampleRate,
-                              "ParameterFilterLpNode::SampleRateCap")) {
-            tx.Commit();
-            paramFilterLpOk = true;
-        } else {
-            tx.Rollback();
-            log::Warn("GinsuAudioFix: ParameterFilterLpNode::update verification/hook failed; skipping.");
-        }
-    }
-
-    bool lfoNodeOk = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (ru::hooks::VerifyFunctionPdataContaining(kAddrLfoNodeHook, kAddrLfoNodeBegin, kAddrLfoNodeEnd, "GinsuAudioFix", true) &&
-            tx.AddMidVerified(g_lfoNodeRateHook,
-                              kAddrLfoNodeHook,
-                              kExpectedLfoNodeBytes,
-                              sizeof(kExpectedLfoNodeBytes),
-                              &OnLfoNodeSampleRate,
-                              "LfoNode::SampleRateCap")) {
-            tx.Commit();
-            lfoNodeOk = true;
-        } else {
-            tx.Rollback();
-            log::Warn("GinsuAudioFix: LfoNode::update verification/hook failed; skipping.");
-        }
-    }
-
-    bool eventDelayOk = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (ru::hooks::VerifyFunctionPdataContaining(kAddrEventDelayShiftHook, kAddrEventDelayChunkBegin, kAddrEventDelayChunkEnd, "GinsuAudioFix", true) &&
-            tx.AddMidVerified(g_eventDelayShiftHook,
-                              kAddrEventDelayShiftHook,
-                              kExpectedEventDelayShiftBytes,
-                              sizeof(kExpectedEventDelayShiftBytes),
-                              &OnEventDelayShiftRegister,
-                              "EventDelayNode::ShiftRegister30Hz")) {
-            tx.Commit();
-            eventDelayOk = true;
-        } else {
-            tx.Rollback();
-            log::Warn("GinsuAudioFix: EventDelayNode::update verification/hook failed; skipping.");
-        }
-    }
-
-    bool deltaNodeOk = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (ru::hooks::VerifyFunctionPdataContaining(kAddrDeltaNodeWriteHook, kAddrDeltaNodeChunkBegin, kAddrDeltaNodeChunkEnd, "GinsuAudioFix", true) &&
-            tx.AddMidVerified(g_deltaNodeWriteHook,
-                              kAddrDeltaNodeWriteHook,
-                              kExpectedDeltaNodeWriteBytes,
-                              sizeof(kExpectedDeltaNodeWriteBytes),
-                              &OnDeltaNodeWriteOutput,
-                              "DeltaNode::Hold30Hz")) {
-            tx.Commit();
-            deltaNodeOk = true;
-        } else {
-            tx.Rollback();
-            log::Warn("GinsuAudioFix: DeltaNode::update verification/hook failed; skipping.");
-        }
-    }
-
-    bool dopplerOk = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (ru::hooks::VerifyFunctionPdataContaining(kAddrSoundDopplerSmoothHook, kAddrSoundDopplerChunkBegin, kAddrSoundDopplerChunkEnd, "GinsuAudioFix", true) &&
-            tx.AddMidVerified(g_dopplerSmoothHook,
-                              kAddrSoundDopplerSmoothHook,
-                              kExpectedSoundDopplerSmoothBytes,
-                              sizeof(kExpectedSoundDopplerSmoothBytes),
-                              &OnSoundDopplerSmoothFactor,
-                              "Sound::updateDopplerSmooth")) {
-            tx.Commit();
-            dopplerOk = true;
-        } else {
-            tx.Rollback();
-            log::Warn("GinsuAudioFix: Sound::updateDoppler verification/hook failed; skipping.");
-        }
-    }
+    const bool dynamicsOk      = installMidGroup(kDynamicsSpecs,      std::size(kDynamicsSpecs),      "DynamicsGainNode::update");
+    const bool autoNormOk      = installMidGroup(kAutoNormSpecs,      std::size(kAutoNormSpecs),      "ParameterAutoNormalizeNode::update");
+    const bool spikeFilterOk   = installMidGroup(kSpikeFilterSpecs,   std::size(kSpikeFilterSpecs),   "ParameterSpikeFilterNode::update");
+    const bool paramFilterLpOk = installMidGroup(kParamFilterLpSpecs, std::size(kParamFilterLpSpecs), "ParameterFilterLpNode::update");
+    const bool lfoNodeOk       = installMidGroup(kLfoNodeSpecs,       std::size(kLfoNodeSpecs),       "LfoNode::update");
+    const bool eventDelayOk    = installMidGroup(kEventDelaySpecs,    std::size(kEventDelaySpecs),    "EventDelayNode::update");
+    const bool deltaNodeOk     = installMidGroup(kDeltaNodeSpecs,     std::size(kDeltaNodeSpecs),     "DeltaNode::update");
+    const bool dopplerOk       = installMidGroup(kDopplerSpecs,       std::size(kDopplerSpecs),       "Sound::updateDoppler");
 
     log::Debug("GinsuAudioFix: Race AudioGraph dt scaling (dynamics=%d autoNorm=%d spikeFilter=%d paramLp=%d lfo=%d eventDelay=%d deltaNode=%d doppler=%d).",
               dynamicsOk ? 1 : 0, autoNormOk ? 1 : 0, spikeFilterOk ? 1 : 0,
@@ -1364,7 +1238,7 @@ void InstallRaceAudioGraphDtFixes() {
 
 void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
-    if (!IsPlausibleUserAddr(ctx.rdi) || !IsPlausibleUserAddr(ctx.rsi) || !IsPlausibleUserAddr(ctx.rsp)) {
+    if (!ru::seh::IsPlausibleUserPtr(ctx.rdi) || !ru::seh::IsPlausibleUserPtr(ctx.rsi) || !ru::seh::IsPlausibleUserPtr(ctx.rsp)) {
         return;
     }
 
@@ -1499,7 +1373,7 @@ void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
     ctx.xmm3.f32[0] = sampleRate * (kRpmCadenceSlewSec * 1000.0f);
 
     const float totalSlewSamples = sampleRate * kRpmCadenceSlewSec;
-    if (std::isfinite(totalSlewSamples) && totalSlewSamples > 0.0f && IsPlausibleUserAddr(ctx.rbx)) {
+    if (std::isfinite(totalSlewSamples) && totalSlewSamples > 0.0f && ru::seh::IsPlausibleUserPtr(ctx.rbx)) {
         auto* ginsuPlayer = reinterpret_cast<GinsuPlayer*>(ctx.rbx);
         if (ginsuPlayer->mfSlewSamplesRemaining > totalSlewSamples) {
             ginsuPlayer->mfSlewSamplesRemaining = totalSlewSamples;
@@ -1508,13 +1382,12 @@ void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
 }
 
 void ClearVehEffectDedupForComp(uintptr_t comp) noexcept {
-    AcquireSRWLockExclusive(&g_vehEffectDedupLock);
+    ru::SrwExclusiveLock lock(g_vehEffectDedupLock);
     for (VehEffectDedupEntry& slot : g_vehEffectDedupSlots) {
         if (slot.comp == comp) {
             slot = VehEffectDedupEntry{};
         }
     }
-    ReleaseSRWLockExclusive(&g_vehEffectDedupLock);
 }
 
 template <uint16_t VecOff>
@@ -1523,7 +1396,7 @@ void OnVehicleEffectPush(SafetyHookContext& ctx) {
     const uintptr_t comp   = ctx.rbx;
     const uintptr_t entity = ctx.rdi;
     const float     val    = ctx.xmm1.f32[0];
-    if (!IsPlausibleUserAddr(comp) || !IsPlausibleUserAddr(entity) || !std::isfinite(val)) {
+    if (!ru::seh::IsPlausibleUserPtr(comp) || !ru::seh::IsPlausibleUserPtr(entity) || !std::isfinite(val)) {
         return;
     }
 
@@ -1542,43 +1415,43 @@ void OnVehicleEffectPush(SafetyHookContext& ctx) {
         }
     }
 
-    AcquireSRWLockExclusive(&g_vehEffectDedupLock);
-    VehEffectDedupEntry* matchSlot  = nullptr;
-    VehEffectDedupEntry* emptySlot  = nullptr;
-    VehEffectDedupEntry* oldestSlot = &g_vehEffectDedupSlots[0];
-    for (VehEffectDedupEntry& slot : g_vehEffectDedupSlots) {
-        if (slot.comp == comp && slot.entity == entity && slot.vecOff == VecOff) {
-            matchSlot = &slot;
-            break;
+    uintptr_t overwriteAddr = 0ULL;
+    {
+        ru::SrwExclusiveLock lock(g_vehEffectDedupLock);
+        VehEffectDedupEntry* matchSlot  = nullptr;
+        VehEffectDedupEntry* emptySlot  = nullptr;
+        VehEffectDedupEntry* oldestSlot = &g_vehEffectDedupSlots[0];
+        for (VehEffectDedupEntry& slot : g_vehEffectDedupSlots) {
+            if (slot.comp == comp && slot.entity == entity && slot.vecOff == VecOff) {
+                matchSlot = &slot;
+                break;
+            }
+            if (slot.comp == 0ULL && emptySlot == nullptr) {
+                emptySlot = &slot;
+            }
+            if (slot.lastSeq < oldestSlot->lastSeq) {
+                oldestSlot = &slot;
+            }
         }
-        if (slot.comp == 0ULL && emptySlot == nullptr) {
-            emptySlot = &slot;
-        }
-        if (slot.lastSeq < oldestSlot->lastSeq) {
-            oldestSlot = &slot;
+
+        if (matchSlot != nullptr &&
+            static_cast<size_t>(matchSlot->vecIdx) < vecCount &&
+            ru::seh::IsPlausibleUserPtr(vecBegin)) {
+            overwriteAddr      = vecBegin + static_cast<uintptr_t>(matchSlot->vecIdx) * sizeof(float);
+            matchSlot->lastSeq = ++g_vehEffectDedupSeq;
+        } else if (vecCount <= 0xFFFFu) {
+            VehEffectDedupEntry* dst = (matchSlot != nullptr) ? matchSlot : ((emptySlot != nullptr) ? emptySlot : oldestSlot);
+            dst->comp    = comp;
+            dst->entity  = entity;
+            dst->vecOff  = VecOff;
+            dst->vecIdx  = static_cast<uint16_t>(vecCount);
+            dst->lastSeq = ++g_vehEffectDedupSeq;
         }
     }
-
-    if (matchSlot != nullptr &&
-        static_cast<size_t>(matchSlot->vecIdx) < vecCount &&
-        IsPlausibleUserAddr(vecBegin)) {
-        const uintptr_t elemAddr = vecBegin + static_cast<uintptr_t>(matchSlot->vecIdx) * sizeof(float);
-        matchSlot->lastSeq = ++g_vehEffectDedupSeq;
-        ReleaseSRWLockExclusive(&g_vehEffectDedupLock);
-        (void)ru::seh::WriteFieldSafeNoProtect<float>(elemAddr, val);
+    if (overwriteAddr != 0ULL) {
+        (void)ru::seh::WriteFieldSafeNoProtect<float>(overwriteAddr, val);
         ctx.rip = kAddrVehEffectEpilogue;
-        return;
     }
-
-    if (vecCount <= 0xFFFFu) {
-        VehEffectDedupEntry* dst = (matchSlot != nullptr) ? matchSlot : ((emptySlot != nullptr) ? emptySlot : oldestSlot);
-        dst->comp    = comp;
-        dst->entity  = entity;
-        dst->vecOff  = VecOff;
-        dst->vecIdx  = static_cast<uint16_t>(vecCount);
-        dst->lastSeq = ++g_vehEffectDedupSeq;
-    }
-    ReleaseSRWLockExclusive(&g_vehEffectDedupLock);
 }
 
 void __fastcall Hooked_VehAutoClear(void* self) {
@@ -1626,7 +1499,7 @@ void InstallVehicleEffectDedupFix() {
 
 void OnGinsuClampSlewRemaining(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
-    if (!IsPlausibleUserAddr(ctx.rbx)) {
+    if (!ru::seh::IsPlausibleUserPtr(ctx.rbx)) {
         return;
     }
     const auto* ginsuPlayer = reinterpret_cast<const GinsuPlayer*>(ctx.rbx);

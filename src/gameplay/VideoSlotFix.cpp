@@ -2,6 +2,7 @@
 #include "gameplay/VideoSlotFix.h"
 
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
@@ -145,6 +146,7 @@ constexpr uint8_t kSigMoviePlayer2Stop[16] = {
 // is patched out once this serializer is active, removing both main-thread stalls against the
 // render thread and the AB-BA lock-order inversion between m_ownershipMutex and g_videoSlotMovieCs.
 CRITICAL_SECTION                 g_videoSlotMovieCs{};
+std::atomic<bool>                g_installed{false};
 std::atomic<bool>                g_videoSlotMovieCsInit{false};
 std::atomic<uint32_t>            g_activeVideoSlotCalls{0};
 ru::NoDestruct<SafetyHookInline> g_videoSlotUpdateHook{};
@@ -174,11 +176,10 @@ void TrackPendingMovieUnloader(uintptr_t unloader) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(unloader)) {
         return;
     }
-    AcquireSRWLockExclusive(&g_pendingUnloadersLock);
+    ru::SrwExclusiveLock lock(g_pendingUnloadersLock);
     size_t emptySlot = kMaxTrackedMovieUnloaders;
     for (size_t i = 0u; i < kMaxTrackedMovieUnloaders; ++i) {
         if (g_pendingMovieUnloaders[i] == unloader) {
-            ReleaseSRWLockExclusive(&g_pendingUnloadersLock);
             return;
         }
         if (g_pendingMovieUnloaders[i] == 0ULL && emptySlot == kMaxTrackedMovieUnloaders) {
@@ -188,20 +189,18 @@ void TrackPendingMovieUnloader(uintptr_t unloader) noexcept {
     if (emptySlot < kMaxTrackedMovieUnloaders) {
         g_pendingMovieUnloaders[emptySlot] = unloader;
     }
-    ReleaseSRWLockExclusive(&g_pendingUnloadersLock);
 }
 
 void UntrackPendingMovieUnloader(uintptr_t unloader) noexcept {
     if (unloader == 0ULL) {
         return;
     }
-    AcquireSRWLockExclusive(&g_pendingUnloadersLock);
+    ru::SrwExclusiveLock lock(g_pendingUnloadersLock);
     for (size_t i = 0u; i < kMaxTrackedMovieUnloaders; ++i) {
         if (g_pendingMovieUnloaders[i] == unloader) {
             g_pendingMovieUnloaders[i] = 0ULL;
         }
     }
-    ReleaseSRWLockExclusive(&g_pendingUnloadersLock);
 }
 
 
@@ -359,14 +358,15 @@ void __fastcall Hooked_MovieSubsystemDtor(void* self) {
 
     uintptr_t pending[kMaxTrackedMovieUnloaders]{};
     size_t pendingCount = 0u;
-    AcquireSRWLockExclusive(&g_pendingUnloadersLock);
-    for (size_t i = 0u; i < kMaxTrackedMovieUnloaders; ++i) {
-        if (g_pendingMovieUnloaders[i] != 0ULL) {
-            pending[pendingCount++] = g_pendingMovieUnloaders[i];
-            g_pendingMovieUnloaders[i] = 0ULL;
+    {
+        ru::SrwExclusiveLock lock(g_pendingUnloadersLock);
+        for (size_t i = 0u; i < kMaxTrackedMovieUnloaders; ++i) {
+            if (g_pendingMovieUnloaders[i] != 0ULL) {
+                pending[pendingCount++] = g_pendingMovieUnloaders[i];
+                g_pendingMovieUnloaders[i] = 0ULL;
+            }
         }
     }
-    ReleaseSRWLockExclusive(&g_pendingUnloadersLock);
 
     using FnMoviePlayer2Stop = uint8_t(__fastcall*)(void* mp2, uint8_t asyncFlag);
     const bool canCallMp2Stop = g_moviePlayer2StopVerified.load(std::memory_order_acquire);
@@ -411,6 +411,9 @@ void __fastcall Hooked_MovieSubsystemDtor(void* self) {
 } // namespace
 
 void InstallVideoSlotFix() {
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     // 6. Install VideoSlot moviePlayer lifetime serializer (fixes high-FPS UAF crash in VideoSlot::update)
     if (!g_videoSlotMovieCsInit.load(std::memory_order_acquire)) {
         if (InitializeCriticalSectionEx(&g_videoSlotMovieCs, 4000u, 0u)) {

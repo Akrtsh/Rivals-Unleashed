@@ -165,6 +165,7 @@ ru::NoDestruct<SafetyHookMid> g_scopeUpdateCsHook{};
 ru::NoDestruct<SafetyHookMid> g_spsCtorHook{};
 ru::NoDestruct<SafetyHookMid> g_fftGrowHook{};
 
+std::atomic<bool>     g_installed{false};
 std::atomic<uint32_t> g_activeAudioCoreCalls{0u};
 
 // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
@@ -345,6 +346,9 @@ void OnFftGrowAllocMid(SafetyHookContext& ctx) {
 
 void InstallEaAudioCoreFix() {
     if (!mem::IsMainExecutableRivalsX64()) {
+        return;
+    }
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 

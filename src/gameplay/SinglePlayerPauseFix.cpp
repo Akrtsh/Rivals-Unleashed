@@ -58,25 +58,9 @@ constexpr size_t    kOffServerPeerConnEnd     = 0x3A98ULL;      // ServerPeer::m
 constexpr size_t    kOffServerPeerConnLock    = 0x3BA8ULL;      // ServerPeer::m_connectionsLock (CRITICAL_SECTION)
 
 // Authoritative AllDrive / Online StateMachine chain (verified via 0x140A1955F & 0x140854900)
-constexpr uintptr_t kGlobalOnlineInitFlag     = 0x141D8D888ULL; // uint32 bit 0 == initialized
-constexpr uintptr_t kGlobalOnlineMgrPtr       = 0x141D8D870ULL; // OnlineManager*
-constexpr size_t    kOffOnlineMgrRoot         = 0x58ULL;        // OnlineRoot* (vtable 0x141526150)
-constexpr uintptr_t kVtableOnlineRoot         = 0x141526150ULL;
-constexpr size_t    kOffOnlineRootAuthState   = 0xE44ULL;       // int32 (5 == SignedInOnline, 1 == Offline)
 constexpr int32_t   kOnlineAuthSignedIn       = 5;
-constexpr size_t    kOffOnlineRootController  = 0x1518ULL;      // OnlineController*
-constexpr size_t    kOffOnlineCtrlStateMach   = 0x40ULL;        // AllDrive StateMachine* (vtable 0x1415CCAA0)
-constexpr uintptr_t kVtableAllDriveSM         = 0x1415CCAA0ULL;
-constexpr size_t    kOffSMCurrentState        = 0x68ULL;        // StateMachineEngine::m_currentState
-constexpr size_t    kOffSMIdleState           = 0x80ULL;        // IdleState*
-constexpr size_t    kOffSMSinglePlayerState   = 0xA8ULL;        // SinglePlayerGameState*
-constexpr uintptr_t kVtableSinglePlayerState  = 0x1415CCF08ULL;
-constexpr size_t    kOffStateName             = 0x98ULL;        // State::m_name (const char*)
-constexpr size_t    kOffSMMode                = 0x418ULL;       // int32 (diagnostic only; remains 0 in offline SP)
 
 // Driving Pause Menu singleton (ClientUIMenuRootWidgetEntity)
-constexpr uintptr_t kGlobalMenuRootWidgetPtr  = 0x141D9ECF0ULL; // set in ctor 0x1409E54B4, cleared in deinit 0x1409EC871
-constexpr uintptr_t kVtableMenuRootWidget     = 0x1415BE8A0ULL; // ClientUIMenuRootWidgetEntity vtable
 constexpr size_t    kOffEntityBus             = 0x20ULL;        // Entity::m_entityBus
 constexpr size_t    kOffEntityData            = 0x28ULL;        // Entity::m_data
 constexpr size_t    kOffMenuRootIsInGarage    = 0xC0ULL;        // UIMenuRootWidgetEntityData::IsInGarage (bool)
@@ -459,7 +443,6 @@ enum class GateFailReason : uint8_t {
     DrivingMenuClosed,
     PhotoModeResumed,
     ExternalUnpause,
-    Shutdown,
 };
 
 const char* DescribeReason(GateFailReason reason) noexcept {
@@ -473,7 +456,6 @@ const char* DescribeReason(GateFailReason reason) noexcept {
     case GateFailReason::DrivingMenuClosed:      return "Driving Pause Menu closed";
     case GateFailReason::PhotoModeResumed:       return "Photo Mode resumed/exited";
     case GateFailReason::ExternalUnpause:        return "engine cleared Main::m_isPaused";
-    case GateFailReason::Shutdown:               return "DLL shutdown";
     default:                                     return "unknown";
     }
 }
@@ -528,8 +510,9 @@ std::atomic<int32_t>     g_cachedPeerActiveConns{-1};
 std::atomic<bool>        g_cachedPeerNoRemote{false};
 
 // Audio ref-count tracking (main thread only, always restored symmetrically)
-bool      g_audioPausedRoot = false;
-uintptr_t g_audioPausedMixMgr = 0;
+std::atomic<bool>     g_audioPausedRoot{false};
+std::atomic<uint64_t> g_nonPau0DrainUntilTick{0ULL};
+uintptr_t             g_audioPausedMixMgr = 0;
 uintptr_t g_audioPausedTableAddr = 0;
 uintptr_t g_audioPausedExcluded[3]{};
 size_t    g_audioPausedExcludedCount = 0;
@@ -576,25 +559,13 @@ private:
 };
 
 void SilenceXInputRumbleFallback() noexcept {
-    static constexpr const wchar_t* kXInputDlls[] = {
-        L"xinput1_4.dll",
-        L"xinput1_3.dll",
-        L"xinput9_1_0.dll",
-    };
-
-    for (const wchar_t* dllName : kXInputDlls) {
-        HMODULE mod = GetModuleHandleW(dllName);
-        if (!mod) {
-            continue;
-        }
-        auto setState = reinterpret_cast<FnXInputSetState>(GetProcAddress(mod, "XInputSetState"));
-        if (!setState) {
-            continue;
-        }
-        XInputVibrationState zeroVib{0u, 0u};
-        for (DWORD userIndex = 0; userIndex < 4u; ++userIndex) {
-            setState(userIndex, &zeroVib);
-        }
+    auto setState = reinterpret_cast<FnXInputSetState>(ru::mem::FindLoadedXInputProc("XInputSetState"));
+    if (!setState) {
+        return;
+    }
+    XInputVibrationState zeroVib{0u, 0u};
+    for (DWORD userIndex = 0; userIndex < 4u; ++userIndex) {
+        setState(userIndex, &zeroVib);
     }
 }
 
@@ -720,6 +691,7 @@ GateFailReason EvaluatePauseEligibilitySeh(
     void* mainPtr,
     bool photoModeWantsPause,
     bool photoModeNeedsSoloEval,
+    bool useCachedMenuState,
     PauseGateSnapshot& outSnap) noexcept {
     outSnap = {};
 
@@ -741,18 +713,29 @@ GateFailReason EvaluatePauseEligibilitySeh(
 
         // Check 5: Driving Pause Menu singleton active with IsInGarage == false.
         // Also detects Hideout/Garage (IsInGarage != 0) for Photo Mode safety gating.
-        const uintptr_t menuRootAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMenuRootWidgetPtr);
-        outSnap.menuRoot = menuRootAddr;
-        if (ru::seh::IsPlausibleUserPtr(menuRootAddr) &&
-            *reinterpret_cast<const uintptr_t*>(menuRootAddr) == kVtableMenuRootWidget) {
-            const uintptr_t menuDataAddr = *reinterpret_cast<const uintptr_t*>(menuRootAddr + kOffEntityData);
-            if (ru::seh::IsPlausibleUserPtr(menuDataAddr)) {
-                const uint8_t isInGarage = *reinterpret_cast<const uint8_t*>(menuDataAddr + kOffMenuRootIsInGarage);
-                outSnap.isInGarage = static_cast<int32_t>(isInGarage);
-                if (isInGarage != 0u) {
-                    outSnap.inGarage = true;
-                } else {
-                    outSnap.drivingMenuOpen = true;
+        if (useCachedMenuState) {
+            outSnap.inGarage        = ru::state::IsInGarageOrHideout();
+            outSnap.drivingMenuOpen = ru::state::IsDrivingMenuOpen();
+            if (outSnap.inGarage) {
+                outSnap.isInGarage = 1;
+            } else if (outSnap.drivingMenuOpen) {
+                outSnap.isInGarage = 0;
+                outSnap.menuRoot   = *reinterpret_cast<const uintptr_t*>(ru::frostbite::kGlobalMenuRootWidgetPtr);
+            }
+        } else {
+            const uintptr_t menuRootAddr = *reinterpret_cast<const uintptr_t*>(ru::frostbite::kGlobalMenuRootWidgetPtr);
+            outSnap.menuRoot = menuRootAddr;
+            if (ru::seh::IsPlausibleUserPtr(menuRootAddr) &&
+                *reinterpret_cast<const uintptr_t*>(menuRootAddr) == ru::frostbite::kVtableMenuRootWidget) {
+                const uintptr_t menuDataAddr = *reinterpret_cast<const uintptr_t*>(menuRootAddr + kOffEntityData);
+                if (ru::seh::IsPlausibleUserPtr(menuDataAddr)) {
+                    const uint8_t isInGarage = *reinterpret_cast<const uint8_t*>(menuDataAddr + kOffMenuRootIsInGarage);
+                    outSnap.isInGarage = static_cast<int32_t>(isInGarage);
+                    if (isInGarage != 0u) {
+                        outSnap.inGarage = true;
+                    } else {
+                        outSnap.drivingMenuOpen = true;
+                    }
                 }
             }
         }
@@ -794,56 +777,22 @@ GateFailReason EvaluatePauseEligibilitySeh(
         // - If authState == 5 (Signed into Blaze): strictly require allDriveSM != nullptr AND
         //   curState == spState (vtable 0x1415CCF08), which ONLY StartSinglePlayer/SinglePlayer enter.
         bool offlineSinglePlayerOk = false;
-        if ((*reinterpret_cast<const uint32_t*>(kGlobalOnlineInitFlag) & 1u) != 0u) {
-            const uintptr_t onlineMgr = *reinterpret_cast<const uintptr_t*>(kGlobalOnlineMgrPtr);
-            if (ru::seh::IsPlausibleUserPtr(onlineMgr)) {
-                const uintptr_t onlineRoot = *reinterpret_cast<const uintptr_t*>(onlineMgr + kOffOnlineMgrRoot);
-                if (ru::seh::IsPlausibleUserPtr(onlineRoot) &&
-                    *reinterpret_cast<const uintptr_t*>(onlineRoot) == kVtableOnlineRoot) {
-                    const int32_t authState = *reinterpret_cast<const int32_t*>(onlineRoot + kOffOnlineRootAuthState);
-                    outSnap.authState = authState;
-
-                    uintptr_t allDriveSM = 0;
-                    bool      smLayoutValid = true;
-                    const uintptr_t onlineCtrl = *reinterpret_cast<const uintptr_t*>(onlineRoot + kOffOnlineRootController);
-                    if (ru::seh::IsPlausibleUserPtr(onlineCtrl)) {
-                        const uintptr_t candidateSM = *reinterpret_cast<const uintptr_t*>(onlineCtrl + kOffOnlineCtrlStateMach);
-                        if (candidateSM != 0ULL) {
-                            if (ru::seh::IsPlausibleUserPtr(candidateSM) &&
-                                *reinterpret_cast<const uintptr_t*>(candidateSM) == kVtableAllDriveSM) {
-                                allDriveSM = candidateSM;
-                            } else {
-                                smLayoutValid = false;
-                            }
-                        }
-                    }
-                    outSnap.allDriveSM = allDriveSM;
-
-                    bool isSpState   = false;
-                    bool isIdleState = false;
-                    if (allDriveSM != 0ULL) {
-                        const uintptr_t curState  = *reinterpret_cast<const uintptr_t*>(allDriveSM + kOffSMCurrentState);
-                        const uintptr_t spState   = *reinterpret_cast<const uintptr_t*>(allDriveSM + kOffSMSinglePlayerState);
-                        const uintptr_t idleState = *reinterpret_cast<const uintptr_t*>(allDriveSM + kOffSMIdleState);
-                        outSnap.curState = curState;
-                        outSnap.smMode   = *reinterpret_cast<const int32_t*>(allDriveSM + kOffSMMode);
-
-                        if (ru::seh::IsPlausibleUserPtr(curState)) {
-                            const char* stateName = *reinterpret_cast<const char* const*>(curState + kOffStateName);
-                            ru::mem::CopySafeAsciiName(stateName, outSnap.curStateName);
-                            isSpState   = (curState == spState &&
-                                           *reinterpret_cast<const uintptr_t*>(curState) == kVtableSinglePlayerState);
-                            isIdleState = (curState == idleState);
-                        }
-                    }
-
-                    if (smLayoutValid) {
-                        if (authState != kOnlineAuthSignedIn) {
-                            offlineSinglePlayerOk = (allDriveSM == 0ULL) || isSpState || isIdleState;
-                        } else {
-                            offlineSinglePlayerOk = (allDriveSM != 0ULL) && isSpState;
-                        }
-                    }
+        ru::frostbite::AllDriveSessionInfo sessionInfo{};
+        ru::frostbite::ReadAllDriveSessionInfoUnchecked(
+            ru::frostbite::kGlobalOnlineInitFlag,
+            ru::frostbite::kGlobalOnlineMgrPtr,
+            sessionInfo);
+        if (sessionInfo.onlineReady) {
+            outSnap.authState  = sessionInfo.authState;
+            outSnap.allDriveSM = sessionInfo.allDriveSM;
+            outSnap.curState   = sessionInfo.curState;
+            outSnap.smMode     = (sessionInfo.allDriveSM != 0ULL) ? sessionInfo.smMode : -1;
+            std::memcpy(outSnap.curStateName, sessionInfo.curStateName, sizeof(outSnap.curStateName));
+            if (sessionInfo.smLayoutValid) {
+                if (sessionInfo.authState != kOnlineAuthSignedIn) {
+                    offlineSinglePlayerOk = (sessionInfo.allDriveSM == 0ULL) || sessionInfo.isSpState || sessionInfo.isIdleState;
+                } else {
+                    offlineSinglePlayerOk = (sessionInfo.allDriveSM != 0ULL) && sessionInfo.isSpState;
                 }
             }
         }
@@ -1098,7 +1047,7 @@ bool ReadRootPauseRefCountSeh(const MixTableInfo& info, int32_t& outRefCount) no
 
 bool PauseWorldAudio(size_t& outExcludedCount) noexcept {
     outExcludedCount = g_audioPausedExcludedCount;
-    if (g_audioPausedRoot) {
+    if (g_audioPausedRoot.load(std::memory_order_acquire)) {
         return true;
     }
 
@@ -1128,7 +1077,7 @@ bool PauseWorldAudio(size_t& outExcludedCount) noexcept {
     // 2. Unpause each sibling excluded group (-1)
     mixSetPaused(mixMgr, nullptr, true);
 
-    g_audioPausedRoot          = true;
+    g_audioPausedRoot.store(true, std::memory_order_release);
     g_audioPausedMixMgr        = mixMgrAddr;
     g_audioPausedTableAddr     = tableInfo.tableAddr;
     g_audioPausedExcludedCount = 0;
@@ -1498,8 +1447,17 @@ bool ComputeNonPau0VoiceCmdSeh(
 void __fastcall Hooked_UpdateGraphVoices(void* graphRunner) {
     ru::hooks::ScopedActiveCall<uint32_t> hookGuard(g_activeHookCalls);
 
+    if (!g_pausedByUs.load(std::memory_order_acquire) &&
+        !g_audioPausedRoot.load(std::memory_order_acquire) &&
+        GetTickCount64() >= g_nonPau0DrainUntilTick.load(std::memory_order_acquire)) {
+        if (*g_updateGraphVoicesHook) {
+            g_updateGraphVoicesHook->call<void>(graphRunner);
+        }
+        return;
+    }
+
     GraphRunnerVoicesInfo preInfo{};
-    SavedSpawnGate        savedGates[256]{};
+    SavedSpawnGate        savedGates[256];
     uint16_t              savedGateCount = 0;
     const bool            hadPreInfo     = ReadGraphRunnerVoicesInfoSeh(graphRunner, preInfo);
     if (hadPreInfo) {
@@ -1549,7 +1507,7 @@ void __fastcall Hooked_UpdateGraphVoices(void* graphRunner) {
 }
 
 void RestoreWorldAudio() noexcept {
-    if (!g_audioPausedRoot) {
+    if (!g_audioPausedRoot.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -1563,7 +1521,8 @@ void RestoreWorldAudio() noexcept {
     }
 
     // Clear tracking immediately so a bailout can never double-decrement ref-counts
-    g_audioPausedRoot          = false;
+    g_nonPau0DrainUntilTick.store(GetTickCount64() + 2000ULL, std::memory_order_release);
+    g_audioPausedRoot.store(false, std::memory_order_release);
     g_audioPausedMixMgr        = 0;
     g_audioPausedTableAddr     = 0;
     g_audioPausedExcludedCount = 0;
@@ -1822,8 +1781,7 @@ void PumpSequenceEntities(float dt) {
 }
 
 // 3.2 DelayEntity (Client updater @ *0x141CF1810, exact two-pass mirror of 0x140225A20)
-bool ReadDelayRangeSeh(uintptr_t updaterAddr, uintptr_t& outBegin, size_t& outCount) noexcept {
-    outBegin = 0;
+bool ReadDelayCountSeh(uintptr_t updaterAddr, size_t& outCount) noexcept {
     outCount = 0;
     if (!ru::seh::IsPlausibleUserPtr(updaterAddr)) {
         return false;
@@ -1838,11 +1796,9 @@ bool ReadDelayRangeSeh(uintptr_t updaterAddr, uintptr_t& outBegin, size_t& outCo
         if (count == 0u || count > 4096u || !ru::seh::IsPlausibleUserPtr(begin)) {
             return false;
         }
-        outBegin = begin;
         outCount = count;
         return true;
     } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
-        outBegin = 0;
         outCount = 0;
         return false;
     }
@@ -1852,12 +1808,10 @@ bool StepOrPopDelayEntrySeh(
     uintptr_t updaterAddr,
     size_t index,
     float dt,
-    bool& outWasUiEntity,
     bool& outFired,
     FiredDelay& outFiredEntry) noexcept {
-    outWasUiEntity = false;
-    outFired       = false;
-    outFiredEntry  = {};
+    outFired      = false;
+    outFiredEntry = {};
 
     __try {
         const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(updaterAddr + kOffUpdaterVecBegin);
@@ -1876,7 +1830,6 @@ bool StepOrPopDelayEntrySeh(
             return true;
         }
 
-        outWasUiEntity = true;
         cur.timeRemaining -= dt;
         if (cur.timeRemaining > 0.0f) {
             return true;
@@ -1895,8 +1848,7 @@ bool StepOrPopDelayEntrySeh(
         *reinterpret_cast<uintptr_t*>(updaterAddr + kOffUpdaterVecEnd) = end - sizeof(DelayEntry);
         return true;
     } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
-        outWasUiEntity = false;
-        outFired       = false;
+        outFired = false;
         return false;
     }
 }
@@ -1941,9 +1893,8 @@ void PumpDelayEntities(float dt) {
         return;
     }
 
-    uintptr_t beginAddr = 0;
     size_t count = 0;
-    if (!ReadDelayRangeSeh(updaterAddr, beginAddr, count)) {
+    if (!ReadDelayCountSeh(updaterAddr, count)) {
         return;
     }
 
@@ -1956,10 +1907,9 @@ void PumpDelayEntities(float dt) {
     // Pass 1: decrement matching UI DelayEntity entries and swap-pop expired entries
     size_t idx = 0;
     while (idx < count) {
-        bool wasUiEntity = false;
-        bool didFire     = false;
+        bool didFire = false;
         FiredDelay entry{};
-        if (!StepOrPopDelayEntrySeh(updaterAddr, idx, dt, wasUiEntity, didFire, entry)) {
+        if (!StepOrPopDelayEntrySeh(updaterAddr, idx, dt, didFire, entry)) {
             break;
         }
         if (didFire) {
@@ -2338,37 +2288,33 @@ void FlushSlowMoOffsetLocked(int64_t nowQpc) noexcept {
 }
 
 void OnSessionClockPaused() noexcept {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
+    const int64_t nowQpc = ru::time::NowQpc();
 
-    AcquireSRWLockExclusive(&g_clockLock);
-    FlushSlowMoOffsetLocked(now.QuadPart);
+    ru::SrwExclusiveLock lock(g_clockLock);
+    FlushSlowMoOffsetLocked(nowQpc);
     g_clockTimeScale = 1.0;
-    g_pauseStartQpc  = now.QuadPart;
+    g_pauseStartQpc  = nowQpc;
     g_clockPaused    = true;
     for (SessionClockSlot& slot : g_clockSlots) {
         slot.frozenValid = false;
     }
     g_clockNeedsReset.store(true, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_clockLock);
 }
 
 void OnSessionClockUnpaused() noexcept {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
+    const int64_t nowQpc = ru::time::NowQpc();
 
-    AcquireSRWLockExclusive(&g_clockLock);
+    ru::SrwExclusiveLock lock(g_clockLock);
     if (g_clockPaused) {
-        if (now.QuadPart > g_pauseStartQpc && g_invQpcFreq > 0.0) {
-            g_totalPausedSec += static_cast<double>(now.QuadPart - g_pauseStartQpc) * g_invQpcFreq;
+        if (nowQpc > g_pauseStartQpc && g_invQpcFreq > 0.0) {
+            g_totalPausedSec += static_cast<double>(nowQpc - g_pauseStartQpc) * g_invQpcFreq;
         }
         g_clockPaused        = false;
-        g_clockScaleStartQpc = now.QuadPart;
+        g_clockScaleStartQpc = nowQpc;
         for (SessionClockSlot& slot : g_clockSlots) {
             slot.frozenValid = false;
         }
     }
-    ReleaseSRWLockExclusive(&g_clockLock);
 }
 
 void UpdateSessionClockTimeScale(double newScale) noexcept {
@@ -2382,22 +2328,20 @@ void UpdateSessionClockTimeScale(double newScale) noexcept {
         return;
     }
 
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
+    const int64_t nowQpc = ru::time::NowQpc();
 
-    AcquireSRWLockExclusive(&g_clockLock);
+    ru::SrwExclusiveLock lock(g_clockLock);
     if (std::fabs(normalized - g_clockTimeScale) > 1e-6) {
-        FlushSlowMoOffsetLocked(now.QuadPart);
+        FlushSlowMoOffsetLocked(nowQpc);
         g_clockTimeScale = normalized;
         if (normalized < 0.9999) {
             g_clockNeedsReset.store(true, std::memory_order_release);
         }
     } else if (!g_clockPaused && g_clockTimeScale < 0.9999 &&
-               now.QuadPart > g_clockScaleStartQpc && g_invQpcFreq > 0.0) {
+               nowQpc > g_clockScaleStartQpc && g_invQpcFreq > 0.0) {
         // Periodically fold slow-mo offset to keep delta accumulation bounded.
-        FlushSlowMoOffsetLocked(now.QuadPart);
+        FlushSlowMoOffsetLocked(nowQpc);
     }
-    ReleaseSRWLockExclusive(&g_clockLock);
 }
 
 void ResetSessionClockOffset() noexcept {
@@ -2405,7 +2349,7 @@ void ResetSessionClockOffset() noexcept {
         return;
     }
 
-    AcquireSRWLockExclusive(&g_clockLock);
+    ru::SrwExclusiveLock lock(g_clockLock);
     if (!g_clockPaused) {
         g_totalPausedSec     = 0.0;
         g_clockTimeScale     = 1.0;
@@ -2416,35 +2360,28 @@ void ResetSessionClockOffset() noexcept {
         }
         g_clockNeedsReset.store(false, std::memory_order_release);
     }
-    ReleaseSRWLockExclusive(&g_clockLock);
 }
 
 double CallOrigSessionClockTime(void* clockPtr) noexcept {
     return (*g_getSessionClockTimeHook) ? g_getSessionClockTimeHook->call<double>(clockPtr) : 0.0;
 }
 
-double GetSessionClockTimeLockedSeh(void* clockPtr, uintptr_t key) noexcept {
+double GetSessionClockTimeInnerSeh(void* clockPtr, uintptr_t key) noexcept {
     double outVal = 0.0;
-
-    // Serialize original call (pure lock-free QPC math on [clockPtr + 0xA0..0xB8]) together
-    // with slot->lastRaw / virtual offset updates to eliminate data & preemption races.
-    AcquireSRWLockExclusive(&g_clockLock);
     __try {
         const double rawNow = CallOrigSessionClockTime(clockPtr);
 
         double curTotalPausedSec = g_totalPausedSec;
         if (g_clockPaused) {
-            LARGE_INTEGER now{};
-            QueryPerformanceCounter(&now);
-            if (now.QuadPart > g_pauseStartQpc && g_invQpcFreq > 0.0) {
-                curTotalPausedSec += static_cast<double>(now.QuadPart - g_pauseStartQpc) * g_invQpcFreq;
+            const int64_t nowQpc = ru::time::NowQpc();
+            if (nowQpc > g_pauseStartQpc && g_invQpcFreq > 0.0) {
+                curTotalPausedSec += static_cast<double>(nowQpc - g_pauseStartQpc) * g_invQpcFreq;
             }
         } else if (g_clockTimeScale < 0.9999) {
-            LARGE_INTEGER now{};
-            QueryPerformanceCounter(&now);
-            if (now.QuadPart > g_clockScaleStartQpc && g_invQpcFreq > 0.0) {
+            const int64_t nowQpc = ru::time::NowQpc();
+            if (nowQpc > g_clockScaleStartQpc && g_invQpcFreq > 0.0) {
                 curTotalPausedSec += (1.0 - g_clockTimeScale) *
-                    static_cast<double>(now.QuadPart - g_clockScaleStartQpc) * g_invQpcFreq;
+                    static_cast<double>(nowQpc - g_clockScaleStartQpc) * g_invQpcFreq;
             }
         }
 
@@ -2511,11 +2448,17 @@ double GetSessionClockTimeLockedSeh(void* clockPtr, uintptr_t key) noexcept {
             }
             slot->lastOut = outVal;
         }
-    } __finally {
-        ReleaseSRWLockExclusive(&g_clockLock);
+    } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
+        outVal = 0.0;
     }
-
     return outVal;
+}
+
+double GetSessionClockTimeLockedSeh(void* clockPtr, uintptr_t key) noexcept {
+    // Serialize original call (pure lock-free QPC math on [clockPtr + 0xA0..0xB8]) together
+    // with slot->lastRaw / virtual offset updates to eliminate data & preemption races.
+    ru::SrwExclusiveLock lock(g_clockLock);
+    return GetSessionClockTimeInnerSeh(clockPtr, key);
 }
 
 double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
@@ -2560,6 +2503,7 @@ void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
 
 void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
     OnSessionClockUnpaused();
+    g_nonPau0DrainUntilTick.store(GetTickCount64() + 2000ULL, std::memory_order_release);
     RestoreWorldAudio();
     if (mainPtr != nullptr && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(mainPtr))) {
         reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, false);
@@ -2571,23 +2515,38 @@ void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
 
 void OnMainUpdateForPause(uintptr_t mainAddr) {
     ru::hooks::ScopedActiveCall<uint32_t> hookGuard(g_activeHookCalls);
+
+    const bool drivingMenuOpen      = ru::state::IsDrivingMenuOpen();
+    const bool inGarage             = ru::state::IsInGarageOrHideout();
+    const bool photoModeWantsPause  = g_photoModePauseRequested.load(std::memory_order_acquire);
+    const bool photoModeWantsSlowMo = g_photoModeTimeScaleActive.load(std::memory_order_acquire);
+    const bool isPausedByUs         = g_pausedByUs.load(std::memory_order_acquire);
+    const bool clockNeedsReset      = g_clockNeedsReset.load(std::memory_order_acquire);
+
+    if ((inGarage || (!drivingMenuOpen && !photoModeWantsPause && !photoModeWantsSlowMo)) &&
+        !isPausedByUs && !clockNeedsReset && !g_savedTimeScaleValid) {
+        g_lastLoggedBlockedMenuRoot = 0;
+        g_lastLoggedBlockedReason   = GateFailReason::Eligible;
+        g_fadePauseDeferStartTick   = 0ULL;
+        g_loggedFadePauseDefer      = false;
+        g_soloSpSessionActive.store(false, std::memory_order_release);
+        return;
+    }
+
     auto* mainPtr = reinterpret_cast<void*>(mainAddr);
 
     // Join prior frame's async Job5 serverJob (Main::vt[7] 0x14000CB70, idempotent) BEFORE inspecting
     // Server/ServerPeer or mutating GameTimeSettings::TimeScale / Main::setPaused.
     WaitForServerJobSeh(mainPtr);
 
-    const bool photoModeWantsPause = g_photoModePauseRequested.load(std::memory_order_acquire);
-    const bool photoModeWantsSlowMo = g_photoModeTimeScaleActive.load(std::memory_order_acquire);
-
     PauseGateSnapshot snap{};
     const GateFailReason gate = EvaluatePauseEligibilitySeh(
         mainPtr,
         photoModeWantsPause,
         photoModeWantsSlowMo,
+        /*useCachedMenuState=*/true,
         snap);
-    const bool wantPause    = (gate == GateFailReason::Eligible);
-    const bool isPausedByUs = g_pausedByUs.load(std::memory_order_acquire);
+    const bool wantPause = (gate == GateFailReason::Eligible);
     const bool screenFadeActive = ru::state::IsScreenFadeActiveCached();
 
     if (!snap.drivingMenuOpen) {
@@ -2822,7 +2781,7 @@ bool IsPhotoModePauseEligible() noexcept {
         return false;
     }
     PauseGateSnapshot snap{};
-    EvaluatePauseEligibilitySeh(reinterpret_cast<void*>(mainAddr), false, true, snap);
+    EvaluatePauseEligibilitySeh(reinterpret_cast<void*>(mainAddr), false, true, /*useCachedMenuState=*/false, snap);
     return snap.soloSpEligible;
 }
 

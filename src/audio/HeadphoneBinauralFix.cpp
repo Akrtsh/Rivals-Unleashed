@@ -304,7 +304,6 @@ ru::NoDestruct<SafetyHookInline> g_releaseDsBufsHook{};
 ru::hooks::StripedCallCounter    g_activeHookCalls{};
 std::atomic<bool>     g_hookInstalled{false};
 std::atomic<bool>     g_sendHookInstalled{false};
-std::atomic<bool>     g_enabled{false};
 std::atomic<bool>     g_tier1FallbackActive{false};
 std::atomic<bool>     g_refreshBusy{false};
 std::atomic<uint32_t> g_sendPollDiv{0};
@@ -323,7 +322,7 @@ struct SpeakerSwitchDiag {
 SpeakerSwitchDiag     g_speakerDiag{};
 std::atomic<uint32_t> g_speakerDiagSeq{0u};
 std::atomic<uint32_t> g_lastLoggedSpeakerDiagSeq{0u};
-std::atomic<uint32_t> g_hrtfFirstActivePack{0u}; // 0=pending, else packed (1 | inCh<<8 | outCh<<16 | tier2<<24)
+std::atomic<uint32_t> g_hrtfFirstActivePack{0u}; // 0=pending, else packed (1 | inCh<<8 | outCh<<16)
 std::atomic<bool>     g_loggedFirstHrtf{false};
 
 // Audio-thread-only state (V00 HrtfEncoder::Process serial mixer thread):
@@ -865,6 +864,15 @@ uint32_t MaintainLfeRoutePatchSeh(uint8_t* lfeRoutePtr) noexcept {
     }
 }
 
+template <typename RecordT>
+void PublishSeqlockDiag(RecordT& dst, std::atomic<uint32_t>& seq, const RecordT& rec) noexcept {
+    const uint32_t s = seq.load(std::memory_order_relaxed);
+    seq.store(s + 1U, std::memory_order_relaxed); // odd = write in progress
+    std::atomic_thread_fence(std::memory_order_release);
+    dst = rec;
+    seq.store(s + 2U, std::memory_order_release); // even = stable
+}
+
 void PublishDiagRecordLocked(const DiagRecord& rec) noexcept {
     // Deduplicate so steady-state ticks never republish identical state.
     if (rec.kind == g_lastPublishedDiag.kind &&
@@ -874,11 +882,7 @@ void PublishDiagRecordLocked(const DiagRecord& rec) noexcept {
         return;
     }
     g_lastPublishedDiag = rec;
-    const uint32_t seq = g_diagSeq.load(std::memory_order_relaxed);
-    g_diagSeq.store(seq + 1U, std::memory_order_relaxed); // odd = write in progress
-    std::atomic_thread_fence(std::memory_order_release);
-    g_diagRecord = rec;
-    g_diagSeq.store(seq + 2U, std::memory_order_release); // even = stable
+    PublishSeqlockDiag(g_diagRecord, g_diagSeq, rec);
 }
 
 // Wait-free try-refresh of MasterPatch_HP2 targets & V26 LFE routing patch.
@@ -1051,11 +1055,7 @@ void StopDirectSoundBufferSeh(void* dsBuf8) noexcept {
 }
 
 void PublishSpeakerSwitchDiag(const SpeakerSwitchDiag& rec) noexcept {
-    const uint32_t seq = g_speakerDiagSeq.load(std::memory_order_relaxed);
-    g_speakerDiagSeq.store(seq + 1U, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    g_speakerDiag = rec;
-    g_speakerDiagSeq.store(seq + 2U, std::memory_order_release);
+    PublishSeqlockDiag(g_speakerDiag, g_speakerDiagSeq, rec);
 }
 
 struct DacSpeakerModeSnapshot {
@@ -1319,24 +1319,21 @@ uint32_t __fastcall Hooked_DacSetSpeakerMode(uint8_t* cmd) {
 // ============================================================================
 int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGainJump) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
-    const ScopedFtzDaz  ftzGuard;
-
     auto callOrigSend = [&](uint8_t* s, uint8_t* c, uint8_t fgj) noexcept -> int {
         return (*g_sendProcessHook) ? g_sendProcessHook->call<int>(s, c, fgj) : 1;
     };
-    if (!g_enabled.load(std::memory_order_acquire) || !self || !ctx) {
+    if (!self || !ctx) {
         return callOrigSend(self, ctx, forceGainJump);
     }
 
     // Throttled MasterPatch resolution & V26 LFE maintenance (also keeps V26 fixed
     // in Stereo / 5.1 / 7.1 modes where HrtfEncoder::Process is not running).
     if ((g_sendPollDiv.fetch_add(1U, std::memory_order_relaxed) & 0x3FFU) == 0U) {
-        LARGE_INTEGER nowQpc{};
-        QueryPerformanceCounter(&nowQpc);
+        const int64_t nowQpc = ru::time::NowQpc();
         const int64_t lastQpc = g_lastRefreshQpc.load(std::memory_order_acquire);
         if (!g_tier2.tier2Armed.load(std::memory_order_acquire) ||
-            (g_qpcSendPollGap > 0 && (nowQpc.QuadPart - lastQpc) > g_qpcSendPollGap)) {
-            (void)TryRefreshMasterPatch(nowQpc.QuadPart);
+            (g_qpcSendPollGap > 0 && (nowQpc - lastQpc) > g_qpcSendPollGap)) {
+            (void)TryRefreshMasterPatch(nowQpc);
         }
     }
 
@@ -1357,6 +1354,8 @@ int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGain
     if (slot == kDrySlotCount) {
         return callOrigSend(self, ctx, forceGainJump);
     }
+
+    const ScopedFtzDaz ftzGuard;
 
     SendBypassParams params{};
     bool runnerStale = false;
@@ -1505,15 +1504,6 @@ void __fastcall Hooked_HrtfEncoderProcess(
             g_hrtfEncoderHook->call<void>(s, c, oc);
         }
     };
-    if (!g_enabled.load(std::memory_order_acquire)) {
-        g_tier1FallbackActive.store(false, std::memory_order_release);
-        g_wasBypassed = true;
-        g_tier2.prevSlotGainInit = false;
-        g_tier2.voDuckEnv = 0.0f;
-        callOrigHrtf(self, ctx, outChannels);
-        return;
-    }
-
     if (!self || !ctx) {
         g_tier1FallbackActive.store(true, std::memory_order_release);
         g_wasBypassed = true;
@@ -1604,11 +1594,10 @@ void __fastcall Hooked_HrtfEncoderProcess(
 
     g_tier1FallbackActive.store(false, std::memory_order_release);
 
-    LARGE_INTEGER nowQpc{};
-    QueryPerformanceCounter(&nowQpc);
+    const int64_t nowQpc = ru::time::NowQpc();
     const bool timeGap = (g_lastCallQpc != 0) &&
                          (g_qpcGapThreshold > 0) &&
-                         ((nowQpc.QuadPart - g_lastCallQpc) > g_qpcGapThreshold);
+                         ((nowQpc - g_lastCallQpc) > g_qpcGapThreshold);
 
     const bool wasBypassed = g_wasBypassed;
     const bool didReset = instanceChanged || wasBypassed || timeGap;
@@ -1617,7 +1606,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
         g_tier2.prevSlotGainInit = false;
         g_tier2.voDuckEnv = 0.0f;
     }
-    g_lastCallQpc = nowQpc.QuadPart;
+    g_lastCallQpc = nowQpc;
     g_wasBypassed = false;
 
     // Validate / refresh MasterPatch_HP2 targets on reset, disarm, or every 64 ticks (~340 ms).
@@ -1625,7 +1614,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
     const uint32_t tickNum = g_hrtfTickCounter++;
     if (g_sendHookInstalled.load(std::memory_order_acquire) &&
         (didReset || !g_tier2.tier2Armed.load(std::memory_order_acquire) || (tickNum & 63U) == 0U)) {
-        targetsChanged = TryRefreshMasterPatch(nowQpc.QuadPart);
+        targetsChanged = TryRefreshMasterPatch(nowQpc);
     }
 
     // Gather planar input channel pointers:
@@ -1748,8 +1737,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
         const uint32_t packed =
             1u |
             ((inChannels & 0xFFu) << 8u) |
-            ((outChannels & 0xFFu) << 16u) |
-            ((tier2Active ? 1u : 0u) << 24u);
+            ((outChannels & 0xFFu) << 16u);
         uint32_t expected = 0u;
         (void)g_hrtfFirstActivePack.compare_exchange_strong(
             expected, packed, std::memory_order_release, std::memory_order_relaxed);
@@ -1870,30 +1858,6 @@ void InstallHeadphoneBinauralFix() {
         return;
     }
 
-    if (!ru::hooks::VerifyFunctionPdata(kAddrHrtfEncoderProcess, kAddrHrtfEncoderProcessEnd, "HeadphoneBinauralFix", true)) {
-        g_hookInstalled.store(false, std::memory_order_release);
-        log::Warn("HeadphoneBinauralFix: .pdata bounds mismatch for HrtfEncoder::Process (expected 0x%llX..0x%llX); falling back to stock HRTF.",
-                  static_cast<unsigned long long>(kAddrHrtfEncoderProcess),
-                  static_cast<unsigned long long>(kAddrHrtfEncoderProcessEnd));
-        return;
-    }
-
-    if (!mem::IsMemoryReadable(kAddrHrtfEncoderProcess, sizeof(kExpectedHrtfProcessPrologue))) {
-        g_hookInstalled.store(false, std::memory_order_release);
-        log::Error("HeadphoneBinauralFix: HrtfEncoder::Process at 0x%llX is not readable.",
-                   static_cast<unsigned long long>(kAddrHrtfEncoderProcess));
-        return;
-    }
-
-    const auto* hrtfPrologue = reinterpret_cast<const uint8_t*>(kAddrHrtfEncoderProcess);
-    if (std::memcmp(hrtfPrologue, kExpectedHrtfProcessPrologue, sizeof(kExpectedHrtfProcessPrologue)) != 0) {
-        g_hookInstalled.store(false, std::memory_order_release);
-        log::Warn("HeadphoneBinauralFix: prologue mismatch at 0x%llX (%02X %02X %02X %02X %02X %02X); falling back to stock HRTF.",
-                  static_cast<unsigned long long>(kAddrHrtfEncoderProcess),
-                  hrtfPrologue[0], hrtfPrologue[1], hrtfPrologue[2], hrtfPrologue[3], hrtfPrologue[4], hrtfPrologue[5]);
-        return;
-    }
-
     const int64_t qpcFreq = ru::time::QpcFreq();
     g_qpcGapThreshold = (qpcFreq * kResetGapMs) / 1000;
     g_qpcSendPollGap  = (qpcFreq * kSendPollGapMs) / 1000;
@@ -1913,17 +1877,18 @@ void InstallHeadphoneBinauralFix() {
     g_lastRefreshQpc.store(0, std::memory_order_release);
     g_lastPublishedDiag = DiagRecord{};
 
-    g_enabled.store(true, std::memory_order_release);
     {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (!tx.AddInline(
+        if (!tx.AddInlineVerified(
                 g_hrtfEncoderHook,
                 kAddrHrtfEncoderProcess,
+                kAddrHrtfEncoderProcessEnd,
+                kExpectedHrtfProcessPrologue,
+                sizeof(kExpectedHrtfProcessPrologue),
                 reinterpret_cast<void*>(&Hooked_HrtfEncoderProcess),
-                "HrtfEncoder::Process")) {
-            tx.Rollback();
-            g_enabled.store(false, std::memory_order_release);
+                "HrtfEncoder::Process",
+                true)) {
             g_hookInstalled.store(false, std::memory_order_release);
             return;
         }
@@ -1933,34 +1898,23 @@ void InstallHeadphoneBinauralFix() {
 
     // Tier 2: hook Send::Process (0x14103C750) for dry stereo bypass & V26 LFE routing fix.
     bool sendHookActive = false;
-    if (!ru::hooks::VerifyFunctionPdata(kAddrSendProcess, kAddrSendProcessEnd, "HeadphoneBinauralFix", true)) {
-        log::Warn("HeadphoneBinauralFix: .pdata bounds mismatch for Send::Process (expected 0x%llX..0x%llX); Tier 2 disabled.",
-                  static_cast<unsigned long long>(kAddrSendProcess),
-                  static_cast<unsigned long long>(kAddrSendProcessEnd));
-    } else if (!mem::IsMemoryReadable(kAddrSendProcess, sizeof(kExpectedSendProcessPrologue))) {
-        log::Warn("HeadphoneBinauralFix: Send::Process at 0x%llX is not readable; Tier 2 disabled.",
-                  static_cast<unsigned long long>(kAddrSendProcess));
-    } else {
-        const auto* sendPrologue = reinterpret_cast<const uint8_t*>(kAddrSendProcess);
-        if (std::memcmp(sendPrologue, kExpectedSendProcessPrologue, sizeof(kExpectedSendProcessPrologue)) != 0) {
-            log::Warn("HeadphoneBinauralFix: Send::Process prologue mismatch at 0x%llX (%02X %02X %02X %02X %02X %02X); Tier 2 disabled.",
-                      static_cast<unsigned long long>(kAddrSendProcess),
-                      sendPrologue[0], sendPrologue[1], sendPrologue[2], sendPrologue[3], sendPrologue[4], sendPrologue[5]);
+    {
+        g_sendHookInstalled.store(true, std::memory_order_release);
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (tx.AddInlineVerified(
+                g_sendProcessHook,
+                kAddrSendProcess,
+                kAddrSendProcessEnd,
+                kExpectedSendProcessPrologue,
+                sizeof(kExpectedSendProcessPrologue),
+                reinterpret_cast<void*>(&Hooked_SendProcess),
+                "Send::Process",
+                true)) {
+            tx.Commit();
+            sendHookActive = true;
         } else {
-            g_sendHookInstalled.store(true, std::memory_order_release);
-            ru::hooks::HookTransaction tx;
-            tx.SetDrainCounter(&g_activeHookCalls, 200);
-            if (tx.AddInline(
-                    g_sendProcessHook,
-                    kAddrSendProcess,
-                    reinterpret_cast<void*>(&Hooked_SendProcess),
-                    "Send::Process")) {
-                tx.Commit();
-                sendHookActive = true;
-            } else {
-                tx.Rollback();
-                g_sendHookInstalled.store(false, std::memory_order_release);
-            }
+            g_sendHookInstalled.store(false, std::memory_order_release);
         }
     }
 
@@ -1968,51 +1922,39 @@ void InstallHeadphoneBinauralFix() {
     // to skip unnecessary DirectSound teardown on same-channel switches (Stereo <-> Headphones)
     // and stop playing secondary buffers before Release().
     bool setModeOk = false;
-    if (ru::hooks::VerifyFunctionPdata(kAddrDacSetSpeakerMode, kAddrDacSetSpeakerModeEnd, "HeadphoneBinauralFix", true) &&
-        mem::IsMemoryReadable(kAddrDacSetSpeakerMode, sizeof(kExpectedSetSpeakerModePrologue)) &&
-        std::memcmp(
-            reinterpret_cast<const void*>(kAddrDacSetSpeakerMode),
-            kExpectedSetSpeakerModePrologue,
-            sizeof(kExpectedSetSpeakerModePrologue)) == 0) {
+    {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (tx.AddInline(
+        if (tx.AddInlineVerified(
                 g_setSpeakerModeHook,
                 kAddrDacSetSpeakerMode,
+                kAddrDacSetSpeakerModeEnd,
+                kExpectedSetSpeakerModePrologue,
+                sizeof(kExpectedSetSpeakerModePrologue),
                 reinterpret_cast<void*>(&Hooked_DacSetSpeakerMode),
-                "Dac::SetSpeakerMode")) {
+                "Dac::SetSpeakerMode",
+                true)) {
             tx.Commit();
             setModeOk = true;
-        } else {
-            tx.Rollback();
         }
-    } else {
-        log::Warn("HeadphoneBinauralFix: .pdata or prologue mismatch for Dac::SetSpeakerMode @ 0x%llX.",
-                  static_cast<unsigned long long>(kAddrDacSetSpeakerMode));
     }
 
     bool releaseBufsOk = false;
-    if (ru::hooks::VerifyFunctionPdata(kAddrDacReleaseDsBuffers, kAddrDacReleaseDsBuffersEnd, "HeadphoneBinauralFix", true) &&
-        mem::IsMemoryReadable(kAddrDacReleaseDsBuffers, sizeof(kExpectedReleaseDsBuffersPrologue)) &&
-        std::memcmp(
-            reinterpret_cast<const void*>(kAddrDacReleaseDsBuffers),
-            kExpectedReleaseDsBuffersPrologue,
-            sizeof(kExpectedReleaseDsBuffersPrologue)) == 0) {
+    {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (tx.AddInline(
+        if (tx.AddInlineVerified(
                 g_releaseDsBufsHook,
                 kAddrDacReleaseDsBuffers,
+                kAddrDacReleaseDsBuffersEnd,
+                kExpectedReleaseDsBuffersPrologue,
+                sizeof(kExpectedReleaseDsBuffersPrologue),
                 reinterpret_cast<void*>(&Hooked_DacReleaseDirectSoundBuffers),
-                "Dac::releaseDirectSoundBuffers")) {
+                "Dac::releaseDirectSoundBuffers",
+                true)) {
             tx.Commit();
             releaseBufsOk = true;
-        } else {
-            tx.Rollback();
         }
-    } else {
-        log::Warn("HeadphoneBinauralFix: .pdata or prologue mismatch for Dac::releaseDirectSoundBuffers @ 0x%llX.",
-                  static_cast<unsigned long long>(kAddrDacReleaseDsBuffers));
     }
 
     log::Debug(

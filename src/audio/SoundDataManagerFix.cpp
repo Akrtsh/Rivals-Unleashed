@@ -2,6 +2,7 @@
 #include "audio/SoundDataManagerFix.h"
 
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -114,16 +115,12 @@ using FnSoundDataMgrPrimeChunk = uint8_t(__fastcall*)(
     int8_t allowEvict,
     uint8_t flag8);
 
-constexpr bool IsPlausibleUserAddr(uintptr_t addr) noexcept {
-    return ru::seh::IsPlausibleUserPtr(addr);
-}
-
 struct UiWavePrimeList {
     uintptr_t waves[128]{};
     uint32_t  waveCount = 0;
 
     void AddUnique(uintptr_t waveAddr) noexcept {
-        if (!IsPlausibleUserAddr(waveAddr)) {
+        if (!ru::seh::IsPlausibleUserPtr(waveAddr)) {
             return;
         }
         for (uint32_t i = 0; i < waveCount; ++i) {
@@ -138,12 +135,12 @@ struct UiWavePrimeList {
 };
 
 void CollectUiPlaybackWavesSeh(uintptr_t bpAddr, UiWavePrimeList& outList) noexcept {
-    if (!IsPlausibleUserAddr(bpAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(bpAddr)) {
         return;
     }
     __try {
         const uintptr_t objectsArr = *reinterpret_cast<const uintptr_t*>(bpAddr + kOffPrefabBlueprintObjects);
-        if (!IsPlausibleUserAddr(objectsArr)) {
+        if (!ru::seh::IsPlausibleUserPtr(objectsArr)) {
             return;
         }
         const int32_t objCount = *reinterpret_cast<const int32_t*>(objectsArr - sizeof(int32_t));
@@ -153,14 +150,14 @@ void CollectUiPlaybackWavesSeh(uintptr_t bpAddr, UiWavePrimeList& outList) noexc
         const auto* objects = reinterpret_cast<const uintptr_t*>(objectsArr);
         for (int32_t i = 0; i < objCount; ++i) {
             const uintptr_t obj = objects[i];
-            if (!IsPlausibleUserAddr(obj)) {
+            if (!ru::seh::IsPlausibleUserPtr(obj)) {
                 continue;
             }
             if (*reinterpret_cast<const uintptr_t*>(obj) != kVtableSoundEntityData) {
                 continue;
             }
             const uintptr_t soundAsset = *reinterpret_cast<const uintptr_t*>(obj + kOffSoundEntitySound);
-            if (!IsPlausibleUserAddr(soundAsset)) {
+            if (!ru::seh::IsPlausibleUserPtr(soundAsset)) {
                 continue;
             }
             const uintptr_t soundVft = *reinterpret_cast<const uintptr_t*>(soundAsset);
@@ -173,7 +170,7 @@ void CollectUiPlaybackWavesSeh(uintptr_t bpAddr, UiWavePrimeList& outList) noexc
             }
             const uintptr_t paramCfgsArr =
                 *reinterpret_cast<const uintptr_t*>(soundAsset + kOffSoundPatchCfgParamConfigs);
-            if (!IsPlausibleUserAddr(paramCfgsArr)) {
+            if (!ru::seh::IsPlausibleUserPtr(paramCfgsArr)) {
                 continue;
             }
             const int32_t cfgCount = *reinterpret_cast<const int32_t*>(paramCfgsArr - sizeof(int32_t));
@@ -183,12 +180,12 @@ void CollectUiPlaybackWavesSeh(uintptr_t bpAddr, UiWavePrimeList& outList) noexc
             const auto* cfgs = reinterpret_cast<const uintptr_t*>(paramCfgsArr);
             for (int32_t j = 0; j < cfgCount; ++j) {
                 const uintptr_t cfg = cfgs[j];
-                if (!IsPlausibleUserAddr(cfg) ||
+                if (!ru::seh::IsPlausibleUserPtr(cfg) ||
                     *reinterpret_cast<const uintptr_t*>(cfg) != kVtableAudioGraphAssetParamCfg) {
                     continue;
                 }
                 const uintptr_t wave = *reinterpret_cast<const uintptr_t*>(cfg + kOffAudioGraphAssetParamAsset);
-                if (IsPlausibleUserAddr(wave) &&
+                if (ru::seh::IsPlausibleUserPtr(wave) &&
                     *reinterpret_cast<const uintptr_t*>(wave) == kVtableSoundWaveAsset) {
                     outList.AddUnique(wave);
                 }
@@ -205,7 +202,7 @@ void PrimeWaveChunksSeh(
     uint32_t& ioSkippedChunks,
     bool& outPrimedWave) noexcept {
     outPrimedWave = false;
-    if (!soundDataMgr || !IsPlausibleUserAddr(waveAddr)) {
+    if (!soundDataMgr || !ru::seh::IsPlausibleUserPtr(waveAddr)) {
         return;
     }
     auto primeChunk = reinterpret_cast<FnSoundDataMgrPrimeChunk>(kAddrSoundDataMgrPrimeChunk);
@@ -214,7 +211,7 @@ void PrimeWaveChunksSeh(
             return;
         }
         const uintptr_t chunksArr = *reinterpret_cast<const uintptr_t*>(waveAddr + kOffSoundDataAssetChunks);
-        if (!IsPlausibleUserAddr(chunksArr)) {
+        if (!ru::seh::IsPlausibleUserPtr(chunksArr)) {
             return;
         }
         const int32_t chunkCount = *reinterpret_cast<const int32_t*>(chunksArr - sizeof(int32_t));
@@ -248,7 +245,7 @@ void PrimeWaveChunksSeh(
 }
 
 void CollectMountedUiWavesSeh(uintptr_t soundDataMgrAddr, UiWavePrimeList& outList) noexcept {
-    if (!IsPlausibleUserAddr(soundDataMgrAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(soundDataMgrAddr)) {
         return;
     }
     __try {
@@ -256,18 +253,18 @@ void CollectMountedUiWavesSeh(uintptr_t soundDataMgrAddr, UiWavePrimeList& outLi
             *reinterpret_cast<const uintptr_t*>(soundDataMgrAddr + kOffSoundDataMgrAssetBuckets);
         const uint32_t bucketCount =
             *reinterpret_cast<const uint32_t*>(soundDataMgrAddr + kOffSoundDataMgrAssetBucketCnt);
-        if (!IsPlausibleUserAddr(bucketsArr) || bucketCount == 0u || bucketCount > 4096u) {
+        if (!ru::seh::IsPlausibleUserPtr(bucketsArr) || bucketCount == 0u || bucketCount > 4096u) {
             return;
         }
         const auto* buckets = reinterpret_cast<const uintptr_t*>(bucketsArr);
         for (uint32_t bi = 0; bi < bucketCount; ++bi) {
             uintptr_t node = buckets[bi];
-            for (uint32_t guard = 0; IsPlausibleUserAddr(node) && guard < 64u; ++guard) {
+            for (uint32_t guard = 0; ru::seh::IsPlausibleUserPtr(node) && guard < 64u; ++guard) {
                 const uintptr_t wave = *reinterpret_cast<const uintptr_t*>(node + kOffSoundDataMgrAssetNodeWave);
-                if (IsPlausibleUserAddr(wave) &&
+                if (ru::seh::IsPlausibleUserPtr(wave) &&
                     *reinterpret_cast<const uintptr_t*>(wave) == kVtableSoundWaveAsset) {
                     const uintptr_t nameAddr = *reinterpret_cast<const uintptr_t*>(wave + kOffAssetName);
-                    if (IsPlausibleUserAddr(nameAddr)) {
+                    if (ru::seh::IsPlausibleUserPtr(nameAddr)) {
                         const auto* namePtr = reinterpret_cast<const char*>(nameAddr);
                         if (_strnicmp(namePtr, "Audio/UI/", 9) == 0) {
                             outList.AddUnique(wave);
@@ -282,7 +279,7 @@ void CollectMountedUiWavesSeh(uintptr_t soundDataMgrAddr, UiWavePrimeList& outLi
 }
 
 bool ReadSoundDataMgrIdleForPrimeSeh(uintptr_t soundDataMgrAddr) noexcept {
-    if (!IsPlausibleUserAddr(soundDataMgrAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(soundDataMgrAddr)) {
         return false;
     }
     __try {
@@ -295,6 +292,29 @@ bool ReadSoundDataMgrIdleForPrimeSeh(uintptr_t soundDataMgrAddr) noexcept {
     }
 }
 
+struct WavePrimeStats {
+    uint32_t primedChunks  = 0u;
+    uint32_t skippedChunks = 0u;
+    uint32_t primedWaves   = 0u;
+};
+
+WavePrimeStats PrimeWaveList(uintptr_t soundDataMgrAddr, const UiWavePrimeList& waveList) noexcept {
+    WavePrimeStats stats{};
+    for (uint32_t i = 0; i < waveList.waveCount; ++i) {
+        bool waveOk = false;
+        PrimeWaveChunksSeh(
+            reinterpret_cast<void*>(soundDataMgrAddr),
+            waveList.waves[i],
+            stats.primedChunks,
+            stats.skippedChunks,
+            waveOk);
+        if (waveOk) {
+            ++stats.primedWaves;
+        }
+    }
+    return stats;
+}
+
 void OnSoundDataMgrPostUpdate(SafetyHookContext& ctx) {
     if (!g_pendingUiWavePrime.load(std::memory_order_relaxed)) {
         return;
@@ -305,7 +325,7 @@ void OnSoundDataMgrPostUpdate(SafetyHookContext& ctx) {
         return;
     }
     const uintptr_t soundDataMgrAddr = ctx.rsi;
-    if (!IsPlausibleUserAddr(soundDataMgrAddr) || !ReadSoundDataMgrIdleForPrimeSeh(soundDataMgrAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(soundDataMgrAddr) || !ReadSoundDataMgrIdleForPrimeSeh(soundDataMgrAddr)) {
         return;
     }
     if (!g_pendingUiWavePrime.exchange(false, std::memory_order_acq_rel)) {
@@ -318,35 +338,20 @@ void OnSoundDataMgrPostUpdate(SafetyHookContext& ctx) {
         return;
     }
 
-    uint32_t primedChunks  = 0;
-    uint32_t skippedChunks = 0;
-    uint32_t primedWaves   = 0;
-    for (uint32_t i = 0; i < waveList.waveCount; ++i) {
-        bool waveOk = false;
-        PrimeWaveChunksSeh(
-            reinterpret_cast<void*>(soundDataMgrAddr),
-            waveList.waves[i],
-            primedChunks,
-            skippedChunks,
-            waveOk);
-        if (waveOk) {
-            ++primedWaves;
-        }
-    }
-
-    if (primedChunks > 0u) {
-        if (skippedChunks > 0u) {
+    const WavePrimeStats stats = PrimeWaveList(soundDataMgrAddr, waveList);
+    if (stats.primedChunks > 0u) {
+        if (stats.skippedChunks > 0u) {
             log::Debug(
                 "SoundDataManagerFix: deferred-primed %u UI SoundWave chunk(s) across %u wave(s) at Priority %u (skipped=%u).",
-                primedChunks,
-                primedWaves,
+                stats.primedChunks,
+                stats.primedWaves,
                 kUiWavePrimePriority,
-                skippedChunks);
+                stats.skippedChunks);
         } else {
             log::Debug(
                 "SoundDataManagerFix: deferred-primed %u UI SoundWave chunk(s) across %u wave(s) at Priority %u.",
-                primedChunks,
-                primedWaves,
+                stats.primedChunks,
+                stats.primedWaves,
                 kUiWavePrimePriority);
         }
     }
@@ -364,7 +369,7 @@ void OnPreInstantiateUiAudioBlueprint(void* dataBusPtr, const char* rawAssetName
 
     uintptr_t soundDataMgrAddr = 0;
     if (!seh::SafeReadPtr(kGlobalSoundDataManagerPtr, soundDataMgrAddr) ||
-        !IsPlausibleUserAddr(soundDataMgrAddr)) {
+        !ru::seh::IsPlausibleUserPtr(soundDataMgrAddr)) {
         return;
     }
 
@@ -374,47 +379,32 @@ void OnPreInstantiateUiAudioBlueprint(void* dataBusPtr, const char* rawAssetName
         return;
     }
 
-    uint32_t primedChunks  = 0;
-    uint32_t skippedChunks = 0;
-    uint32_t primedWaves   = 0;
-    for (uint32_t i = 0; i < waveList.waveCount; ++i) {
-        bool waveOk = false;
-        PrimeWaveChunksSeh(
-            reinterpret_cast<void*>(soundDataMgrAddr),
-            waveList.waves[i],
-            primedChunks,
-            skippedChunks,
-            waveOk);
-        if (waveOk) {
-            ++primedWaves;
-        }
-    }
-
-    if (skippedChunks > 0u) {
+    const WavePrimeStats stats = PrimeWaveList(soundDataMgrAddr, waveList);
+    if (stats.skippedChunks > 0u) {
         g_pendingUiWavePrime.store(true, std::memory_order_release);
     }
 
-    if (primedChunks > 0u) {
-        if (skippedChunks > 0u) {
+    if (stats.primedChunks > 0u) {
+        if (stats.skippedChunks > 0u) {
             log::Debug(
                 "SoundDataManagerFix: pre-primed %u UI SoundWave chunk(s) across %u wave(s) from '%s' at Priority %u (skipped=%u).",
-                primedChunks,
-                primedWaves,
+                stats.primedChunks,
+                stats.primedWaves,
                 rawAssetName,
                 kUiWavePrimePriority,
-                skippedChunks);
+                stats.skippedChunks);
         } else {
             log::Debug(
                 "SoundDataManagerFix: pre-primed %u UI SoundWave chunk(s) across %u wave(s) from '%s' at Priority %u.",
-                primedChunks,
-                primedWaves,
+                stats.primedChunks,
+                stats.primedWaves,
                 rawAssetName,
                 kUiWavePrimePriority);
         }
-    } else if (skippedChunks > 0u) {
+    } else if (stats.skippedChunks > 0u) {
         log::Debug(
             "SoundDataManagerFix: skipped %u UI SoundWave chunk(s) from '%s' at Priority %u (bundle load barrier active; deferred post-update prime armed).",
-            skippedChunks,
+            stats.skippedChunks,
             rawAssetName,
             kUiWavePrimePriority);
     }
@@ -432,7 +422,6 @@ void OnPreInstantiateUiAudioBlueprint(void* dataBusPtr, const char* rawAssetName
 //   at exit). When process shutdown ([0x141A7A134] != 0) exceeds 3000 ms, jump to epilogue
 //   0x140FF3C57 (nulling g_audioCoreSystem and leaking internal mixer buffers to OS teardown
 //   rather than freeing them under a stalled mix thread).
-constexpr uintptr_t kGlobalAudioShutdownFlag        = ru::frostbite::kGlobalGameShutdownFlag;
 constexpr uintptr_t kAddrMusicManagerDtorStart      = 0x14105C750ULL;
 constexpr uintptr_t kAddrMusicManagerDtorEnd        = 0x14105C969ULL;
 constexpr uintptr_t kAddrMusicManagerWaitSite       = 0x14105C850ULL;
@@ -446,37 +435,37 @@ constexpr uintptr_t kAddrAudioCoreShutdownEpilogue  = 0x140FF3C57ULL;
 
 constexpr ULONGLONG kAudioShutdownWaitTimeoutMs     = 3000ULL;
 
-SRWLOCK   g_audioShutdownWaitLock = SRWLOCK_INIT;
-uintptr_t g_musicDtorWaitSelf     = 0ULL;
-ULONGLONG g_musicDtorWaitStartMs  = 0ULL;
-ULONGLONG g_musicDtorWaitLastMs   = 0ULL;
-uintptr_t g_audioShutWaitSelf     = 0ULL;
-ULONGLONG g_audioShutWaitStartMs  = 0ULL;
-ULONGLONG g_audioShutWaitLastMs   = 0ULL;
+struct ShutdownWaitState {
+    uintptr_t self    = 0ULL;
+    ULONGLONG startMs = 0ULL;
+    ULONGLONG lastMs  = 0ULL;
+};
+
+SRWLOCK           g_audioShutdownWaitLock = SRWLOCK_INIT;
+ShutdownWaitState g_musicDtorWaitState{};
+ShutdownWaitState g_audioShutWaitState{};
+
+bool CheckShutdownWaitTimedOut(ShutdownWaitState& state, uintptr_t self) noexcept {
+    const ULONGLONG nowMs = GetTickCount64();
+    ru::SrwExclusiveLock lock(g_audioShutdownWaitLock);
+    if (state.self != self ||
+        state.startMs == 0ULL ||
+        (nowMs > state.lastMs && (nowMs - state.lastMs) > 5000ULL)) {
+        state.self    = self;
+        state.startMs = nowMs;
+    }
+    state.lastMs = nowMs;
+    if (nowMs >= state.startMs &&
+        (nowMs - state.startMs) >= kAudioShutdownWaitTimeoutMs) {
+        state = {};
+        return true;
+    }
+    return false;
+}
 
 void OnMusicManagerDtorWaitMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
-    const ULONGLONG nowMs = GetTickCount64();
-    bool timedOut = false;
-
-    AcquireSRWLockExclusive(&g_audioShutdownWaitLock);
-    if (g_musicDtorWaitSelf != ctx.rbp ||
-        g_musicDtorWaitStartMs == 0ULL ||
-        (nowMs > g_musicDtorWaitLastMs && (nowMs - g_musicDtorWaitLastMs) > 5000ULL)) {
-        g_musicDtorWaitSelf    = ctx.rbp;
-        g_musicDtorWaitStartMs = nowMs;
-    }
-    g_musicDtorWaitLastMs = nowMs;
-    if (nowMs >= g_musicDtorWaitStartMs &&
-        (nowMs - g_musicDtorWaitStartMs) >= kAudioShutdownWaitTimeoutMs) {
-        timedOut = true;
-        g_musicDtorWaitSelf    = 0ULL;
-        g_musicDtorWaitStartMs = 0ULL;
-        g_musicDtorWaitLastMs  = 0ULL;
-    }
-    ReleaseSRWLockExclusive(&g_audioShutdownWaitLock);
-
-    if (timedOut) {
+    if (CheckShutdownWaitTimedOut(g_musicDtorWaitState, ctx.rbp)) {
         log::Warn("SoundDataManagerFix: MusicManager::~MusicManager pending track-load wait exceeded %llu ms; breaking cleanly.",
                   static_cast<unsigned long long>(kAudioShutdownWaitTimeoutMs));
         ctx.rip = kAddrMusicManagerWaitBreak;
@@ -488,31 +477,10 @@ void OnMusicManagerDtorWaitMid(SafetyHookContext& ctx) {
 
 void OnAudioCoreShutdownWaitMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
-    uint8_t shutdownFlag = 0u;
-    if (!ru::seh::SafeReadU8(kGlobalAudioShutdownFlag, shutdownFlag) || shutdownFlag == 0u) {
+    if (!ru::frostbite::IsGameShuttingDownSeh()) {
         return;
     }
-    const ULONGLONG nowMs = GetTickCount64();
-    bool timedOut = false;
-
-    AcquireSRWLockExclusive(&g_audioShutdownWaitLock);
-    if (g_audioShutWaitSelf != ctx.rbx ||
-        g_audioShutWaitStartMs == 0ULL ||
-        (nowMs > g_audioShutWaitLastMs && (nowMs - g_audioShutWaitLastMs) > 5000ULL)) {
-        g_audioShutWaitSelf    = ctx.rbx;
-        g_audioShutWaitStartMs = nowMs;
-    }
-    g_audioShutWaitLastMs = nowMs;
-    if (nowMs >= g_audioShutWaitStartMs &&
-        (nowMs - g_audioShutWaitStartMs) >= kAudioShutdownWaitTimeoutMs) {
-        timedOut = true;
-        g_audioShutWaitSelf    = 0ULL;
-        g_audioShutWaitStartMs = 0ULL;
-        g_audioShutWaitLastMs  = 0ULL;
-    }
-    ReleaseSRWLockExclusive(&g_audioShutdownWaitLock);
-
-    if (timedOut) {
+    if (CheckShutdownWaitTimedOut(g_audioShutWaitState, ctx.rbx)) {
         log::Warn("SoundDataManagerFix: AudioCore::System::shutdown stalled waiting for mix thread after %llu ms; exiting cleanly.",
                   static_cast<unsigned long long>(kAudioShutdownWaitTimeoutMs));
         ctx.rip = kAddrAudioCoreShutdownEpilogue;
@@ -538,8 +506,7 @@ void InstallAudioShutdownHangFixes() {
     bool musicOk = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrMusicManagerWaitSite, kAddrMusicManagerDtorStart, kAddrMusicManagerDtorEnd, "MusicManager::~MusicManager", true) &&
-        mem::IsMemoryReadable(kAddrMusicManagerWaitBreak, sizeof(kSigMusicBreak)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrMusicManagerWaitBreak), kSigMusicBreak, sizeof(kSigMusicBreak)) == 0) {
+        ru::mem::VerifyBytesEqual(kAddrMusicManagerWaitBreak, kSigMusicBreak, sizeof(kSigMusicBreak))) {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeHookCalls, 200);
         if (tx.AddMidVerified(
@@ -559,8 +526,7 @@ void InstallAudioShutdownHangFixes() {
     bool audioCoreOk = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrAudioCoreShutdownWaitSite, kAddrAudioCoreShutdownStart, kAddrAudioCoreShutdownEnd, "AudioCore::System::shutdown", true) &&
-        mem::IsMemoryReadable(kAddrAudioCoreShutdownEpilogue, sizeof(kSigAudioShutEpilogue)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrAudioCoreShutdownEpilogue), kSigAudioShutEpilogue, sizeof(kSigAudioShutEpilogue)) == 0) {
+        ru::mem::VerifyBytesEqual(kAddrAudioCoreShutdownEpilogue, kSigAudioShutEpilogue, sizeof(kSigAudioShutEpilogue))) {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeHookCalls, 200);
         if (tx.AddMidVerified(

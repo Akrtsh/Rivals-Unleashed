@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "gameplay/DiscordIpcClient.h"
 
+#include "core/Locks.h"
 #include "core/Logger.h"
 
 #include <windows.h>
@@ -333,15 +334,21 @@ struct DiscordIpcClient::Impl {
         hasSentInitial = false;
     }
 
-    bool WriteExactTimeout(const void* data, size_t len, uint32_t timeoutMs, bool honorStop) noexcept {
+    bool TransferExactTimeout(
+        bool isWrite,
+        void* buf,
+        size_t len,
+        uint32_t timeoutMs,
+        bool honorStop) noexcept {
         if (pipe == INVALID_HANDLE_VALUE) {
             return false;
         }
-        const auto* bytes = static_cast<const uint8_t*>(data);
-        size_t sent = 0u;
+        HANDLE ev = isWrite ? writeEvent : readEvent;
+        auto* bytes = static_cast<uint8_t*>(buf);
+        size_t done = 0u;
         const ULONGLONG deadline = GetTickCount64() + timeoutMs;
 
-        while (sent < len) {
+        while (done < len) {
             if (honorStop && IsStopping()) {
                 return false;
             }
@@ -351,17 +358,20 @@ struct DiscordIpcClient::Impl {
             }
             const DWORD remainMs = static_cast<DWORD>(deadline - now);
 
-            ResetEvent(writeEvent);
+            ResetEvent(ev);
             OVERLAPPED ov{};
-            ov.hEvent = writeEvent;
+            ov.hEvent = ev;
 
-            DWORD written = 0;
-            const DWORD chunk = static_cast<DWORD>(len - sent);
-            if (WriteFile(pipe, bytes + sent, chunk, &written, &ov)) {
-                if (written == 0) {
+            DWORD xfer = 0;
+            const DWORD chunk = static_cast<DWORD>(len - done);
+            const BOOL ok = isWrite
+                ? WriteFile(pipe, bytes + done, chunk, &xfer, &ov)
+                : ReadFile(pipe, bytes + done, chunk, &xfer, &ov);
+            if (ok) {
+                if (xfer == 0) {
                     return false;
                 }
-                sent += written;
+                done += xfer;
                 continue;
             }
 
@@ -372,7 +382,7 @@ struct DiscordIpcClient::Impl {
 
             DWORD waitRes = WAIT_FAILED;
             if (honorStop) {
-                HANDLE handles[2] = {stopEvent, writeEvent};
+                HANDLE handles[2] = {stopEvent, ev};
                 waitRes = WaitForMultipleObjects(2, handles, FALSE, remainMs);
                 if (waitRes != WAIT_OBJECT_0 + 1) {
                     CancelIoEx(pipe, &ov);
@@ -381,7 +391,7 @@ struct DiscordIpcClient::Impl {
                     return false;
                 }
             } else {
-                waitRes = WaitForSingleObject(writeEvent, remainMs);
+                waitRes = WaitForSingleObject(ev, remainMs);
                 if (waitRes != WAIT_OBJECT_0) {
                     CancelIoEx(pipe, &ov);
                     DWORD dummy = 0;
@@ -390,12 +400,16 @@ struct DiscordIpcClient::Impl {
                 }
             }
 
-            if (!GetOverlappedResult(pipe, &ov, &written, FALSE) || written == 0) {
+            if (!GetOverlappedResult(pipe, &ov, &xfer, FALSE) || xfer == 0) {
                 return false;
             }
-            sent += written;
+            done += xfer;
         }
         return true;
+    }
+
+    bool WriteExactTimeout(const void* data, size_t len, uint32_t timeoutMs, bool honorStop) noexcept {
+        return TransferExactTimeout(true, const_cast<void*>(data), len, timeoutMs, honorStop);
     }
 
     bool WriteFrame(uint32_t opcode, std::string_view payload, uint32_t timeoutMs, bool honorStop = true) noexcept {
@@ -413,56 +427,7 @@ struct DiscordIpcClient::Impl {
     }
 
     bool ReadExactTimeout(void* dst, size_t len, uint32_t timeoutMs) noexcept {
-        if (pipe == INVALID_HANDLE_VALUE) {
-            return false;
-        }
-        auto* out = static_cast<uint8_t*>(dst);
-        size_t got = 0u;
-        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
-
-        while (got < len) {
-            if (IsStopping()) {
-                return false;
-            }
-            const ULONGLONG now = GetTickCount64();
-            if (now >= deadline) {
-                return false;
-            }
-            const DWORD remainMs = static_cast<DWORD>(deadline - now);
-
-            ResetEvent(readEvent);
-            OVERLAPPED ov{};
-            ov.hEvent = readEvent;
-
-            DWORD bytes = 0;
-            if (ReadFile(pipe, out + got, static_cast<DWORD>(len - got), &bytes, &ov)) {
-                if (bytes == 0) {
-                    return false;
-                }
-                got += bytes;
-                continue;
-            }
-
-            const DWORD err = GetLastError();
-            if (err != ERROR_IO_PENDING) {
-                return false;
-            }
-
-            HANDLE handles[2] = {stopEvent, readEvent};
-            const DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, remainMs);
-            if (waitRes != WAIT_OBJECT_0 + 1) {
-                CancelIoEx(pipe, &ov);
-                DWORD dummy = 0;
-                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
-                return false;
-            }
-
-            if (!GetOverlappedResult(pipe, &ov, &bytes, FALSE) || bytes == 0) {
-                return false;
-            }
-            got += bytes;
-        }
-        return true;
+        return TransferExactTimeout(false, dst, len, timeoutMs, true);
     }
 
     bool ReadFrameTimeout(uint32_t& outOpcode, std::string& outPayload, uint32_t timeoutMs) noexcept {
@@ -757,7 +722,7 @@ struct DiscordIpcClient::Impl {
                 std::string detailsSnapshot;
                 ULONGLONG sendAtMs = 0ULL;
                 {
-                    AcquireSRWLockShared(&stateLock);
+                    ru::SrwSharedLock lock(stateLock);
                     const bool needsSend = (!hasSentInitial) || dirty || (pendingDetails != lastSentDetails);
                     if (needsSend) {
                         if (!hasSentInitial) {
@@ -772,7 +737,6 @@ struct DiscordIpcClient::Impl {
                             detailsSnapshot = pendingDetails;
                         }
                     }
-                    ReleaseSRWLockShared(&stateLock);
                 }
 
                 if (shouldSendNow) {
@@ -782,12 +746,13 @@ struct DiscordIpcClient::Impl {
                     hasSentInitial = true;
                     lastSentMs     = GetTickCount64();
 
-                    AcquireSRWLockExclusive(&stateLock);
-                    lastSentDetails = detailsSnapshot;
-                    if (pendingDetails == lastSentDetails) {
-                        dirty = false;
+                    {
+                        ru::SrwExclusiveLock lock(stateLock);
+                        lastSentDetails = detailsSnapshot;
+                        if (pendingDetails == lastSentDetails) {
+                            dirty = false;
+                        }
                     }
-                    ReleaseSRWLockExclusive(&stateLock);
                     continue;
                 }
 
@@ -854,20 +819,19 @@ DiscordIpcClient::~DiscordIpcClient() noexcept {
 }
 
 bool DiscordIpcClient::Start(const DiscordIpcConfig& cfg) noexcept {
-    AcquireSRWLockExclusive(AsSrwLock(m_lifecycleLock));
+    ru::SrwExclusiveLock lifecycleGuard(*AsSrwLock(m_lifecycleLock));
 
     bool alreadyRunning = false;
-    AcquireSRWLockShared(AsSrwLock(m_implLock));
-    alreadyRunning = (m_impl != nullptr && m_impl->running.load(std::memory_order_acquire));
-    ReleaseSRWLockShared(AsSrwLock(m_implLock));
+    {
+        ru::SrwSharedLock implGuard(*AsSrwLock(m_implLock));
+        alreadyRunning = (m_impl != nullptr && m_impl->running.load(std::memory_order_acquire));
+    }
     if (alreadyRunning) {
-        ReleaseSRWLockExclusive(AsSrwLock(m_lifecycleLock));
         return true;
     }
 
     auto* impl = new (std::nothrow) Impl();
     if (!impl) {
-        ReleaseSRWLockExclusive(AsSrwLock(m_lifecycleLock));
         return false;
     }
 
@@ -906,7 +870,6 @@ bool DiscordIpcClient::Start(const DiscordIpcConfig& cfg) noexcept {
         if (impl->readEvent)  CloseHandle(impl->readEvent);
         if (impl->writeEvent) CloseHandle(impl->writeEvent);
         delete impl;
-        ReleaseSRWLockExclusive(AsSrwLock(m_lifecycleLock));
         return false;
     }
 
@@ -919,27 +882,26 @@ bool DiscordIpcClient::Start(const DiscordIpcConfig& cfg) noexcept {
         CloseHandle(impl->readEvent);
         CloseHandle(impl->writeEvent);
         delete impl;
-        ReleaseSRWLockExclusive(AsSrwLock(m_lifecycleLock));
         return false;
     }
 
-    AcquireSRWLockExclusive(AsSrwLock(m_implLock));
-    m_impl = impl;
-    ReleaseSRWLockExclusive(AsSrwLock(m_implLock));
-
-    ReleaseSRWLockExclusive(AsSrwLock(m_lifecycleLock));
+    {
+        ru::SrwExclusiveLock implGuard(*AsSrwLock(m_implLock));
+        m_impl = impl;
+    }
     return true;
 }
 
 void DiscordIpcClient::Stop(bool inDllMain) noexcept {
-    AcquireSRWLockExclusive(AsSrwLock(m_lifecycleLock));
+    ru::SrwExclusiveLock lifecycleGuard(*AsSrwLock(m_lifecycleLock));
 
-    AcquireSRWLockExclusive(AsSrwLock(m_implLock));
-    Impl* impl = m_impl;
-    m_impl = nullptr;
-    ReleaseSRWLockExclusive(AsSrwLock(m_implLock));
+    Impl* impl = nullptr;
+    {
+        ru::SrwExclusiveLock implGuard(*AsSrwLock(m_implLock));
+        impl = m_impl;
+        m_impl = nullptr;
+    }
     if (!impl) {
-        ReleaseSRWLockExclusive(AsSrwLock(m_lifecycleLock));
         return;
     }
 
@@ -956,7 +918,6 @@ void DiscordIpcClient::Stop(bool inDllMain) noexcept {
                     "DiscordIpcClient: worker thread did not exit within 2000 ms (wait=0x%lX); skipping cleanup to avoid UAF.",
                     static_cast<unsigned long>(waitRes));
             }
-            ReleaseSRWLockExclusive(AsSrwLock(m_lifecycleLock));
             return;
         }
         CloseHandle(impl->thread);
@@ -964,10 +925,12 @@ void DiscordIpcClient::Stop(bool inDllMain) noexcept {
     }
     impl->CloseConnection();
 
-    AcquireSRWLockExclusive(&impl->stateLock);
-    HANDLE wake = impl->wakeEvent;
-    impl->wakeEvent = nullptr;
-    ReleaseSRWLockExclusive(&impl->stateLock);
+    HANDLE wake = nullptr;
+    {
+        ru::SrwExclusiveLock stateGuard(impl->stateLock);
+        wake = impl->wakeEvent;
+        impl->wakeEvent = nullptr;
+    }
     if (wake) {
         CloseHandle(wake);
     }
@@ -985,7 +948,6 @@ void DiscordIpcClient::Stop(bool inDllMain) noexcept {
     }
 
     delete impl;
-    ReleaseSRWLockExclusive(AsSrwLock(m_lifecycleLock));
 }
 
 void DiscordIpcClient::SetStatus(std::string_view detailsUtf8) noexcept {
@@ -994,10 +956,10 @@ void DiscordIpcClient::SetStatus(std::string_view detailsUtf8) noexcept {
         return;
     }
 
-    AcquireSRWLockShared(AsSrwLock(m_implLock));
+    ru::SrwSharedLock implGuard(*AsSrwLock(m_implLock));
     Impl* impl = m_impl;
     if (impl && impl->running.load(std::memory_order_acquire)) {
-        AcquireSRWLockExclusive(&impl->stateLock);
+        ru::SrwExclusiveLock stateGuard(impl->stateLock);
         if (clamped != impl->pendingDetails) {
             impl->pendingDetails = std::move(clamped);
             impl->lastChangeMs   = GetTickCount64();
@@ -1006,9 +968,7 @@ void DiscordIpcClient::SetStatus(std::string_view detailsUtf8) noexcept {
                 SetEvent(impl->wakeEvent);
             }
         }
-        ReleaseSRWLockExclusive(&impl->stateLock);
     }
-    ReleaseSRWLockShared(AsSrwLock(m_implLock));
 }
 
 } // namespace ru::gameplay

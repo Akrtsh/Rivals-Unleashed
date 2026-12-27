@@ -76,6 +76,32 @@ inline double RunBiquadDf2T(double x, double b0, double b1, double b2,
     return y;
 }
 
+template <typename Lr4StateT>
+inline void StepLr4(Lr4StateT& lr4, double x,
+                    double lpB0, double lpB1, double lpB2,
+                    double hpB0, double hpB1, double hpB2,
+                    double a1, double a2,
+                    double& outLp, double& outHp) noexcept
+{
+    const double lp1 = RunBiquadDf2T(x, lpB0, lpB1, lpB2, a1, a2, lr4.lp1.z1, lr4.lp1.z2);
+    outLp            = RunBiquadDf2T(lp1, lpB0, lpB1, lpB2, a1, a2, lr4.lp2.z1, lr4.lp2.z2);
+    const double hp1 = RunBiquadDf2T(x, hpB0, hpB1, hpB2, a1, a2, lr4.hp1.z1, lr4.hp1.z2);
+    outHp            = RunBiquadDf2T(hp1, hpB0, hpB1, hpB2, a1, a2, lr4.hp2.z1, lr4.hp2.z2);
+}
+
+template <typename Lr4StateT>
+inline void FlushLr4(Lr4StateT& lr4) noexcept
+{
+    lr4.lp1.z1 = FlushDenormalDouble(lr4.lp1.z1);
+    lr4.lp1.z2 = FlushDenormalDouble(lr4.lp1.z2);
+    lr4.lp2.z1 = FlushDenormalDouble(lr4.lp2.z1);
+    lr4.lp2.z2 = FlushDenormalDouble(lr4.lp2.z2);
+    lr4.hp1.z1 = FlushDenormalDouble(lr4.hp1.z1);
+    lr4.hp1.z2 = FlushDenormalDouble(lr4.hp1.z2);
+    lr4.hp2.z1 = FlushDenormalDouble(lr4.hp2.z1);
+    lr4.hp2.z2 = FlushDenormalDouble(lr4.hp2.z2);
+}
+
 // Causal 64-tap FIR convolution accumulating into dst[0..numFrames-1].
 // Every single output sample sums all 64 taps with zero lane truncation.
 inline void ConvolveAccumulate(const float* firBuf, const float* hRevAligned,
@@ -190,16 +216,10 @@ void HeadphoneBinauralDsp::ProcessSpeaker(SpeakerState& st, const float* in, int
     //   - Ipsilateral ear has 0-sample delay on both bands -> exact 0.000 dB flat all-pass sum.
     for (int i = 0; i < chunkFrames; ++i) {
         const double x = (in != nullptr) ? static_cast<double>(SanitizeSample(in[i])) : 0.0;
-
-        const double lpStage1 = RunBiquadDf2T(x, kLr4LpB0, kLr4LpB1, kLr4LpB2,
-                                              kLr4A1, kLr4A2, st.lr4.lp1.z1, st.lr4.lp1.z2);
-        const double lp = RunBiquadDf2T(lpStage1, kLr4LpB0, kLr4LpB1, kLr4LpB2,
-                                        kLr4A1, kLr4A2, st.lr4.lp2.z1, st.lr4.lp2.z2);
-
-        const double hpStage1 = RunBiquadDf2T(x, kLr4HpB0, kLr4HpB1, kLr4HpB2,
-                                              kLr4A1, kLr4A2, st.lr4.hp1.z1, st.lr4.hp1.z2);
-        const double hp = RunBiquadDf2T(hpStage1, kLr4HpB0, kLr4HpB1, kLr4HpB2,
-                                        kLr4A1, kLr4A2, st.lr4.hp2.z1, st.lr4.hp2.z2);
+        double lp = 0.0;
+        double hp = 0.0;
+        StepLr4(st.lr4, x, kLr4LpB0, kLr4LpB1, kLr4LpB2,
+                kLr4HpB0, kLr4HpB1, kLr4HpB2, kLr4A1, kLr4A2, lp, hp);
 
         const float lpF = static_cast<float>(lp);
         const float hpF = static_cast<float>(hp);
@@ -215,14 +235,7 @@ void HeadphoneBinauralDsp::ProcessSpeaker(SpeakerState& st, const float* in, int
     st.itdWriteIdx = wr;
 
     // Flush any subnormal biquad states at chunk boundary.
-    st.lr4.lp1.z1 = FlushDenormalDouble(st.lr4.lp1.z1);
-    st.lr4.lp1.z2 = FlushDenormalDouble(st.lr4.lp1.z2);
-    st.lr4.lp2.z1 = FlushDenormalDouble(st.lr4.lp2.z1);
-    st.lr4.lp2.z2 = FlushDenormalDouble(st.lr4.lp2.z2);
-    st.lr4.hp1.z1 = FlushDenormalDouble(st.lr4.hp1.z1);
-    st.lr4.hp1.z2 = FlushDenormalDouble(st.lr4.hp1.z2);
-    st.lr4.hp2.z1 = FlushDenormalDouble(st.lr4.hp2.z1);
-    st.lr4.hp2.z2 = FlushDenormalDouble(st.lr4.hp2.z2);
+    FlushLr4(st.lr4);
 
     // Strictly causal 64-tap minimum-phase HRIR convolution into both ears.
     ConvolveAccumulate(st.firBufIpsi,   hRevIpsi,   earIpsiAcc,   chunkFrames);
@@ -250,51 +263,29 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
     //    constructively without midrange cancellation. Always stepped so tails decay cleanly.
     for (int i = 0; i < chunkFrames; ++i) {
         const double x = (inC != nullptr) ? static_cast<double>(SanitizeSample(inC[i])) : 0.0;
-        const double lp1 = RunBiquadDf2T(x, kLr4LpB0, kLr4LpB1, kLr4LpB2,
-                                         kLr4A1, kLr4A2, m_centerLr4.lp1.z1, m_centerLr4.lp1.z2);
-        const double lp  = RunBiquadDf2T(lp1, kLr4LpB0, kLr4LpB1, kLr4LpB2,
-                                         kLr4A1, kLr4A2, m_centerLr4.lp2.z1, m_centerLr4.lp2.z2);
-        const double hp1 = RunBiquadDf2T(x, kLr4HpB0, kLr4HpB1, kLr4HpB2,
-                                         kLr4A1, kLr4A2, m_centerLr4.hp1.z1, m_centerLr4.hp1.z2);
-        const double hp  = RunBiquadDf2T(hp1, kLr4HpB0, kLr4HpB1, kLr4HpB2,
-                                         kLr4A1, kLr4A2, m_centerLr4.hp2.z1, m_centerLr4.hp2.z2);
+        double lp = 0.0;
+        double hp = 0.0;
+        StepLr4(m_centerLr4, x, kLr4LpB0, kLr4LpB1, kLr4LpB2,
+                kLr4HpB0, kLr4HpB1, kLr4HpB2, kLr4A1, kLr4A2, lp, hp);
         const float c = static_cast<float>(lp + hp) * hrir::kCenterGain;
         m_accL[i] += c;
         m_accR[i] += c;
     }
-    m_centerLr4.lp1.z1 = FlushDenormalDouble(m_centerLr4.lp1.z1);
-    m_centerLr4.lp1.z2 = FlushDenormalDouble(m_centerLr4.lp1.z2);
-    m_centerLr4.lp2.z1 = FlushDenormalDouble(m_centerLr4.lp2.z1);
-    m_centerLr4.lp2.z2 = FlushDenormalDouble(m_centerLr4.lp2.z2);
-    m_centerLr4.hp1.z1 = FlushDenormalDouble(m_centerLr4.hp1.z1);
-    m_centerLr4.hp1.z2 = FlushDenormalDouble(m_centerLr4.hp1.z2);
-    m_centerLr4.hp2.z1 = FlushDenormalDouble(m_centerLr4.hp2.z1);
-    m_centerLr4.hp2.z2 = FlushDenormalDouble(m_centerLr4.hp2.z2);
+    FlushLr4(m_centerLr4);
 
     // 2. LFE: bypasses HRTF FIR and routes through the same 1400 Hz LR4 phase-matched all-pass
     //    (-9.03 dB / 0.3536f, 0.000 dB flat) into L & R for constructive low-end summing.
     for (int i = 0; i < chunkFrames; ++i) {
         const double x = (inLFE != nullptr) ? static_cast<double>(SanitizeSample(inLFE[i])) : 0.0;
-        const double lp1 = RunBiquadDf2T(x, kLr4LpB0, kLr4LpB1, kLr4LpB2,
-                                         kLr4A1, kLr4A2, m_lfeLr4.lp1.z1, m_lfeLr4.lp1.z2);
-        const double lp  = RunBiquadDf2T(lp1, kLr4LpB0, kLr4LpB1, kLr4LpB2,
-                                         kLr4A1, kLr4A2, m_lfeLr4.lp2.z1, m_lfeLr4.lp2.z2);
-        const double hp1 = RunBiquadDf2T(x, kLr4HpB0, kLr4HpB1, kLr4HpB2,
-                                         kLr4A1, kLr4A2, m_lfeLr4.hp1.z1, m_lfeLr4.hp1.z2);
-        const double hp  = RunBiquadDf2T(hp1, kLr4HpB0, kLr4HpB1, kLr4HpB2,
-                                         kLr4A1, kLr4A2, m_lfeLr4.hp2.z1, m_lfeLr4.hp2.z2);
+        double lp = 0.0;
+        double hp = 0.0;
+        StepLr4(m_lfeLr4, x, kLr4LpB0, kLr4LpB1, kLr4LpB2,
+                kLr4HpB0, kLr4HpB1, kLr4HpB2, kLr4A1, kLr4A2, lp, hp);
         const float lfe = static_cast<float>(lp + hp) * hrir::kLfeGain;
         m_accL[i] += lfe;
         m_accR[i] += lfe;
     }
-    m_lfeLr4.lp1.z1 = FlushDenormalDouble(m_lfeLr4.lp1.z1);
-    m_lfeLr4.lp1.z2 = FlushDenormalDouble(m_lfeLr4.lp1.z2);
-    m_lfeLr4.lp2.z1 = FlushDenormalDouble(m_lfeLr4.lp2.z1);
-    m_lfeLr4.lp2.z2 = FlushDenormalDouble(m_lfeLr4.lp2.z2);
-    m_lfeLr4.hp1.z1 = FlushDenormalDouble(m_lfeLr4.hp1.z1);
-    m_lfeLr4.hp1.z2 = FlushDenormalDouble(m_lfeLr4.hp1.z2);
-    m_lfeLr4.hp2.z1 = FlushDenormalDouble(m_lfeLr4.hp2.z1);
-    m_lfeLr4.hp2.z2 = FlushDenormalDouble(m_lfeLr4.hp2.z2);
+    FlushLr4(m_lfeLr4);
 
     // 3. Six horizontal planar virtual speakers (+/-45, +/-110, +/-150 deg) with 1400 Hz LR4
     //    split-band ITD/pinna crossover on every speaker (zero HF comb filtering on rear beds).

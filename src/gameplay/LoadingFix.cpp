@@ -296,7 +296,6 @@ ru::NoDestruct<SafetyHookMid>    g_uiLoadingUnmountMidHook{};
 ru::NoDestruct<SafetyHookInline> g_uiLoadingFlushUnmountHook{};
 ru::NoDestruct<SafetyHookInline> g_clientUnloadLevelHook{};
 
-std::atomic<bool>      g_fastLoadingEnabled{false};
 std::atomic<bool>      g_hooksInstalled{false};
 std::atomic<uint32_t>  g_activeHookCalls{0};
 std::atomic<bool>      g_turboGlobalsVerified{false};
@@ -307,6 +306,8 @@ std::atomic<bool>      g_unmountCompAsyncVerified{false};
 std::atomic<bool>      g_clientUnloadingLevel{false};
 std::atomic<bool>      g_uiLoadingHostCached{false};
 std::atomic<uintptr_t> g_uiLoadingHostObj{0};
+std::atomic<uint32_t>  g_lastUiLoadingState{0xFFFFFFFFu};
+std::atomic<uint8_t>   g_lastUiLoadingWantShown{0xFFu};
 
 struct SavedRoutePlannerTickEntry {
     uintptr_t pktSock           = 0ULL;
@@ -321,31 +322,6 @@ std::atomic<uint32_t>      g_routePlannerOverriddenCount{0u};
 // ============================================================================
 // Loading-Mode Gating & UICppScreen Delta Sync Callbacks
 // ============================================================================
-
-bool ContainsAsciiIgnoreCaseBounded(const char* haystack, const char* needle, size_t maxHaystackLen = 192u) noexcept {
-    if (!haystack || !needle || needle[0] == '\0') {
-        return false;
-    }
-    const auto toLower = [](unsigned char c) noexcept -> unsigned char {
-        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
-    };
-    const size_t needleLen = std::strlen(needle);
-    for (size_t i = 0; i < maxHaystackLen && haystack[i] != '\0'; ++i) {
-        bool match = true;
-        for (size_t j = 0; j < needleLen; ++j) {
-            if (i + j >= maxHaystackLen || haystack[i + j] == '\0' ||
-                toLower(static_cast<unsigned char>(haystack[i + j])) !=
-                    toLower(static_cast<unsigned char>(needle[j]))) {
-                match = false;
-                break;
-            }
-        }
-        if (match) {
-            return true;
-        }
-    }
-    return false;
-}
 
 bool IsClientInGameState() noexcept {
     const uintptr_t clientAddr = g_clientPtr.load(std::memory_order_acquire);
@@ -429,8 +405,7 @@ bool EvaluateLoadingModeSeh(
 }
 
 ru::frostbite::LoadingModeState RefreshTurboSliceDecisionCallback() noexcept {
-    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
-        !g_turboGlobalsVerified.load(std::memory_order_acquire)) {
+    if (!g_turboGlobalsVerified.load(std::memory_order_acquire)) {
         ru::state::SetLoadingBurstWindowActive(false);
         ru::state::SetOpaqueLoadingOverlayActive(false);
         return {};
@@ -512,9 +487,6 @@ void OnClientUpdateClearMode0Loading(void* client) noexcept {
 
 void OnServerSyncDeadlineMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
-    if (!g_fastLoadingEnabled.load(std::memory_order_acquire)) {
-        return;
-    }
     uintptr_t serverCtx = 0ULL;
     uintptr_t serverPeer = 0ULL;
     uintptr_t connsBegin = 0ULL;
@@ -789,8 +761,7 @@ uint64_t __fastcall Hooked_ServerSubLevelStep(
         ? g_serverSubLevelStepHook->call<uint64_t>(loaderCtx, loadState, worldCtx, subLevelMgr)
         : 0ULL;
     const uintptr_t loadStateAddr = reinterpret_cast<uintptr_t>(loadState);
-    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
-        !ru::seh::IsPlausibleUserPtr(loadStateAddr) ||
+    if (!ru::seh::IsPlausibleUserPtr(loadStateAddr) ||
         !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(subLevelMgr)) ||
         (ret & 0xFFULL) != 0ULL) {
         return ret;
@@ -831,57 +802,56 @@ uint64_t __fastcall Hooked_ServerSubLevelStep(
 }
 
 void OverrideRoutePlannerTickInterval(uintptr_t pktAddr) noexcept {
-    uint32_t rawBits = 0u;
-    if (!ru::seh::SafeReadU32(pktAddr + kOffPktSockTickInterval, rawBits)) {
+    float curTick = 0.0f;
+    if (!ru::seh::SafeReadF32(pktAddr + kOffPktSockTickInterval, curTick)) {
         return;
     }
-    float curTick = 0.0f;
-    std::memcpy(&curTick, &rawBits, sizeof(curTick));
 
-    AcquireSRWLockExclusive(&g_routePlannerTickLock);
     SavedRoutePlannerTickEntry* target = nullptr;
-    for (auto& entry : g_routePlannerTickEntries) {
-        if (entry.pktSock == pktAddr) {
-            target = &entry;
-            break;
-        }
-    }
-    if (!target) {
+    {
+        ru::SrwExclusiveLock lock(g_routePlannerTickLock);
         for (auto& entry : g_routePlannerTickEntries) {
-            if (entry.pktSock == 0ULL) {
+            if (entry.pktSock == pktAddr) {
                 target = &entry;
                 break;
             }
         }
-    }
-    if (!target) {
-        for (auto& entry : g_routePlannerTickEntries) {
-            if (!entry.overridden) {
-                target = &entry;
-                break;
+        if (!target) {
+            for (auto& entry : g_routePlannerTickEntries) {
+                if (entry.pktSock == 0ULL) {
+                    target = &entry;
+                    break;
+                }
             }
         }
-    }
-    if (!target) {
-        target = &g_routePlannerTickEntries[g_routePlannerTickNextEvict++ % 8u];
-        if (target->overridden) {
-            target->overridden = false;
-            g_routePlannerOverriddenCount.fetch_sub(1u, std::memory_order_release);
+        if (!target) {
+            for (auto& entry : g_routePlannerTickEntries) {
+                if (!entry.overridden) {
+                    target = &entry;
+                    break;
+                }
+            }
         }
-        target->pktSock           = 0ULL;
-        target->savedTickInterval = 0.0f;
-    } else if (target->pktSock != pktAddr) {
-        target->savedTickInterval = 0.0f;
+        if (!target) {
+            target = &g_routePlannerTickEntries[g_routePlannerTickNextEvict++ % 8u];
+            if (target->overridden) {
+                target->overridden = false;
+                g_routePlannerOverriddenCount.fetch_sub(1u, std::memory_order_release);
+            }
+            target->pktSock           = 0ULL;
+            target->savedTickInterval = 0.0f;
+        } else if (target->pktSock != pktAddr) {
+            target->savedTickInterval = 0.0f;
+        }
+        if (curTick > 0.0f && curTick <= 10.0f) {
+            target->savedTickInterval = curTick;
+        }
+        if (!target->overridden) {
+            g_routePlannerOverriddenCount.fetch_add(1u, std::memory_order_release);
+        }
+        target->pktSock    = pktAddr;
+        target->overridden = true;
     }
-    if (curTick > 0.0f && curTick <= 10.0f) {
-        target->savedTickInterval = curTick;
-    }
-    if (!target->overridden) {
-        g_routePlannerOverriddenCount.fetch_add(1u, std::memory_order_release);
-    }
-    target->pktSock    = pktAddr;
-    target->overridden = true;
-    ReleaseSRWLockExclusive(&g_routePlannerTickLock);
 
     (void)ru::seh::WriteFieldSafeNoProtect<float>(pktAddr + kOffPktSockTickInterval, 0.0f);
 }
@@ -892,27 +862,26 @@ void RestoreRoutePlannerTickInterval(uintptr_t pktAddr) noexcept {
     }
     float saved = 0.0f;
     bool found  = false;
-    AcquireSRWLockExclusive(&g_routePlannerTickLock);
-    for (auto& entry : g_routePlannerTickEntries) {
-        if (entry.pktSock == pktAddr && entry.overridden) {
-            saved            = entry.savedTickInterval;
-            entry.overridden = false;
-            g_routePlannerOverriddenCount.fetch_sub(1u, std::memory_order_release);
-            found            = true;
-            break;
+    {
+        ru::SrwExclusiveLock lock(g_routePlannerTickLock);
+        for (auto& entry : g_routePlannerTickEntries) {
+            if (entry.pktSock == pktAddr && entry.overridden) {
+                saved            = entry.savedTickInterval;
+                entry.overridden = false;
+                g_routePlannerOverriddenCount.fetch_sub(1u, std::memory_order_release);
+                found            = true;
+                break;
+            }
         }
     }
-    ReleaseSRWLockExclusive(&g_routePlannerTickLock);
     if (!found || saved <= 0.0f) {
         return;
     }
 
-    uint32_t rawBits = 0u;
-    if (!ru::seh::SafeReadU32(pktAddr + kOffPktSockTickInterval, rawBits)) {
+    float curTick = 0.0f;
+    if (!ru::seh::SafeReadF32(pktAddr + kOffPktSockTickInterval, curTick)) {
         return;
     }
-    float curTick = 0.0f;
-    std::memcpy(&curTick, &rawBits, sizeof(curTick));
     if (curTick == 0.0f) {
         (void)ru::seh::WriteFieldSafeNoProtect<float>(pktAddr + kOffPktSockTickInterval, saved);
     }
@@ -922,23 +891,18 @@ void __fastcall Hooked_PacketSocketUpdate(void* self, float seconds) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const uintptr_t pktAddr = reinterpret_cast<uintptr_t>(self);
     const LocalPacketSocketKind kind = ClassifyLocalPacketSocket(pktAddr);
-    if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
-        if (kind == LocalPacketSocketKind::PureLocal) {
-            if (!IsClientInGameState()) {
-                OverrideRoutePlannerTickInterval(pktAddr);
-            } else {
-                RestoreRoutePlannerTickInterval(pktAddr);
-            }
-        } else if (kind == LocalPacketSocketKind::RoutePlannerLocal) {
-            if (!IsClientInGameState() && HasOnlyLocalRoutePlannerPeers(pktAddr)) {
-                OverrideRoutePlannerTickInterval(pktAddr);
-            } else {
-                RestoreRoutePlannerTickInterval(pktAddr);
-            }
+    if (kind == LocalPacketSocketKind::PureLocal) {
+        if (!IsClientInGameState()) {
+            OverrideRoutePlannerTickInterval(pktAddr);
+        } else {
+            RestoreRoutePlannerTickInterval(pktAddr);
         }
-    } else if (kind == LocalPacketSocketKind::PureLocal ||
-               kind == LocalPacketSocketKind::RoutePlannerLocal) {
-        RestoreRoutePlannerTickInterval(pktAddr);
+    } else if (kind == LocalPacketSocketKind::RoutePlannerLocal) {
+        if (!IsClientInGameState() && HasOnlyLocalRoutePlannerPeers(pktAddr)) {
+            OverrideRoutePlannerTickInterval(pktAddr);
+        } else {
+            RestoreRoutePlannerTickInterval(pktAddr);
+        }
     }
     if (*g_packetSocketUpdateHook) {
         g_packetSocketUpdateHook->call<void>(self, seconds);
@@ -947,8 +911,7 @@ void __fastcall Hooked_PacketSocketUpdate(void* self, float seconds) {
 
 void __fastcall Hooked_StartTimeSync(void* self, double param1, double pingInterval) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
-    if (g_fastLoadingEnabled.load(std::memory_order_acquire) &&
-        IsLocalSocketConnectionPeer(reinterpret_cast<uintptr_t>(self))) {
+    if (IsLocalSocketConnectionPeer(reinterpret_cast<uintptr_t>(self))) {
         pingInterval = 0.0001;
     }
     if (*g_startTimeSyncHook) {
@@ -991,8 +954,7 @@ void __fastcall Hooked_MainWaitForServerJob(void* self) {
     const bool hasClient = ru::seh::SafeReadPtr(mainAddr + kOffMainClient, clientAddr) && ru::seh::IsPlausibleUserPtr(clientAddr);
     g_clientPtr.store(hasClient ? clientAddr : 0ULL, std::memory_order_release);
 
-    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
-        !g_handshakePumpHelpersVerified.load(std::memory_order_acquire) ||
+    if (!g_handshakePumpHelpersVerified.load(std::memory_order_acquire) ||
         !hasClient) {
         return;
     }
@@ -1076,30 +1038,17 @@ void __fastcall Hooked_MainWaitForServerJob(void* self) {
     (void)setThreadCtx(reinterpret_cast<void*>(clientCtx));
 }
 
-bool SafeReadF64Local(uintptr_t addr, double& out) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr) || addr > (ru::seh::kMaxUserAddr - sizeof(double))) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const double*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 void __fastcall Hooked_UpdateClockSkewMedian(void* self, double param2, double param3) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const uintptr_t peerAddr = reinterpret_cast<uintptr_t>(self);
-    if (g_fastLoadingEnabled.load(std::memory_order_acquire) &&
-        IsLocalSocketConnectionPeer(peerAddr)) {
+    if (IsLocalSocketConnectionPeer(peerAddr)) {
         uint8_t ready = 1u;
         if (ru::seh::SafeReadU8(peerAddr + kOffConnPeerSamplesReady, ready) && ready == 0u) {
             uintptr_t bufAddr = 0ULL;
             double sample = 0.0;
             if (ru::seh::SafeReadPtr(peerAddr + kOffConnPeerSampleBufPtr, bufAddr) &&
                 ru::seh::IsPlausibleUserPtr(bufAddr) &&
-                SafeReadF64Local(peerAddr + kOffConnPeerRttSample, sample) &&
+                ru::seh::SafeReadF64(peerAddr + kOffConnPeerRttSample, sample) &&
                 std::isfinite(sample)) {
                 bool allWritten = true;
                 for (size_t i = 0; i < 16u; ++i) {
@@ -1124,42 +1073,12 @@ void __fastcall Hooked_UpdateClockSkewMedian(void* self, double param2, double p
 // UiLoadingScreen Hold Removal & LoadingScreenHost Bundle Cache
 // ============================================================================
 
-bool CopySafeCstrBounded(uintptr_t addr, char* outBuf, size_t cap) noexcept {
-    if (!outBuf || cap == 0u) {
-        return false;
-    }
-    outBuf[0] = '\0';
-    if (!ru::seh::IsPlausibleUserPtr(addr)) {
-        return false;
-    }
-    __try {
-        const char* s = reinterpret_cast<const char*>(addr);
-        size_t i = 0u;
-        for (; i + 1u < cap; ++i) {
-            const char c = s[i];
-            if (c == '\0') {
-                break;
-            }
-            outBuf[i] = c;
-        }
-        outBuf[i] = '\0';
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        outBuf[0] = '\0';
-        return false;
-    }
-}
-
 bool IsLoadingScreenHostBundle(uintptr_t uiLoadAddr) noexcept {
-    uintptr_t namePtr = 0ULL;
-    if (!ru::seh::SafeReadPtr(uiLoadAddr + kOffUiLoadingBundleName, namePtr) || !ru::seh::IsPlausibleUserPtr(namePtr)) {
-        return false;
-    }
     char nameBuf[96]{};
-    if (!CopySafeCstrBounded(namePtr, nameBuf, sizeof(nameBuf))) {
+    if (!ru::seh::SafeReadCStrCopy(uiLoadAddr + kOffUiLoadingBundleName, nameBuf, sizeof(nameBuf))) {
         return false;
     }
-    return ContainsAsciiIgnoreCaseBounded(nameBuf, "LoadingScreenHost", sizeof(nameBuf));
+    return ru::mem::AsciiContainsIgnoreCase(nameBuf, "LoadingScreenHost");
 }
 
 void ClearUiLoadingHostCache() noexcept {
@@ -1169,8 +1088,7 @@ void ClearUiLoadingHostCache() noexcept {
 
 void OnUiLoadingUnmountMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
-    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
-        g_clientUnloadingLevel.load(std::memory_order_acquire)) {
+    if (g_clientUnloadingLevel.load(std::memory_order_acquire)) {
         return;
     }
     const uintptr_t uiLoadAddr = ctx.rbx;
@@ -1187,8 +1105,7 @@ void OnUiLoadingUnmountMid(SafetyHookContext& ctx) {
 void __fastcall Hooked_UiLoadingUpdate(void* self, float dt) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const uintptr_t sAddr = reinterpret_cast<uintptr_t>(self);
-    if (g_fastLoadingEnabled.load(std::memory_order_acquire) &&
-        g_uiLoadingHostCached.load(std::memory_order_acquire) &&
+    if (g_uiLoadingHostCached.load(std::memory_order_acquire) &&
         sAddr == g_uiLoadingHostObj.load(std::memory_order_acquire)) {
         uint32_t state = 0u;
         uint8_t wantShown = 0u;
@@ -1218,7 +1135,19 @@ void __fastcall Hooked_UiLoadingUpdate(void* self, float dt) {
     if (*g_uiLoadingUpdateHook) {
         g_uiLoadingUpdateHook->call<void>(self, dt);
     }
-    (void)ru::frostbite::RefreshLoadingMode();
+    uint32_t postState = 0u;
+    uint8_t postWantShown = 0u;
+    const bool havePost =
+        ru::seh::SafeReadU32(sAddr + kOffUiLoadingState, postState) &&
+        ru::seh::SafeReadU8(sAddr + kOffUiLoadingWantShown, postWantShown);
+    const uint32_t prevState = g_lastUiLoadingState.exchange(
+        havePost ? postState : 0xFFFFFFFFu, std::memory_order_acq_rel);
+    const uint8_t prevWant = g_lastUiLoadingWantShown.exchange(
+        havePost ? postWantShown : 0xFFu, std::memory_order_acq_rel);
+    if (!havePost || postState != 1u || postWantShown != 0u ||
+        postState != prevState || postWantShown != prevWant) {
+        (void)ru::frostbite::RefreshLoadingMode();
+    }
 }
 
 void __fastcall Hooked_UiLoadingFlushUnmount(void* self) {
@@ -1262,32 +1191,26 @@ void __fastcall Hooked_ClientUnloadLevel(void* self, void* a2, void* a3, void* a
 
 bool __fastcall Hooked_UiLoadingShow(void* self, bool immediate) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
-    if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
-        // Force ShowImmediate ([self + 0xC8] = 0.0f): getOverlayAlpha (0x1407AE010) renders 100%
-        // opaque on frame 1 and OnShown (0x1407B2E71) still waits for Scaleform visual readiness
-        // ([self + 0x118] == 1), removing the extra 300 ms State 4 timer wait.
-        immediate = true;
-    }
+    // Force ShowImmediate ([self + 0xC8] = 0.0f): getOverlayAlpha (0x1407AE010) renders 100%
+    // opaque on frame 1 and OnShown (0x1407B2E71) still waits for Scaleform visual readiness
+    // ([self + 0x118] == 1), removing the extra 300 ms State 4 timer wait.
+    immediate = true;
     return (*g_uiLoadingShowHook) ? g_uiLoadingShowHook->call<bool>(self, immediate) : false;
 }
 
 bool __fastcall Hooked_UiLoadingHide(void* self, bool immediate) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
-    if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
-        ru::state::SetOpaqueLoadingOverlayActive(false);
-        // Force HideImmediate ([self + 0xC8] = 0.0f): removes the 300 ms post-load State 6 hold
-        // after StreamingGateMgr has already finished and prevents %s_UiLoadingSp from unmounting
-        // synchronously 300 ms into live gameplay.
-        immediate = true;
-    }
+    ru::state::SetOpaqueLoadingOverlayActive(false);
+    // Force HideImmediate ([self + 0xC8] = 0.0f): removes the 300 ms post-load State 6 hold
+    // after StreamingGateMgr has already finished and prevents %s_UiLoadingSp from unmounting
+    // synchronously 300 ms into live gameplay.
+    immediate = true;
     return (*g_uiLoadingHideHook) ? g_uiLoadingHideHook->call<bool>(self, immediate) : false;
 }
 
 } // namespace
 
 void InstallLoadingFix(bool fastLoading) {
-    g_fastLoadingEnabled.store(fastLoading, std::memory_order_release);
-
     if (!fastLoading) {
         ru::frostbite::SetEngineLoadingOptEnabled(false);
         ru::state::SetLoadingBurstWindowActive(false);
@@ -1310,10 +1233,8 @@ void InstallLoadingFix(bool fastLoading) {
     }
 
     const bool turboGlobalsOk =
-        mem::IsMemoryReadable(kAddrGetUiSystemRef, sizeof(kSigGetUiSystemRef)) &&
-        mem::IsMemoryReadable(kAddrStreamingGateCheckRef, sizeof(kSigStreamingGateCheckRef)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrGetUiSystemRef), kSigGetUiSystemRef, sizeof(kSigGetUiSystemRef)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrStreamingGateCheckRef), kSigStreamingGateCheckRef, sizeof(kSigStreamingGateCheckRef)) == 0;
+        ru::mem::VerifyBytesEqual(kAddrGetUiSystemRef, kSigGetUiSystemRef, sizeof(kSigGetUiSystemRef)) &&
+        ru::mem::VerifyBytesEqual(kAddrStreamingGateCheckRef, kSigStreamingGateCheckRef, sizeof(kSigStreamingGateCheckRef));
     g_turboGlobalsVerified.store(turboGlobalsOk, std::memory_order_release);
 
     ru::frostbite::SetLoadingModeCallbacks(
@@ -1379,9 +1300,13 @@ void InstallLoadingFix(bool fastLoading) {
     // Group A4: Pipelined Server SubLevel loading (lookahead + same-tick pops)
     // ------------------------------------------------------------------------
     bool subLevelPipelineInstalled = false;
-    const bool reqSubLevelOk =
-        ru::hooks::VerifyFunctionPdata(kAddrRequestSubLevel, kAddrRequestSubLevelEnd, "LoadingFix(ServerSubLevel::request)", true) &&
-        ru::hooks::VerifyPrologueBytes(kAddrRequestSubLevel, kSigRequestSubLevel, sizeof(kSigRequestSubLevel), "LoadingFix(ServerSubLevel::request)");
+    const bool reqSubLevelOk = ru::hooks::VerifyFunctionPdataAndPrologue(
+        kAddrRequestSubLevel,
+        kAddrRequestSubLevelEnd,
+        kSigRequestSubLevel,
+        sizeof(kSigRequestSubLevel),
+        "LoadingFix(ServerSubLevel::request)",
+        true);
     g_requestSubLevelVerified.store(reqSubLevelOk, std::memory_order_release);
     if (reqSubLevelOk &&
         ru::hooks::VerifyFunctionPdata(kAddrServerSubLevelStep, kAddrServerSubLevelStepEnd, "LoadingFix(ServerSubLevel::step)", true)) {
@@ -1454,36 +1379,27 @@ void InstallLoadingFix(bool fastLoading) {
             kSigGameContextSetThread,
             sizeof(kSigGameContextSetThread),
             "LoadingFix(GameContext::setCurrentThreadContext)") &&
-        ru::hooks::VerifyFunctionPdata(
+        ru::hooks::VerifyFunctionPdataAndPrologue(
             kAddrEnginePeerUpdate,
             kAddrEnginePeerUpdateEnd,
-            "LoadingFix(EnginePeer::update)",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrEnginePeerUpdate,
             kSigEnginePeerUpdate,
             sizeof(kSigEnginePeerUpdate),
-            "LoadingFix(EnginePeer::update)") &&
-        ru::hooks::VerifyFunctionPdata(
+            "LoadingFix(EnginePeer::update)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(
             kAddrEnginePeerRecv,
             kAddrEnginePeerRecvEnd,
-            "LoadingFix(EnginePeer::receivePackets)",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrEnginePeerRecv,
             kSigEnginePeerRecv,
             sizeof(kSigEnginePeerRecv),
-            "LoadingFix(EnginePeer::receivePackets)") &&
-        ru::hooks::VerifyFunctionPdata(
+            "LoadingFix(EnginePeer::receivePackets)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(
             kAddrEnginePeerSendPulse,
             kAddrEnginePeerSendPulseEnd,
-            "LoadingFix(EnginePeer::sendPulse)",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrEnginePeerSendPulse,
             kSigEnginePeerSendPulse,
             sizeof(kSigEnginePeerSendPulse),
-            "LoadingFix(EnginePeer::sendPulse)");
+            "LoadingFix(EnginePeer::sendPulse)",
+            true);
     g_handshakePumpHelpersVerified.store(handshakePumpHelpersOk, std::memory_order_release);
     if (handshakePumpHelpersOk) {
         ru::hooks::HookTransaction txPump;
@@ -1513,26 +1429,28 @@ void InstallLoadingFix(bool fastLoading) {
     // ------------------------------------------------------------------------
     // Group C: UiLoadingScreen::show / ::hide 300 ms artificial hold removal
     // ------------------------------------------------------------------------
-    if (ru::hooks::VerifyFunctionPdata(kAddrUiLoadingShow, kAddrUiLoadingShowEnd, "LoadingFix(UiLoadingScreen::show)", true) &&
-        ru::hooks::VerifyFunctionPdata(kAddrUiLoadingHide, kAddrUiLoadingHideEnd, "LoadingFix(UiLoadingScreen::hide)", true) &&
-        mem::IsMemoryReadable(kAddrUiLoadingShow, kAddrUiLoadingShowEnd - kAddrUiLoadingShow) &&
-        mem::IsMemoryReadable(kAddrUiLoadingHide, kAddrUiLoadingHideEnd - kAddrUiLoadingHide) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrUiLoadingShow), kSigUiLoadingPrologue, sizeof(kSigUiLoadingPrologue)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrUiLoadingHide), kSigUiLoadingPrologue, sizeof(kSigUiLoadingPrologue)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrUiLoadingShowTimer), kSigUiLoadingHoldTimer, sizeof(kSigUiLoadingHoldTimer)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrUiLoadingHideTimer), kSigUiLoadingHoldTimer, sizeof(kSigUiLoadingHoldTimer)) == 0) {
+    if (ru::mem::VerifyBytesEqual(kAddrUiLoadingShowTimer, kSigUiLoadingHoldTimer, sizeof(kSigUiLoadingHoldTimer)) &&
+        ru::mem::VerifyBytesEqual(kAddrUiLoadingHideTimer, kSigUiLoadingHoldTimer, sizeof(kSigUiLoadingHoldTimer))) {
         ru::hooks::HookTransaction txC;
         txC.SetDrainCounter(&g_activeHookCalls, 200);
-        if (txC.AddInline(
+        if (txC.AddInlineVerified(
                 g_uiLoadingShowHook,
                 kAddrUiLoadingShow,
+                kAddrUiLoadingShowEnd,
+                kSigUiLoadingPrologue,
+                sizeof(kSigUiLoadingPrologue),
                 reinterpret_cast<void*>(&Hooked_UiLoadingShow),
-                "LoadingFix(UiLoadingScreen::show)") &&
-            txC.AddInline(
+                "LoadingFix(UiLoadingScreen::show)",
+                true) &&
+            txC.AddInlineVerified(
                 g_uiLoadingHideHook,
                 kAddrUiLoadingHide,
+                kAddrUiLoadingHideEnd,
+                kSigUiLoadingPrologue,
+                sizeof(kSigUiLoadingPrologue),
                 reinterpret_cast<void*>(&Hooked_UiLoadingHide),
-                "LoadingFix(UiLoadingScreen::hide)")) {
+                "LoadingFix(UiLoadingScreen::hide)",
+                true)) {
             txC.Commit();
             ++installedGroupCount;
         } else {
@@ -1546,17 +1464,13 @@ void InstallLoadingFix(bool fastLoading) {
     // Group C2: UiLoadingScreen LoadingScreenHost bundle cache
     // ------------------------------------------------------------------------
     bool hostCacheInstalled = false;
-    const bool unmountCompAsyncOk =
-        ru::hooks::VerifyFunctionPdata(
-            kAddrUnmountCompartmentAsync,
-            kAddrUnmountCompartmentAsyncEnd,
-            "LoadingFix(ResourceManager::unmountCompartmentAsync)",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrUnmountCompartmentAsync,
-            kSigUnmountCompartmentAsync,
-            sizeof(kSigUnmountCompartmentAsync),
-            "LoadingFix(ResourceManager::unmountCompartmentAsync)");
+    const bool unmountCompAsyncOk = ru::hooks::VerifyFunctionPdataAndPrologue(
+        kAddrUnmountCompartmentAsync,
+        kAddrUnmountCompartmentAsyncEnd,
+        kSigUnmountCompartmentAsync,
+        sizeof(kSigUnmountCompartmentAsync),
+        "LoadingFix(ResourceManager::unmountCompartmentAsync)",
+        true);
     g_unmountCompAsyncVerified.store(unmountCompAsyncOk, std::memory_order_release);
     if (unmountCompAsyncOk) {
         ru::hooks::HookTransaction txC2;

@@ -563,14 +563,7 @@ void OnOriginRichPresenceCooldownMid(SafetyHookContext& ctx) {
 // ============================================================================
 
 constexpr wchar_t  kBlazeRedirectorHost[]  = L"gosredirector.ea.com";
-constexpr uint16_t kBlazeRedirectorPort    = 42127u;
 constexpr uint16_t kBlazeRedirectorPortNbo = 0x8FA4u; // htons(42127)
-
-struct RedirectorProbeContext {
-    std::atomic<LONG> refCount{1}; // Held by submitted TP_WORK
-    std::atomic<bool> cancelled{false};
-    std::atomic<bool> finished{false};
-};
 
 SRWLOCK g_redirectorStateLock = SRWLOCK_INIT;
 char    g_customRedirectorIp[64]{};
@@ -807,9 +800,9 @@ bool EvaluateAddrInfoNode(
     return false;
 }
 
-void ProbeCustomBlazeRedirector(const RedirectorProbeContext& ctx) noexcept {
+void ProbeCustomBlazeRedirector() noexcept {
     Ws2Api ws2;
-    if (!ws2.Init() || ctx.cancelled.load(std::memory_order_acquire)) {
+    if (!ws2.Init()) {
         return;
     }
 
@@ -830,9 +823,6 @@ void ProbeCustomBlazeRedirector(const RedirectorProbeContext& ctx) noexcept {
     bool foundActive = false;
 
     for (const ADDRINFOW* ai = head; ai != nullptr; ai = ai->ai_next) {
-        if (ctx.cancelled.load(std::memory_order_acquire)) {
-            break;
-        }
         if (EvaluateAddrInfoNode(
                 ai,
                 ws2,
@@ -845,10 +835,6 @@ void ProbeCustomBlazeRedirector(const RedirectorProbeContext& ctx) noexcept {
         }
     }
     ws2.freeAddrInfoW(head);
-
-    if (ctx.cancelled.load(std::memory_order_acquire)) {
-        return;
-    }
 
     if (foundActive) {
         {
@@ -874,23 +860,10 @@ void ProbeCustomBlazeRedirector(const RedirectorProbeContext& ctx) noexcept {
 
 VOID CALLBACK DetectCustomRedirectorWorkCallback(
     PTP_CALLBACK_INSTANCE /*instance*/,
-    PVOID context,
+    PVOID /*context*/,
     PTP_WORK /*work*/) {
-    auto* ctx = static_cast<RedirectorProbeContext*>(context);
-    if (!ctx) {
-        return;
-    }
-
-    if (!ctx->cancelled.load(std::memory_order_acquire)) {
-        ProbeCustomBlazeRedirector(*ctx);
-    }
-
-    // Mark finished after all LoadLibraryW / FreeLibrary / Winsock calls return.
-    ctx->finished.store(true, std::memory_order_release);
+    ProbeCustomBlazeRedirector();
     g_redirectorProbeCompleted.store(true, std::memory_order_release);
-    if (ctx->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        delete ctx;
-    }
 }
 
 void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventView* ev) {
@@ -1171,9 +1144,8 @@ void InstallOnlineNetworkFix() {
         0xE8, 0xF6, 0x38, 0x9E, 0xFF,
     };
 
-    if (!mem::IsMemoryReadable(kVtableClientPresence, 0x30) ||
-        !mem::IsMemoryReadable(kAddrClientPresenceSkipBlock, sizeof(kExpectedSkipBlockBytes))) {
-        log::Warn("OnlineNetworkFix: ClientPresenceEntity vtable or SkipSignIn code page is not readable; skipping hook.");
+    if (!mem::IsMemoryReadable(kVtableClientPresence, 0x30)) {
+        log::Warn("OnlineNetworkFix: ClientPresenceEntity vtable page is not readable; skipping hook.");
         return;
     }
 
@@ -1187,10 +1159,10 @@ void InstallOnlineNetworkFix() {
         return;
     }
 
-    if (std::memcmp(
-            reinterpret_cast<const void*>(kAddrClientPresenceSkipBlock),
+    if (!ru::mem::VerifyBytesEqual(
+            kAddrClientPresenceSkipBlock,
             kExpectedSkipBlockBytes,
-            sizeof(kExpectedSkipBlockBytes)) != 0) {
+            sizeof(kExpectedSkipBlockBytes))) {
         log::Warn(
             "OnlineNetworkFix: SkipSignIn signature mismatch at 0x%llX; skipping hook.",
             static_cast<unsigned long long>(kAddrClientPresenceSkipBlock));
@@ -1225,15 +1197,12 @@ void InstallOnlineNetworkFix() {
 
         // Launch non-blocking redirector detection on the Windows threadpool (outside DllMain /
         // LdrpLoaderLock) so custom Blaze redirectors (local or remote) keep boot sign-in active.
-        if (auto* ctx = new (std::nothrow) RedirectorProbeContext{}) {
-            if (PTP_WORK work = CreateThreadpoolWork(&DetectCustomRedirectorWorkCallback, ctx, nullptr)) {
-                g_redirectorProbeStarted.store(true, std::memory_order_release);
-                SubmitThreadpoolWork(work);
-                CloseThreadpoolWork(work);
-            } else {
-                delete ctx;
-                log::Warn("OnlineNetworkFix: CreateThreadpoolWork failed (err=%lu); defaulting to Blaze skip.", GetLastError());
-            }
+        if (PTP_WORK work = CreateThreadpoolWork(&DetectCustomRedirectorWorkCallback, nullptr, nullptr)) {
+            g_redirectorProbeStarted.store(true, std::memory_order_release);
+            SubmitThreadpoolWork(work);
+            CloseThreadpoolWork(work);
+        } else {
+            log::Warn("OnlineNetworkFix: CreateThreadpoolWork failed (err=%lu); defaulting to Blaze skip.", GetLastError());
         }
 
         log::Debug(

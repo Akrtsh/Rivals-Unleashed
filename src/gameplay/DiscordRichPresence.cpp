@@ -4,6 +4,7 @@
 #include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -164,9 +165,10 @@ void PublishRichPresenceStatus(std::string_view rawText) noexcept {
         return;
     }
 
-    AcquireSRWLockExclusive(&g_cachedStatusLock);
-    *g_cachedStatus = clamped;
-    ReleaseSRWLockExclusive(&g_cachedStatusLock);
+    {
+        ru::SrwExclusiveLock lock(g_cachedStatusLock);
+        *g_cachedStatus = clamped;
+    }
 
     if (g_enabled.load(std::memory_order_acquire)) {
         g_ipcClient->SetStatus(clamped);
@@ -175,9 +177,10 @@ void PublishRichPresenceStatus(std::string_view rawText) noexcept {
 
 bool StartIpcWithCachedStatusLocked() noexcept {
     std::string initialStatus;
-    AcquireSRWLockShared(&g_cachedStatusLock);
-    initialStatus = *g_cachedStatus;
-    ReleaseSRWLockShared(&g_cachedStatusLock);
+    {
+        ru::SrwSharedLock lock(g_cachedStatusLock);
+        initialStatus = *g_cachedStatus;
+    }
 
     DiscordIpcConfig ipcCfg{};
     ipcCfg.clientId = g_clientId->empty() ? kDefaultDiscordClientId : g_clientId->c_str();
@@ -193,9 +196,10 @@ bool StartIpcWithCachedStatusLocked() noexcept {
     g_enabled.store(true, std::memory_order_release);
 
     std::string latestStatus;
-    AcquireSRWLockShared(&g_cachedStatusLock);
-    latestStatus = *g_cachedStatus;
-    ReleaseSRWLockShared(&g_cachedStatusLock);
+    {
+        ru::SrwSharedLock lock(g_cachedStatusLock);
+        latestStatus = *g_cachedStatus;
+    }
 
     if (!latestStatus.empty() && latestStatus != initialStatus) {
         g_ipcClient->SetStatus(latestStatus);
@@ -365,14 +369,13 @@ bool SafeCopyRichPresenceState(const NativeRichPresenceState* src, NativeRichPre
 
 std::string LookupCachedCarSid(uint32_t vehicleContextId) {
     std::string result = kFallbackCarRpSid;
-    AcquireSRWLockShared(&g_carMapLock);
+    ru::SrwSharedLock lock(g_carMapLock);
     for (const CarMapEntry& entry : *g_carMapCache) {
         if (entry.vehicleContextId == vehicleContextId) {
             result = entry.sid;
             break;
         }
     }
-    ReleaseSRWLockShared(&g_carMapLock);
     return result;
 }
 
@@ -499,9 +502,8 @@ void __fastcall Hooked_SetRichPresenceCarMap(void* onlineWrapper, const void* ca
 
     std::vector<CarMapEntry> parsed;
     if (ReadCarMapEntriesSeh(carMap, parsed)) {
-        AcquireSRWLockExclusive(&g_carMapLock);
+        ru::SrwExclusiveLock lock(g_carMapLock);
         *g_carMapCache = std::move(parsed);
-        ReleaseSRWLockExclusive(&g_carMapLock);
     } else {
         ru::seh::ReportFaultOnce(g_faultCarMapWalk);
     }
@@ -568,31 +570,20 @@ bool VerifyLocLookupWithHookTolerance() noexcept {
 }
 
 void ShutdownDiscordRichPresence() noexcept {
-    AcquireSRWLockExclusive(&g_toggleLock);
+    ru::SrwExclusiveLock lock(g_toggleLock);
     g_shuttingDown.store(true, std::memory_order_release);
     g_enabled.store(false, std::memory_order_release);
     g_ipcClient->Stop();
-    ReleaseSRWLockExclusive(&g_toggleLock);
 }
 
 void SetDiscordRichPresenceEnabled(bool enabled) noexcept {
-    AcquireSRWLockExclusive(&g_toggleLock);
+    ru::SrwExclusiveLock lock(g_toggleLock);
 
     if (g_shuttingDown.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_toggleLock);
-        return;
-    }
-
-    if (!g_installed.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_toggleLock);
-        if (enabled) {
-            ru::log::Warn("DiscordRichPresence: cannot enable live because hooks are not installed.");
-        }
         return;
     }
 
     if (enabled == g_enabled.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_toggleLock);
         return;
     }
 
@@ -607,8 +598,6 @@ void SetDiscordRichPresenceEnabled(bool enabled) noexcept {
         g_ipcClient->Stop();
         ru::log::Info("DiscordRichPresence: disabled live (activity cleared, IPC stopped).");
     }
-
-    ReleaseSRWLockExclusive(&g_toggleLock);
 }
 
 } // namespace
@@ -701,9 +690,11 @@ void InstallDiscordRichPresence(bool enabled, const char* clientIdOverride) noex
     });
 
     if (enabled) {
-        AcquireSRWLockExclusive(&g_toggleLock);
-        const bool started = StartIpcWithCachedStatusLocked();
-        ReleaseSRWLockExclusive(&g_toggleLock);
+        bool started = false;
+        {
+            ru::SrwExclusiveLock lock(g_toggleLock);
+            started = StartIpcWithCachedStatusLocked();
+        }
 
         if (started) {
             ru::log::Debug(

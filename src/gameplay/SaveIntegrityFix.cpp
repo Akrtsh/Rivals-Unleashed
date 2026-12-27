@@ -780,16 +780,14 @@ bool PopPendingSave(QueuedSaveRequest& outReq) {
     if (g_pendingSaveCount.load(std::memory_order_acquire) == 0u) {
         return false;
     }
-    AcquireSRWLockExclusive(&g_queueLock);
+    ru::SrwExclusiveLock lock(g_queueLock);
     if (g_pendingSaves->empty()) {
         g_pendingSaveCount.store(0u, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_queueLock);
         return false;
     }
     outReq = std::move(g_pendingSaves->front());
     g_pendingSaves->pop_front();
     g_pendingSaveCount.store(g_pendingSaves->size(), std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_queueLock);
     return true;
 }
 
@@ -800,6 +798,16 @@ bool HasPendingSaves() noexcept {
 // Forward declarations for synchronous fallback during destructor/thread-creation failure.
 bool __fastcall Hooked_WriteHeaderAndBody(void* self, const char* slotName, const SaveBuf* headerBuf, const SaveBuf* bodyBuf);
 bool __fastcall Hooked_WriteProfileBlob(void* self, const char* slotName, const SaveBuf* profileBuf);
+
+void FreeAndClearActiveSaveBufs(uint8_t* mgrBytes) noexcept {
+    for (ptrdiff_t off : {kOffHeaderBuf, kOffBodyBuf, kOffProfileBuf}) {
+        auto* buf = reinterpret_cast<SaveBuf*>(mgrBytes + off);
+        FreeFrostbiteSaveBuffer(buf->ptr);
+        buf->ptr  = nullptr;
+        buf->size = 0u;
+    }
+    *(mgrBytes + kOffIsSaving) = 0u;
+}
 
 void HandleNullSaveThreadFallback(void* memCardMgr, const char* slotPtr) {
     if (!memCardMgr) {
@@ -819,16 +827,7 @@ void HandleNullSaveThreadFallback(void* memCardMgr, const char* slotPtr) {
         ok = Hooked_WriteProfileBlob(memCardMgr, slotPtr, prof);
     }
     *reinterpret_cast<uint32_t*>(mgrBytes + kOffSaveErrorCode) = ok ? 0u : 1u;
-    FreeFrostbiteSaveBuffer(hdr->ptr);
-    FreeFrostbiteSaveBuffer(body->ptr);
-    FreeFrostbiteSaveBuffer(prof->ptr);
-    hdr->ptr = nullptr;
-    hdr->size = 0;
-    body->ptr = nullptr;
-    body->size = 0;
-    prof->ptr = nullptr;
-    prof->size = 0;
-    *(mgrBytes + kOffIsSaving) = 0u;
+    FreeAndClearActiveSaveBufs(mgrBytes);
 }
 
 bool DispatchQueuedSaveToVanilla(void* memCardMgr, const QueuedSaveRequest& req) {
@@ -900,19 +899,7 @@ void DrainActiveAndQueuedSaves(void* memCardMgr, bool forDestructor) {
                     log::Warn("SaveIntegrityFix: SaveThread still active during destructor drain; leaving active buffers intact.");
                     break;
                 }
-                auto* hdr  = reinterpret_cast<SaveBuf*>(base + kOffHeaderBuf);
-                auto* body = reinterpret_cast<SaveBuf*>(base + kOffBodyBuf);
-                auto* prof = reinterpret_cast<SaveBuf*>(base + kOffProfileBuf);
-                FreeFrostbiteSaveBuffer(hdr->ptr);
-                FreeFrostbiteSaveBuffer(body->ptr);
-                FreeFrostbiteSaveBuffer(prof->ptr);
-                hdr->ptr = nullptr;
-                hdr->size = 0;
-                body->ptr = nullptr;
-                body->size = 0;
-                prof->ptr = nullptr;
-                prof->size = 0;
-                *(base + kOffIsSaving) = 0u;
+                FreeAndClearActiveSaveBufs(base);
             } else if (origUpdate) {
                 origUpdate(memCardMgr);
             }
@@ -1201,11 +1188,12 @@ void __fastcall Hooked_OnMessage(void* listener, const void* msg) {
             req.profileSize = *reinterpret_cast<const uint64_t*>(msgBytes + 0xC8);
 
             size_t depth = 0;
-            AcquireSRWLockExclusive(&g_queueLock);
-            g_pendingSaves->push_back(std::move(req));
-            depth = g_pendingSaves->size();
-            g_pendingSaveCount.store(depth, std::memory_order_release);
-            ReleaseSRWLockExclusive(&g_queueLock);
+            {
+                ru::SrwExclusiveLock lock(g_queueLock);
+                g_pendingSaves->push_back(std::move(req));
+                depth = g_pendingSaves->size();
+                g_pendingSaveCount.store(depth, std::memory_order_release);
+            }
 
             log::Debug(
                 "SaveIntegrityFix: queued overlapping save request id=%u slot='%s' while SaveThread active (queue=%zu).",

@@ -5,6 +5,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/Types.h"
 
@@ -32,8 +33,6 @@ constexpr uintptr_t kAddrClientUpdateBegin  = 0x140281470ULL;
 constexpr uintptr_t kAddrClientUpdateEnd    = 0x140281D07ULL;
 constexpr uintptr_t kAddrMenuInputGateSite  = 0x140281A52ULL;
 constexpr uintptr_t kAddrMenuInputCallSite  = 0x140281A5FULL;
-constexpr uintptr_t kGlobalMenuRootPtr      = 0x141D9ECF0ULL;
-constexpr uintptr_t kVtableMenuRootWidget   = 0x1415BE8A0ULL;
 
 constexpr uint8_t kSigMenuInputGate[13] = {
     0x48, 0x8B, 0x43, 0x50,
@@ -64,12 +63,7 @@ ru::NoDestruct<SafetyHookMid> g_uiInputRepeatMidHook{};
 
 void OnMenuRenderRateInput(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeMenuInputCalls);
-    uintptr_t menuRoot = 0ULL;
-    uintptr_t menuVft  = 0ULL;
-    if (ru::seh::SafeReadPtr(kGlobalMenuRootPtr, menuRoot) &&
-        ru::seh::IsPlausibleUserPtr(menuRoot) &&
-        ru::seh::SafeReadPtr(menuRoot, menuVft) &&
-        menuVft == kVtableMenuRootWidget) {
+    if (ru::state::IsMenuRootActive()) {
         ctx.rip = kAddrMenuInputCallSite;
     }
 }
@@ -101,28 +95,6 @@ void OnUiInputRepeatCadence(SafetyHookContext& ctx) {
     ctx.rip = kAddrUiRepeatResumeSite;
 }
 
-bool TryInstallVerifiedMidHook(
-    uintptr_t targetAddr,
-    uintptr_t expectedBegin,
-    uintptr_t expectedEnd,
-    safetyhook::MidHookFn callback,
-    ru::NoDestruct<SafetyHookMid>& outHook,
-    const char* label) noexcept {
-    if (!ru::mem::IsMemoryReadable(targetAddr, 16) ||
-        !ru::hooks::VerifyFunctionPdataContaining(targetAddr, expectedBegin, expectedEnd, label, true)) {
-        ru::log::Warn("MenuInputFix: %s (0x%llX) failed .pdata verification; skipping.",
-                      label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activeMenuInputCalls, 200);
-    if (!tx.AddMid(outHook, targetAddr, callback, label)) {
-        return false;
-    }
-    tx.Commit();
-    return true;
-}
-
 } // namespace
 
 void InstallMenuInputFix() noexcept {
@@ -130,32 +102,38 @@ void InstallMenuInputFix() noexcept {
         return;
     }
 
-    if (ru::hooks::VerifyPrologueBytes(
-            kAddrMenuInputGateSite,
-            kSigMenuInputGate,
-            sizeof(kSigMenuInputGate),
-            "Client::update(MenuRenderRateInput)")) {
-        TryInstallVerifiedMidHook(
-            kAddrMenuInputGateSite,
-            kAddrClientUpdateBegin,
-            kAddrClientUpdateEnd,
-            &OnMenuRenderRateInput,
-            g_menuRenderRateInputMidHook,
-            "Client::update(MenuRenderRateInput)");
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeMenuInputCalls, 200);
+        if (tx.AddMidInFunctionVerified(
+                g_menuRenderRateInputMidHook,
+                kAddrMenuInputGateSite,
+                kAddrClientUpdateBegin,
+                kAddrClientUpdateEnd,
+                kSigMenuInputGate,
+                sizeof(kSigMenuInputGate),
+                &OnMenuRenderRateInput,
+                "Client::update(MenuRenderRateInput)",
+                true)) {
+            tx.Commit();
+        }
     }
 
-    if (ru::hooks::VerifyPrologueBytes(
-            kAddrUiRepeatResetSite,
-            kSigUiRepeatReset,
-            sizeof(kSigUiRepeatReset),
-            "UIInputManager::updateActions(RepeatCadence)")) {
-        TryInstallVerifiedMidHook(
-            kAddrUiRepeatResetSite,
-            kAddrUiInputActionsBegin,
-            kAddrUiInputActionsEnd,
-            &OnUiInputRepeatCadence,
-            g_uiInputRepeatMidHook,
-            "UIInputManager::updateActions(RepeatCadence)");
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeMenuInputCalls, 200);
+        if (tx.AddMidInFunctionVerified(
+                g_uiInputRepeatMidHook,
+                kAddrUiRepeatResetSite,
+                kAddrUiInputActionsBegin,
+                kAddrUiInputActionsEnd,
+                kSigUiRepeatReset,
+                sizeof(kSigUiRepeatReset),
+                &OnUiInputRepeatCadence,
+                "UIInputManager::updateActions(RepeatCadence)",
+                true)) {
+            tx.Commit();
+        }
     }
 
     ru::log::Debug(

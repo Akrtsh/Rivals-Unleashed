@@ -110,10 +110,7 @@ constexpr int32_t kShiftStateCoastingInGear      = 13;
 
 constexpr uintptr_t kAddrPadRumbleSingletonPtr   = 0x141D037E8ULL;
 constexpr uintptr_t kAddrLocalPlayerVehiclePtr   = ru::frostbite::kGlobalLocalPlayerVehicle;
-constexpr uintptr_t kAddrCachedClientSettingsPtr = 0x141A4A8D0ULL; // ClientSettings* (+0x84 = PCGamepadDeadZoneCenter)
-constexpr uintptr_t kAddrProfileOptionsMgrPtr    = ru::frostbite::kGlobalProfileOptionsManager; // ProfileOptionsManager* (+0xD0 = GstInput)
-constexpr uintptr_t kAddrProfileOptionGetFloat   = 0x1402A15B0ULL; // ProfileOptionsCategory::getFloat
-constexpr uintptr_t kAddrProfileOptionGetFloatEnd = 0x1402A166CULL;
+constexpr uintptr_t kAddrCachedClientSettingsPtr = ru::frostbite::kCachedClientSettingsAddr; // ClientSettings* (+0x84 = PCGamepadDeadZoneCenter)
 
 // fb::PadRumble::addRumble (.pdata 0x14033A9B0..0x14033A9F4):
 // At 0x14033A9D5 xmm0 is zeroed (`xorps xmm0, xmm0`) and untouched until 0x14033A9EC loads
@@ -140,10 +137,6 @@ constexpr uint8_t kSigVehicleContinuousRumble[11] = {
 };
 constexpr uint8_t kSigXInputSetStateThunk[6] = {
     0xFF, 0x25, 0x60, 0xF1, 0x69, 0x00              // jmp qword ptr [0x1413AB148]
-};
-constexpr uint8_t kSigProfileOptionGetFloat[16] = {
-    0x40, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0xC7,
-    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
 };
 
 constexpr uint32_t kMaxXInputUsers = 4;
@@ -172,7 +165,6 @@ using PfnRoGetActivationFactory = HRESULT(WINAPI*)(
     void** factory);
 
 using PfnXInputSetState = DWORD(WINAPI*)(DWORD dwUserIndex, XInputVibration* pVibration);
-using PfnProfileOptionGetFloat = float(__fastcall*)(void* catMap, const char* key, float fallback);
 
 PfnRoInitialize                 g_pfnRoInitialize                 = nullptr;
 PfnWindowsCreateStringReference g_pfnWindowsCreateStringReference = nullptr;
@@ -184,9 +176,9 @@ ru::NoDestruct<SafetyHookInline>   g_vehicleContinuousRumbleHook{};
 
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_enabled{true};
+std::atomic<bool> g_muteRumbleOnKeyboard{true};
 std::atomic<bool> g_wgiReady{false};
 std::atomic<bool> g_gamepadsDirty{true};
-std::atomic<bool> g_iatPatched{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<bool> g_slot0Connected{false};
 std::atomic<ULONGLONG> g_slot0LastSeenMs{0};
@@ -222,7 +214,6 @@ PadVibrationCache   g_vibCache[kMaxXInputUsers]{};
 PendingWgiVibration g_pendingVib[kMaxXInputUsers]{};
 std::atomic<bool> g_pauseXInputSilenced[kMaxXInputUsers]{};
 std::atomic<bool> g_pauseTelemetryCleared{false};
-std::atomic<bool> g_profileGetFloatVerified{false};
 
 // Async WGI vibration worker state (keeps WinRT COM / HID / Bluetooth put_Vibration off the main thread).
 SRWLOCK               g_wgiWorkerLock = SRWLOCK_INIT;
@@ -235,12 +226,11 @@ std::atomic<uint32_t> g_cachedDeadzoneBits{0x3E6147AEu}; // 0.22f IEEE-754
 std::atomic<ULONGLONG> g_cachedDeadzoneMs{0};
 
 void WakeWgiWorker() noexcept {
-    AcquireSRWLockShared(&g_wgiWorkerLock);
+    ru::SrwSharedLock lock(g_wgiWorkerLock);
     HANDLE ev = g_wgiWorkerEvent;
     if (ev != nullptr) {
         SetEvent(ev);
     }
-    ReleaseSRWLockShared(&g_wgiWorkerLock);
 }
 
 // Immortal, heap-free COM/WinRT event handler for GamepadAdded / GamepadRemoved
@@ -553,29 +543,14 @@ float ReadGameStickDeadzoneCenterSeh() noexcept {
         dz = Clamp01(csDz);
     }
 
-    if (g_profileGetFloatVerified.load(std::memory_order_acquire)) {
-        // Validate ProfileOptionsManager and GstInput hash-table header BEFORE calling
-        // ProfileOptionsCategory::getFloat (acquires CS; SEH unwind skips unlock under /EHs).
-        uintptr_t profileMgrAddr = 0;
-        if (ru::seh::SafeReadPtr(kAddrProfileOptionsMgrPtr, profileMgrAddr) &&
-            ru::seh::IsPlausibleAlignedPtr(profileMgrAddr, 8u)) {
-            const uintptr_t gstInputAddr = profileMgrAddr + 0xD0ULL; // Category 2 = GstInput (0x10 + 2*0x60)
-            uintptr_t bucketsPtr = 0;
-            uint32_t bucketCount = 0;
-            if (ru::seh::SafeReadPtr(gstInputAddr + 0x38ULL, bucketsPtr) &&
-                ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) &&
-                ru::seh::SafeReadU32(gstInputAddr + 0x40ULL, bucketCount) &&
-                bucketCount > 0u && bucketCount <= 65536u) {
-                const auto getFloat = reinterpret_cast<PfnProfileOptionGetFloat>(kAddrProfileOptionGetFloat);
-                const float profDz = getFloat(
-                    reinterpret_cast<void*>(gstInputAddr),
-                    "DeadzoneCenter",
-                    dz);
-                if (std::isfinite(profDz)) {
-                    dz = Clamp01(profDz);
-                }
-            }
-        }
+    float profDz = dz;
+    if (ru::frostbite::QueryProfileOptionFloatSeh(
+            ru::frostbite::kOffProfileOptionsGstInput,
+            "DeadzoneCenter",
+            dz,
+            profDz) &&
+        std::isfinite(profDz)) {
+        dz = Clamp01(profDz);
     }
     return dz;
 }
@@ -751,10 +726,11 @@ bool InitializeWinRtGamepadStatics() noexcept {
     (void)statics->add_GamepadAdded(&g_gamepadAddedHandler, &addedToken);
     (void)statics->add_GamepadRemoved(&g_gamepadRemovedHandler, &removedToken);
 
-    AcquireSRWLockExclusive(&g_wgiLock);
-    g_gamepadStatics = statics;
-    g_gamepadsDirty.store(true, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_wgiLock);
+    {
+        ru::SrwExclusiveLock lock(g_wgiLock);
+        g_gamepadStatics = statics;
+        g_gamepadsDirty.store(true, std::memory_order_release);
+    }
 
     g_wgiReady.store(true, std::memory_order_release);
     return true;
@@ -764,10 +740,8 @@ bool EnsureWinRtGamepadStaticsInitialized() noexcept {
     if (g_wgiReady.load(std::memory_order_acquire)) {
         return true;
     }
-    AcquireSRWLockExclusive(&g_wgiInitLock);
-    const bool ready = g_wgiReady.load(std::memory_order_acquire) || InitializeWinRtGamepadStatics();
-    ReleaseSRWLockExclusive(&g_wgiInitLock);
-    return ready;
+    ru::SrwExclusiveLock lock(g_wgiInitLock);
+    return g_wgiReady.load(std::memory_order_acquire) || InitializeWinRtGamepadStatics();
 }
 
 bool IsSlot0Connected(ULONGLONG nowMs) noexcept {
@@ -794,80 +768,76 @@ ABI::Windows::Gaming::Input::IGamepad* AcquireWgiGamepadForSlot(
     const bool slot0Connected = IsSlot0Connected(nowMs);
     bool needRefresh = g_gamepadsDirty.load(std::memory_order_acquire);
     if (!needRefresh) {
-        AcquireSRWLockShared(&g_wgiLock);
+        ru::SrwSharedLock lock(g_wgiLock);
         if (g_cachedGamepadCount == 0 && (nowMs - g_lastEmptyPollTick) >= 1500ULL) {
             needRefresh = true;
         } else if (userIndex < g_cachedGamepadCount && g_cachedGamepads[userIndex] != nullptr) {
             ABI::Windows::Gaming::Input::IGamepad* pad = g_cachedGamepads[userIndex];
             pad->AddRef();
-            ReleaseSRWLockShared(&g_wgiLock);
             return pad;
         } else if (userIndex > 0 && g_cachedGamepadCount == 1 && g_cachedGamepads[0] != nullptr && !slot0Connected) {
             ABI::Windows::Gaming::Input::IGamepad* pad = g_cachedGamepads[0];
             pad->AddRef();
-            ReleaseSRWLockShared(&g_wgiLock);
             return pad;
         } else {
-            ReleaseSRWLockShared(&g_wgiLock);
             return nullptr;
         }
-        ReleaseSRWLockShared(&g_wgiLock);
     }
 
     bool refreshed = false;
-    AcquireSRWLockExclusive(&g_wgiLock);
-    if (g_gamepadStatics != nullptr) {
-        refreshed = true;
-        g_gamepadsDirty.store(false, std::memory_order_release);
-        for (uint32_t i = 0; i < kMaxXInputUsers; ++i) {
-            if (g_cachedGamepads[i] != nullptr) {
-                g_cachedGamepads[i]->Release();
-                g_cachedGamepads[i] = nullptr;
-            }
-        }
-        g_cachedGamepadCount = 0;
-
-        ABI::Windows::Foundation::Collections::IVectorView<
-            ABI::Windows::Gaming::Input::Gamepad*>* view = nullptr;
-        const HRESULT hrView = g_gamepadStatics->get_Gamepads(&view);
-        if (SUCCEEDED(hrView) && view != nullptr) {
-            unsigned int count = 0;
-            if (SUCCEEDED(view->get_Size(&count)) && count > 0) {
-                const uint32_t limit = count < kMaxXInputUsers ? count : kMaxXInputUsers;
-                for (uint32_t i = 0; i < limit; ++i) {
-                    ABI::Windows::Gaming::Input::IGamepad* item = nullptr;
-                    if (SUCCEEDED(view->GetAt(i, &item)) && item != nullptr) {
-                        g_cachedGamepads[g_cachedGamepadCount++] = item;
-                    }
+    ABI::Windows::Gaming::Input::IGamepad* result = nullptr;
+    {
+        ru::SrwExclusiveLock lock(g_wgiLock);
+        if (g_gamepadStatics != nullptr) {
+            refreshed = true;
+            g_gamepadsDirty.store(false, std::memory_order_release);
+            for (uint32_t i = 0; i < kMaxXInputUsers; ++i) {
+                if (g_cachedGamepads[i] != nullptr) {
+                    g_cachedGamepads[i]->Release();
+                    g_cachedGamepads[i] = nullptr;
                 }
             }
-            view->Release();
-        }
-        if (g_cachedGamepadCount == 0) {
-            g_lastEmptyPollTick = nowMs;
-        }
-        g_cachedGamepadCountAtomic.store(g_cachedGamepadCount, std::memory_order_release);
-    }
+            g_cachedGamepadCount = 0;
 
-    ABI::Windows::Gaming::Input::IGamepad* result = nullptr;
-    if (userIndex < g_cachedGamepadCount && g_cachedGamepads[userIndex] != nullptr) {
-        result = g_cachedGamepads[userIndex];
-        result->AddRef();
-    } else if (userIndex > 0 && g_cachedGamepadCount == 1 && g_cachedGamepads[0] != nullptr && !slot0Connected) {
-        // Handle virtual XInput slot shifts where the sole physical WGI pad is mapped
-        // to XInput userIndex 1..3 while XInput slot 0 is disconnected.
-        result = g_cachedGamepads[0];
-        result->AddRef();
+            ABI::Windows::Foundation::Collections::IVectorView<
+                ABI::Windows::Gaming::Input::Gamepad*>* view = nullptr;
+            const HRESULT hrView = g_gamepadStatics->get_Gamepads(&view);
+            if (SUCCEEDED(hrView) && view != nullptr) {
+                unsigned int count = 0;
+                if (SUCCEEDED(view->get_Size(&count)) && count > 0) {
+                    const uint32_t limit = count < kMaxXInputUsers ? count : kMaxXInputUsers;
+                    for (uint32_t i = 0; i < limit; ++i) {
+                        ABI::Windows::Gaming::Input::IGamepad* item = nullptr;
+                        if (SUCCEEDED(view->GetAt(i, &item)) && item != nullptr) {
+                            g_cachedGamepads[g_cachedGamepadCount++] = item;
+                        }
+                    }
+                }
+                view->Release();
+            }
+            if (g_cachedGamepadCount == 0) {
+                g_lastEmptyPollTick = nowMs;
+            }
+            g_cachedGamepadCountAtomic.store(g_cachedGamepadCount, std::memory_order_release);
+        }
+
+        if (userIndex < g_cachedGamepadCount && g_cachedGamepads[userIndex] != nullptr) {
+            result = g_cachedGamepads[userIndex];
+            result->AddRef();
+        } else if (userIndex > 0 && g_cachedGamepadCount == 1 && g_cachedGamepads[0] != nullptr && !slot0Connected) {
+            // Handle virtual XInput slot shifts where the sole physical WGI pad is mapped
+            // to XInput userIndex 1..3 while XInput slot 0 is disconnected.
+            result = g_cachedGamepads[0];
+            result->AddRef();
+        }
     }
-    ReleaseSRWLockExclusive(&g_wgiLock);
 
     if (refreshed) {
-        AcquireSRWLockExclusive(&g_vibCacheLock);
+        ru::SrwExclusiveLock lock(g_vibCacheLock);
         for (uint32_t i = 0; i < kMaxXInputUsers; ++i) {
             g_vibCache[i].lastSendMs  = 0;
             g_vibCache[i].xinputDirty = true;
         }
-        ReleaseSRWLockExclusive(&g_vibCacheLock);
     }
 
     return result;
@@ -903,18 +873,19 @@ void ComputeImpulseTriggerVibration(
     ULONGLONG snapTick       = 0;
     ULONGLONG gearShiftUntil = 0;
 
-    AcquireSRWLockExclusive(&g_telemetryLock);
-    snap     = g_latestTelemetry;
-    snapTick = g_latestTelemetryTick;
-    if (g_gearShiftPending) {
-        g_gearShiftPending = false;
-        if (nowMs >= g_gearShiftDetectedTick &&
-            (nowMs - g_gearShiftDetectedTick) <= kGearShiftMaxLatchDelayMs) {
-            g_gearShiftUntilTick = nowMs + kGearShiftPulseDurationMs;
+    {
+        ru::SrwExclusiveLock lock(g_telemetryLock);
+        snap     = g_latestTelemetry;
+        snapTick = g_latestTelemetryTick;
+        if (g_gearShiftPending) {
+            g_gearShiftPending = false;
+            if (nowMs >= g_gearShiftDetectedTick &&
+                (nowMs - g_gearShiftDetectedTick) <= kGearShiftMaxLatchDelayMs) {
+                g_gearShiftUntilTick = nowMs + kGearShiftPulseDurationMs;
+            }
         }
+        gearShiftUntil = g_gearShiftUntilTick;
     }
-    gearShiftUntil = g_gearShiftUntilTick;
-    ReleaseSRWLockExclusive(&g_telemetryLock);
 
     // Expire cleanly when 30 Hz simulation pauses, enters Hideout/menus, or stops ticking (~5 ticks @ 30 Hz).
     if (snapTick == 0 || (nowMs > snapTick && (nowMs - snapTick) > kTelemetryStaleTimeoutMs)) {
@@ -966,9 +937,8 @@ bool ExecuteWgiVibrationOnWorker(
     ULONGLONG nowMs) noexcept {
     ABI::Windows::Gaming::Input::IGamepad* gamepad = AcquireWgiGamepadForSlot(userIndex, nowMs);
     if (gamepad == nullptr) {
-        AcquireSRWLockExclusive(&g_vibCacheLock);
+        ru::SrwExclusiveLock lock(g_vibCacheLock);
         g_vibCache[userIndex].xinputDirty = true;
-        ReleaseSRWLockExclusive(&g_vibCacheLock);
         return false;
     }
 
@@ -999,21 +969,21 @@ bool ExecuteWgiVibrationOnWorker(
     if (FAILED(hr)) {
         g_gamepadsDirty.store(true, std::memory_order_release);
         g_cachedGamepadCountAtomic.store(0, std::memory_order_release);
-        AcquireSRWLockExclusive(&g_vibCacheLock);
+        ru::SrwExclusiveLock lock(g_vibCacheLock);
         g_vibCache[userIndex].xinputDirty = true;
-        ReleaseSRWLockExclusive(&g_vibCacheLock);
         return false;
     }
 
-    AcquireSRWLockExclusive(&g_vibCacheLock);
-    PadVibrationCache& cache = g_vibCache[userIndex];
-    cache.leftMotor          = lm;
-    cache.rightMotor         = rm;
-    cache.leftTrigger        = lt;
-    cache.rightTrigger       = rt;
-    cache.lastSendMs         = nowMs;
-    cache.xinputDirty        = false;
-    ReleaseSRWLockExclusive(&g_vibCacheLock);
+    {
+        ru::SrwExclusiveLock lock(g_vibCacheLock);
+        PadVibrationCache& cache = g_vibCache[userIndex];
+        cache.leftMotor          = lm;
+        cache.rightMotor         = rm;
+        cache.leftTrigger        = lt;
+        cache.rightTrigger       = rt;
+        cache.lastSendMs         = nowMs;
+        cache.xinputDirty        = false;
+    }
     return true;
 }
 
@@ -1072,46 +1042,47 @@ DWORD WINAPI WgiVibrationWorkerProc(LPVOID /*param*/) {
             bool clearXInputOnce = false;
             double lm = 0.0, rm = 0.0, lt = 0.0, rt = 0.0;
 
-            AcquireSRWLockExclusive(&g_vibCacheLock);
-            PendingWgiVibration& pend = g_pendingVib[slot];
-            PadVibrationCache& cache  = g_vibCache[slot];
-            if (pend.hasPending) {
-                lm = pend.leftMotor;
-                rm = pend.rightMotor;
-                lt = pend.leftTrigger;
-                rt = pend.rightTrigger;
-                const bool allZero = (lm == 0.0 && rm == 0.0 && lt == 0.0 && rt == 0.0);
-                const bool wasZero = (cache.leftMotor == 0.0 && cache.rightMotor == 0.0 &&
-                                      cache.leftTrigger == 0.0 && cache.rightTrigger == 0.0);
-                const double maxDiff = std::max(
-                    std::max(std::fabs(lm - cache.leftMotor), std::fabs(rm - cache.rightMotor)),
-                    std::max(std::fabs(lt - cache.leftTrigger), std::fabs(rt - cache.rightTrigger)));
-                const ULONGLONG elapsed =
-                    (nowMs >= cache.lastSendMs) ? (nowMs - cache.lastSendMs) : kVibDedupKeepaliveMs;
+            {
+                ru::SrwExclusiveLock lock(g_vibCacheLock);
+                PendingWgiVibration& pend = g_pendingVib[slot];
+                PadVibrationCache& cache  = g_vibCache[slot];
+                if (pend.hasPending) {
+                    lm = pend.leftMotor;
+                    rm = pend.rightMotor;
+                    lt = pend.leftTrigger;
+                    rt = pend.rightTrigger;
+                    const bool allZero = (lm == 0.0 && rm == 0.0 && lt == 0.0 && rt == 0.0);
+                    const bool wasZero = (cache.leftMotor == 0.0 && cache.rightMotor == 0.0 &&
+                                          cache.leftTrigger == 0.0 && cache.rightTrigger == 0.0);
+                    const double maxDiff = std::max(
+                        std::max(std::fabs(lm - cache.leftMotor), std::fabs(rm - cache.rightMotor)),
+                        std::max(std::fabs(lt - cache.leftTrigger), std::fabs(rt - cache.rightTrigger)));
+                    const ULONGLONG elapsed =
+                        (nowMs >= cache.lastSendMs) ? (nowMs - cache.lastSendMs) : kVibDedupKeepaliveMs;
 
-                if (allZero && wasZero && !cache.xinputDirty) {
-                    pend.hasPending = false;
-                    pend.urgent     = false;
-                } else if (!allZero && !cache.xinputDirty && maxDiff < 0.0035 &&
-                           elapsed < kVibDedupKeepaliveMs) {
-                    pend.hasPending = false;
-                    pend.urgent     = false;
-                } else if (!allZero && !pend.urgent && !cache.xinputDirty &&
-                           maxDiff < 0.20 && elapsed < kWgiMinSendIntervalMs) {
-                    // Coalesce continuous 60-240 Hz rumble onto a ~62.5 Hz cadence so Bluetooth/HID
-                    // output queues never back up; stops and large impulses still fire immediately.
-                    const DWORD remain = static_cast<DWORD>(kWgiMinSendIntervalMs - elapsed);
-                    if (remain < waitMs) {
-                        waitMs = (remain > 0U) ? remain : 1U;
+                    if (allZero && wasZero && !cache.xinputDirty) {
+                        pend.hasPending = false;
+                        pend.urgent     = false;
+                    } else if (!allZero && !cache.xinputDirty && maxDiff < 0.0035 &&
+                               elapsed < kVibDedupKeepaliveMs) {
+                        pend.hasPending = false;
+                        pend.urgent     = false;
+                    } else if (!allZero && !pend.urgent && !cache.xinputDirty &&
+                               maxDiff < 0.20 && elapsed < kWgiMinSendIntervalMs) {
+                        // Coalesce continuous 60-240 Hz rumble onto a ~62.5 Hz cadence so Bluetooth/HID
+                        // output queues never back up; stops and large impulses still fire immediately.
+                        const DWORD remain = static_cast<DWORD>(kWgiMinSendIntervalMs - elapsed);
+                        if (remain < waitMs) {
+                            waitMs = (remain > 0U) ? remain : 1U;
+                        }
+                    } else {
+                        doSend          = true;
+                        clearXInputOnce = cache.xinputDirty;
+                        pend.hasPending = false;
+                        pend.urgent     = false;
                     }
-                } else {
-                    doSend          = true;
-                    clearXInputOnce = cache.xinputDirty;
-                    pend.hasPending = false;
-                    pend.urgent     = false;
                 }
             }
-            ReleaseSRWLockExclusive(&g_vibCacheLock);
 
             if (doSend) {
                 (void)ExecuteWgiVibrationOnWorker(slot, lm, rm, lt, rt, clearXInputOnce, nowMs);
@@ -1122,9 +1093,11 @@ DWORD WINAPI WgiVibrationWorkerProc(LPVOID /*param*/) {
             break;
         }
 
-        AcquireSRWLockShared(&g_wgiWorkerLock);
-        HANDLE ev = g_wgiWorkerEvent;
-        ReleaseSRWLockShared(&g_wgiWorkerLock);
+        HANDLE ev = nullptr;
+        {
+            ru::SrwSharedLock lock(g_wgiWorkerLock);
+            ev = g_wgiWorkerEvent;
+        }
         if (ev != nullptr) {
             (void)WaitForSingleObject(ev, waitMs);
         } else {
@@ -1141,15 +1114,13 @@ bool EnsureWgiWorkerStarted() noexcept {
         return true;
     }
 
-    AcquireSRWLockExclusive(&g_wgiWorkerLock);
+    ru::SrwExclusiveLock lock(g_wgiWorkerLock);
     if (g_wgiWorkerRunning.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_wgiWorkerLock);
         return true;
     }
     if (g_wgiWorkerEvent == nullptr) {
         g_wgiWorkerEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (g_wgiWorkerEvent == nullptr) {
-            ReleaseSRWLockExclusive(&g_wgiWorkerLock);
             return false;
         }
     }
@@ -1160,12 +1131,10 @@ bool EnsureWgiWorkerStarted() noexcept {
     }
     HANDLE hThread = CreateThread(nullptr, 0, &WgiVibrationWorkerProc, nullptr, 0, nullptr);
     if (hThread == nullptr) {
-        ReleaseSRWLockExclusive(&g_wgiWorkerLock);
         return false;
     }
     g_wgiWorkerThread = hThread;
     g_wgiWorkerRunning.store(true, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_wgiWorkerLock);
     return true;
 }
 
@@ -1206,7 +1175,7 @@ bool TryApplyWgiVibration(
     bool logFirstActive = false;
 
     {
-        AcquireSRWLockExclusive(&g_vibCacheLock);
+        ru::SrwExclusiveLock lock(g_vibCacheLock);
         PadVibrationCache& cache  = g_vibCache[userIndex];
         PendingWgiVibration& pend = g_pendingVib[userIndex];
         const bool wasZero = (cache.leftMotor == 0.0 && cache.rightMotor == 0.0 &&
@@ -1246,7 +1215,6 @@ bool TryApplyWgiVibration(
                 shouldWake = !wasPending || pend.urgent || cache.xinputDirty;
             }
         }
-        ReleaseSRWLockExclusive(&g_vibCacheLock);
     }
 
     if (shouldWake) {
@@ -1264,17 +1232,19 @@ bool TryApplyWgiVibration(
 
 void ZeroAllWgiMotorsAndHandBackToXInput() noexcept {
     ScopedComInit comGuard;
-    AcquireSRWLockExclusive(&g_telemetryLock);
-    g_gearShiftPending   = false;
-    g_gearShiftUntilTick = 0;
-    ReleaseSRWLockExclusive(&g_telemetryLock);
+    {
+        ru::SrwExclusiveLock lock(g_telemetryLock);
+        g_gearShiftPending   = false;
+        g_gearShiftUntilTick = 0;
+    }
 
     // Clear any queued non-zero samples so the worker cannot re-apply rumble after disable.
-    AcquireSRWLockExclusive(&g_vibCacheLock);
-    for (uint32_t slot = 0; slot < kMaxXInputUsers; ++slot) {
-        g_pendingVib[slot] = PendingWgiVibration{};
+    {
+        ru::SrwExclusiveLock lock(g_vibCacheLock);
+        for (uint32_t slot = 0; slot < kMaxXInputUsers; ++slot) {
+            g_pendingVib[slot] = PendingWgiVibration{};
+        }
     }
-    ReleaseSRWLockExclusive(&g_vibCacheLock);
 
     if (g_wgiReady.load(std::memory_order_acquire)) {
         const ULONGLONG nowMs = GetMonotonicTimeMs();
@@ -1288,18 +1258,19 @@ void ZeroAllWgiMotorsAndHandBackToXInput() noexcept {
         }
     }
 
-    AcquireSRWLockExclusive(&g_vibCacheLock);
-    for (uint32_t slot = 0; slot < kMaxXInputUsers; ++slot) {
-        PadVibrationCache& cache = g_vibCache[slot];
-        cache.leftMotor    = 0.0;
-        cache.rightMotor   = 0.0;
-        cache.leftTrigger  = 0.0;
-        cache.rightTrigger = 0.0;
-        cache.lastSendMs   = 0;
-        cache.xinputDirty  = true;
-        g_pendingVib[slot] = PendingWgiVibration{};
+    {
+        ru::SrwExclusiveLock lock(g_vibCacheLock);
+        for (uint32_t slot = 0; slot < kMaxXInputUsers; ++slot) {
+            PadVibrationCache& cache = g_vibCache[slot];
+            cache.leftMotor    = 0.0;
+            cache.rightMotor   = 0.0;
+            cache.leftTrigger  = 0.0;
+            cache.rightTrigger = 0.0;
+            cache.lastSendMs   = 0;
+            cache.xinputDirty  = true;
+            g_pendingVib[slot] = PendingWgiVibration{};
+        }
     }
-    ReleaseSRWLockExclusive(&g_vibCacheLock);
 }
 
 // ============================================================================
@@ -1346,74 +1317,90 @@ float __fastcall hkVehicleContinuousRumble(
     const float sRR       = fb::SanitizeFinite(props.slipRR);
     const ULONGLONG nowMs = GetMonotonicTimeMs();
 
-    AcquireSRWLockExclusive(&g_telemetryLock);
-    const bool vehicleSwapped = (g_lastVehicleEntity != vehicleEntity);
-    const bool wasStale =
-        vehicleSwapped ||
-        (g_latestTelemetryTick == 0) ||
-        (nowMs > g_latestTelemetryTick && (nowMs - g_latestTelemetryTick) > kTelemetryStaleTimeoutMs);
-    if (wasStale) {
-        g_lastVehicleEntity  = vehicleEntity;
-        g_prevShiftState     = trans.valid ? trans.shiftState : -1;
-        g_gearShiftPending   = false;
-        g_gearShiftUntilTick = 0;
-    }
-
-    g_latestTelemetry.frontWheelSlip = 0.5f * (sFL + sFR);
-    g_latestTelemetry.rearWheelSlip  = 0.5f * (sRL + sRR);
-
-    if (trans.valid) {
-        const int32_t curState = trans.shiftState;
-        if (!wasStale && g_prevShiftState >= kShiftStateOff) {
-            const bool wasUpshifting =
-                (g_prevShiftState >= kShiftStateUpShiftClutchOut &&
-                 g_prevShiftState <= kShiftStateUpShiftClutchIn);
-            const bool isUpshifting =
-                (curState >= kShiftStateUpShiftClutchOut &&
-                 curState <= kShiftStateUpShiftClutchIn);
-
-            const bool wasDownshifting =
-                (g_prevShiftState >= kShiftStateDownShiftClutchOut &&
-                 g_prevShiftState <= kShiftStateDownShiftClutchIn);
-            const bool isDownshifting =
-                (curState >= kShiftStateDownShiftClutchOut &&
-                 curState <= kShiftStateDownShiftClutchIn);
-
-            const bool upshiftTriggered =
-                !wasUpshifting && isUpshifting &&
-                (trans.currentGear >= 2 || trans.targetGear >= 2);
-            const bool downshiftTriggered =
-                !wasDownshifting && isDownshifting &&
-                trans.targetGear >= 2 &&
-                ((g_prevShiftState != kShiftStateClutchHold) ||
-                 (trans.currentGear >= 2 && trans.targetGear < trans.currentGear));
-
-            if (upshiftTriggered || downshiftTriggered) {
-                g_gearShiftPending      = true;
-                g_gearShiftDetectedTick = nowMs;
-            }
+    {
+        ru::SrwExclusiveLock lock(g_telemetryLock);
+        const bool vehicleSwapped = (g_lastVehicleEntity != vehicleEntity);
+        const bool wasStale =
+            vehicleSwapped ||
+            (g_latestTelemetryTick == 0) ||
+            (nowMs > g_latestTelemetryTick && (nowMs - g_latestTelemetryTick) > kTelemetryStaleTimeoutMs);
+        if (wasStale) {
+            g_lastVehicleEntity  = vehicleEntity;
+            g_prevShiftState     = trans.valid ? trans.shiftState : -1;
+            g_gearShiftPending   = false;
+            g_gearShiftUntilTick = 0;
         }
-        g_prevShiftState = curState;
-    } else {
-        g_prevShiftState = -1;
-    }
 
-    g_latestTelemetryTick = nowMs;
-    ReleaseSRWLockExclusive(&g_telemetryLock);
+        g_latestTelemetry.frontWheelSlip = 0.5f * (sFL + sFR);
+        g_latestTelemetry.rearWheelSlip  = 0.5f * (sRL + sRR);
+
+        if (trans.valid) {
+            const int32_t curState = trans.shiftState;
+            if (!wasStale && g_prevShiftState >= kShiftStateOff) {
+                const bool wasUpshifting =
+                    (g_prevShiftState >= kShiftStateUpShiftClutchOut &&
+                     g_prevShiftState <= kShiftStateUpShiftClutchIn);
+                const bool isUpshifting =
+                    (curState >= kShiftStateUpShiftClutchOut &&
+                     curState <= kShiftStateUpShiftClutchIn);
+
+                const bool wasDownshifting =
+                    (g_prevShiftState >= kShiftStateDownShiftClutchOut &&
+                     g_prevShiftState <= kShiftStateDownShiftClutchIn);
+                const bool isDownshifting =
+                    (curState >= kShiftStateDownShiftClutchOut &&
+                     curState <= kShiftStateDownShiftClutchIn);
+
+                const bool upshiftTriggered =
+                    !wasUpshifting && isUpshifting &&
+                    (trans.currentGear >= 2 || trans.targetGear >= 2);
+                const bool downshiftTriggered =
+                    !wasDownshifting && isDownshifting &&
+                    trans.targetGear >= 2 &&
+                    ((g_prevShiftState != kShiftStateClutchHold) ||
+                     (trans.currentGear >= 2 && trans.targetGear < trans.currentGear));
+
+                if (upshiftTriggered || downshiftTriggered) {
+                    g_gearShiftPending      = true;
+                    g_gearShiftDetectedTick = nowMs;
+                }
+            }
+            g_prevShiftState = curState;
+        } else {
+            g_prevShiftState = -1;
+        }
+
+        g_latestTelemetryTick = nowMs;
+    }
     return ret;
 }
 
 void ClearTelemetryForSimulationPauseOnce() noexcept {
     if (!g_pauseTelemetryCleared.exchange(true, std::memory_order_acq_rel)) {
-        AcquireSRWLockExclusive(&g_telemetryLock);
+        ru::SrwExclusiveLock lock(g_telemetryLock);
         g_latestTelemetry     = {};
         g_lastVehicleEntity   = nullptr;
         g_latestTelemetryTick = 0;
         g_prevShiftState      = -1;
         g_gearShiftPending    = false;
         g_gearShiftUntilTick  = 0;
-        ReleaseSRWLockExclusive(&g_telemetryLock);
     }
+}
+
+DWORD SilenceXInputSlot(
+    void* xinputPad,
+    uint32_t userIndex,
+    const RawXInputPadFields& pad,
+    PfnXInputSetState origSetState) noexcept {
+    const bool firstSilence =
+        !g_pauseXInputSilenced[userIndex].exchange(true, std::memory_order_acq_rel);
+    SyncXInputPadInternalStateSeh(xinputPad, /*zeroFloatChannels=*/true, 0, 0);
+    if ((firstSilence || pad.leftMotorWord != 0 || pad.rightMotorWord != 0) &&
+        origSetState != nullptr) {
+        XInputVibration zeroVib{0, 0};
+        (void)origSetState(userIndex, &zeroVib);
+    }
+    return ERROR_SUCCESS;
 }
 
 DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
@@ -1447,7 +1434,7 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
 
     const bool windowFocused = ru::state::IsGameWindowForeground();
     const bool muteOnKeyboard =
-        ru::state::IsKeyboardActiveInputDevice() && Config::Get().muteControllerRumbleOnKeyboard;
+        ru::state::IsKeyboardActiveInputDevice() && g_muteRumbleOnKeyboard.load(std::memory_order_acquire);
     const bool suppressRumble = simPaused || muteOnKeyboard || !windowFocused;
     if (!suppressRumble && hasPad && pad.connectedSlotPlusOne > 0 &&
         (pad.connectedSlotPlusOne - 1U) < kMaxXInputUsers) {
@@ -1465,15 +1452,7 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
                 g_slot0Connected.store(true, std::memory_order_release);
             }
             if (userIndex < kMaxXInputUsers) {
-                const bool firstSilence =
-                    !g_pauseXInputSilenced[userIndex].exchange(true, std::memory_order_acq_rel);
-                SyncXInputPadInternalStateSeh(self, /*zeroFloatChannels=*/true, 0, 0);
-                if ((firstSilence || pad.leftMotorWord != 0 || pad.rightMotorWord != 0) &&
-                    origSetState != nullptr) {
-                    XInputVibration zeroVib{0, 0};
-                    (void)origSetState(userIndex, &zeroVib);
-                }
-                return ERROR_SUCCESS;
+                return SilenceXInputSlot(self, userIndex, pad, origSetState);
             }
         }
         return callOrigUpdate(self);
@@ -1535,20 +1514,13 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     }
 
     if (suppressRumble) {
-        const bool firstSilence =
-            !g_pauseXInputSilenced[userIndex].exchange(true, std::memory_order_acq_rel);
-        SyncXInputPadInternalStateSeh(self, /*zeroFloatChannels=*/true, 0, 0);
-        if ((firstSilence || pad.leftMotorWord != 0 || pad.rightMotorWord != 0) &&
-            origSetState != nullptr) {
-            XInputVibration zeroVib{0, 0};
-            (void)origSetState(userIndex, &zeroVib);
-        }
-        return ERROR_SUCCESS;
+        return SilenceXInputSlot(self, userIndex, pad, origSetState);
     }
 
-    AcquireSRWLockExclusive(&g_vibCacheLock);
-    g_vibCache[userIndex].xinputDirty = true;
-    ReleaseSRWLockExclusive(&g_vibCacheLock);
+    {
+        ru::SrwExclusiveLock lock(g_vibCacheLock);
+        g_vibCache[userIndex].xinputDirty = true;
+    }
 
     return callOrigUpdate(self);
 }
@@ -1564,7 +1536,7 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
     const bool simPaused      = ru::state::IsSimulationPaused();
     const bool windowFocused  = ru::state::IsGameWindowForeground();
     const bool muteOnKeyboard =
-        ru::state::IsKeyboardActiveInputDevice() && Config::Get().muteControllerRumbleOnKeyboard;
+        ru::state::IsKeyboardActiveInputDevice() && g_muteRumbleOnKeyboard.load(std::memory_order_acquire);
     const bool suppressRumble = simPaused || muteOnKeyboard || !windowFocused;
     if (!g_enabled.load(std::memory_order_acquire)) {
         if (dwUserIndex < kMaxXInputUsers && pVibration != nullptr) {
@@ -1609,9 +1581,8 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
             return ERROR_SUCCESS;
         }
 
-        AcquireSRWLockExclusive(&g_vibCacheLock);
+        ru::SrwExclusiveLock lock(g_vibCacheLock);
         g_vibCache[dwUserIndex].xinputDirty = true;
-        ReleaseSRWLockExclusive(&g_vibCacheLock);
     }
 
     return origSetState ? origSetState(dwUserIndex, pVibration)
@@ -1633,13 +1604,14 @@ void ShutdownImpulseTriggerFix() noexcept {
     g_wgiWorkerStop.store(true, std::memory_order_release);
 
     HANDLE hThread = nullptr;
-    AcquireSRWLockExclusive(&g_wgiWorkerLock);
-    hThread = g_wgiWorkerThread;
-    g_wgiWorkerThread = nullptr;
-    if (g_wgiWorkerEvent != nullptr) {
-        SetEvent(g_wgiWorkerEvent);
+    {
+        ru::SrwExclusiveLock lock(g_wgiWorkerLock);
+        hThread = g_wgiWorkerThread;
+        g_wgiWorkerThread = nullptr;
+        if (g_wgiWorkerEvent != nullptr) {
+            SetEvent(g_wgiWorkerEvent);
+        }
     }
-    ReleaseSRWLockExclusive(&g_wgiWorkerLock);
 
     bool exited = true;
     if (hThread != nullptr) {
@@ -1648,12 +1620,11 @@ void ShutdownImpulseTriggerFix() noexcept {
     }
 
     if (exited) {
-        AcquireSRWLockExclusive(&g_wgiWorkerLock);
+        ru::SrwExclusiveLock lock(g_wgiWorkerLock);
         if (g_wgiWorkerEvent != nullptr) {
             CloseHandle(g_wgiWorkerEvent);
             g_wgiWorkerEvent = nullptr;
         }
-        ReleaseSRWLockExclusive(&g_wgiWorkerLock);
     }
 }
 
@@ -1661,20 +1632,14 @@ void SetImpulseTriggersEnabled(bool enabled) {
     const bool prev = g_enabled.exchange(enabled, std::memory_order_acq_rel);
 
     if (enabled) {
-        if (!g_installed.load(std::memory_order_acquire) && ru::mem::IsExecutableUnpacked()) {
-            InstallImpulseTriggerFix(true);
-            return;
-        }
         (void)EnsureWgiWorkerStarted();
         WakeWgiWorker();
         if (!prev) {
             ru::log::Info("ImpulseTriggerFix: enabled.");
         }
-    } else {
-        if (prev) {
-            ZeroAllWgiMotorsAndHandBackToXInput();
-            ru::log::Info("ImpulseTriggerFix: disabled (restored XInput rumble).");
-        }
+    } else if (prev) {
+        ZeroAllWgiMotorsAndHandBackToXInput();
+        ru::log::Info("ImpulseTriggerFix: disabled (restored XInput rumble).");
     }
 }
 
@@ -1682,6 +1647,7 @@ void SetImpulseTriggersEnabled(bool enabled) {
 
 void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
     g_enabled.store(enableImpulseTriggers, std::memory_order_release);
+    g_muteRumbleOnKeyboard.store(Config::Get().muteControllerRumbleOnKeyboard, std::memory_order_release);
 
     bool expectedInstalled = false;
     if (!g_installed.compare_exchange_strong(expectedInstalled, true, std::memory_order_acq_rel)) {
@@ -1722,16 +1688,6 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
         return;
     }
 
-    const bool profileGetFloatOk =
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrProfileOptionGetFloat,
-            kAddrProfileOptionGetFloatEnd,
-            kSigProfileOptionGetFloat,
-            sizeof(kSigProfileOptionGetFloat),
-            "ProfileOptionsCategory::getFloat",
-            false);
-    g_profileGetFloatVerified.store(profileGetFloatOk, std::memory_order_release);
-
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 100);
 
@@ -1749,9 +1705,6 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
         g_origXInputSetState.store(reinterpret_cast<PfnXInputSetState>(origXInputPtr), std::memory_order_release);
     } else if (!patchedIat) {
         g_origXInputSetState.store(nullptr, std::memory_order_release);
-    }
-    g_iatPatched.store(patchedIat, std::memory_order_release);
-    if (!patchedIat) {
         ru::log::Warn("ImpulseTriggerFix: failed to patch XInputSetState IAT slot @ 0x%llX.",
                       static_cast<unsigned long long>(kAddrXInputSetStateIatSlot));
     }
@@ -1768,7 +1721,6 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
             "XInputPad::updateRumble")) {
         g_enabled.store(false, std::memory_order_release);
         tx.Rollback();
-        g_iatPatched.store(false, std::memory_order_release);
         g_origXInputSetState.store(nullptr, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
         ru::log::Error("ImpulseTriggerFix: aborted hook installation due to inline hook failure.");
@@ -1780,6 +1732,7 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
         static std::atomic<bool> s_configObserverRegistered{false};
         if (!s_configObserverRegistered.exchange(true, std::memory_order_acq_rel)) {
             ru::events::RegisterOnConfigChanged([](const ru::Config& cfg) {
+                g_muteRumbleOnKeyboard.store(cfg.muteControllerRumbleOnKeyboard, std::memory_order_release);
                 if (cfg.enableImpulseTriggers != g_enabled.load(std::memory_order_acquire)) {
                     SetImpulseTriggersEnabled(cfg.enableImpulseTriggers);
                 }

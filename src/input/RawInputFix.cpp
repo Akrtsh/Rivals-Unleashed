@@ -3,6 +3,7 @@
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -90,11 +91,6 @@ ru::NoDestruct<SafetyHookInline> g_xinputPadReadHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawKbKeyUpPauseMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawKbKeyUpMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawMouseButtonsMidHook{};
-bool g_rawKeyboardUpdateHooked  = false;
-bool g_rawInputTapHooksInstalled = false;
-bool g_xinputPadIsConnectedHooked = false;
-bool g_xinputPadReadHooked       = false;
-bool g_xgamepadBypassed          = false;
 
 EmptyXGamepadVector            g_emptyXGamepadVec{};
 std::atomic<FnXGamepadRelease> g_origXGamepadRelease{nullptr};
@@ -131,6 +127,7 @@ std::atomic<uint32_t>              g_inputDeviceChangeGen{1u};
 SRWLOCK                             g_kbStateLock = SRWLOCK_INIT;
 uint8_t                             g_rawKeyboardKeys[256]{};
 uint8_t                             g_maskedRawKeys[256]{};
+std::atomic<bool>                   g_maskedRawKeysDirty{false};
 std::atomic<bool>                   g_hasRawKeyboardState{false};
 std::atomic<KeyboardFilterCallback> g_keyboardFilterCallback{nullptr};
 std::atomic<bool>                   g_suppressBufferedKeyboard{false};
@@ -146,10 +143,12 @@ std::atomic<uint32_t> g_mouseButtons{0};
 std::atomic<uint32_t> g_mouseButtonsPressed{0};
 
 void ClearCachedInputOnFocusLoss() noexcept {
-    AcquireSRWLockExclusive(&g_kbStateLock);
-    std::memset(g_rawKeyboardKeys, 0, sizeof(g_rawKeyboardKeys));
-    std::memset(g_maskedRawKeys, 0, sizeof(g_maskedRawKeys));
-    ReleaseSRWLockExclusive(&g_kbStateLock);
+    {
+        ru::SrwExclusiveLock lock(g_kbStateLock);
+        std::memset(g_rawKeyboardKeys, 0, sizeof(g_rawKeyboardKeys));
+        std::memset(g_maskedRawKeys, 0, sizeof(g_maskedRawKeys));
+        g_maskedRawKeysDirty.store(false, std::memory_order_release);
+    }
     g_hasRawKeyboardState.store(false, std::memory_order_release);
     g_mouseButtons.store(0u, std::memory_order_release);
     g_mouseButtonsPressed.store(0u, std::memory_order_release);
@@ -224,9 +223,10 @@ void __fastcall Hooked_RawKeyboardUpdate(void* self, float dt, uint8_t skipFlag)
                 ru::state::NotifyKeyboardActivity();
     }
 
-    AcquireSRWLockExclusive(&g_kbStateLock);
-    std::memcpy(g_rawKeyboardKeys, rawSnapshot, 256u);
-    ReleaseSRWLockExclusive(&g_kbStateLock);
+    {
+        ru::SrwExclusiveLock lock(g_kbStateLock);
+        std::memcpy(g_rawKeyboardKeys, rawSnapshot, 256u);
+    }
     g_hasRawKeyboardState.store(true, std::memory_order_release);
 
     if (const KeyboardFilterCallback cb = g_keyboardFilterCallback.load(std::memory_order_acquire)) {
@@ -234,36 +234,46 @@ void __fastcall Hooked_RawKeyboardUpdate(void* self, float dt, uint8_t skipFlag)
         g_suppressBufferedKeyboard.store(suppressAll, std::memory_order_release);
         if (suppressAll) {
             std::memset(frameKeys, 0, 256u);
-            AcquireSRWLockExclusive(&g_kbStateLock);
-            std::memset(g_maskedRawKeys, 0, sizeof(g_maskedRawKeys));
-            ReleaseSRWLockExclusive(&g_kbStateLock);
+            if (g_maskedRawKeysDirty.load(std::memory_order_acquire)) {
+                ru::SrwExclusiveLock lock(g_kbStateLock);
+                std::memset(g_maskedRawKeys, 0, sizeof(g_maskedRawKeys));
+                g_maskedRawKeysDirty.store(false, std::memory_order_release);
+            }
             WriteRawKeyboardFrameSeh(self, frameKeys);
         } else {
             bool modified = false;
-            AcquireSRWLockExclusive(&g_kbStateLock);
-            for (size_t i = 0; i < 256u; ++i) {
-                if (rawSnapshot[i] != 0u && mutableGameKeys[i] == 0u) {
-                    frameKeys[i]       = 0u;
-                    g_maskedRawKeys[i] = 1u;
-                    modified           = true;
-                } else if (rawSnapshot[i] == 0u && g_maskedRawKeys[i] != 0u) {
-                    g_maskedRawKeys[i] = 0u;
-                    if (frameKeys[i] != 0u) {
-                        frameKeys[i] = 0u;
-                        modified     = true;
+            bool anyMasked = false;
+            {
+                ru::SrwExclusiveLock lock(g_kbStateLock);
+                for (size_t i = 0; i < 256u; ++i) {
+                    if (rawSnapshot[i] != 0u && mutableGameKeys[i] == 0u) {
+                        frameKeys[i]       = 0u;
+                        g_maskedRawKeys[i] = 1u;
+                        modified           = true;
+                        anyMasked          = true;
+                    } else if (rawSnapshot[i] == 0u && g_maskedRawKeys[i] != 0u) {
+                        g_maskedRawKeys[i] = 0u;
+                        if (frameKeys[i] != 0u) {
+                            frameKeys[i] = 0u;
+                            modified     = true;
+                        }
+                    } else if (g_maskedRawKeys[i] != 0u) {
+                        anyMasked = true;
                     }
                 }
+                g_maskedRawKeysDirty.store(anyMasked, std::memory_order_release);
             }
-            ReleaseSRWLockExclusive(&g_kbStateLock);
             if (modified || promotedFastTap) {
                 WriteRawKeyboardFrameSeh(self, frameKeys);
             }
         }
     } else {
         g_suppressBufferedKeyboard.store(false, std::memory_order_release);
-        AcquireSRWLockExclusive(&g_kbStateLock);
-        std::memset(g_maskedRawKeys, 0, sizeof(g_maskedRawKeys));
-        ReleaseSRWLockExclusive(&g_kbStateLock);
+        if (g_maskedRawKeysDirty.load(std::memory_order_acquire)) {
+            ru::SrwExclusiveLock lock(g_kbStateLock);
+            std::memset(g_maskedRawKeys, 0, sizeof(g_maskedRawKeys));
+            g_maskedRawKeysDirty.store(false, std::memory_order_release);
+        }
         if (promotedFastTap) {
             WriteRawKeyboardFrameSeh(self, frameKeys);
         }
@@ -469,6 +479,9 @@ ru::events::WndProcResult RawInputWndProcObserver(void* rawHwnd, uint32_t msg, u
 
     switch (msg) {
         case WM_INPUT: {
+            if (!suppressed) {
+                break;
+            }
             UINT size = 0;
             if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) == 0 &&
                 size > 0 && size <= 128) {
@@ -512,13 +525,11 @@ ru::events::WndProcResult RawInputWndProcObserver(void* rawHwnd, uint32_t msg, u
                                 g_sawRawMouseWheel.store(true, std::memory_order_release);
                             }
                         }
-                        if (suppressed) {
-                            res.handled = true;
-                            res.lresult = (IsWindowUnicode(hwnd) != FALSE)
-                                              ? DefWindowProcW(hwnd, msg, wParam, lParam)
-                                              : DefWindowProcA(hwnd, msg, wParam, lParam);
-                            return res;
-                        }
+                        res.handled = true;
+                        res.lresult = (IsWindowUnicode(hwnd) != FALSE)
+                                          ? DefWindowProcW(hwnd, msg, wParam, lParam)
+                                          : DefWindowProcA(hwnd, msg, wParam, lParam);
+                        return res;
                     }
                 }
             }
@@ -616,7 +627,7 @@ void InstallRawInputFix() {
     // receives live Raw Input keyboard state, masks its toggle key, and suppresses gameplay keys
     // cleanly while active (NFS14.exe uses WM_INPUT RIM_TYPEKEYBOARD rather than DirectInput8
     // GetDeviceState for PC keyboard polling).
-    if (!g_rawKeyboardUpdateHooked && ru::mem::IsMainExecutableRivalsX64()) {
+    if (ru::mem::IsMainExecutableRivalsX64()) {
         static constexpr uint8_t kSigRawKeyboardUpdate[16] = {
             0x45, 0x84, 0xC0, 0x75, 0x2C, 0x48, 0x8D, 0x81,
             0xA8, 0x01, 0x00, 0x00, 0xBA, 0x00, 0x01, 0x00,
@@ -629,12 +640,8 @@ void InstallRawInputFix() {
             (*reinterpret_cast<const uint8_t*>(kAddrRawKeyboardUpdate - 1ULL) == 0xCCu) &&
             ru::mem::IsMemoryReadable(kAddrRawKeyboardUpdateEnd, 1u) &&
             (*reinterpret_cast<const uint8_t*>(kAddrRawKeyboardUpdateEnd) == 0xCCu);
-        const bool prologOk =
-            ru::mem::IsMemoryReadable(kAddrRawKeyboardUpdate, sizeof(kSigRawKeyboardUpdate)) &&
-            (std::memcmp(
-                 reinterpret_cast<const void*>(kAddrRawKeyboardUpdate),
-                 kSigRawKeyboardUpdate,
-                 sizeof(kSigRawKeyboardUpdate)) == 0);
+        const bool prologOk = ru::mem::VerifyBytesEqual(
+            kAddrRawKeyboardUpdate, kSigRawKeyboardUpdate, sizeof(kSigRawKeyboardUpdate));
         if (vtableOk && leafBoundsOk && prologOk) {
             ru::hooks::HookTransaction tx;
             tx.SetDrainCounter(&g_activeInputCalls, 200);
@@ -644,7 +651,6 @@ void InstallRawInputFix() {
                     reinterpret_cast<void*>(&Hooked_RawKeyboardUpdate),
                     "Win32RawKeyboard::update")) {
                 tx.Commit();
-                g_rawKeyboardUpdateHooked = true;
                 ru::log::Debug("RawInputFix: Hooked Win32RawKeyboard::update at 0x%llX.",
                               static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
             } else {
@@ -661,7 +667,7 @@ void InstallRawInputFix() {
     // Preserve bit 1 (wentDown) on key-up and mouse button-up inside Win32RawKeyboard::wndProc
     // (0x14034D74D, 0x14034D78E) and Win32RawMouse::wndProc (0x14034DA8D..0x14034DB0A) so fast
     // taps shorter than one 33.3 ms sample window are not dropped.
-    if (!g_rawInputTapHooksInstalled && ru::mem::IsMainExecutableRivalsX64()) {
+    if (ru::mem::IsMainExecutableRivalsX64()) {
         static constexpr uint8_t kSigRawKbKeyUpPause[9] = {
             0xC6, 0x83, 0x6D, 0x02, 0x00, 0x00, 0x04, 0xEB, 0x40,
         };
@@ -679,12 +685,8 @@ void InstallRawInputFix() {
             kAddrRawKbWndProcStart, kAddrRawKbWndProcEnd, "Win32RawKeyboard::wndProc", true);
         const bool mousePdataOk = ru::hooks::VerifyFunctionPdata(
             kAddrRawMouseWndProcStart, kAddrRawMouseWndProcEnd, "Win32RawMouse::wndProc", true);
-        const bool mouseResumeOk =
-            ru::mem::IsMemoryReadable(kAddrRawMouseButtonsResume, sizeof(kSigRawMouseResume)) &&
-            std::memcmp(
-                reinterpret_cast<const void*>(kAddrRawMouseButtonsResume),
-                kSigRawMouseResume,
-                sizeof(kSigRawMouseResume)) == 0;
+        const bool mouseResumeOk = ru::mem::VerifyBytesEqual(
+            kAddrRawMouseButtonsResume, kSigRawMouseResume, sizeof(kSigRawMouseResume));
 
         if (kbPdataOk && mousePdataOk && mouseResumeOk) {
             ru::hooks::HookTransaction tx;
@@ -711,7 +713,6 @@ void InstallRawInputFix() {
                     &OnRawMouseButtonsMid,
                     "Win32RawMouse::wndProc button-up")) {
                 tx.Commit();
-                g_rawInputTapHooksInstalled = true;
                 ru::log::Debug("RawInputFix: Installed raw keyboard/mouse fast-tap preservation hooks.");
             } else {
                 tx.Rollback();
@@ -724,7 +725,7 @@ void InstallRawInputFix() {
 
     // Gate XInputPad::isConnected (0x140347B90) to skip redundant XInputGetCapabilities probes
     // on disconnected slots (until WM_DEVICECHANGE or 2s backoff) and already-connected slots.
-    if (!g_xinputPadIsConnectedHooked && ru::mem::IsMainExecutableRivalsX64()) {
+    if (ru::mem::IsMainExecutableRivalsX64()) {
         static constexpr uint8_t kSigXInputPadIsConnected[16] = {
             0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
             0xEC, 0x20, 0x33, 0xFF, 0x48, 0x8B, 0xD9, 0x39,
@@ -741,7 +742,6 @@ void InstallRawInputFix() {
                 "XInputPad::isConnected",
                 true)) {
             tx.Commit();
-            g_xinputPadIsConnectedHooked = true;
             ru::log::Debug("RawInputFix: Hooked XInputPad::isConnected at 0x%llX (WM_DEVICECHANGE + 2s disconnected backoff).",
                           static_cast<unsigned long long>(kAddrXInputPadIsConnected));
         } else {
@@ -753,7 +753,7 @@ void InstallRawInputFix() {
 
     // Guard XInputPad::read (0x14034A510) against dt <= 0 before 1.0f / dt so zero-dt calls
     // never produce NaN and slam stick axes to -32768 / triggers to 0, and gate disconnected probes.
-    if (!g_xinputPadReadHooked && ru::mem::IsMainExecutableRivalsX64()) {
+    if (ru::mem::IsMainExecutableRivalsX64()) {
         static constexpr uint8_t kSigXInputPadRead[16] = {
             0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83,
             0xEC, 0x60, 0x0F, 0x29, 0x7C, 0x24, 0x40, 0x48,
@@ -770,7 +770,6 @@ void InstallRawInputFix() {
                 "XInputPad::read",
                 true)) {
             tx.Commit();
-            g_xinputPadReadHooked = true;
             ru::log::Debug("RawInputFix: Hooked XInputPad::read at 0x%llX (zero-dt NaN guard).",
                           static_cast<unsigned long long>(kAddrXInputPadRead));
         } else {
@@ -781,7 +780,7 @@ void InstallRawInputFix() {
     }
 
     // Bypass legacy XGamepad.dll / ControllerManager.dll XboxGIP backend via IAT slots.
-    if (!g_xgamepadBypassed && ru::mem::IsMainExecutableRivalsX64()) {
+    if (ru::mem::IsMainExecutableRivalsX64()) {
         HMODULE hXGamepad = GetModuleHandleW(L"XGamepad.dll");
         uintptr_t pInit = 0;
         uintptr_t pTerm = 0;
@@ -793,24 +792,20 @@ void InstallRawInputFix() {
             ru::seh::SafeReadPtr(kIatXGamepadGetList, pGet) && ru::mem::IsPointerInsideModule(hXGamepad, pGet) &&
             ru::seh::SafeReadPtr(kIatXGamepadRelease, pRel) && ru::mem::IsPointerInsideModule(hXGamepad, pRel)) {
             g_origXGamepadRelease.store(reinterpret_cast<FnXGamepadRelease>(pRel), std::memory_order_release);
-            void* origInit = nullptr;
-            void* origTerm = nullptr;
-            void* origGet  = nullptr;
             void* origRel  = nullptr;
 
             ru::hooks::HookTransaction tx;
             tx.SetDrainCounter(&g_activeInputCalls, 200);
             const bool ok =
-                tx.AddVtablePatch(kIatXGamepadInitialize, reinterpret_cast<void*>(&Hooked_InitializeXGamepad), &origInit, "XGamepad::InitializeXGamepad") &&
-                tx.AddVtablePatch(kIatXGamepadTerminate, reinterpret_cast<void*>(&Hooked_TerminateXGamepad), &origTerm, "XGamepad::TerminateXGamepad") &&
-                tx.AddVtablePatch(kIatXGamepadGetList, reinterpret_cast<void*>(&Hooked_GetGamepads), &origGet, "XGamepad::GetGamepads") &&
+                tx.AddVtablePatch(kIatXGamepadInitialize, reinterpret_cast<void*>(&Hooked_InitializeXGamepad), nullptr, "XGamepad::InitializeXGamepad") &&
+                tx.AddVtablePatch(kIatXGamepadTerminate, reinterpret_cast<void*>(&Hooked_TerminateXGamepad), nullptr, "XGamepad::TerminateXGamepad") &&
+                tx.AddVtablePatch(kIatXGamepadGetList, reinterpret_cast<void*>(&Hooked_GetGamepads), nullptr, "XGamepad::GetGamepads") &&
                 tx.AddVtablePatch(kIatXGamepadRelease, reinterpret_cast<void*>(&Hooked_ReleaseGamepads), &origRel, "XGamepad::ReleaseGamepads");
             if (ok) {
                 tx.Commit();
                 if (origRel != nullptr) {
                     g_origXGamepadRelease.store(reinterpret_cast<FnXGamepadRelease>(origRel), std::memory_order_release);
                 }
-                g_xgamepadBypassed = true;
                 ru::log::Debug("RawInputFix: Bypassed legacy XGamepad/ControllerManager XboxGIP backend (4/4 IAT hooks armed).");
             } else {
                 tx.Rollback();
@@ -836,9 +831,8 @@ bool GetRawKeyboardState(uint8_t outKeys[256]) noexcept {
         std::memset(outKeys, 0, 256u);
         return false;
     }
-    AcquireSRWLockShared(&g_kbStateLock);
+    ru::SrwSharedLock lock(g_kbStateLock);
     std::memcpy(outKeys, g_rawKeyboardKeys, 256u);
-    ReleaseSRWLockShared(&g_kbStateLock);
     return true;
 }
 
@@ -861,6 +855,9 @@ void SetMouseInputSuppressed(bool suppressed) noexcept {
         g_mouseDeltaY.store(0, std::memory_order_relaxed);
         g_mouseWheelDelta.store(0, std::memory_order_relaxed);
         g_mouseButtonsPressed.store(0u, std::memory_order_release);
+        if (suppressed) {
+            g_mouseButtons.store(0u, std::memory_order_release);
+        }
     }
     if (suppressed) {
         if (const auto hwnd = static_cast<HWND>(ru::state::GetGameWindowHwnd())) {
