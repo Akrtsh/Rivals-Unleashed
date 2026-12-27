@@ -141,6 +141,22 @@ constexpr size_t    kOffMsmSlotLodCount          = 0xBEULL;
 constexpr size_t    kOffMsmSlotLodByteSizeBase   = 0xC8ULL;
 constexpr size_t    kOffMsmSlotPendingLodBase    = 0x108ULL;
 
+// Verified NFS14.exe v1.4.0.0 x64 MeshVariationManager addresses:
+// - MeshVariationManager::onDatabaseLoading (.pdata 0x1405D5540..0x1405D58E0)
+//   - m_entries loop entry->m_mesh->NameHash load     : 0x1405D55A4 (skip to loop tail 0x1405D581E)
+//   - m_redirectEntries loop redirect->m_mesh load    : 0x1405D5853 (skip to loop tail 0x1405D58C3)
+//   - m_redirectEntries missing base variation branch : 0x1405D5897 (skip to loop tail 0x1405D58C3)
+// - MeshVariationManager::releaseVariation (.pdata 0x1405D7380..0x1405D73F6)
+constexpr uintptr_t kAddrMvmOnDbLoadingBegin     = 0x1405D5540ULL;
+constexpr uintptr_t kAddrMvmOnDbLoadingEnd       = 0x1405D58E0ULL;
+constexpr uintptr_t kAddrMvmEntryMeshMid         = 0x1405D55A4ULL;
+constexpr uintptr_t kAddrMvmEntrySkip            = 0x1405D581EULL;
+constexpr uintptr_t kAddrMvmRedirectMeshMid      = 0x1405D5853ULL;
+constexpr uintptr_t kAddrMvmRedirectMissMid      = 0x1405D5897ULL;
+constexpr uintptr_t kAddrMvmRedirectSkip         = 0x1405D58C3ULL;
+constexpr uintptr_t kAddrMvmReleaseVarBegin      = 0x1405D7380ULL;
+constexpr uintptr_t kAddrMvmReleaseVarEnd        = 0x1405D73F6ULL;
+
 constexpr double    kDrivingDmaBytesPerSec       = 192.0 * 1024.0 * 1024.0;
 constexpr int64_t   kDrivingDmaBurstBytes        = 4LL * 1024LL * 1024LL;
 constexpr int64_t   kDrivingDmaDebtFloorBytes    = -4LL * 1024LL * 1024LL;
@@ -234,6 +250,10 @@ ru::NoDestruct<SafetyHookMid>    g_msmFlushCommitHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmReqMipPrioHook{};
 ru::NoDestruct<SafetyHookInline> g_uiStreamIsAnyLoadingHook{};
 ru::NoDestruct<SafetyHookMid>    g_uiTexCacheEvictHook{};
+ru::NoDestruct<SafetyHookMid>    g_mvmEntryMeshHook{};
+ru::NoDestruct<SafetyHookMid>    g_mvmRedirectMeshHook{};
+ru::NoDestruct<SafetyHookMid>    g_mvmRedirectMissHook{};
+ru::NoDestruct<SafetyHookInline> g_mvmReleaseVariationHook{};
 
 std::atomic<uint32_t> g_activePoolCalls{0u};
 std::atomic<bool>     g_uploadItemIsCancelledUpdate{false};
@@ -260,6 +280,10 @@ std::atomic<uint32_t> g_tsmPendingSkipCount{0u};
 std::atomic<uint32_t> g_tsmInvalidHandleCount{0u};
 std::atomic<uint32_t> g_msmSlotSkipCount{0u};
 std::atomic<uint32_t> g_msmPendingSkipCount{0u};
+std::atomic<uint32_t> g_mvmNullEntrySkipCount{0u};
+std::atomic<uint32_t> g_mvmNullRedirectSkipCount{0u};
+std::atomic<uint32_t> g_mvmMissingBaseSkipCount{0u};
+std::atomic<uint32_t> g_mvmNullReleaseSkipCount{0u};
 
 // Caller MUST hold [tsm + kOffTsmMutex].
 // Slot index i lives at (tsm + (i + 1) * 0x40); *slot == 0 marks a fully retired free slot.
@@ -1154,6 +1178,63 @@ void OnUiTexCacheEvictMid(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void OnMvmEntryMeshMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    if (ru::seh::IsPlausibleUserPtr(ctx.rax)) {
+        return;
+    }
+    uint32_t varHash = 0u;
+    (void)ru::seh::SafeReadU32(ctx.r13 - 8ULL, varHash);
+    const uint32_t count = g_mvmNullEntrySkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (count <= 4u || (count & 63u) == 0u) {
+        log::Warn("MeshVariationGuard: skipped invalid MeshAsset entry in onDatabaseLoading (mesh=0x%llX, variationHash=0x%08X, count=%u).",
+                  static_cast<unsigned long long>(ctx.rax), varHash, count);
+    }
+    ctx.rip = kAddrMvmEntrySkip;
+}
+
+void OnMvmRedirectMeshMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    if (ru::seh::IsPlausibleUserPtr(ctx.r10)) {
+        return;
+    }
+    uint32_t varHash = 0u;
+    (void)ru::seh::SafeReadU32(ctx.rbx + 8ULL, varHash);
+    const uint32_t count = g_mvmNullRedirectSkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (count <= 4u || (count & 63u) == 0u) {
+        log::Warn("MeshVariationGuard: skipped invalid MeshAsset redirect in onDatabaseLoading (mesh=0x%llX, variationHash=0x%08X, count=%u).",
+                  static_cast<unsigned long long>(ctx.r10), varHash, count);
+    }
+    ctx.rip = kAddrMvmRedirectSkip;
+}
+
+void OnMvmRedirectMissMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    uint32_t varHash = 0u;
+    (void)ru::seh::SafeReadU32(ctx.rbx + 8ULL, varHash);
+    const uint32_t count = g_mvmMissingBaseSkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (count <= 4u || (count & 63u) == 0u) {
+        log::Warn("MeshVariationGuard: skipped redirect without base variation in onDatabaseLoading (mesh=0x%llX, variationHash=0x%08X, count=%u).",
+                  static_cast<unsigned long long>(ctx.r10), varHash, count);
+    }
+    ctx.rip = kAddrMvmRedirectSkip;
+}
+
+void __fastcall hkMvmReleaseVariation(void* self, void* meshAsset, uint32_t variationHash) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(meshAsset))) {
+        const uint32_t count = g_mvmNullReleaseSkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (count <= 4u || (count & 63u) == 0u) {
+            log::Warn("MeshVariationGuard: skipped invalid MeshAsset in releaseVariation (mesh=0x%p, variationHash=0x%08X, count=%u).",
+                      meshAsset, variationHash, count);
+        }
+        return;
+    }
+    if (*g_mvmReleaseVariationHook) {
+        g_mvmReleaseVariationHook->call<void>(self, meshAsset, variationHash);
+    }
+}
+
 } // namespace
 
 void InstallStreamingPoolFix() {
@@ -1453,6 +1534,66 @@ void InstallStreamingPoolFix() {
         } else {
             uiStreamTx.Rollback();
             log::Warn("StreamingPoolFix: UI on-demand texture streaming verification failed; rolled back.");
+        }
+    }
+
+    // Guard MeshVariationManager against unresolved cross-partition EBX imports zeroed to nullptr
+    // during compartment finalization, plus missing base variations in redirect entries.
+    static constexpr uint8_t kSigMvmEntryMesh[11] = {
+        0x8B, 0x48, 0x60,                         // mov ecx, dword ptr [rax+0x60]
+        0x48, 0xC1, 0xE1, 0x20,                   // shl rcx, 0x20
+        0x41, 0x8B, 0x45, 0xF8,                   // mov eax, dword ptr [r13-0x08]
+    };
+    static constexpr uint8_t kSigMvmEntrySkip[13] = {
+        0x49, 0x83, 0xC5, 0x18,                   // add r13, 0x18
+        0x49, 0x8D, 0x45, 0xF0,                   // lea rax, [r13-0x10]
+        0x48, 0x3B, 0x44, 0x24, 0x40,             // cmp rax, qword ptr [rsp+0x40]
+    };
+    static constexpr uint8_t kSigMvmRedirectMesh[8] = {
+        0x41, 0x8B, 0x4A, 0x60,                   // mov ecx, dword ptr [r10+0x60]
+        0x48, 0xC1, 0xE1, 0x20,                   // shl rcx, 0x20
+    };
+    static constexpr uint8_t kSigMvmRedirectMiss[12] = {
+        0x4B, 0x8D, 0x0C, 0xC1,                   // lea rcx, [r9+r8*8]
+        0x48, 0x8B, 0x01,                         // mov rax, qword ptr [rcx]
+        0x48, 0x89, 0x44, 0x24, 0x48,             // mov qword ptr [rsp+0x48], rax
+    };
+    static constexpr uint8_t kSigMvmRedirectSkip[9] = {
+        0x48, 0x83, 0xC3, 0x10,                   // add rbx, 0x10
+        0x48, 0x3B, 0xDF,                         // cmp rbx, rdi
+        0x75, 0x84,                               // jne 0x1405D5850
+    };
+    static constexpr uint8_t kSigMvmReleaseVarProlog[15] = {
+        0x48, 0x89, 0x5C, 0x24, 0x10,             // mov qword ptr [rsp+0x10], rbx
+        0x48, 0x89, 0x6C, 0x24, 0x20,             // mov qword ptr [rsp+0x20], rbp
+        0x56,                                     // push rsi
+        0x48, 0x83, 0xEC, 0x60,                   // sub rsp, 0x60
+    };
+    if (ru::hooks::VerifyFunctionPdata(kAddrMvmOnDbLoadingBegin, kAddrMvmOnDbLoadingEnd, "MVM::onDatabaseLoading", true) &&
+        ru::hooks::VerifyFunctionPdata(kAddrMvmReleaseVarBegin, kAddrMvmReleaseVarEnd, "MVM::releaseVariation", true) &&
+        ru::hooks::VerifyPrologueBytes(kAddrMvmEntrySkip, kSigMvmEntrySkip, sizeof(kSigMvmEntrySkip), "MVM::entrySkipTarget") &&
+        ru::hooks::VerifyPrologueBytes(kAddrMvmRedirectSkip, kSigMvmRedirectSkip, sizeof(kSigMvmRedirectSkip), "MVM::redirectSkipTarget")) {
+        ru::hooks::HookTransaction mvmTx;
+        mvmTx.SetDrainCounter(&g_activePoolCalls, 200);
+        const bool mvmOk =
+            mvmTx.AddMidVerified(g_mvmEntryMeshHook, kAddrMvmEntryMeshMid, kSigMvmEntryMesh, sizeof(kSigMvmEntryMesh), &OnMvmEntryMeshMid, "MVM::entryMeshNullGuard") &&
+            mvmTx.AddMidVerified(g_mvmRedirectMeshHook, kAddrMvmRedirectMeshMid, kSigMvmRedirectMesh, sizeof(kSigMvmRedirectMesh), &OnMvmRedirectMeshMid, "MVM::redirectMeshNullGuard") &&
+            mvmTx.AddMidVerified(g_mvmRedirectMissHook, kAddrMvmRedirectMissMid, kSigMvmRedirectMiss, sizeof(kSigMvmRedirectMiss), &OnMvmRedirectMissMid, "MVM::redirectBaseMissGuard") &&
+            mvmTx.AddInlineVerified(
+                g_mvmReleaseVariationHook,
+                kAddrMvmReleaseVarBegin,
+                kAddrMvmReleaseVarEnd,
+                kSigMvmReleaseVarProlog,
+                sizeof(kSigMvmReleaseVarProlog),
+                reinterpret_cast<void*>(&hkMvmReleaseVariation),
+                "MVM::releaseVariation",
+                true);
+        if (mvmOk) {
+            mvmTx.Commit();
+            log::Debug("StreamingPoolFix: MeshVariationManager null-mesh guards armed.");
+        } else {
+            mvmTx.Rollback();
+            log::Warn("StreamingPoolFix: MeshVariationManager guard verification failed; rolled back.");
         }
     }
 }
