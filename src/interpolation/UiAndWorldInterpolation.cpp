@@ -1040,8 +1040,6 @@ ru::NoDestruct<SafetyHookMid> g_uiCursorIntegrateMidHook{};
 ru::NoDestruct<SafetyHookMid> g_uiMapZoomMidHook{};
 ru::NoDestruct<SafetyHookMid> g_uiMapPanMidHook{};
 ru::NoDestruct<SafetyHookMid> g_allDriveMapRingMidHook{};
-ru::NoDestruct<SafetyHookMid> g_menuRenderRateInputMidHook{};
-ru::NoDestruct<SafetyHookMid> g_uiInputRepeatMidHook{};
 ru::NoDestruct<SafetyHookMid> g_hudBarRenderMidHook{};
 ru::NoDestruct<SafetyHookMid> g_hudMeterRenderMidHook{};
 ru::NoDestruct<SafetyHookMid> g_hudTexBarClipMidHook{};
@@ -2536,103 +2534,9 @@ void InstallUiAndWorldInterpolation() {
         }
     }
 
-    // Client::update (0x140281470..0x140281D07) skips Client::updateInput on ticks == 0 render
-    // frames whenever TimeScale > 1e-6 and !Main::isPaused(). In Hideout / Command Post / unpaused
-    // menus, that quantizes UI navigation input to 30 Hz (up to 33.3 ms lag and dropped fast taps).
-    // When ClientUIMenuRootWidgetEntity singleton (0x141D9ECF0) is active, route ticks == 0 frames
-    // into Client::updateInput(self, realDt, 0) (matching SP Pause behavior) while leaving live
-    // driving input cadence 100% untouched.
-    {
-        constexpr uintptr_t kAddrClientUpdateBegin  = 0x140281470ULL;
-        constexpr uintptr_t kAddrClientUpdateEnd    = 0x140281D07ULL;
-        constexpr uintptr_t kAddrMenuInputGateSite  = 0x140281A52ULL;
-        constexpr uintptr_t kAddrMenuInputCallSite  = 0x140281A5FULL;
-        constexpr uintptr_t kGlobalMenuRootPtr      = 0x141D9ECF0ULL;
-        constexpr uintptr_t kVtableMenuRootWidget   = 0x1415BE8A0ULL;
-        constexpr uint8_t   kSigMenuInputGate[13]   = {
-            0x48, 0x8B, 0x43, 0x50,
-            0x80, 0xB8, 0xDB, 0x00, 0x00, 0x00, 0x00,
-            0x74, 0x11,
-        };
-        if (ru::hooks::VerifyPrologueBytes(
-                kAddrMenuInputGateSite, kSigMenuInputGate, sizeof(kSigMenuInputGate),
-                "Client::update(MenuRenderRateInput)")) {
-            TryInstallVerifiedMidHook(
-                kAddrMenuInputGateSite,
-                kAddrClientUpdateBegin,
-                kAddrClientUpdateEnd,
-                [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                    uintptr_t menuRoot = 0ULL;
-                    uintptr_t menuVft  = 0ULL;
-                    if (ru::seh::SafeReadPtr(kGlobalMenuRootPtr, menuRoot) &&
-                        ru::seh::IsPlausibleUserPtr(menuRoot) &&
-                        ru::seh::SafeReadPtr(menuRoot, menuVft) &&
-                        menuVft == kVtableMenuRootWidget) {
-                        ctx.rip = kAddrMenuInputCallSite;
-                    }
-                },
-                g_menuRenderRateInputMidHook,
-                "Client::update(MenuRenderRateInput)");
-        }
-
-        // UIInputManager::updateActions (0x1403570A0..0x14035723F) runs at render FPS via
-        // UISystem::update and resets m_repeatTimer ([rax+0x28]) to 0 on fire without carrying
-        // fractional overshoot or accounting for the skipped dt on the fire frame. At 30 FPS its
-        // period is T_30 = (ceil(interval / (1/30)) + 1) * (1/30), whereas at 120/240 FPS it
-        // accelerates +23%..+85%. Preserve bit-exact 0.0f reset at <= 30 FPS and carry overshoot
-        // against T_30 at > 30 FPS so menu/EasyDrive repeat matches 30 FPS vanilla 1:1.
-        constexpr uintptr_t kAddrUiInputActionsBegin = 0x1403570A0ULL;
-        constexpr uintptr_t kAddrUiInputActionsEnd   = 0x14035723FULL;
-        constexpr uintptr_t kAddrUiRepeatResetSite   = 0x14035718BULL;
-        constexpr uintptr_t kAddrUiRepeatResumeSite  = 0x140357194ULL;
-        constexpr uint8_t   kSigUiRepeatReset[9]     = {
-            0xF3, 0x0F, 0x11, 0x50, 0x2C,             // movss dword ptr [rax + 0x2c], xmm2
-            0x44, 0x89, 0x60, 0x28,                   // mov dword ptr [rax + 0x28], r12d
-        };
-        if (ru::hooks::VerifyPrologueBytes(
-                kAddrUiRepeatResetSite, kSigUiRepeatReset, sizeof(kSigUiRepeatReset),
-                "UIInputManager::updateActions(RepeatCadence)")) {
-            TryInstallVerifiedMidHook(
-                kAddrUiRepeatResetSite,
-                kAddrUiInputActionsBegin,
-                kAddrUiInputActionsEnd,
-                [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                    float interval = 0.0f;
-                    if (!ru::seh::IsPlausibleUserPtr(ctx.rax) ||
-                        !ru::seh::SafeReadF32(ctx.rax + 0x20ULL, interval)) {
-                        return;
-                    }
-                    const float dt    = ctx.xmm6.f32[0];
-                    const float timer = ctx.xmm0.f32[0];
-                    float nextTimer   = 0.0f;
-                    constexpr float kRefDt30 = 1.0f / 30.0f;
-                    if (std::isfinite(dt) && dt > 1e-5f && dt < kRefDt30 - 1e-4f &&
-                        std::isfinite(interval) && interval >= 0.0f && std::isfinite(timer)) {
-                        const float refSteps =
-                            std::ceil((std::max)(0.0f, interval * 30.0f - 1e-4f)) + 1.0f;
-                        const float targetPeriod = refSteps * kRefDt30;
-                        const float minPreRoll   = interval - targetPeriod;
-                        const float maxCarry     = (interval > 1e-5f) ? (interval - 1e-5f) : -1e-5f;
-                        nextTimer = fb::clamp(timer + dt - targetPeriod, minPreRoll, maxCarry);
-                    }
-                    if (!SafeWriteF32(ctx.rax + 0x2CULL, ctx.xmm2.f32[0]) ||
-                        !SafeWriteF32(ctx.rax + 0x28ULL, nextTimer)) {
-                        return;
-                    }
-                    ctx.rip = kAddrUiRepeatResumeSite;
-                },
-                g_uiInputRepeatMidHook,
-                "UIInputManager::updateActions(RepeatCadence)");
-        }
-    }
-
     ru::log::Debug(
-        "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, UiRepeat=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/skipVel=%d/skipShard=%d/budget=%d/debrisOrder=%d).",
+        "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/skipVel=%d/skipShard=%d/budget=%d/debrisOrder=%d).",
         static_cast<bool>(*g_targetSlotUpdateHook) ? 1 : 0,
-        static_cast<bool>(*g_menuRenderRateInputMidHook) ? 1 : 0,
-        static_cast<bool>(*g_uiInputRepeatMidHook) ? 1 : 0,
         static_cast<bool>(*g_uiCursorMidHook) ? 1 : 0,
         static_cast<bool>(*g_uiCursorAccelMidHook) ? 1 : 0,
         static_cast<bool>(*g_uiCursorIntegrateMidHook) ? 1 : 0,

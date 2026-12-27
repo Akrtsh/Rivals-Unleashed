@@ -149,6 +149,7 @@ target_link_libraries(ru_rhi PUBLIC
 # Layer 2b: Frostbite engine hooks, bootstrap, settings, and blueprint patching
 add_library(ru_frostbite STATIC
     src/frostbite/Bootstrap.cpp
+    src/frostbite/EngineLoadingOpt.cpp
     src/frostbite/EnginePatches.cpp
     src/frostbite/EngineSettings.cpp
     src/frostbite/Math.cpp
@@ -193,6 +194,7 @@ target_link_libraries(ru_gameplay PUBLIC ru_core ru_frostbite)
 
 add_library(ru_input STATIC
     src/input/ImpulseTriggerFix.cpp
+    src/input/MenuInputFix.cpp
     src/input/RawInputFix.cpp
 )
 ru_configure_static_lib(ru_input)

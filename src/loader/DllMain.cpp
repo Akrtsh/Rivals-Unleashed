@@ -46,6 +46,7 @@
 #include "frostbite/Bootstrap.h"
 #include "frostbite/CasBundleCacheFix.h"
 #include "frostbite/Lz4FastDecoder.h"
+#include "frostbite/EngineLoadingOpt.h"
 #include "frostbite/EnginePatches.h"
 #include "frostbite/EngineSettings.h"
 #include "frostbite/EnlightenFix.h"
@@ -68,6 +69,7 @@
 #include "gameplay/SaveIntegrityFix.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "input/ImpulseTriggerFix.h"
+#include "input/MenuInputFix.h"
 #include "input/RawInputFix.h"
 #include "interpolation/CameraInterpolation.h"
 #include "interpolation/DriverAndAeroInterpolation.h"
@@ -140,6 +142,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::Engine,            "JobSystemOpt",               [](const Config&) { frostbite::InstallJobSystemOpt(); } },
     { InitPhase::Engine,            "PathfindingFix",             [](const Config&) { frostbite::InstallPathfindingFix(); } },
     { InitPhase::Engine,            "EngineSettings",             [](const Config&) { frostbite::InstallEngineSettings(); } },
+    { InitPhase::Engine,            "EngineLoadingOpt",           [](const Config&) { frostbite::InstallEngineLoadingOpt(); } },
     { InitPhase::Engine,            "EnginePatches",              [](const Config&) { frostbite::InstallEnginePatches(); } },
     { InitPhase::Engine,            "TerrainVtFix",               [](const Config&) { frostbite::InstallTerrainVtFix(); } },
     { InitPhase::Engine,            "VegetationFix",              [](const Config&) { frostbite::InstallVegetationFix(); } },
@@ -202,6 +205,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     // Phase 5: Windowing, swapchain hub (also initializes Reflex/Anti-Lag 2 on device creation), input
     { InitPhase::WindowAndLatency,  "DisplayHub",                 [](const Config&) { display::InstallDisplayHub(); } },
     { InitPhase::WindowAndLatency,  "RawInputFix",                [](const Config&) { input::InstallRawInputFix(); } },
+    { InitPhase::WindowAndLatency,  "MenuInputFix",               [](const Config&) { input::InstallMenuInputFix(); } },
     { InitPhase::WindowAndLatency,  "LowLatencyCommon",           [](const Config&) { display::InstallLowLatencyCommon(); } },
     { InitPhase::WindowAndLatency,  "AntiLag2",                   [](const Config&) { display::InstallAntiLag2(); } },
     // Phase 6: Photo Mode composition layers
