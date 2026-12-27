@@ -136,8 +136,10 @@ target_link_libraries(ru_d3d11_util PUBLIC
 # Layer 2a: D3D11/DX12 RHI optimizations and FidelityFX DX12 interop bridge
 add_library(ru_rhi STATIC
     src/display/Dx11RhiOpt.cpp
+    src/display/FsrDx12AmdBypass.cpp
     src/display/FsrDx12Bridge.cpp
     src/display/FsrDx12Bridge.h
+    src/display/FsrDx12Dred.cpp
     src/display/UpscalerTypes.h
 )
 ru_configure_static_lib(ru_rhi)
