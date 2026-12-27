@@ -2,6 +2,7 @@
 #include "profiler/GpuProfiler.h"
 #include "profiler/ProfilerCommon.h"
 #include "profiler/ProfilerCore.h"
+#include "profiler/ProfilerHostClient.h"
 
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -698,7 +699,14 @@ void InstallGpuPassProbes() noexcept {
         { 17, 0x1406D95F7ULL, 0x1406D95FCULL, kEnvLoopBegin, kEnvLoopEnd, &OnBegin_Pass_DynEnvSky,  &OnEnd_Pass_DynEnvSky,  "GPU:DynEnvSky" },
         { 18, 0x1406D96A3ULL, 0x1406D96A8ULL, kEnvMipsBegin, kEnvMipsEnd, &OnBegin_Pass_DynEnvMips, &OnEnd_Pass_DynEnvMips, "GPU:DynEnvMips" },
     };
+    const bool hostAttached = (GetActiveProfilerHostApi() != nullptr);
     for (const MidSpec& sp : specs) {
+        // DynamicEnvmapOpt redirects ctx.rip directly to 0x1406D95FC (DynEnvSky end) and
+        // 0x1406D96A8 (DynEnvMips end). Skip both pairs when attached to the mod host to
+        // avoid mid-hook collisions; DynEnvMips compute dispatch is timed via OnEnvmapGpuPass.
+        if (hostAttached && (sp.idx == 17u || sp.idx == 18u)) {
+            continue;
+        }
         if (InstallChainedMidHook(g_midPairs[sp.idx].begin, sp.beg, sp.funcBegin, sp.funcEnd, sp.fnBeg, sp.name, true) &&
             InstallChainedMidHook(g_midPairs[sp.idx].end,   sp.end, sp.funcBegin, sp.funcEnd, sp.fnEnd, sp.name, true)) {
             ++ok;
