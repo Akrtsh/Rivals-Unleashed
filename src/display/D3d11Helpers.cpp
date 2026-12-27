@@ -1403,6 +1403,76 @@ void PrecompileHlslShaderWithPrefixAsync(
     }
 }
 
+namespace {
+
+template <typename ShaderT, typename CreateFn>
+bool CompileAndCreateShaderImpl(
+    ID3D11Device* dev,
+    const char* logTag,
+    const char* prefix,
+    size_t prefixLen,
+    const char* body,
+    size_t bodyLen,
+    const char* sourceName,
+    const char* entryPoint,
+    const char* target,
+    ShaderT*& outShader,
+    ID3DBlob** outBlob,
+    const D3D_SHADER_MACRO* defines,
+    uint32_t flags,
+    CreateFn&& createFn) noexcept {
+    outShader = nullptr;
+    if (outBlob != nullptr) {
+        *outBlob = nullptr;
+    }
+    if (dev == nullptr) {
+        return false;
+    }
+    ID3DBlob* blob = nullptr;
+    const bool compiled = (prefix != nullptr && prefixLen > 0u)
+        ? CompileHlslShaderWithPrefix(logTag, prefix, prefixLen, body, bodyLen, sourceName, entryPoint, target, blob, defines, flags)
+        : CompileHlslShader(logTag, body, bodyLen, sourceName, entryPoint, target, blob, defines, flags);
+    if (!compiled) {
+        return false;
+    }
+    const bool ok = SUCCEEDED(createFn(dev, blob->GetBufferPointer(), blob->GetBufferSize(), &outShader)) &&
+                    (outShader != nullptr);
+    if (ok && outBlob != nullptr) {
+        *outBlob = blob;
+    } else {
+        SafeRelease(blob);
+    }
+    if (!ok) {
+        SafeRelease(outShader);
+    }
+    return ok;
+}
+
+bool CreateTex2dWithFlags(
+    ID3D11Device* dev,
+    uint32_t width,
+    uint32_t height,
+    DXGI_FORMAT format,
+    UINT bindFlags,
+    ID3D11Texture2D*& outTex) noexcept {
+    outTex = nullptr;
+    if (dev == nullptr || width == 0u || height == 0u) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width            = width;
+    td.Height           = height;
+    td.MipLevels        = 1u;
+    td.ArraySize        = 1u;
+    td.Format           = format;
+    td.SampleDesc.Count = 1u;
+    td.Usage            = D3D11_USAGE_DEFAULT;
+    td.BindFlags        = bindFlags;
+    return SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &outTex)) && (outTex != nullptr);
+}
+
+} // namespace
+
 bool CompileAndCreateVertexShader(
     ID3D11Device* dev,
     const char* logTag,
@@ -1414,28 +1484,11 @@ bool CompileAndCreateVertexShader(
     ID3DBlob** outBlob,
     const D3D_SHADER_MACRO* defines,
     uint32_t flags) noexcept {
-    outVs = nullptr;
-    if (outBlob != nullptr) {
-        *outBlob = nullptr;
-    }
-    if (dev == nullptr) {
-        return false;
-    }
-    ID3DBlob* blob = nullptr;
-    if (!CompileHlslShader(logTag, source, sourceLen, sourceName, entryPoint, "vs_5_0", blob, defines, flags)) {
-        return false;
-    }
-    const bool ok = SUCCEEDED(dev->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outVs)) &&
-                    (outVs != nullptr);
-    if (ok && outBlob != nullptr) {
-        *outBlob = blob;
-    } else {
-        SafeRelease(blob);
-    }
-    if (!ok) {
-        SafeRelease(outVs);
-    }
-    return ok;
+    return CompileAndCreateShaderImpl(
+        dev, logTag, nullptr, 0u, source, sourceLen, sourceName, entryPoint, "vs_5_0", outVs, outBlob, defines, flags,
+        [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11VertexShader** out) {
+            return d->CreateVertexShader(bc, sz, nullptr, out);
+        });
 }
 
 bool CompileAndCreateVertexShaderWithPrefix(
@@ -1451,28 +1504,11 @@ bool CompileAndCreateVertexShaderWithPrefix(
     ID3DBlob** outBlob,
     const D3D_SHADER_MACRO* defines,
     uint32_t flags) noexcept {
-    outVs = nullptr;
-    if (outBlob != nullptr) {
-        *outBlob = nullptr;
-    }
-    if (dev == nullptr) {
-        return false;
-    }
-    ID3DBlob* blob = nullptr;
-    if (!CompileHlslShaderWithPrefix(logTag, prefix, prefixLen, body, bodyLen, sourceName, entryPoint, "vs_5_0", blob, defines, flags)) {
-        return false;
-    }
-    const bool ok = SUCCEEDED(dev->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outVs)) &&
-                    (outVs != nullptr);
-    if (ok && outBlob != nullptr) {
-        *outBlob = blob;
-    } else {
-        SafeRelease(blob);
-    }
-    if (!ok) {
-        SafeRelease(outVs);
-    }
-    return ok;
+    return CompileAndCreateShaderImpl(
+        dev, logTag, prefix, prefixLen, body, bodyLen, sourceName, entryPoint, "vs_5_0", outVs, outBlob, defines, flags,
+        [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11VertexShader** out) {
+            return d->CreateVertexShader(bc, sz, nullptr, out);
+        });
 }
 
 bool CompileAndCreatePixelShader(
@@ -1485,21 +1521,11 @@ bool CompileAndCreatePixelShader(
     ID3D11PixelShader*& outPs,
     const D3D_SHADER_MACRO* defines,
     uint32_t flags) noexcept {
-    outPs = nullptr;
-    if (dev == nullptr) {
-        return false;
-    }
-    ID3DBlob* blob = nullptr;
-    if (!CompileHlslShader(logTag, source, sourceLen, sourceName, entryPoint, "ps_5_0", blob, defines, flags)) {
-        return false;
-    }
-    const bool ok = SUCCEEDED(dev->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outPs)) &&
-                    (outPs != nullptr);
-    SafeRelease(blob);
-    if (!ok) {
-        SafeRelease(outPs);
-    }
-    return ok;
+    return CompileAndCreateShaderImpl(
+        dev, logTag, nullptr, 0u, source, sourceLen, sourceName, entryPoint, "ps_5_0", outPs, nullptr, defines, flags,
+        [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11PixelShader** out) {
+            return d->CreatePixelShader(bc, sz, nullptr, out);
+        });
 }
 
 bool CompileAndCreatePixelShaderWithPrefix(
@@ -1514,21 +1540,11 @@ bool CompileAndCreatePixelShaderWithPrefix(
     ID3D11PixelShader*& outPs,
     const D3D_SHADER_MACRO* defines,
     uint32_t flags) noexcept {
-    outPs = nullptr;
-    if (dev == nullptr) {
-        return false;
-    }
-    ID3DBlob* blob = nullptr;
-    if (!CompileHlslShaderWithPrefix(logTag, prefix, prefixLen, body, bodyLen, sourceName, entryPoint, "ps_5_0", blob, defines, flags)) {
-        return false;
-    }
-    const bool ok = SUCCEEDED(dev->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outPs)) &&
-                    (outPs != nullptr);
-    SafeRelease(blob);
-    if (!ok) {
-        SafeRelease(outPs);
-    }
-    return ok;
+    return CompileAndCreateShaderImpl(
+        dev, logTag, prefix, prefixLen, body, bodyLen, sourceName, entryPoint, "ps_5_0", outPs, nullptr, defines, flags,
+        [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11PixelShader** out) {
+            return d->CreatePixelShader(bc, sz, nullptr, out);
+        });
 }
 
 bool CompileAndCreateComputeShader(
@@ -1541,21 +1557,11 @@ bool CompileAndCreateComputeShader(
     ID3D11ComputeShader*& outCs,
     const D3D_SHADER_MACRO* defines,
     uint32_t flags) noexcept {
-    outCs = nullptr;
-    if (dev == nullptr) {
-        return false;
-    }
-    ID3DBlob* blob = nullptr;
-    if (!CompileHlslShader(logTag, source, sourceLen, sourceName, entryPoint, "cs_5_0", blob, defines, flags)) {
-        return false;
-    }
-    const bool ok = SUCCEEDED(dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outCs)) &&
-                    (outCs != nullptr);
-    SafeRelease(blob);
-    if (!ok) {
-        SafeRelease(outCs);
-    }
-    return ok;
+    return CompileAndCreateShaderImpl(
+        dev, logTag, nullptr, 0u, source, sourceLen, sourceName, entryPoint, "cs_5_0", outCs, nullptr, defines, flags,
+        [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11ComputeShader** out) {
+            return d->CreateComputeShader(bc, sz, nullptr, out);
+        });
 }
 
 bool CompileAndCreateComputeShaderWithPrefix(
@@ -1570,21 +1576,11 @@ bool CompileAndCreateComputeShaderWithPrefix(
     ID3D11ComputeShader*& outCs,
     const D3D_SHADER_MACRO* defines,
     uint32_t flags) noexcept {
-    outCs = nullptr;
-    if (dev == nullptr) {
-        return false;
-    }
-    ID3DBlob* blob = nullptr;
-    if (!CompileHlslShaderWithPrefix(logTag, prefix, prefixLen, body, bodyLen, sourceName, entryPoint, "cs_5_0", blob, defines, flags)) {
-        return false;
-    }
-    const bool ok = SUCCEEDED(dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outCs)) &&
-                    (outCs != nullptr);
-    SafeRelease(blob);
-    if (!ok) {
-        SafeRelease(outCs);
-    }
-    return ok;
+    return CompileAndCreateShaderImpl(
+        dev, logTag, prefix, prefixLen, body, bodyLen, sourceName, entryPoint, "cs_5_0", outCs, nullptr, defines, flags,
+        [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11ComputeShader** out) {
+            return d->CreateComputeShader(bc, sz, nullptr, out);
+        });
 }
 
 bool CreateDynamicConstantBuffer(
@@ -1612,22 +1608,9 @@ bool CreateTex2dRtSrv(
     ID3D11RenderTargetView*& outRtv,
     ID3D11ShaderResourceView*& outSrv,
     const D3D11_SHADER_RESOURCE_VIEW_DESC* srvDesc) noexcept {
-    outTex = nullptr;
     outRtv = nullptr;
     outSrv = nullptr;
-    if (dev == nullptr || width == 0u || height == 0u) {
-        return false;
-    }
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width            = width;
-    td.Height           = height;
-    td.MipLevels        = 1u;
-    td.ArraySize        = 1u;
-    td.Format           = format;
-    td.SampleDesc.Count = 1u;
-    td.Usage            = D3D11_USAGE_DEFAULT;
-    td.BindFlags        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(dev->CreateTexture2D(&td, nullptr, &outTex)) ||
+    if (!CreateTex2dWithFlags(dev, width, height, format, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, outTex) ||
         FAILED(dev->CreateRenderTargetView(outTex, nullptr, &outRtv)) ||
         FAILED(dev->CreateShaderResourceView(outTex, srvDesc, &outSrv))) {
         SafeRelease(outSrv);
@@ -1648,22 +1631,9 @@ bool CreateTex2dUavSrv(
     ID3D11ShaderResourceView*& outSrv,
     const D3D11_SHADER_RESOURCE_VIEW_DESC* srvDesc,
     const D3D11_UNORDERED_ACCESS_VIEW_DESC* uavDesc) noexcept {
-    outTex = nullptr;
     outUav = nullptr;
     outSrv = nullptr;
-    if (dev == nullptr || width == 0u || height == 0u) {
-        return false;
-    }
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width            = width;
-    td.Height           = height;
-    td.MipLevels        = 1u;
-    td.ArraySize        = 1u;
-    td.Format           = format;
-    td.SampleDesc.Count = 1u;
-    td.Usage            = D3D11_USAGE_DEFAULT;
-    td.BindFlags        = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(dev->CreateTexture2D(&td, nullptr, &outTex)) ||
+    if (!CreateTex2dWithFlags(dev, width, height, format, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, outTex) ||
         FAILED(dev->CreateUnorderedAccessView(outTex, uavDesc, &outUav)) ||
         FAILED(dev->CreateShaderResourceView(outTex, srvDesc, &outSrv))) {
         SafeRelease(outSrv);
@@ -1681,21 +1651,8 @@ bool CreateTex2dSrv(
     DXGI_FORMAT format,
     ID3D11Texture2D*& outTex,
     ID3D11ShaderResourceView*& outSrv) noexcept {
-    outTex = nullptr;
     outSrv = nullptr;
-    if (dev == nullptr || width == 0u || height == 0u) {
-        return false;
-    }
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width            = width;
-    td.Height           = height;
-    td.MipLevels        = 1u;
-    td.ArraySize        = 1u;
-    td.Format           = format;
-    td.SampleDesc.Count = 1u;
-    td.Usage            = D3D11_USAGE_DEFAULT;
-    td.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(dev->CreateTexture2D(&td, nullptr, &outTex)) ||
+    if (!CreateTex2dWithFlags(dev, width, height, format, D3D11_BIND_SHADER_RESOURCE, outTex) ||
         FAILED(dev->CreateShaderResourceView(outTex, nullptr, &outSrv))) {
         SafeRelease(outSrv);
         SafeRelease(outTex);
@@ -1722,6 +1679,21 @@ bool QueryTexture2DDesc(ID3D11Resource* res, D3D11_TEXTURE2D_DESC& outDesc) noex
     tex->GetDesc(&outDesc);
     tex->Release();
     return true;
+}
+
+bool QueryViewTexture2DDesc(ID3D11View* view, D3D11_TEXTURE2D_DESC& outDesc) noexcept {
+    outDesc = D3D11_TEXTURE2D_DESC{};
+    if (view == nullptr) {
+        return false;
+    }
+    ID3D11Resource* res = nullptr;
+    view->GetResource(&res);
+    if (res == nullptr) {
+        return false;
+    }
+    const bool ok = QueryTexture2DDesc(res, outDesc);
+    res->Release();
+    return ok;
 }
 
 bool CreateClampSampler(

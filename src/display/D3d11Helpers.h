@@ -24,6 +24,19 @@ float4 VS_FullscreenTriangle(uint vid : SV_VertexID) : SV_Position {
 }
 )";
 
+inline constexpr char kHlslFullscreenTriangleUvVs[] = R"(
+struct RuVsFullscreenOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+RuVsFullscreenOut VS_FullscreenTriangleUv(uint vid : SV_VertexID) {
+    RuVsFullscreenOut o;
+    o.uv  = float2((vid << 1u) & 2u, vid & 2u);
+    o.pos = float4(o.uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+    return o;
+}
+)";
+
 inline D3D11_VIEWPORT MakeViewport(uint32_t width, uint32_t height) noexcept {
     D3D11_VIEWPORT vp{};
     vp.Width    = static_cast<float>(width);
@@ -341,6 +354,7 @@ bool CreateTex2dSrv(
     ID3D11ShaderResourceView*& outSrv) noexcept;
 
 bool QueryTexture2DDesc(ID3D11Resource* res, D3D11_TEXTURE2D_DESC& outDesc) noexcept;
+bool QueryViewTexture2DDesc(ID3D11View* view, D3D11_TEXTURE2D_DESC& outDesc) noexcept;
 
 // Common fixed-function state creators.
 bool CreateClampSampler(
@@ -425,8 +439,10 @@ inline ID3D11DeviceContext1* AcquireCtx1(
 } // namespace detail
 
 // Trivially destructible CS pipeline snapshot (single ctx1 QI, explicit Release() required).
-template <UINT CsSrvs, UINT CsUavs, UINT CsSamps, UINT CsCbs>
+template <UINT CsSrvs, UINT CsUavs, UINT CsSamps, UINT CsCbs, UINT OmRts = 0u>
 struct SavedCsState {
+    ID3D11RenderTargetView*    rtvs[(OmRts > 0u) ? OmRts : 1u]{};
+    ID3D11DepthStencilView*    dsv = nullptr;
     ID3D11ComputeShader*       cs = nullptr;
     ID3D11ShaderResourceView*  srvs[(CsSrvs > 0u) ? CsSrvs : 1u]{};
     ID3D11UnorderedAccessView* uavs[(CsUavs > 0u) ? CsUavs : 1u]{};
@@ -438,6 +454,11 @@ struct SavedCsState {
         Release();
         if (ctx == nullptr) {
             return;
+        }
+        if constexpr (OmRts > 0u) {
+            ctx->OMGetRenderTargets(OmRts, rtvs, &dsv);
+            ID3D11RenderTargetView* nullRtvs[OmRts]{};
+            ctx->OMSetRenderTargets(OmRts, nullRtvs, nullptr);
         }
         ctx->CSGetShader(&cs, nullptr, nullptr);
         if constexpr (CsSrvs > 0u) ctx->CSGetShaderResources(0u, CsSrvs, srvs);
@@ -452,6 +473,7 @@ struct SavedCsState {
     void Restore(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
         if (ctx != nullptr) {
             UnbindCsResources(ctx, CsSrvs, CsUavs);
+            if constexpr (OmRts > 0u) ctx->OMSetRenderTargets(OmRts, rtvs, dsv);
             ctx->CSSetShader(cs, nullptr, 0u);
             if constexpr (CsCbs > 0u) {
                 ID3D11DeviceContext1* activeCtx1 = (ctx1 != nullptr) ? ctx1 : cachedCtx1;
@@ -465,6 +487,8 @@ struct SavedCsState {
     }
 
     void Release() noexcept {
+        if constexpr (OmRts > 0u) detail::ReleasePtrArray(rtvs);
+        if constexpr (OmRts > 0u) SafeRelease(dsv);
         SafeRelease(cs);
         if constexpr (CsSrvs > 0u) detail::ReleasePtrArray(srvs);
         if constexpr (CsUavs > 0u) detail::ReleasePtrArray(uavs);
@@ -473,7 +497,7 @@ struct SavedCsState {
         if constexpr (CsCbs > 0u) SafeRelease(cachedCtx1);
     }
 };
-static_assert(std::is_trivially_destructible_v<SavedCsState<8u, 4u, 2u, 2u>>);
+static_assert(std::is_trivially_destructible_v<SavedCsState<8u, 4u, 2u, 2u, 1u>>);
 
 // Trivially destructible graphics pipeline snapshot (single ctx1 QI, explicit Release() required).
 template <
@@ -481,53 +505,69 @@ template <
     UINT PsSrvs,
     UINT PsSamps,
     UINT PsCbs,
-    UINT VsCbs      = 0u,
-    UINT VsSrvs     = 0u,
-    UINT VsSamps    = 0u,
+    UINT VsCbs        = 0u,
+    UINT VsSrvs       = 0u,
+    UINT VsSamps      = 0u,
     bool SaveIaBufs   = false,
     bool SaveOm       = true,
     bool SaveVp       = true,
-    bool SaveScissors = false>
+    bool SaveScissors = false,
+    bool SaveOmUavs   = false>
 struct SavedGraphicsState {
-    ID3D11RenderTargetView*  rtvs[(OmRts > 0u) ? OmRts : 1u]{};
-    ID3D11DepthStencilView*  dsv        = nullptr;
-    UINT                     numVps     = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    D3D11_VIEWPORT           vps[SaveVp ? D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE : 1u]{};
-    UINT                     numScissors = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    D3D11_RECT               scissors[SaveScissors ? D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE : 1u]{};
-    ID3D11InputLayout*       il         = nullptr;
-    D3D11_PRIMITIVE_TOPOLOGY topo       = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    ID3D11VertexShader*      vs         = nullptr;
-    ID3D11PixelShader*       ps         = nullptr;
-    ID3D11GeometryShader*    gs         = nullptr;
-    ID3D11HullShader*        hs         = nullptr;
-    ID3D11DomainShader*      ds         = nullptr;
+    ID3D11RenderTargetView*    rtvs[(OmRts > 0u) ? OmRts : 1u]{};
+    ID3D11DepthStencilView*    dsv         = nullptr;
+    ID3D11UnorderedAccessView* omUavs[SaveOmUavs ? D3D11_PS_CS_UAV_REGISTER_COUNT : 1u]{};
+    bool                       hasOmUav    = false;
+    UINT                       numVps      = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    D3D11_VIEWPORT             vps[SaveVp ? D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE : 1u]{};
+    UINT                       numScissors = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    D3D11_RECT                 scissors[SaveScissors ? D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE : 1u]{};
+    ID3D11InputLayout*         il          = nullptr;
+    D3D11_PRIMITIVE_TOPOLOGY   topo        = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ID3D11VertexShader*        vs          = nullptr;
+    ID3D11PixelShader*         ps          = nullptr;
+    ID3D11GeometryShader*      gs          = nullptr;
+    ID3D11HullShader*          hs          = nullptr;
+    ID3D11DomainShader*        ds          = nullptr;
     SavedConstantBuffers<(VsCbs > 0u) ? VsCbs : 1u> vsCbs{};
     SavedConstantBuffers<(PsCbs > 0u) ? PsCbs : 1u> psCbs{};
-    ID3D11ShaderResourceView* vsSrvs[(VsSrvs > 0u) ? VsSrvs : 1u]{};
-    ID3D11ShaderResourceView* psSrvs[(PsSrvs > 0u) ? PsSrvs : 1u]{};
-    ID3D11SamplerState*       vsSamps[(VsSamps > 0u) ? VsSamps : 1u]{};
-    ID3D11SamplerState*       psSamps[(PsSamps > 0u) ? PsSamps : 1u]{};
-    ID3D11Buffer*             vbs[SaveIaBufs ? 2u : 1u]{};
-    UINT                      vbStrides[SaveIaBufs ? 2u : 1u]{};
-    UINT                      vbOffsets[SaveIaBufs ? 2u : 1u]{};
-    ID3D11Buffer*             ib         = nullptr;
-    DXGI_FORMAT               ibFmt      = DXGI_FORMAT_UNKNOWN;
-    UINT                      ibOff      = 0u;
-    ID3D11DepthStencilState*  dss        = nullptr;
-    UINT                      stencilRef = 0u;
-    ID3D11BlendState*         bs         = nullptr;
-    float                     blendFac[4]{};
-    UINT                      sampleMask = 0xFFFFFFFFu;
-    ID3D11RasterizerState*    rs         = nullptr;
-    ID3D11DeviceContext1*     cachedCtx1 = nullptr;
+    ID3D11ShaderResourceView*  vsSrvs[(VsSrvs > 0u) ? VsSrvs : 1u]{};
+    ID3D11ShaderResourceView*  psSrvs[(PsSrvs > 0u) ? PsSrvs : 1u]{};
+    ID3D11SamplerState*        vsSamps[(VsSamps > 0u) ? VsSamps : 1u]{};
+    ID3D11SamplerState*        psSamps[(PsSamps > 0u) ? PsSamps : 1u]{};
+    ID3D11Buffer*              vbs[SaveIaBufs ? 2u : 1u]{};
+    UINT                       vbStrides[SaveIaBufs ? 2u : 1u]{};
+    UINT                       vbOffsets[SaveIaBufs ? 2u : 1u]{};
+    ID3D11Buffer*              ib          = nullptr;
+    DXGI_FORMAT                ibFmt       = DXGI_FORMAT_UNKNOWN;
+    UINT                       ibOff       = 0u;
+    ID3D11DepthStencilState*   dss         = nullptr;
+    UINT                       stencilRef  = 0u;
+    ID3D11BlendState*          bs          = nullptr;
+    float                      blendFac[4]{};
+    UINT                       sampleMask  = 0xFFFFFFFFu;
+    ID3D11RasterizerState*     rs          = nullptr;
+    ID3D11DeviceContext1*      cachedCtx1  = nullptr;
 
     void Save(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
         Release();
         if (ctx == nullptr) {
             return;
         }
-        if constexpr (SaveOm && OmRts > 0u) ctx->OMGetRenderTargets(OmRts, rtvs, &dsv);
+        if constexpr (SaveOm && OmRts > 0u && SaveOmUavs) {
+            hasOmUav = false;
+            ctx->OMGetRenderTargetsAndUnorderedAccessViews(
+                OmRts, rtvs, &dsv,
+                0u, D3D11_PS_CS_UAV_REGISTER_COUNT, omUavs);
+            for (auto* u : omUavs) {
+                if (u != nullptr) {
+                    hasOmUav = true;
+                    break;
+                }
+            }
+        } else if constexpr (SaveOm && OmRts > 0u) {
+            ctx->OMGetRenderTargets(OmRts, rtvs, &dsv);
+        }
         if constexpr (SaveVp) {
             numVps = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
             ctx->RSGetViewports(&numVps, vps);
@@ -572,7 +612,28 @@ struct SavedGraphicsState {
                     ID3D11ShaderResourceView* nullVs[VsSrvs]{};
                     ctx->VSSetShaderResources(0u, VsSrvs, nullVs);
                 }
-                ctx->OMSetRenderTargets(OmRts, rtvs, dsv);
+                if constexpr (SaveOmUavs) {
+                    if (hasOmUav) {
+                        UINT firstUav = D3D11_PS_CS_UAV_REGISTER_COUNT;
+                        for (UINT i = 0u; i < D3D11_PS_CS_UAV_REGISTER_COUNT; ++i) {
+                            if (omUavs[i] != nullptr) {
+                                firstUav = i;
+                                break;
+                            }
+                        }
+                        const UINT numRtvs = (firstUav < OmRts) ? firstUav : OmRts;
+                        const UINT numUavs = D3D11_PS_CS_UAV_REGISTER_COUNT - firstUav;
+                        UINT keepCounts[D3D11_PS_CS_UAV_REGISTER_COUNT];
+                        for (UINT& kc : keepCounts) kc = static_cast<UINT>(-1);
+                        ctx->OMSetRenderTargetsAndUnorderedAccessViews(
+                            numRtvs, numRtvs > 0u ? rtvs : nullptr, dsv,
+                            firstUav, numUavs, omUavs + firstUav, keepCounts);
+                    } else {
+                        ctx->OMSetRenderTargets(OmRts, rtvs, dsv);
+                    }
+                } else {
+                    ctx->OMSetRenderTargets(OmRts, rtvs, dsv);
+                }
             }
             if constexpr (SaveVp) {
                 if (numVps > 0u) {
@@ -614,6 +675,8 @@ struct SavedGraphicsState {
     void Release() noexcept {
         if constexpr (SaveOm && OmRts > 0u) detail::ReleasePtrArray(rtvs);
         SafeRelease(dsv);
+        if constexpr (SaveOmUavs) detail::ReleasePtrArray(omUavs);
+        hasOmUav = false;
         SafeRelease(il);
         SafeRelease(vs);
         SafeRelease(ps);
@@ -638,7 +701,7 @@ struct SavedGraphicsState {
 };
 static_assert(std::is_trivially_destructible_v<SavedGraphicsState<2u, 2u, 1u, 1u, 2u, 2u, 1u, true, true, true>>);
 
-// Trivially destructible combined graphics + compute snapshot (single ctx1 QI, explicit Release() required).
+// Composed graphics + compute pipeline snapshot (single ctx1 QI, explicit Release() required).
 template <
     UINT OmRts,
     UINT PsSrvs,
@@ -653,184 +716,40 @@ template <
     bool SaveScissors = false,
     bool SaveOmUavs   = false>
 struct SavedCombinedD3dState {
-    ID3D11RenderTargetView*    rtvs[(OmRts > 0u) ? OmRts : 1u]{};
-    ID3D11DepthStencilView*    dsv        = nullptr;
-    ID3D11UnorderedAccessView* omUavs[SaveOmUavs ? D3D11_PS_CS_UAV_REGISTER_COUNT : 1u]{};
-    bool                       hasOmUav   = false;
-    UINT                       numVps     = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    D3D11_VIEWPORT             vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-    UINT                       numScissors = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    D3D11_RECT                 scissors[SaveScissors ? D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE : 1u]{};
-    ID3D11InputLayout*         il         = nullptr;
-    D3D11_PRIMITIVE_TOPOLOGY   topo       = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    ID3D11VertexShader*        vs         = nullptr;
-    ID3D11PixelShader*         ps         = nullptr;
-    ID3D11ComputeShader*       cs         = nullptr;
-    ID3D11GeometryShader*      gs         = nullptr;
-    ID3D11HullShader*          hs         = nullptr;
-    ID3D11DomainShader*        ds         = nullptr;
-    SavedConstantBuffers<(VsCbs > 0u) ? VsCbs : 1u> vsCbs{};
-    SavedConstantBuffers<(PsCbs > 0u) ? PsCbs : 1u> psCbs{};
-    SavedConstantBuffers<(CsCbs > 0u) ? CsCbs : 1u> csCbs{};
-    ID3D11ShaderResourceView*  vsSrvs[(VsSrvs > 0u) ? VsSrvs : 1u]{};
-    ID3D11ShaderResourceView*  psSrvs[(PsSrvs > 0u) ? PsSrvs : 1u]{};
-    ID3D11ShaderResourceView*  csSrvs[(CsSrvs > 0u) ? CsSrvs : 1u]{};
-    ID3D11UnorderedAccessView* csUavs[(CsUavs > 0u) ? CsUavs : 1u]{};
-    ID3D11SamplerState*        psSamps[(PsSamps > 0u) ? PsSamps : 1u]{};
-    ID3D11SamplerState*        csSamps[(CsSamps > 0u) ? CsSamps : 1u]{};
-    ID3D11DepthStencilState*   dss        = nullptr;
-    UINT                       stencilRef = 0u;
-    ID3D11BlendState*          bs         = nullptr;
-    float                      blendFac[4]{};
-    UINT                       sampleMask = 0xFFFFFFFFu;
-    ID3D11RasterizerState*     rs         = nullptr;
-    ID3D11DeviceContext1*      cachedCtx1 = nullptr;
+    SavedGraphicsState<OmRts, PsSrvs, PsSamps, PsCbs, VsCbs, VsSrvs, 0u, false, true, true, SaveScissors, SaveOmUavs> gfx{};
+    SavedCsState<CsSrvs, CsUavs, CsSamps, CsCbs> cs{};
+    ID3D11DeviceContext1* cachedCtx1 = nullptr;
 
     void Save(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
         Release();
         if (ctx == nullptr) {
             return;
         }
-
-        if constexpr (OmRts > 0u && SaveOmUavs) {
-            hasOmUav = false;
-            ctx->OMGetRenderTargetsAndUnorderedAccessViews(
-                OmRts, rtvs, &dsv,
-                0u, D3D11_PS_CS_UAV_REGISTER_COUNT, omUavs);
-            for (auto* u : omUavs) {
-                if (u != nullptr) {
-                    hasOmUav = true;
-                    break;
-                }
-            }
-        } else if constexpr (OmRts > 0u) {
-            ctx->OMGetRenderTargets(OmRts, rtvs, &dsv);
-        }
-        numVps = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-        ctx->RSGetViewports(&numVps, vps);
-        if constexpr (SaveScissors) {
-            numScissors = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-            ctx->RSGetScissorRects(&numScissors, scissors);
-        }
-        ctx->IAGetInputLayout(&il);
-        ctx->IAGetPrimitiveTopology(&topo);
-        ctx->VSGetShader(&vs, nullptr, nullptr);
-        ctx->PSGetShader(&ps, nullptr, nullptr);
-        ctx->CSGetShader(&cs, nullptr, nullptr);
-        ctx->GSGetShader(&gs, nullptr, nullptr);
-        ctx->HSGetShader(&hs, nullptr, nullptr);
-        ctx->DSGetShader(&ds, nullptr, nullptr);
+        ID3D11DeviceContext1* activeCtx1 = nullptr;
         if constexpr (VsCbs > 0u || PsCbs > 0u || CsCbs > 0u) {
-            ID3D11DeviceContext1* activeCtx1 = detail::AcquireCtx1(ctx, ctx1, cachedCtx1);
-            if constexpr (VsCbs > 0u) vsCbs.SaveVS(ctx, 0u, activeCtx1);
-            if constexpr (PsCbs > 0u) psCbs.SavePS(ctx, 0u, activeCtx1);
-            if constexpr (CsCbs > 0u) csCbs.SaveCS(ctx, 0u, activeCtx1);
+            activeCtx1 = detail::AcquireCtx1(ctx, ctx1, cachedCtx1);
         }
-        if constexpr (VsSrvs > 0u) ctx->VSGetShaderResources(0u, VsSrvs, vsSrvs);
-        if constexpr (PsSrvs > 0u) ctx->PSGetShaderResources(0u, PsSrvs, psSrvs);
-        if constexpr (CsSrvs > 0u) ctx->CSGetShaderResources(0u, CsSrvs, csSrvs);
-        if constexpr (CsUavs > 0u) ctx->CSGetUnorderedAccessViews(0u, CsUavs, csUavs);
-        if constexpr (PsSamps > 0u) ctx->PSGetSamplers(0u, PsSamps, psSamps);
-        if constexpr (CsSamps > 0u) ctx->CSGetSamplers(0u, CsSamps, csSamps);
-        ctx->OMGetDepthStencilState(&dss, &stencilRef);
-        ctx->OMGetBlendState(&bs, blendFac, &sampleMask);
-        ctx->RSGetState(&rs);
+        gfx.Save(ctx, activeCtx1);
+        cs.Save(ctx, activeCtx1);
     }
 
     void Restore(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
         if (ctx != nullptr) {
+            ID3D11DeviceContext1* activeCtx1 = (ctx1 != nullptr) ? ctx1 : cachedCtx1;
             UnbindCsResources(ctx, CsSrvs, CsUavs);
-            if constexpr (PsSrvs > 0u) {
-                ID3D11ShaderResourceView* nullPs[PsSrvs]{};
-                ctx->PSSetShaderResources(0u, PsSrvs, nullPs);
-            }
-            if constexpr (VsSrvs > 0u) {
-                ID3D11ShaderResourceView* nullVs[VsSrvs]{};
-                ctx->VSSetShaderResources(0u, VsSrvs, nullVs);
-            }
-
-            if constexpr (OmRts > 0u && SaveOmUavs) {
-                if (hasOmUav) {
-                    UINT firstUav = D3D11_PS_CS_UAV_REGISTER_COUNT;
-                    for (UINT i = 0u; i < D3D11_PS_CS_UAV_REGISTER_COUNT; ++i) {
-                        if (omUavs[i] != nullptr) {
-                            firstUav = i;
-                            break;
-                        }
-                    }
-                    const UINT numRtvs = (firstUav < OmRts) ? firstUav : OmRts;
-                    const UINT numUavs = D3D11_PS_CS_UAV_REGISTER_COUNT - firstUav;
-                    UINT keepCounts[D3D11_PS_CS_UAV_REGISTER_COUNT];
-                    for (UINT& kc : keepCounts) kc = static_cast<UINT>(-1);
-                    ctx->OMSetRenderTargetsAndUnorderedAccessViews(
-                        numRtvs, numRtvs > 0u ? rtvs : nullptr, dsv,
-                        firstUav, numUavs, omUavs + firstUav, keepCounts);
-                } else {
-                    ctx->OMSetRenderTargets(OmRts, rtvs, dsv);
-                }
-            } else if constexpr (OmRts > 0u) {
-                ctx->OMSetRenderTargets(OmRts, rtvs, dsv);
-            }
-            if (numVps > 0u) {
-                ctx->RSSetViewports(numVps, vps);
-            }
-            if constexpr (SaveScissors) {
-                if (numScissors > 0u) {
-                    ctx->RSSetScissorRects(numScissors, scissors);
-                }
-            }
-            ctx->IASetInputLayout(il);
-            ctx->IASetPrimitiveTopology(topo);
-            ctx->VSSetShader(vs, nullptr, 0u);
-            ctx->PSSetShader(ps, nullptr, 0u);
-            ctx->CSSetShader(cs, nullptr, 0u);
-            ctx->GSSetShader(gs, nullptr, 0u);
-            ctx->HSSetShader(hs, nullptr, 0u);
-            ctx->DSSetShader(ds, nullptr, 0u);
-            if constexpr (VsCbs > 0u || PsCbs > 0u || CsCbs > 0u) {
-                ID3D11DeviceContext1* activeCtx1 = (ctx1 != nullptr) ? ctx1 : cachedCtx1;
-                if constexpr (VsCbs > 0u) vsCbs.RestoreVS(ctx, 0u, activeCtx1);
-                if constexpr (PsCbs > 0u) psCbs.RestorePS(ctx, 0u, activeCtx1);
-                if constexpr (CsCbs > 0u) csCbs.RestoreCS(ctx, 0u, activeCtx1);
-            }
-            if constexpr (VsSrvs > 0u) ctx->VSSetShaderResources(0u, VsSrvs, vsSrvs);
-            if constexpr (PsSrvs > 0u) ctx->PSSetShaderResources(0u, PsSrvs, psSrvs);
-            if constexpr (CsSrvs > 0u) ctx->CSSetShaderResources(0u, CsSrvs, csSrvs);
-            if constexpr (CsUavs > 0u) ctx->CSSetUnorderedAccessViews(0u, CsUavs, csUavs, nullptr);
-            if constexpr (PsSamps > 0u) ctx->PSSetSamplers(0u, PsSamps, psSamps);
-            if constexpr (CsSamps > 0u) ctx->CSSetSamplers(0u, CsSamps, csSamps);
-            ctx->OMSetDepthStencilState(dss, stencilRef);
-            ctx->OMSetBlendState(bs, blendFac, sampleMask);
-            ctx->RSSetState(rs);
+            gfx.Restore(ctx, activeCtx1);
+            cs.Restore(ctx, activeCtx1);
+        } else {
+            gfx.Release();
+            cs.Release();
         }
-        Release();
+        SafeRelease(cachedCtx1);
     }
 
     void Release() noexcept {
-        if constexpr (OmRts > 0u) detail::ReleasePtrArray(rtvs);
-        SafeRelease(dsv);
-        if constexpr (SaveOmUavs) detail::ReleasePtrArray(omUavs);
-        hasOmUav = false;
-        SafeRelease(il);
-        SafeRelease(vs);
-        SafeRelease(ps);
-        SafeRelease(cs);
-        SafeRelease(gs);
-        SafeRelease(hs);
-        SafeRelease(ds);
-        if constexpr (VsCbs > 0u) vsCbs.Release();
-        if constexpr (PsCbs > 0u) psCbs.Release();
-        if constexpr (CsCbs > 0u) csCbs.Release();
-        if constexpr (VsCbs > 0u || PsCbs > 0u || CsCbs > 0u) SafeRelease(cachedCtx1);
-        if constexpr (VsSrvs > 0u) detail::ReleasePtrArray(vsSrvs);
-        if constexpr (PsSrvs > 0u) detail::ReleasePtrArray(psSrvs);
-        if constexpr (CsSrvs > 0u) detail::ReleasePtrArray(csSrvs);
-        if constexpr (CsUavs > 0u) detail::ReleasePtrArray(csUavs);
-        if constexpr (PsSamps > 0u) detail::ReleasePtrArray(psSamps);
-        if constexpr (CsSamps > 0u) detail::ReleasePtrArray(csSamps);
-        SafeRelease(dss);
-        SafeRelease(bs);
-        SafeRelease(rs);
+        gfx.Release();
+        cs.Release();
+        SafeRelease(cachedCtx1);
     }
 };
 static_assert(std::is_trivially_destructible_v<SavedCombinedD3dState<2u, 8u, 2u, 2u, 8u, 4u, 2u, 2u, 2u, 4u, true, true>>);
