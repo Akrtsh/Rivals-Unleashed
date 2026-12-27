@@ -3,6 +3,7 @@
 
 #include "core/SehMemory.h"
 
+#include <intrin.h>
 #include <cstdint>
 
 namespace ru::frostbite {
@@ -10,7 +11,7 @@ namespace ru::frostbite {
 // Canonical NFS14.exe v1.4.0.0 x64 image bounds and core singleton globals.
 constexpr uintptr_t kExeBase                     = 0x140000000ULL;
 constexpr uintptr_t kRdataStart                  = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd                    = 0x1419F0288ULL;
+constexpr uintptr_t kRdataEnd                    = 0x1419F1000ULL;
 
 constexpr uintptr_t kGlobalSettingsManager       = 0x141CACD28ULL;
 constexpr uintptr_t kAddrSettingsGetContainer    = 0x14016FAC0ULL;
@@ -27,21 +28,36 @@ inline bool IsGameShuttingDownSeh() noexcept {
 }
 
 inline bool IsVisualFrameInterpolationEnabled() noexcept {
-    auto* cachedClientSettings = reinterpret_cast<uintptr_t*>(0x141A4A8D0ULL);
-    constexpr uintptr_t kClientSettingsTypeInfo = 0x141F717F0ULL;
-    using GetContainerFn = char*(__fastcall*)(uintptr_t, uintptr_t);
+    constexpr uintptr_t kCachedClientSettingsAddr = 0x141A4A8D0ULL;
+    constexpr uintptr_t kClientSettingsTypeInfo   = 0x141F717F0ULL;
+    using GetContainerFn = uintptr_t(__fastcall*)(uintptr_t, uintptr_t);
 
-    char* container = reinterpret_cast<char*>(*cachedClientSettings);
-    if (!container) {
-        const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kGlobalSettingsManager);
-        if (ru::seh::IsPlausibleUserPtr(settingsMgr)) {
-            container = reinterpret_cast<GetContainerFn>(kAddrSettingsGetContainer)(
-                settingsMgr, kClientSettingsTypeInfo);
-            *cachedClientSettings = reinterpret_cast<uintptr_t>(container);
+    uintptr_t container = 0u;
+    if (!ru::seh::SafeReadPtr(kCachedClientSettingsAddr, container) || container == 0u) {
+        uintptr_t settingsMgr = 0u;
+        uintptr_t bucketsPtr  = 0u;
+        uint32_t  bucketCount = 0u;
+        if (!ru::seh::SafeReadPtr(kGlobalSettingsManager, settingsMgr) ||
+            !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
+            !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
+            !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+            !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
+            bucketCount == 0u || bucketCount > 65536u) {
+            return false;
         }
+        container = reinterpret_cast<GetContainerFn>(kAddrSettingsGetContainer)(
+            settingsMgr, kClientSettingsTypeInfo);
+        if (!ru::seh::IsPlausibleUserPtr(container)) {
+            return false;
+        }
+        _InterlockedExchange64(
+            reinterpret_cast<volatile long long*>(kCachedClientSettingsAddr),
+            static_cast<long long>(container));
     }
-    return ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(container)) &&
-           *reinterpret_cast<const bool*>(container + 0xCA);
+    uint8_t enabled = 0u;
+    return ru::seh::IsPlausibleUserPtr(container) &&
+           ru::seh::SafeReadU8(container + 0xCAULL, enabled) &&
+           (enabled != 0u);
 }
 
 } // namespace ru::frostbite
