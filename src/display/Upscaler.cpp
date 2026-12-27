@@ -194,13 +194,13 @@ float4 PS_Fsr1Easu(float4 pos : SV_Position) : SV_Target0
 
     int2 srcMax = int2((int)g_srcDims.x - 1, (int)g_srcDims.y - 1);
     int2 fpi = int2(fp);
-    int2 cB = clamp(fpi + int2(0, -1), int2(0, 0), srcMax);
-    int2 cC = clamp(fpi + int2(1, -1), int2(0, 0), srcMax);
-    int2 cN = clamp(fpi + int2(0,  2), int2(0, 0), srcMax);
-    int2 cO = clamp(fpi + int2(1,  2), int2(0, 0), srcMax);
+    int2 coordB = clamp(fpi + int2(0, -1), int2(0, 0), srcMax);
+    int2 coordC = clamp(fpi + int2(1, -1), int2(0, 0), srcMax);
+    int2 coordN = clamp(fpi + int2(0,  2), int2(0, 0), srcMax);
+    int2 coordO = clamp(fpi + int2(1,  2), int2(0, 0), srcMax);
 
-    float3 bC = g_srcTex.Load(int3(cB, 0)).rgb;
-    float3 cC = g_srcTex.Load(int3(cC, 0)).rgb;
+    float3 bC = g_srcTex.Load(int3(coordB, 0)).rgb;
+    float3 cC = g_srcTex.Load(int3(coordC, 0)).rgb;
     float3 eC = float3(ijfeR.w, ijfeG.w, ijfeB.w);
     float3 fC = float3(ijfeR.z, ijfeG.z, ijfeB.z);
     float3 gC = float3(klhgR.w, klhgG.w, klhgB.w);
@@ -209,8 +209,8 @@ float4 PS_Fsr1Easu(float4 pos : SV_Position) : SV_Target0
     float3 jC = float3(ijfeR.y, ijfeG.y, ijfeB.y);
     float3 kC = float3(klhgR.x, klhgG.x, klhgB.x);
     float3 lC = float3(klhgR.y, klhgG.y, klhgB.y);
-    float3 nC = g_srcTex.Load(int3(cN, 0)).rgb;
-    float3 oC = g_srcTex.Load(int3(cO, 0)).rgb;
+    float3 nC = g_srcTex.Load(int3(coordN, 0)).rgb;
+    float3 oC = g_srcTex.Load(int3(coordO, 0)).rgb;
 
     return EvalEasu(
         pp,
