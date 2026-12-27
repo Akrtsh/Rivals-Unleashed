@@ -17,14 +17,10 @@
 #pragma warning(pop)
 
 #include <algorithm>
-#include <array>
 #include <atomic>
-#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <iterator>
-#include <string>
 #include <type_traits>
 
 namespace ru::gameplay {
@@ -68,7 +64,7 @@ constexpr uint8_t kExpectedBlazeQosCheckContext[15] = {
 constexpr uint8_t kExpectedBlazeQosOrBytes[3]   = { 0x83, 0xC8, 0x10 }; // or eax, 0x10
 constexpr uint8_t kPatchedBlazeQosTestBytes[3]  = { 0xA8, 0x10, 0x90 }; // test al, 0x10; nop
 
-// Verified NFS14.exe v1.4.0.0 x64 Blaze::Xml2Decoder::startElement (.pdata 0x140FA14C0..0x140FA1C33, NFS-CRIT-09).
+// Verified NFS14.exe v1.4.0.0 x64 Blaze::Xml2Decoder::startElement (.pdata 0x140FA14C0..0x140FA1C33).
 // Xml2Decoder embeds a 32-entry mStateStack[32] (0x38B each at [xmlCallback+0x4B0]) and int32 mStateDepth at
 // [xmlCallback+0xBB0]. startElement increments mStateDepth and writes mStateStack[mStateDepth] without bounds checks,
 // overflowing past the 0xBE0B Xml2Decoder heap object on >= 32 nested XML tags.
@@ -79,7 +75,7 @@ constexpr uint8_t kSigBlazeXmlStartElement[16] = {
     0x89, 0x40, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54,
 };
 
-// Verified NFS14.exe v1.4.0.0 x64 DirtySDK::QosApiParseFirewallResponse chunk2 (.pdata 0x140FDB0C0..0x140FDB126, NFS-CRIT-10).
+// Verified NFS14.exe v1.4.0.0 x64 DirtySDK::QosApiParseFirewallResponse chunk2 (.pdata 0x140FDB0C0..0x140FDB126).
 // Parses <numinterfaces> into [req+0x1138] and loops writing 32-bit IPs (+0x113C) and 16-bit ports (+0x1144) into
 // 2-element arrays inside the 0x1158B QosApiHttpRequest heap allocation without bounding numinterfaces to [0..2].
 // Hook placed at branch target 0x140FDB0E6 (64B clear to 0x140FDB126) immediately after storing numinterfaces.
@@ -1037,158 +1033,6 @@ VOID CALLBACK DetectCustomRedirectorWorkCallback(
     }
 }
 
-
-constexpr uintptr_t kIatSlotGethostbyname        = 0x1413AB050ULL; // NFS14.exe IAT slot for WS2_32.dll!gethostbyname
-constexpr uintptr_t kThunkGethostbyname          = 0x140D0DEFCULL; // jmp qword ptr [rip + 0x69D14E] -> 0x1413AB050
-using FnGetHostByName = hostent*(WSAAPI*)(const char* name);
-
-std::atomic<FnGetHostByName> g_origGethostbyname{nullptr};
-std::atomic<bool>            g_loggedDnsRedirectOnce{false};
-char                         g_configuredBlazeRedirector[256]{};
-
-bool ShouldForwardBlazeHost(const char* name) noexcept {
-    if (!name || name[0] == '\0') {
-        return false;
-    }
-    size_t len = 0;
-    while (len < 256u && name[len] != '\0') {
-        ++len;
-    }
-    if (len == 0 || len >= 256u) {
-        return false;
-    }
-    if (name[len - 1u] == '.') {
-        --len;
-        if (len == 0) {
-            return false;
-        }
-    }
-
-    // Exact Blaze / TurboRivals hostnames referenced by NFS14.exe.
-    static constexpr const char* kBlazeHosts[] = {
-        "gosredirector.ea.com",
-        "gosredirector.online.ea.com",
-        "gosredirector.scert.ea.com",
-        "gosredirector.stest.ea.com",
-        "demangler.ea.com",
-        "gosca.ea.com",
-        "peach.online.ea.com",
-    };
-    for (const char* host : kBlazeHosts) {
-        if (ru::mem::AsciiEqualsIgnoreCase(name, len, host)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void FormatFirstHostentIpv4(const hostent* he, char* outBuf, size_t outCap) noexcept {
-    if (!outBuf || outCap == 0) {
-        return;
-    }
-    outBuf[0] = '\0';
-    if (!he || he->h_addrtype != AF_INET || he->h_length < 4 || !he->h_addr_list || !he->h_addr_list[0]) {
-        std::snprintf(outBuf, outCap, "unknown");
-        return;
-    }
-    const auto* b = reinterpret_cast<const uint8_t*>(he->h_addr_list[0]);
-    std::snprintf(outBuf, outCap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-}
-
-hostent* WSAAPI Hooked_Gethostbyname(const char* name) {
-    const FnGetHostByName orig = g_origGethostbyname.load(std::memory_order_acquire);
-    if (!orig) {
-        return nullptr;
-    }
-    if (g_configuredBlazeRedirector[0] != '\0' && ShouldForwardBlazeHost(name)) {
-        hostent* res = orig(g_configuredBlazeRedirector);
-        if (!res) {
-            const DWORD wsaErr = GetLastError();
-            log::Warn(
-                "OnlineNetworkFix: BlazeRedirector failed to resolve override '%s' for '%s' (err=%lu).",
-                g_configuredBlazeRedirector,
-                name,
-                wsaErr);
-            SetLastError(wsaErr);
-            return nullptr;
-        }
-        char resolvedIp[32]{};
-        FormatFirstHostentIpv4(res, resolvedIp, sizeof(resolvedIp));
-        if (!g_loggedDnsRedirectOnce.exchange(true, std::memory_order_acq_rel)) {
-            log::Info(
-                "OnlineNetworkFix: BlazeRedirector redirected '%s' -> '%s' (resolved %s) via WS2_32!gethostbyname.",
-                name,
-                g_configuredBlazeRedirector,
-                resolvedIp);
-        } else {
-            log::Debug(
-                "OnlineNetworkFix: BlazeRedirector redirected '%s' -> '%s' (resolved %s).",
-                name,
-                g_configuredBlazeRedirector,
-                resolvedIp);
-        }
-        return res;
-    }
-    if (name && name[0] != '\0') {
-        log::Debug("OnlineNetworkFix: BlazeRedirector passthrough '%s'.", name);
-    }
-    return orig(name);
-}
-
-bool InstallBlazeRedirectorIatHook(const char* redirectHost) {
-    if (!redirectHost || redirectHost[0] == '\0') {
-        return false;
-    }
-    if (g_origGethostbyname.load(std::memory_order_acquire) != nullptr) {
-        return true;
-    }
-
-    // Verify NFS14.exe's WS2_32.dll!gethostbyname import thunk @ 0x140D0DEFC:
-    //   FF 25 4E D1 69 00   jmp qword ptr [rip + 0x69D14E]  (-> 0x1413AB050)
-    static constexpr uint8_t kExpectedThunkBytes[6] = {
-        0xFF, 0x25, 0x4E, 0xD1, 0x69, 0x00,
-    };
-    if (!mem::IsMemoryReadable(kThunkGethostbyname, sizeof(kExpectedThunkBytes)) ||
-        !mem::IsMemoryReadable(kIatSlotGethostbyname, sizeof(uintptr_t)) ||
-        std::memcmp(
-            reinterpret_cast<const void*>(kThunkGethostbyname),
-            kExpectedThunkBytes,
-            sizeof(kExpectedThunkBytes)) != 0) {
-        log::Warn("OnlineNetworkFix: BlazeRedirector gethostbyname IAT/thunk signature mismatch; skipping redirector hook.");
-        return false;
-    }
-
-    const auto curSlot = *reinterpret_cast<const FnGetHostByName*>(kIatSlotGethostbyname);
-    if (!curSlot) {
-        log::Warn("OnlineNetworkFix: BlazeRedirector gethostbyname IAT slot 0x1413AB050 is null; skipping redirector hook.");
-        return false;
-    }
-
-    std::snprintf(g_configuredBlazeRedirector, sizeof(g_configuredBlazeRedirector), "%s", redirectHost);
-    g_loggedDnsRedirectOnce.store(false, std::memory_order_release);
-    g_origGethostbyname.store(curSlot, std::memory_order_release);
-
-    void* orig = nullptr;
-    if (!mem::PatchVtableSlot(
-            kIatSlotGethostbyname,
-            reinterpret_cast<void*>(&Hooked_Gethostbyname),
-            &orig)) {
-        g_origGethostbyname.store(nullptr, std::memory_order_release);
-        g_configuredBlazeRedirector[0] = '\0';
-        log::Error("OnlineNetworkFix: BlazeRedirector failed to patch WS2_32!gethostbyname IAT slot 0x1413AB050.");
-        return false;
-    }
-    if (orig) {
-        g_origGethostbyname.store(reinterpret_cast<FnGetHostByName>(orig), std::memory_order_release);
-    }
-
-    log::Info(
-        "OnlineNetworkFix: BlazeRedirector override active -> '%s' (hooked WS2_32!gethostbyname IAT slot 0x%llX).",
-        g_configuredBlazeRedirector,
-        static_cast<unsigned long long>(kIatSlotGethostbyname));
-    return true;
-}
-
 void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventView* ev) {
     if (self != nullptr && ev != nullptr && ev->eventId == kEventIdBootSignIn && Config::Get().skipServerShutdownPopups) {
         if (g_redirectorProbeStarted.load(std::memory_order_acquire) &&
@@ -1205,7 +1049,7 @@ void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventVi
             std::snprintf(ipBuf, sizeof(ipBuf), "%s", g_customRedirectorIp);
             ReleaseSRWLockShared(&g_redirectorStateLock);
             log::Info(
-                "OnlineNetworkFix: custom Blaze redirector detected for gosredirector.ea.com (%s); keeping boot sign-in active.",
+                "OnlineNetworkFix: custom Blaze redirector detected (%s); keeping sign-in active.",
                 ipBuf[0] != '\0' ? ipBuf : "unknown");
         } else {
             auto getOnlineMgr = reinterpret_cast<FnGetOnlineManager>(kAddrGetOnlineManager);
@@ -1230,10 +1074,10 @@ void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventVi
                 std::snprintf(staleBuf, sizeof(staleBuf), "%s", g_staleLoopbackIp);
                 ReleaseSRWLockShared(&g_redirectorStateLock);
                 log::Info(
-                    "OnlineNetworkFix: gosredirector.ea.com resolves to %s but nothing is listening on TCP 42127 (stale hosts entry?); skipping dead Blaze sign-in.",
+                    "OnlineNetworkFix: gosredirector.ea.com resolves to %s with nothing listening on port 42127; bypassing sign-in.",
                     staleBuf[0] != '\0' ? staleBuf : "127.0.0.1");
             } else {
-                log::Info("OnlineNetworkFix: skipped dead Blaze server sign-in (00090005 / shutdown popups bypassed -> Offline Singleplayer).");
+                log::Info("OnlineNetworkFix: bypassed offline server shutdown popups (Error 00090005).");
             }
             return;
         }
@@ -1275,7 +1119,7 @@ void InstallOnlineNetworkFix() {
                 "Blaze::QosManager::qosCallback or->test")) {
             tx.Commit();
             g_blazeQosPatchApplied.store(true, std::memory_order_release);
-            log::Info("OnlineNetworkFix: Patched Blaze::QosManager::qosCallback at 0x%llX (or eax, 0x10 -> test al, 0x10; nop).",
+            log::Debug("OnlineNetworkFix: Patched Blaze::QosManager::qosCallback at 0x%llX (or eax, 0x10 -> test al, 0x10; nop).",
                       static_cast<unsigned long long>(kAddrBlazeQosOrPatchSite));
         }
     }
@@ -1308,7 +1152,7 @@ void InstallOnlineNetworkFix() {
                 &OnQosApiFirewallNumInterfacesMid,
                 "DirtySDK::QosApiParseFirewallResponse")) {
             tx.Commit();
-            log::Info("OnlineNetworkFix: Armed Blaze::Xml2Decoder depth guard (<31) and DirtySDK::QosApi numinterfaces clamp (<=2).");
+            log::Debug("OnlineNetworkFix: Armed Blaze::Xml2Decoder depth guard (<31) and DirtySDK::QosApi numinterfaces clamp (<=2).");
         } else {
             tx.Rollback();
             log::Warn("OnlineNetworkFix: Failed to arm Blaze/DirtySDK heap overflow guards; rolled back.");
@@ -1338,7 +1182,7 @@ void InstallOnlineNetworkFix() {
                 "Blaze::HttpProtocolUtil 0x17->0x11")) {
             tx.Commit();
             g_blazeMimePatchApplied.store(true, std::memory_order_release);
-            log::Info("OnlineNetworkFix: Patched Blaze::HttpProtocolUtil::getContentTypeFromMimeType (0x17 -> 0x11).");
+            log::Debug("OnlineNetworkFix: Patched Blaze::HttpProtocolUtil::getContentTypeFromMimeType (0x17 -> 0x11).");
         }
     }
 
@@ -1357,7 +1201,7 @@ void InstallOnlineNetworkFix() {
             tx.AddMidVerified(g_xmlCreateAllocHook, kAddrXmlCreateAllocSite, kSigXmlCreateAlloc, sizeof(kSigXmlCreateAlloc), &OnXmlCreateAllocMid, "XmlReader::CreateInputStream OOM") &&
             tx.AddMidVerified(g_xmlPushAfterCreateHook, kAddrXmlPushAfterCreate, kSigXmlPushAfterCreate, sizeof(kSigXmlPushAfterCreate), &OnXmlPushAfterCreateMid, "XmlReader::PushInputBuffer encoding")) {
             tx.Commit();
-            log::Info("OnlineNetworkFix: Armed EA::XML::XmlReader PI/DTD hang guards and stream OOM/encoding safety hooks.");
+            log::Debug("OnlineNetworkFix: Armed EA::XML::XmlReader PI/DTD hang guards and stream OOM/encoding safety hooks.");
         } else {
             tx.Rollback();
             log::Warn("OnlineNetworkFix: Failed to arm EA::XML::XmlReader safety hooks; rolled back.");
@@ -1381,7 +1225,7 @@ void InstallOnlineNetworkFix() {
                 "EA::Json::JsonDomReader::CreateNode leak")) {
             tx.Commit();
             g_jsonCreateNodePatchApplied.store(true, std::memory_order_release);
-            log::Info("OnlineNetworkFix: Patched EA::Json::JsonDomReader::CreateNode to return NULL before allocating on non-node events.");
+            log::Debug("OnlineNetworkFix: Patched EA::Json::JsonDomReader::CreateNode to return NULL before allocating on non-node events.");
         }
     }
 
@@ -1432,7 +1276,7 @@ void InstallOnlineNetworkFix() {
                 &OnOriginRichPresenceCooldownMid,
                 "OriginRichPresenceManager::update cooldown")) {
             tx.Commit();
-            log::Info("OnlineNetworkFix: Armed DIME queue leak/reconnect-timer fixes and OriginRichPresence monotonic 60s throttle.");
+            log::Debug("OnlineNetworkFix: Armed DIME queue leak/reconnect-timer fixes and OriginRichPresence monotonic 60s throttle.");
         } else {
             tx.Rollback();
             log::Warn("OnlineNetworkFix: Failed to arm DIME/OriginRichPresence hooks; rolled back.");
@@ -1440,20 +1284,8 @@ void InstallOnlineNetworkFix() {
     }
 
     const Config cfg = Config::Get();
-    const bool redirectorActive =
-        (cfg.blazeRedirector[0] != '\0') && InstallBlazeRedirectorIatHook(cfg.blazeRedirector);
-    if (cfg.blazeRedirector[0] == '\0') {
-        log::Debug("OnlineNetworkFix: BlazeRedirector not configured in INI; using system DNS / hosts.");
-    }
-
     if (!cfg.skipServerShutdownPopups) {
-        log::Info("OnlineNetworkFix: SkipServerShutdownPopups=0; keeping stock Blaze startup sign-in flow.");
-        return;
-    }
-    if (redirectorActive) {
-        log::Info(
-            "OnlineNetworkFix: BlazeRedirector='%s' configured in INI; keeping stock Blaze startup sign-in flow.",
-            cfg.blazeRedirector);
+        log::Debug("OnlineNetworkFix: SkipServerShutdownPopups=0; keeping stock Blaze startup sign-in flow.");
         return;
     }
     if (g_origClientPresenceEvent.load(std::memory_order_acquire) != nullptr) {
@@ -1497,7 +1329,7 @@ void InstallOnlineNetworkFix() {
             kExpectedSkipBlockBytes,
             sizeof(kExpectedSkipBlockBytes)) != 0) {
         log::Warn(
-            "OnlineNetworkFix: native SkipSignIn signature mismatch at 0x%llX; skipping hook.",
+            "OnlineNetworkFix: SkipSignIn signature mismatch at 0x%llX; skipping hook.",
             static_cast<unsigned long long>(kAddrClientPresenceSkipBlock));
         return;
     }
@@ -1535,7 +1367,7 @@ void InstallOnlineNetworkFix() {
             }
         }
 
-        log::Info(
+        log::Debug(
             "OnlineNetworkFix: installed ClientPresenceEntity::event startup popup bypass at vtable slot 0x%llX.",
             static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
     } else {

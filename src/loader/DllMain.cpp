@@ -243,7 +243,6 @@ void InitializeAllSubsystems() {
         cfg.muteControllerRumbleOnKeyboard ? 1 : 0,
         cfg.stickDeadzone,
         cfg.skipServerShutdownPopups ? 1 : 0,
-        cfg.blazeRedirector[0] != '\0' ? cfg.blazeRedirector : "auto",
         cfg.skipIntro ? 1 : 0,
         cfg.singlePlayerPause ? 1 : 0,
         cfg.enableDiscordRichPresence ? 1 : 0,

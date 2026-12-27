@@ -466,13 +466,12 @@ Adds native Single-Player pause, intro skipping, faster loading, save integrity 
   - bypasses FreeRoam wait timeouts caused by aggroed cops, handles 15 s timeout and 0-participant launch fallbacks, and replaces `-NaN` centroids with the player's start position
 
 ## 11. Online, Networking & Discord Rich Presence
-Handles offline sign-in, in-process Blaze forwarding, multiplayer packet pacing, online parser security fixes, and Discord Rich Presence.
+Handles offline sign-in, multiplayer packet pacing, online parser security fixes, and Discord Rich Presence.
 - Bypasses dead EA `00090005` server shutdown boot popups via native offline singleplayer sign-in while preserving local saves and DLC
   - probes `gosredirector.ea.com` asynchronously (ignoring dead `159.153.0.0/16` EA IPs and unlistening loopback entries via live port `42127` checks) so custom servers like TurboRivals sign in automatically
-- Forwards 7 Blaze hostnames in-process via `WS2_32.dll!gethostbyname` IAT (`BlazeRedirector`) so custom servers work without editing Windows `hosts`
 - Fixes AllDrive multi-peer high-FPS packet flooding (`EnginePeer::sendPackets`) by keeping multi-peer hosts on `dt`-paced send timers
 - Moves `ClientSessionStatsEntity` from `PostFrame` to `PostSim` (30 Hz) to cut 2x-8x redundant FreeDrive CPU work
-- Fixes online, XML, JSON, DIME, and Origin Rich Presence bugs (`IntroSkipFix`) for security and stability
+- Fixes online, XML, JSON, DIME, and Origin Rich Presence bugs (`OnlineNetworkFix`) for security and stability
   - patches `Blaze::QosManager::qosCallback` from `or` to `test` so uncontacted QoS probes stop corrupting external IP/port state
   - bounds-checks `Blaze::Xml2Decoder::startElement` stack depth (`< 31`) and clamps `DirtySDK::QosApiParseFirewallResponse` `numinterfaces` (`[0, 2]`) against remote heap overflows
   - fixes `Blaze::HttpProtocolUtil::getContentTypeFromMimeType` length mismatch (`0x17` to `0x11`) for `"application/heat;"`
