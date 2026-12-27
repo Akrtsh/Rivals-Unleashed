@@ -399,11 +399,10 @@ void InstallEaAudioCoreFix() {
     if (hooks::VerifyFunctionPdataContaining(kAddrScopeUpdateCsSite, kAddrScopeUpdateBegin, kAddrScopeUpdateEnd, "SoundScopeManager::update", true)) {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeAudioCoreCalls, 200);
-        if (tx.AddMidVerified(g_scopeUpdateCsHook, kAddrScopeUpdateCsSite, kSigScopeUpdateCsSite, sizeof(kSigScopeUpdateCsSite), &OnScopeUpdateInsideCsMid, "SoundScopeManager::update(ScopeCS)")) {
-            if (mem::PatchBytesVerified(kAddrScopeUpdateNopSite, kExpectedScopeUpdateUnlocked, kPatchedScopeUpdateNop13, sizeof(kExpectedScopeUpdateUnlocked), "SoundScopeManager::update(UnlockedAdd)")) {
-                tx.Commit();
-                log::Debug("EaAudioCoreFix: moved SoundScopeManager::update m_elapsedSec increment inside ScopeCS.");
-            }
+        if (tx.AddMidVerified(g_scopeUpdateCsHook, kAddrScopeUpdateCsSite, kSigScopeUpdateCsSite, sizeof(kSigScopeUpdateCsSite), &OnScopeUpdateInsideCsMid, "SoundScopeManager::update(ScopeCS)") &&
+            tx.AddBytePatchVerified(kAddrScopeUpdateNopSite, kExpectedScopeUpdateUnlocked, kPatchedScopeUpdateNop13, sizeof(kExpectedScopeUpdateUnlocked), "SoundScopeManager::update(UnlockedAdd)")) {
+            tx.Commit();
+            log::Debug("EaAudioCoreFix: moved SoundScopeManager::update m_elapsedSec increment inside ScopeCS.");
         }
     }
 
