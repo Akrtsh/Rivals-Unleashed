@@ -1786,8 +1786,6 @@ void __fastcall Hooked_HrtfEncoderProcess(
 }
 
 
-} // namespace
-
 void PollHeadphoneBinauralDiagnostics() noexcept {
     // Log first active binaural DSP block once at INFO level off the audio thread.
     const uint32_t firstPack = g_hrtfFirstActivePack.load(std::memory_order_acquire);
@@ -1874,6 +1872,8 @@ void PollHeadphoneBinauralDiagnostics() noexcept {
     } catch (...) {
     }
 }
+
+} // namespace
 
 void InstallHeadphoneBinauralFix() {
     if (g_hookInstalled.exchange(true, std::memory_order_acq_rel)) {

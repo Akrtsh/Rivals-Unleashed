@@ -1364,6 +1364,16 @@ void __fastcall Hooked_RaceUISystemUpdate(void* uiSystem, float deltaTime) {
     }
 }
 
+void SetSkipIntroEnabled(bool enabled) {
+    const bool prev = g_skipIntroEnabled.exchange(enabled, std::memory_order_acq_rel);
+    if (enabled && !g_hooksInstalled.load(std::memory_order_acquire) && mem::IsExecutableUnpacked()) {
+        InstallIntroSkipFix(enabled, g_skippableAnyKeyEnabled.load(std::memory_order_acquire));
+    }
+    if (prev != enabled) {
+        log::Info("IntroSkipFix: SkipIntro set to %d at runtime.", enabled ? 1 : 0);
+    }
+}
+
 } // namespace
 
 void InstallIntroSkipFix(bool skipIntro, bool skippableWithAnyKey) {
@@ -1537,16 +1547,6 @@ void InstallIntroSkipFix(bool skipIntro, bool skippableWithAnyKey) {
 
     log::Debug("IntroSkipFix: Installed startup intro hooks (SkipIntro=%d, SkippableAnyKey=%d).",
               skipIntro ? 1 : 0, skippableWithAnyKey ? 1 : 0);
-}
-
-void SetSkipIntroEnabled(bool enabled) {
-    const bool prev = g_skipIntroEnabled.exchange(enabled, std::memory_order_acq_rel);
-    if (enabled && !g_hooksInstalled.load(std::memory_order_acquire) && mem::IsExecutableUnpacked()) {
-        InstallIntroSkipFix(enabled, g_skippableAnyKeyEnabled.load(std::memory_order_acquire));
-    }
-    if (prev != enabled) {
-        log::Info("IntroSkipFix: SkipIntro set to %d at runtime.", enabled ? 1 : 0);
-    }
 }
 
 void SetPostUISystemUpdateCallback(PostUiSystemUpdateCallback callback) noexcept {

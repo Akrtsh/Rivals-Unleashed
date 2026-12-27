@@ -475,6 +475,10 @@ void EmitTracyPlots(const FrameSample& s) noexcept {
     }
 }
 
+bool IsOverlayEnabled() noexcept {
+    return g_overlayEnabled.load(std::memory_order_relaxed);
+}
+
 } // namespace
 
 void InitProfilerCore(const std::filesystem::path& outputDir, bool isVanillaMode) noexcept {
@@ -753,10 +757,6 @@ void EndPresentFrame(void*) noexcept {
     if (g_dumpRequested.exchange(false, std::memory_order_acq_rel)) {
         WriteDumpFiles();
     }
-}
-
-bool IsOverlayEnabled() noexcept {
-    return g_overlayEnabled.load(std::memory_order_relaxed);
 }
 
 void ToggleOverlayEnabled() noexcept {

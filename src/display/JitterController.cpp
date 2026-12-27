@@ -134,6 +134,18 @@ void ComputeFrameJitter(
     }
 }
 
+JitterMode GetEffectiveJitterMode(uint32_t worldRendererAaMode) noexcept {
+    if (g_overrideActive.load(std::memory_order_acquire)) {
+        return static_cast<JitterMode>(g_overrideMode.load(std::memory_order_acquire));
+    }
+
+    const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
+    if (IsFidelityFxTemporalUpscaler(aa.effectiveAa) && !aa.photoModeSsaa) {
+        return JitterMode::Halton23;
+    }
+    return (worldRendererAaMode == kAaModeSmaaT2x) ? JitterMode::SmaaT2x2Point : JitterMode::Off;
+}
+
 bool ApplySetupViewsJitterSeh(
     uintptr_t worldRendererAddr,
     uintptr_t wrViewAddr,
@@ -358,18 +370,6 @@ void SetJitterModeOverride(JitterMode mode) noexcept {
 
 void ClearJitterModeOverride() noexcept {
     g_overrideActive.store(false, std::memory_order_release);
-}
-
-JitterMode GetEffectiveJitterMode(uint32_t worldRendererAaMode) noexcept {
-    if (g_overrideActive.load(std::memory_order_acquire)) {
-        return static_cast<JitterMode>(g_overrideMode.load(std::memory_order_acquire));
-    }
-
-    const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
-    if (IsFidelityFxTemporalUpscaler(aa.effectiveAa) && !aa.photoModeSsaa) {
-        return JitterMode::Halton23;
-    }
-    return (worldRendererAaMode == kAaModeSmaaT2x) ? JitterMode::SmaaT2x2Point : JitterMode::Off;
 }
 
 void SetUpscaleRatioForJitter(float ratio, MipBiasMode biasMode, uint32_t explicitPeriod) noexcept {

@@ -1386,14 +1386,14 @@ void OnDrawShadowAccumSliceMid(SafetyHookContext& ctx) {
     }
 }
 
-} // namespace
-
 void SetUnleashedShadowsEnabled(bool enabled) noexcept {
     g_enabled.store(enabled, std::memory_order_release);
     if (enabled && g_installed.load(std::memory_order_acquire)) {
         PrecompilePcssShadowShadersAsync();
     }
 }
+
+} // namespace
 
 void InstallUnleashedShadows() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {

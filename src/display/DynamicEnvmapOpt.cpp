@@ -1668,14 +1668,14 @@ void ShutdownDynamicEnvmapOpt() noexcept {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+void InvalidateDynamicEnvmapCache() noexcept {
+    g_forceFlush.store(true, std::memory_order_release);
+}
+
 } // namespace
 
 void SetEnvmapGpuPassHook(EnvmapGpuPassHook hook) noexcept {
     g_envmapGpuPassHook.store(hook, std::memory_order_release);
-}
-
-void InvalidateDynamicEnvmapCache() noexcept {
-    g_forceFlush.store(true, std::memory_order_release);
 }
 
 void InstallDynamicEnvmapOpt() noexcept {

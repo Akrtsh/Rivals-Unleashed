@@ -1858,11 +1858,11 @@ void __fastcall Hooked_DrawOutdoorShadowmaps(
     }
 }
 
-} // namespace
-
 void InvalidateShadowCascadeCache() noexcept {
     g_forceInvalidate.store(true, std::memory_order_release);
 }
+
+} // namespace
 
 void InstallShadowCascadeCache() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {

@@ -1936,6 +1936,141 @@ HRESULT WINAPI Hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
     return hr;
 }
 
+void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
+    g_loggedPresentVsync.store(false, std::memory_order_relaxed);
+
+    const Config cfg = ru::Config::Get();
+    const HWND hwnd = ResolveGameWindowHwnd();
+
+    uint32_t resW = (targetWidth >= 320u && targetWidth <= 16384u) ? targetWidth : 0u;
+    uint32_t resH = (targetHeight >= 200u && targetHeight <= 16384u) ? targetHeight : 0u;
+
+    if (resW == 0u || resH == 0u) {
+        uint32_t gstW = 0u;
+        uint32_t gstH = 0u;
+        if (TryReadGstRenderResolutionSeh(gstW, gstH)) {
+            resW = gstW;
+            resH = gstH;
+        }
+    }
+    if (resW == 0u || resH == 0u) {
+        uint32_t dxW = 0u;
+        uint32_t dxH = 0u;
+        if (SyncDxDisplaySettingsResolutionSeh(dxW, dxH, false)) {
+            resW = dxW;
+            resH = dxH;
+        }
+    }
+    if (resW == 0u || resH == 0u) {
+        const int bufW = g_cachedBufferWidth.load(std::memory_order_relaxed);
+        const int bufH = g_cachedBufferHeight.load(std::memory_order_relaxed);
+        if (bufW >= 320 && bufH >= 200) {
+            resW = static_cast<uint32_t>(bufW);
+            resH = static_cast<uint32_t>(bufH);
+        } else {
+            RECT monRect{};
+            RECT workRect{};
+            GetMonitorBoundsForWindow(hwnd, nullptr, monRect, workRect);
+            resW = static_cast<uint32_t>(std::max<LONG>(1280, monRect.right - monRect.left));
+            resH = static_cast<uint32_t>(std::max<LONG>(720, monRect.bottom - monRect.top));
+        }
+    }
+
+    g_desiredWindowedWidth.store(resW, std::memory_order_release);
+    g_desiredWindowedHeight.store(resH, std::memory_order_release);
+
+    uint32_t syncW = resW;
+    uint32_t syncH = resH;
+    (void)SyncDxDisplaySettingsResolutionSeh(syncW, syncH, true);
+
+    if (!hwnd) {
+        ru::frostbite::RequestImmediateSettingsSync();
+        return;
+    }
+
+    const bool wasExclusive = g_isSwapChainExclusive.load(std::memory_order_acquire);
+
+    if (cfg.windowMode == WindowMode::Windowed) {
+        g_pendingFullscreenMinimize.store(false, std::memory_order_release);
+        g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
+        ru::frostbite::RequestImmediateSettingsSync();
+        if (wasExclusive) {
+            // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
+            // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState / Hooked_ResizeTarget
+            // immediately apply ApplyWindowedMode(hwnd, resW, resH, true).
+            g_fsExitGuardFrames.store(2u, std::memory_order_release);
+            g_pendingWindowApplyAfterFsExit.store(true, std::memory_order_release);
+        } else {
+            g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
+            g_fsExitGuardFrames.store(0u, std::memory_order_release);
+            ApplyWindowedMode(hwnd, static_cast<int>(resW), static_cast<int>(resH), true);
+        }
+        return;
+    }
+
+    if (cfg.windowMode == WindowMode::Borderless) {
+        g_pendingFullscreenMinimize.store(false, std::memory_order_release);
+        g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
+        ru::frostbite::RequestImmediateSettingsSync();
+        if (wasExclusive) {
+            // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
+            // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState immediately applies
+            // ApplyBorderlessWindow(hwnd, resW, resH, nullptr, true).
+            g_fsExitGuardFrames.store(2u, std::memory_order_release);
+            g_pendingWindowApplyAfterFsExit.store(true, std::memory_order_release);
+        } else {
+            g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
+            g_fsExitGuardFrames.store(0u, std::memory_order_release);
+            ApplyBorderlessWindow(hwnd, static_cast<int>(resW), static_cast<int>(resH), nullptr, true);
+        }
+        return;
+    }
+
+    // True Exclusive Fullscreen (hardware mode switching): stage resolution and strip window
+    // borders synchronously BEFORE signaling DxDisplaySettings.Fullscreen (+0x71) == 1 so
+    // Dx11Render never starts ResizeTarget/SetFullscreenState against stale dimensions or a
+    // racing threadpool SetWindowPos.
+    ClearPendingAsyncWindowPos();
+    g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
+    g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
+    g_fsExitGuardFrames.store(0u, std::memory_order_release);
+    if (!wasExclusive && !IsIconic(hwnd)) {
+        if (GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) {
+            RECT monRect{};
+            RECT workRect{};
+            GetMonitorBoundsForWindow(hwnd, nullptr, monRect, workRect);
+            const int monW = std::max<int>(static_cast<int>(resW), monRect.right - monRect.left);
+            const int monH = std::max<int>(static_cast<int>(resH), monRect.bottom - monRect.top);
+
+            const LONG_PTR curStyle   = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            LONG_PTR desiredStyle     = 0;
+            LONG_PTR desiredExStyle   = 0;
+            (void)ComputeFullscreenTaskbarStyles(curStyle, curExStyle, true, desiredStyle, desiredExStyle);
+
+            if (curStyle != desiredStyle) {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, desiredStyle);
+            }
+            if (curExStyle != desiredExStyle) {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desiredExStyle);
+            }
+            SetWindowPos(
+                hwnd,
+                nullptr,
+                monRect.left,
+                monRect.top,
+                monW,
+                monH,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        } else {
+            RequestFullscreenTaskbarStyleOnOwnerThread(hwnd);
+        }
+    }
+    ru::log::Info("DisplayHub: switching to Exclusive Fullscreen (%ux%u).", resW, resH);
+    ru::log::Flush();
+    ru::frostbite::RequestImmediateSettingsSync();
+}
+
 } // namespace
 
 void ApplyEarlyDpiFix() {
@@ -2095,141 +2230,6 @@ void InstallDisplayHub() {
                           static_cast<unsigned long long>(kAddrPostEnterFsCheck));
         }
     }
-}
-
-void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
-    g_loggedPresentVsync.store(false, std::memory_order_relaxed);
-
-    const Config cfg = ru::Config::Get();
-    const HWND hwnd = ResolveGameWindowHwnd();
-
-    uint32_t resW = (targetWidth >= 320u && targetWidth <= 16384u) ? targetWidth : 0u;
-    uint32_t resH = (targetHeight >= 200u && targetHeight <= 16384u) ? targetHeight : 0u;
-
-    if (resW == 0u || resH == 0u) {
-        uint32_t gstW = 0u;
-        uint32_t gstH = 0u;
-        if (TryReadGstRenderResolutionSeh(gstW, gstH)) {
-            resW = gstW;
-            resH = gstH;
-        }
-    }
-    if (resW == 0u || resH == 0u) {
-        uint32_t dxW = 0u;
-        uint32_t dxH = 0u;
-        if (SyncDxDisplaySettingsResolutionSeh(dxW, dxH, false)) {
-            resW = dxW;
-            resH = dxH;
-        }
-    }
-    if (resW == 0u || resH == 0u) {
-        const int bufW = g_cachedBufferWidth.load(std::memory_order_relaxed);
-        const int bufH = g_cachedBufferHeight.load(std::memory_order_relaxed);
-        if (bufW >= 320 && bufH >= 200) {
-            resW = static_cast<uint32_t>(bufW);
-            resH = static_cast<uint32_t>(bufH);
-        } else {
-            RECT monRect{};
-            RECT workRect{};
-            GetMonitorBoundsForWindow(hwnd, nullptr, monRect, workRect);
-            resW = static_cast<uint32_t>(std::max<LONG>(1280, monRect.right - monRect.left));
-            resH = static_cast<uint32_t>(std::max<LONG>(720, monRect.bottom - monRect.top));
-        }
-    }
-
-    g_desiredWindowedWidth.store(resW, std::memory_order_release);
-    g_desiredWindowedHeight.store(resH, std::memory_order_release);
-
-    uint32_t syncW = resW;
-    uint32_t syncH = resH;
-    (void)SyncDxDisplaySettingsResolutionSeh(syncW, syncH, true);
-
-    if (!hwnd) {
-        ru::frostbite::RequestImmediateSettingsSync();
-        return;
-    }
-
-    const bool wasExclusive = g_isSwapChainExclusive.load(std::memory_order_acquire);
-
-    if (cfg.windowMode == WindowMode::Windowed) {
-        g_pendingFullscreenMinimize.store(false, std::memory_order_release);
-        g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
-        ru::frostbite::RequestImmediateSettingsSync();
-        if (wasExclusive) {
-            // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
-            // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState / Hooked_ResizeTarget
-            // immediately apply ApplyWindowedMode(hwnd, resW, resH, true).
-            g_fsExitGuardFrames.store(2u, std::memory_order_release);
-            g_pendingWindowApplyAfterFsExit.store(true, std::memory_order_release);
-        } else {
-            g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
-            g_fsExitGuardFrames.store(0u, std::memory_order_release);
-            ApplyWindowedMode(hwnd, static_cast<int>(resW), static_cast<int>(resH), true);
-        }
-        return;
-    }
-
-    if (cfg.windowMode == WindowMode::Borderless) {
-        g_pendingFullscreenMinimize.store(false, std::memory_order_release);
-        g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
-        ru::frostbite::RequestImmediateSettingsSync();
-        if (wasExclusive) {
-            // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
-            // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState immediately applies
-            // ApplyBorderlessWindow(hwnd, resW, resH, nullptr, true).
-            g_fsExitGuardFrames.store(2u, std::memory_order_release);
-            g_pendingWindowApplyAfterFsExit.store(true, std::memory_order_release);
-        } else {
-            g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
-            g_fsExitGuardFrames.store(0u, std::memory_order_release);
-            ApplyBorderlessWindow(hwnd, static_cast<int>(resW), static_cast<int>(resH), nullptr, true);
-        }
-        return;
-    }
-
-    // True Exclusive Fullscreen (hardware mode switching): stage resolution and strip window
-    // borders synchronously BEFORE signaling DxDisplaySettings.Fullscreen (+0x71) == 1 so
-    // Dx11Render never starts ResizeTarget/SetFullscreenState against stale dimensions or a
-    // racing threadpool SetWindowPos.
-    ClearPendingAsyncWindowPos();
-    g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
-    g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
-    g_fsExitGuardFrames.store(0u, std::memory_order_release);
-    if (!wasExclusive && !IsIconic(hwnd)) {
-        if (GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) {
-            RECT monRect{};
-            RECT workRect{};
-            GetMonitorBoundsForWindow(hwnd, nullptr, monRect, workRect);
-            const int monW = std::max<int>(static_cast<int>(resW), monRect.right - monRect.left);
-            const int monH = std::max<int>(static_cast<int>(resH), monRect.bottom - monRect.top);
-
-            const LONG_PTR curStyle   = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            LONG_PTR desiredStyle     = 0;
-            LONG_PTR desiredExStyle   = 0;
-            (void)ComputeFullscreenTaskbarStyles(curStyle, curExStyle, true, desiredStyle, desiredExStyle);
-
-            if (curStyle != desiredStyle) {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, desiredStyle);
-            }
-            if (curExStyle != desiredExStyle) {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desiredExStyle);
-            }
-            SetWindowPos(
-                hwnd,
-                nullptr,
-                monRect.left,
-                monRect.top,
-                monW,
-                monH,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        } else {
-            RequestFullscreenTaskbarStyleOnOwnerThread(hwnd);
-        }
-    }
-    ru::log::Info("DisplayHub: switching to Exclusive Fullscreen (%ux%u).", resW, resH);
-    ru::log::Flush();
-    ru::frostbite::RequestImmediateSettingsSync();
 }
 
 } // namespace ru::display

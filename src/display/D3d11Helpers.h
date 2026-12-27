@@ -17,25 +17,6 @@ constexpr uint32_t kD3dCompileOptLevel3 = (1U << 15); // D3DCOMPILE_OPTIMIZATION
 
 using ru::mem::SafeRelease;
 
-using FnD3DCompile = HRESULT(WINAPI*)(
-    LPCVOID pSrcData,
-    SIZE_T SrcDataSize,
-    LPCSTR pSourceName,
-    const D3D_SHADER_MACRO* pDefines,
-    ID3DInclude* pInclude,
-    LPCSTR pEntrypoint,
-    LPCSTR pTarget,
-    UINT Flags1,
-    UINT Flags2,
-    ID3DBlob** ppCode,
-    ID3DBlob** ppErrorMsgs);
-
-using FnD3DReflect = HRESULT(WINAPI*)(
-    LPCVOID pSrcData,
-    SIZE_T SrcDataSize,
-    REFIID pInterface,
-    void** ppReflector);
-
 inline constexpr char kHlslFullscreenTriangleVs[] = R"(
 float4 VS_FullscreenTriangle(uint vid : SV_VertexID) : SV_Position {
     float2 uv = float2((vid << 1u) & 2u, vid & 2u);
@@ -61,13 +42,6 @@ inline float UvDistToBox(float u, float v, const float uvMin[2], const float uvM
     const float dv = (v < uvMin[1]) ? (uvMin[1] - v) : ((v > uvMax[1]) ? (v - uvMax[1]) : 0.0f);
     return std::sqrt(du * du + dv * dv);
 }
-
-// Dynamically resolves D3DCompile (and optionally D3DReflect) from d3dcompiler_47/46/43.dll.
-// Keeps the resolved module pinned for process lifetime (never calls FreeLibrary on detach).
-bool ResolveD3dCompilerProcs(
-    FnD3DCompile& outCompile,
-    FnD3DReflect& outReflect,
-    const char* logTag = "D3d11Helpers") noexcept;
 
 // Trivially destructible D3D11.1 constant-buffer slot snapshot that preserves dynamic
 // ring-buffer sub-ranges (FirstConstant / NumConstants) bound via *SetConstantBuffers1.
@@ -206,19 +180,6 @@ bool CompileHlslShader(
     const char* logTag,
     const char* source,
     size_t sourceLen,
-    const char* sourceName,
-    const char* entryPoint,
-    const char* target,
-    ID3DBlob*& outBlob,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3) noexcept;
-
-bool CompileHlslShaderWithPrefix(
-    const char* logTag,
-    const char* prefix,
-    size_t prefixLen,
-    const char* body,
-    size_t bodyLen,
     const char* sourceName,
     const char* entryPoint,
     const char* target,

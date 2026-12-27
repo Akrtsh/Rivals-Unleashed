@@ -829,6 +829,34 @@ void ProbeSupport(ID3D11Device* d3dDev) noexcept {
     (void)ProbeFsrDx12Support(d3dDev);
 }
 
+void ShutdownUpscaler() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    RegisterUpscalerDelegate(nullptr);
+    ClearUpscalerJitterPeriodOverride();
+    SetMvConsumerActive(MvConsumer::Upscaler, false);
+    ShutdownFsrDx12Bridge();
+
+    if (g_installed.exchange(false, std::memory_order_acq_rel)) {
+        AcquireSRWLockExclusive(&g_upscaler->lock);
+        ReleaseAllDebugCacheLocked(g_upscaler->dbg);
+        ReleaseAllFsr1Locked(g_upscaler->fsr1);
+        g_upscaler->lastMvActive            = false;
+        g_upscaler->lastBiasMode            = MipBiasMode::NonTemporal;
+        g_upscaler->hasPushedBias           = false;
+        g_upscaler->lastSetRatio            = 1.0f;
+        g_upscaler->lastJitterAa            = AntiAliasingMode::None;
+        g_upscaler->lastJitterRenderW       = 0u;
+        g_upscaler->lastJitterDisplayW      = 0u;
+        g_upscaler->lastJitterVersionId     = 0ULL;
+        g_upscaler->lastJitterFromDriver    = false;
+        g_upscaler->lastAppliedJitterPeriod = 0u;
+        ReleaseSRWLockExclusive(&g_upscaler->lock);
+    }
+}
+
 constexpr UpscalerDelegate kUpscalerDelegate = {
     &OnBeginRootView,
     &TryRunTemporalUpscale,
@@ -867,34 +895,6 @@ void InitUpscaler() noexcept {
         "Fsr1Rcas.hlsl", "PS_Fsr1Rcas", "ps_5_0", nullptr, kD3dCompileOptLevel3, fsr1HighPrio);
 
     log::Debug("Upscaler: registered DX12 FSR 3/4 bridge and conditional FSR 1 EASU/RCAS.");
-}
-
-void ShutdownUpscaler() noexcept {
-    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    RegisterUpscalerDelegate(nullptr);
-    ClearUpscalerJitterPeriodOverride();
-    SetMvConsumerActive(MvConsumer::Upscaler, false);
-    ShutdownFsrDx12Bridge();
-
-    if (g_installed.exchange(false, std::memory_order_acq_rel)) {
-        AcquireSRWLockExclusive(&g_upscaler->lock);
-        ReleaseAllDebugCacheLocked(g_upscaler->dbg);
-        ReleaseAllFsr1Locked(g_upscaler->fsr1);
-        g_upscaler->lastMvActive            = false;
-        g_upscaler->lastBiasMode            = MipBiasMode::NonTemporal;
-        g_upscaler->hasPushedBias           = false;
-        g_upscaler->lastSetRatio            = 1.0f;
-        g_upscaler->lastJitterAa            = AntiAliasingMode::None;
-        g_upscaler->lastJitterRenderW       = 0u;
-        g_upscaler->lastJitterDisplayW      = 0u;
-        g_upscaler->lastJitterVersionId     = 0ULL;
-        g_upscaler->lastJitterFromDriver    = false;
-        g_upscaler->lastAppliedJitterPeriod = 0u;
-        ReleaseSRWLockExclusive(&g_upscaler->lock);
-    }
 }
 
 bool DispatchFsr1Spatial(

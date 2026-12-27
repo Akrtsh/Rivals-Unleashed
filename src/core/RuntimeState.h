@@ -31,7 +31,6 @@ float GetSmoothedFrameDelta() noexcept;
 bool IsLoadingBurstWindowActive() noexcept;
 void SetLoadingBurstWindowActive(bool active) noexcept;
 
-bool IsMode0LoadingActive() noexcept;
 void SetMode0LoadingActive(bool active) noexcept;
 
 bool IsOpaqueLoadingOverlayActive() noexcept;

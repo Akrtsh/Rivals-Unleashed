@@ -20,9 +20,33 @@
 namespace ru::display {
 namespace {
 
+using FnD3DCompile = HRESULT(WINAPI*)(
+    LPCVOID pSrcData,
+    SIZE_T SrcDataSize,
+    LPCSTR pSourceName,
+    const D3D_SHADER_MACRO* pDefines,
+    ID3DInclude* pInclude,
+    LPCSTR pEntrypoint,
+    LPCSTR pTarget,
+    UINT Flags1,
+    UINT Flags2,
+    ID3DBlob** ppCode,
+    ID3DBlob** ppErrorMsgs);
+
+using FnD3DReflect = HRESULT(WINAPI*)(
+    LPCVOID pSrcData,
+    SIZE_T SrcDataSize,
+    REFIID pInterface,
+    void** ppReflector);
+
 SRWLOCK      g_compilerLock = SRWLOCK_INIT;
 FnD3DCompile g_fnD3DCompile = nullptr;
 FnD3DReflect g_fnD3DReflect = nullptr;
+
+bool ResolveD3dCompilerProcs(
+    FnD3DCompile& outCompile,
+    FnD3DReflect& outReflect,
+    const char* logTag = "D3d11Helpers") noexcept;
 
 uint64_t SplitMix64(uint64_t x) noexcept {
     x += 0x9E3779B97F4A7C15ULL;
@@ -1081,8 +1105,6 @@ DWORD WINAPI ShaderPrecompileWorkerProc(LPVOID param) {
     return 0;
 }
 
-} // namespace
-
 bool ResolveD3dCompilerProcs(
     FnD3DCompile& outCompile,
     FnD3DReflect& outReflect,
@@ -1143,6 +1165,39 @@ bool ResolveD3dCompilerProcs(
                GetLastError());
     return false;
 }
+
+bool CompileHlslShaderWithPrefix(
+    const char* logTag,
+    const char* prefix,
+    size_t prefixLen,
+    const char* body,
+    size_t bodyLen,
+    const char* sourceName,
+    const char* entryPoint,
+    const char* target,
+    ID3DBlob*& outBlob,
+    const D3D_SHADER_MACRO* defines = nullptr,
+    uint32_t flags = kD3dCompileOptLevel3) noexcept {
+    outBlob = nullptr;
+    if (body == nullptr || bodyLen == 0u) {
+        return false;
+    }
+    if (prefix == nullptr || prefixLen == 0u) {
+        return CompileHlslShader(logTag, body, bodyLen, sourceName, entryPoint, target, outBlob, defines, flags);
+    }
+    try {
+        std::string combined;
+        combined.reserve(prefixLen + bodyLen);
+        combined.append(prefix, prefixLen);
+        combined.append(body, bodyLen);
+        return CompileHlslShader(
+            logTag, combined.data(), combined.size(), sourceName, entryPoint, target, outBlob, defines, flags);
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace
 
 bool CompileHlslShader(
     const char* logTag,
@@ -1315,37 +1370,6 @@ void PrecompileHlslShaderAsync(
             }
             ReleaseSRWLockExclusive(&state->lock);
         }
-    }
-}
-
-bool CompileHlslShaderWithPrefix(
-    const char* logTag,
-    const char* prefix,
-    size_t prefixLen,
-    const char* body,
-    size_t bodyLen,
-    const char* sourceName,
-    const char* entryPoint,
-    const char* target,
-    ID3DBlob*& outBlob,
-    const D3D_SHADER_MACRO* defines,
-    uint32_t flags) noexcept {
-    outBlob = nullptr;
-    if (body == nullptr || bodyLen == 0u) {
-        return false;
-    }
-    if (prefix == nullptr || prefixLen == 0u) {
-        return CompileHlslShader(logTag, body, bodyLen, sourceName, entryPoint, target, outBlob, defines, flags);
-    }
-    try {
-        std::string combined;
-        combined.reserve(prefixLen + bodyLen);
-        combined.append(prefix, prefixLen);
-        combined.append(body, bodyLen);
-        return CompileHlslShader(
-            logTag, combined.data(), combined.size(), sourceName, entryPoint, target, outBlob, defines, flags);
-    } catch (...) {
-        return false;
     }
 }
 

@@ -1566,6 +1566,51 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
     }
 }
 
+void ShutdownTemporalAa() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    if (g_installed.exchange(false, std::memory_order_acq_rel)) {
+        g_worldOverlayMidHook->reset();
+        g_drawFinalPostHook->reset();
+        g_drawRootViewHook->reset();
+        ru::hooks::DrainActiveCalls(g_activeCalls, 200);
+    }
+
+    const UpscalerDelegate* del = g_upscalerDelegate.exchange(nullptr, std::memory_order_acq_rel);
+    if (del != nullptr && del->onShutdown != nullptr) {
+        del->onShutdown();
+    }
+
+    AcquireSRWLockExclusive(&g_state->lock);
+    for (uint32_t i = 0u; i < kMaxViews; ++i) {
+        g_viewProducedDisplayResInFinalPost[i].store(false, std::memory_order_release);
+    }
+    ReleaseDisplayLdrLocked(g_state->dispLdr);
+    g_state->postHdrA.Release();
+    g_state->postHdrB.Release();
+    g_state->ldrSrcCopy.Release();
+    g_state->ldrDstScratch.Release();
+    SafeRelease(g_state->postAaResampleSrv);
+    g_state->postAaResampleW = 0u;
+    g_state->postAaResampleH = 0u;
+    SafeRelease(g_state->cachedTargetSrgbSrv);
+    SafeRelease(g_state->cachedTargetSrgbTex);
+    g_state->cachedTargetSrgbFmt = DXGI_FORMAT_UNKNOWN;
+    ReleaseBlitLocked(g_state->blit);
+    g_state->curRootView.active    = false;
+    g_state->lastRenderedJitterPxX = 0.0f;
+    g_state->lastRenderedJitterPxY = 0.0f;
+    g_state->hasLastRenderedJitter = false;
+    g_state->pausedStaticFrames    = 0u;
+    ReleaseSRWLockExclusive(&g_state->lock);
+
+    g_settledFrames.store(0u, std::memory_order_release);
+    g_hasSettledHistory.store(false, std::memory_order_release);
+    g_pausedTemporalFrozen.store(false, std::memory_order_release);
+}
+
 } // namespace
 
 // ============================================================================
@@ -2096,51 +2141,6 @@ void InitTemporalAa() noexcept {
 
     ru::events::RegisterOnCleanExit(&ShutdownTemporalAa);
     log::Debug("TemporalAa: armed drawRootView/drawFinalPost/worldOverlay hooks.");
-}
-
-void ShutdownTemporalAa() noexcept {
-    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (g_installed.exchange(false, std::memory_order_acq_rel)) {
-        g_worldOverlayMidHook->reset();
-        g_drawFinalPostHook->reset();
-        g_drawRootViewHook->reset();
-        ru::hooks::DrainActiveCalls(g_activeCalls, 200);
-    }
-
-    const UpscalerDelegate* del = g_upscalerDelegate.exchange(nullptr, std::memory_order_acq_rel);
-    if (del != nullptr && del->onShutdown != nullptr) {
-        del->onShutdown();
-    }
-
-    AcquireSRWLockExclusive(&g_state->lock);
-    for (uint32_t i = 0u; i < kMaxViews; ++i) {
-        g_viewProducedDisplayResInFinalPost[i].store(false, std::memory_order_release);
-    }
-    ReleaseDisplayLdrLocked(g_state->dispLdr);
-    g_state->postHdrA.Release();
-    g_state->postHdrB.Release();
-    g_state->ldrSrcCopy.Release();
-    g_state->ldrDstScratch.Release();
-    SafeRelease(g_state->postAaResampleSrv);
-    g_state->postAaResampleW = 0u;
-    g_state->postAaResampleH = 0u;
-    SafeRelease(g_state->cachedTargetSrgbSrv);
-    SafeRelease(g_state->cachedTargetSrgbTex);
-    g_state->cachedTargetSrgbFmt = DXGI_FORMAT_UNKNOWN;
-    ReleaseBlitLocked(g_state->blit);
-    g_state->curRootView.active    = false;
-    g_state->lastRenderedJitterPxX = 0.0f;
-    g_state->lastRenderedJitterPxY = 0.0f;
-    g_state->hasLastRenderedJitter = false;
-    g_state->pausedStaticFrames    = 0u;
-    ReleaseSRWLockExclusive(&g_state->lock);
-
-    g_settledFrames.store(0u, std::memory_order_release);
-    g_hasSettledHistory.store(false, std::memory_order_release);
-    g_pausedTemporalFrozen.store(false, std::memory_order_release);
 }
 
 } // namespace ru::display

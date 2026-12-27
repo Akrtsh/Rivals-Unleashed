@@ -146,10 +146,6 @@ void SetLoadingBurstWindowActive(bool active) noexcept {
     g_loadingBurstWindowActive.store(active, std::memory_order_release);
 }
 
-bool IsMode0LoadingActive() noexcept {
-    return g_mode0LoadingActive.load(std::memory_order_acquire);
-}
-
 void SetMode0LoadingActive(bool active) noexcept {
     g_mode0LoadingActive.store(active, std::memory_order_release);
 }
@@ -163,7 +159,7 @@ void SetOpaqueLoadingOverlayActive(bool active) noexcept {
 }
 
 bool IsLoadingVisualCapActive() noexcept {
-    return IsMode0LoadingActive() || IsOpaqueLoadingOverlayActive();
+    return g_mode0LoadingActive.load(std::memory_order_acquire) || IsOpaqueLoadingOverlayActive();
 }
 
 bool IsUiContextStateReady() noexcept {

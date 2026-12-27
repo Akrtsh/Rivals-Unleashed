@@ -10,9 +10,6 @@ namespace ru::gameplay {
 //   keyboard, mouse, or controller input.
 void InstallIntroSkipFix(bool skipIntro, bool skippableWithAnyKey);
 
-// Dynamically updates the automatic startup intro skip flag at runtime.
-void SetSkipIntroEnabled(bool enabled);
-
 // Callback invoked right after UISystem::update / RaceUISystem::update runs on realDeltaTime.
 // Used by SinglePlayerPauseFix to selectively pump UI/Menu schematic entities while paused.
 using PostUiSystemUpdateCallback = void (*)(float realDeltaTime);

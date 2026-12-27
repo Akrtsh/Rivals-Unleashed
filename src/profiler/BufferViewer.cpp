@@ -22,6 +22,24 @@ namespace {
 
 using ru::mem::SafeRelease;
 
+enum class BufferViewMode : int {
+    Off                  = 0,
+    MvHsvDirMag          = 1, // HSV hue=direction, value=magnitude
+    MvDynamicVsCam       = 2, // Dynamic-only vs camera MVs (enables DynamicTagTex)
+    ReactiveMask         = 3, // R8_UNORM heat + threshold overlay
+    MotionBlurTiles      = 4, // Per-tile motion blur tier overlay (T0/T1/T2 + 4/6/8p)
+    AmbientOcclusion     = 5, // Screen-space GTAO denoised AO (R8_UNORM)
+    LinearDepth          = 6, // R32F normalized/log linear depth (view+0x518)
+    Gb0NormalsSmoothness = 7, // GB0 normals/smoothness (view+0x150)
+    Gb1Albedo            = 8, // GB1 albedo (view+0x158)
+    Gb2MatIdAo           = 9, // GB2 material ID / baked AO (view+0x160)
+    Gb3GiEmissive        = 10, // GB3 GI / emissive (view+0x168)
+    UpscaledOutput       = 11, // Display-res upscaled output (FSR 1 / FSR 3 / FSR 4)
+    UpscalerDiff         = 12, // Upscaled output vs input difference heat map
+    FsrDebugView         = 13, // Native FSR 3.x / FSR 4.x internal debug visualization
+    Count                = 14,
+};
+
 bool IsFidelityFxTemporalUpscalerMode(uint8_t mode) noexcept {
     const auto aa = static_cast<ru::RuProfilerAaMode>(mode);
     return aa == ru::RuProfilerAaMode::Fsr3 || aa == ru::RuProfilerAaMode::Fsr4;
@@ -323,6 +341,31 @@ struct alignas(16) BufferViewerCB {
 static_assert(sizeof(BufferViewerCB) == 32u);
 
 std::atomic<int>          g_mode{static_cast<int>(BufferViewMode::Off)};
+
+BufferViewMode GetBufferViewMode() noexcept {
+    return static_cast<BufferViewMode>(g_mode.load(std::memory_order_acquire));
+}
+
+const char* GetBufferViewModeName(BufferViewMode mode) noexcept {
+    switch (mode) {
+        case BufferViewMode::Off:                  return "Off";
+        case BufferViewMode::MvHsvDirMag:          return "MV HSV Dir+Mag";
+        case BufferViewMode::MvDynamicVsCam:       return "Dynamic vs Cam MVs";
+        case BufferViewMode::ReactiveMask:         return "Reactive Mask (R8)";
+        case BufferViewMode::MotionBlurTiles:      return "MB Tiles (T0/T1/T2)";
+        case BufferViewMode::AmbientOcclusion:     return "Ambient Occlusion";
+        case BufferViewMode::LinearDepth:          return "Linear Depth (R32F)";
+        case BufferViewMode::Gb0NormalsSmoothness: return "GB0 Normals/Smooth";
+        case BufferViewMode::Gb1Albedo:            return "GB1 Albedo";
+        case BufferViewMode::Gb2MatIdAo:           return "GB2 MatID/Baked AO";
+        case BufferViewMode::Gb3GiEmissive:        return "GB3 GI/Emissive";
+        case BufferViewMode::UpscaledOutput:       return "Upscaled Output";
+        case BufferViewMode::UpscalerDiff:         return "Upscaler Diff (6x)";
+        case BufferViewMode::FsrDebugView:         return "FSR Debug View";
+        default:                                   return "Unknown";
+    }
+}
+
 std::atomic<bool>         g_shuttingDown{false};
 std::atomic<uint32_t>     g_activeCalls{0u};
 SRWLOCK                   g_viewerLock = SRWLOCK_INIT;
@@ -942,30 +985,6 @@ void StepBufferViewMode(int delta) noexcept {
     UpdateHudBannerForMode(mode, false);
     if (mode == BufferViewMode::Off) {
         ShowHudToast("Buffer Viewer: Off", 1.5);
-    }
-}
-
-BufferViewMode GetBufferViewMode() noexcept {
-    return static_cast<BufferViewMode>(g_mode.load(std::memory_order_acquire));
-}
-
-const char* GetBufferViewModeName(BufferViewMode mode) noexcept {
-    switch (mode) {
-        case BufferViewMode::Off:                  return "Off";
-        case BufferViewMode::MvHsvDirMag:          return "MV HSV Dir+Mag";
-        case BufferViewMode::MvDynamicVsCam:       return "Dynamic vs Cam MVs";
-        case BufferViewMode::ReactiveMask:         return "Reactive Mask (R8)";
-        case BufferViewMode::MotionBlurTiles:      return "MB Tiles (T0/T1/T2)";
-        case BufferViewMode::AmbientOcclusion:     return "Ambient Occlusion";
-        case BufferViewMode::LinearDepth:          return "Linear Depth (R32F)";
-        case BufferViewMode::Gb0NormalsSmoothness: return "GB0 Normals/Smooth";
-        case BufferViewMode::Gb1Albedo:            return "GB1 Albedo";
-        case BufferViewMode::Gb2MatIdAo:           return "GB2 MatID/Baked AO";
-        case BufferViewMode::Gb3GiEmissive:        return "GB3 GI/Emissive";
-        case BufferViewMode::UpscaledOutput:       return "Upscaled Output";
-        case BufferViewMode::UpscalerDiff:         return "Upscaler Diff (6x)";
-        case BufferViewMode::FsrDebugView:         return "FSR Debug View";
-        default:                                   return "Unknown";
     }
 }
 

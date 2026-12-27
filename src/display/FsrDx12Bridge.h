@@ -40,10 +40,6 @@ bool ConsumeFsrProbeCompletionDirty() noexcept;
 // Returns a copy of the most recently cached DX12 FidelityFX capability report.
 FsrDx12CapabilityReport GetCachedFsrDx12Capability() noexcept;
 
-// Returns true if the requested FSR family (Fsr3 or Fsr4) is supported on the current
-// adapter and has not latched a runtime failure.
-bool IsFsrFamilySupported(AntiAliasingMode mode) noexcept;
-
 // Returns the live display label for the requested FSR family (e.g. "FSR 3.1.6", "FSR 4.1.2").
 const char* GetFsrDisplayName(AntiAliasingMode mode) noexcept;
 

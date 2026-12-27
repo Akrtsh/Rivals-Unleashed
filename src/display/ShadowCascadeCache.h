@@ -9,7 +9,4 @@ namespace ru::display {
 // the live shadowmap resolution, format (D16 or D24S8), and optional transparency shadowmap.
 void InstallShadowCascadeCache() noexcept;
 
-// Forces immediate refresh of all cached cascades on the next frame (e.g., on settings change).
-void InvalidateShadowCascadeCache() noexcept;
-
 } // namespace ru::display

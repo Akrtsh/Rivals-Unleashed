@@ -19,9 +19,6 @@ struct GtaoDebugSrv {
 // Jimenez multi-bounce diffuse albedo.
 void InstallGtao() noexcept;
 
-// Toggles GTAO on/off live without requiring a restart.
-void SetGtaoEnabled(bool enabled) noexcept;
-
 // Returns an AddRef'd handle to the denoised screen-space AO SRV for profiler inspection.
 GtaoDebugSrv GetGtaoDebugSrv() noexcept;
 

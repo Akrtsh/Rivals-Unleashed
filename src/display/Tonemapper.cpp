@@ -1300,11 +1300,11 @@ void ShutdownTonemapper() noexcept {
     ReleaseSRWLockExclusive(&g_d3dLock);
 }
 
-} // namespace
-
 void SetTonemapperMode(TonemapperMode mode) noexcept {
     g_globalMode.store(static_cast<int>(mode), std::memory_order_release);
 }
+
+} // namespace
 
 void SetPhotoModeTonemapperOverride(TonemapperOverride overrideMode) noexcept {
     g_photoModeOverride.store(static_cast<int>(overrideMode), std::memory_order_release);

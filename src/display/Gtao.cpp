@@ -1346,8 +1346,6 @@ void ShutdownGtao() noexcept {
     ClearDeferredHbaoInit();
 }
 
-} // namespace
-
 void SetGtaoEnabled(bool enabled) noexcept {
     const bool prev = g_gtaoEnabled.exchange(enabled, std::memory_order_acq_rel);
     if (prev != enabled) {
@@ -1357,6 +1355,8 @@ void SetGtaoEnabled(bool enabled) noexcept {
         ReleaseSRWLockExclusive(&g_d3dLock);
     }
 }
+
+} // namespace
 
 GtaoDebugSrv GetGtaoDebugSrv() noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);

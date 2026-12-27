@@ -46,7 +46,6 @@ void NotifyTemporalGpuPass(void* d3dCtx, uint32_t passKind, bool begin) noexcept
 
 // Subsystem lifecycle and display texture copy helper (used by ResampleFix).
 void InitTemporalAa() noexcept;
-void ShutdownTemporalAa() noexcept;
 
 bool BlitDisplayTexture(
     ID3D11DeviceContext* d3dCtx,

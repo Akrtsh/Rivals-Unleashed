@@ -1127,6 +1127,21 @@ uint64_t GetVersionIdForModeLocked(AntiAliasingMode mode) noexcept {
     return versionId;
 }
 
+bool IsFsrFamilySupported(AntiAliasingMode mode) noexcept {
+    if (g_bridgeFailed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (mode == AntiAliasingMode::Fsr3) {
+        return !g_fsr3Failed.load(std::memory_order_acquire) &&
+               ReadCachedCapabilitySnapshot().fsr3.supported;
+    }
+    if (mode == AntiAliasingMode::Fsr4) {
+        return !g_fsr4Failed.load(std::memory_order_acquire) &&
+               ReadCachedCapabilitySnapshot().fsr4.supported;
+    }
+    return false;
+}
+
 } // namespace
 
 // ============================================================================
@@ -1421,21 +1436,6 @@ bool ConsumeFsrProbeCompletionDirty() noexcept {
 
 FsrDx12CapabilityReport GetCachedFsrDx12Capability() noexcept {
     return ReadCachedCapabilitySnapshot();
-}
-
-bool IsFsrFamilySupported(AntiAliasingMode mode) noexcept {
-    if (g_bridgeFailed.load(std::memory_order_acquire)) {
-        return false;
-    }
-    if (mode == AntiAliasingMode::Fsr3) {
-        return !g_fsr3Failed.load(std::memory_order_acquire) &&
-               GetCachedFsrDx12Capability().fsr3.supported;
-    }
-    if (mode == AntiAliasingMode::Fsr4) {
-        return !g_fsr4Failed.load(std::memory_order_acquire) &&
-               GetCachedFsrDx12Capability().fsr4.supported;
-    }
-    return false;
 }
 
 const char* GetFsrDisplayName(AntiAliasingMode mode) noexcept {

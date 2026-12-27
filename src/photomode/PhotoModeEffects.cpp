@@ -1185,6 +1185,22 @@ void __fastcall Hooked_Vem_UpdateStates(void* vem, const void* renderViewState) 
     }
 }
 
+float GetShutterSpeedBlurScale(int shutterSpeedIndex) noexcept {
+    static constexpr std::array<float, kShutterSpeedCount> kScales = {
+        0.0f, 0.125f, 0.25f, 0.50f, 1.0f, 1.75f, 2.50f, 3.50f
+    };
+    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
+    return kScales[static_cast<size_t>(idx)];
+}
+
+float GetShutterSpeedMaxBlurScale(int shutterSpeedIndex) noexcept {
+    static constexpr std::array<float, kShutterSpeedCount> kMaxScales = {
+        0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.50f, 2.00f, 2.50f
+    };
+    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
+    return kMaxScales[static_cast<size_t>(idx)];
+}
+
 } // namespace
 
 // ============================================================================
@@ -1205,22 +1221,6 @@ const char* GetFStopLabel(int fStopIndex) noexcept {
     };
     const int idx = (std::clamp)(fStopIndex, 0, kFStopCount - 1);
     return kLabels[static_cast<size_t>(idx)];
-}
-
-float GetShutterSpeedBlurScale(int shutterSpeedIndex) noexcept {
-    static constexpr std::array<float, kShutterSpeedCount> kScales = {
-        0.0f, 0.125f, 0.25f, 0.50f, 1.0f, 1.75f, 2.50f, 3.50f
-    };
-    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
-    return kScales[static_cast<size_t>(idx)];
-}
-
-float GetShutterSpeedMaxBlurScale(int shutterSpeedIndex) noexcept {
-    static constexpr std::array<float, kShutterSpeedCount> kMaxScales = {
-        0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.50f, 2.00f, 2.50f
-    };
-    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
-    return kMaxScales[static_cast<size_t>(idx)];
 }
 
 uint32_t GetShutterSpeedDenominator(int shutterSpeedIndex) noexcept {

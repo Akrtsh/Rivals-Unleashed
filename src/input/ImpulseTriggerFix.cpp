@@ -1750,6 +1750,27 @@ void ShutdownImpulseTriggerFix() noexcept {
     }
 }
 
+void SetImpulseTriggersEnabled(bool enabled) {
+    const bool prev = g_enabled.exchange(enabled, std::memory_order_acq_rel);
+
+    if (enabled) {
+        if (!g_installed.load(std::memory_order_acquire) && ru::mem::IsExecutableUnpacked()) {
+            InstallImpulseTriggerFix(true);
+            return;
+        }
+        (void)EnsureWgiWorkerStarted();
+        WakeWgiWorker();
+        if (!prev) {
+            ru::log::Info("ImpulseTriggerFix: enabled.");
+        }
+    } else {
+        if (prev) {
+            ZeroAllWgiMotorsAndHandBackToXInput();
+            ru::log::Info("ImpulseTriggerFix: disabled (restored XInput rumble).");
+        }
+    }
+}
+
 } // namespace
 
 void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
@@ -1890,27 +1911,6 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
         kTriggerRumbleFromLongSlipScale,
         kTriggerRumbleOnGearShift,
         static_cast<unsigned long long>(kGearShiftPulseDurationMs));
-}
-
-void SetImpulseTriggersEnabled(bool enabled) {
-    const bool prev = g_enabled.exchange(enabled, std::memory_order_acq_rel);
-
-    if (enabled) {
-        if (!g_installed.load(std::memory_order_acquire) && ru::mem::IsExecutableUnpacked()) {
-            InstallImpulseTriggerFix(true);
-            return;
-        }
-        (void)EnsureWgiWorkerStarted();
-        WakeWgiWorker();
-        if (!prev) {
-            ru::log::Info("ImpulseTriggerFix: enabled.");
-        }
-    } else {
-        if (prev) {
-            ZeroAllWgiMotorsAndHandBackToXInput();
-            ru::log::Info("ImpulseTriggerFix: disabled (restored XInput rumble).");
-        }
-    }
 }
 
 } // namespace ru::input

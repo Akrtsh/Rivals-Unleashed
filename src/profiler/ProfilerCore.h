@@ -75,7 +75,6 @@ bool GetUpscalerHudTelemetry(UpscalerHudTelemetry& out) noexcept;
 void BeginPresentFrame(void* swapChain) noexcept;
 void EndPresentFrame(void* swapChain) noexcept;
 
-bool IsOverlayEnabled() noexcept;
 void ToggleOverlayEnabled() noexcept;
 void RequestCsvDump() noexcept;
 void GetHudSnapshot(HudSnapshot& out) noexcept;
