@@ -197,3 +197,5 @@ using FnRuProfilerAttachHost = bool(__cdecl*)(const RuProfilerHostApi* api, cons
 void AttachProfilerIfLoaded(const wchar_t* exeDir) noexcept;
 
 } // namespace ru
+
+extern "C" __declspec(dllexport) const ru::RuProfilerHostApi* __cdecl RuGetProfilerHostApi(uint32_t expectedAbiVersion) noexcept;
