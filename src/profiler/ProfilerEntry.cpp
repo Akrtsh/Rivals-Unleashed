@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "profiler/BootLoadProfiler.h"
 #include "profiler/BufferViewer.h"
 #include "profiler/EngineProbes.h"
 #include "profiler/GpuProfiler.h"
@@ -148,6 +149,7 @@ ru::RuProfilerWndProcResult ProfilerWndProcObserver(void*, uint32_t msg, uintptr
             return out;
         }
         if (wParam == VK_F9) {
+            LogBootLoadSummary("F9");
             RequestCsvDump();
             const MvGpuTimings mv = GetMvGpuTimings();
             if (mv.valid) {
@@ -203,6 +205,8 @@ void OnPresentSwapChain(void* swapChain, bool beforePresent) noexcept {
         return;
     }
     if (beforePresent) {
+        MarkBootLoadFirstPresent();
+        RecordBootLoadPresent();
         if (g_refreshJitterToast.exchange(false, std::memory_order_acq_rel)) {
             PublishJitterToast(g_haltonTestActive.load(std::memory_order_acquire));
         }
@@ -225,6 +229,7 @@ void OnSubsystemPostInit() noexcept {
     InitProfilerCore(*g_exeDir / L"profiler_captures", false);
     InstallEngineProbes();
     InstallGpuPassProbes();
+    InstallBootLoadProbes();
     if (const auto* api = GetActiveProfilerHostApi()) {
         if (api->setMvGpuPassHook != nullptr) {
             api->setMvGpuPassHook(&OnMvGpuPass);
@@ -251,6 +256,7 @@ void OnModdedCleanExit() noexcept {
     if (g_cleanExited.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    LogBootLoadSummary("CleanExit");
     SetUpscalerHudTelemetryProvider(nullptr);
     if (const auto* api = GetActiveProfilerHostApi()) {
         if (api->setEnvmapGpuPassHook != nullptr) {
@@ -313,6 +319,7 @@ void DoVanillaCleanExit() noexcept {
     if (g_cleanExited.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    LogBootLoadSummary("CleanExit");
     ShutdownHudOverlay();
     ShutdownGpuProfiler();
     ru::log::Flush();
@@ -327,6 +334,7 @@ LRESULT CALLBACK VanillaProfilerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
         if (wParam == VK_F9) {
+            LogBootLoadSummary("F9");
             RequestCsvDump();
             return 0;
         }
@@ -421,6 +429,8 @@ HRESULT WINAPI Hooked_VanillaPresent(IDXGISwapChain* sc, UINT syncInterval, UINT
                              !g_cleanExited.load(std::memory_order_acquire) &&
                              IsPrimarySwapChain(sc);
     if (isPrimary) {
+        MarkBootLoadFirstPresent();
+        RecordBootLoadPresent();
         EnsureWndProcHook(sc);
         OnGpuFrameEnd(sc);
         RenderHudOverlay(sc);
@@ -522,16 +532,17 @@ BOOL CALLBACK VanillaInitOnceCallback(PINIT_ONCE, PVOID param, PVOID*) noexcept 
     const auto* src = static_cast<const char*>(param);
     RestoreIatHooks();
     (void)safetyhook::Allocator::global();
-    ru::log::Info("RivalsProfiler: unpack barrier passed via %s (vanilla mode).", src ? src : "unknown");
+    ru::log::Debug("Profiler: unpack barrier passed via %s (vanilla mode).", src ? src : "unknown");
     tracy::StartupProfiler();
     InitProfilerCore(*g_exeDir / L"profiler_captures", true);
     InstallEngineProbes();
     InstallGpuPassProbes();
+    InstallBootLoadProbes();
     if (!InstallDummySwapChainPresentHook()) {
-        ru::log::Warn("RivalsProfiler: failed to hook DXGI Present via dummy swapchain.");
+        ru::log::Warn("Profiler: failed to hook DXGI Present via dummy swapchain.");
     }
     g_vanillaReady.store(true, std::memory_order_release);
-    ru::log::Info("RivalsProfiler: vanilla profiler ready (F8 overlay, F9 CSV dump).");
+    ru::log::Info("Profiler: ready in standalone mode (F8 overlay, F9 CSV dump).");
     ru::log::Flush();
     return TRUE;
 }

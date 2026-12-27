@@ -389,6 +389,7 @@ endif()
 # Standalone profiler plugin -> build/<Config>/Scripts/RivalsProfiler.asi
 add_library(rivals_profiler_asi SHARED EXCLUDE_FROM_ALL
     src/profiler/ProfilerEntry.cpp
+    src/profiler/BootLoadProfiler.cpp
     src/profiler/BufferViewer.cpp
     src/profiler/HookProfiler.cpp
     src/profiler/ProfilerCore.cpp
