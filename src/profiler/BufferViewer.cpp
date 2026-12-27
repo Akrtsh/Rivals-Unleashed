@@ -22,12 +22,9 @@ namespace {
 
 using ru::mem::SafeRelease;
 
-constexpr uint32_t kMvConsumerProfilerViewer = 1u << 1;
-constexpr uint8_t  kAaFsr3                   = 6u;
-constexpr uint8_t  kAaFsr4                   = 7u;
-
 bool IsFidelityFxTemporalUpscalerMode(uint8_t mode) noexcept {
-    return mode == kAaFsr3 || mode == kAaFsr4;
+    const auto aa = static_cast<ru::RuProfilerAaMode>(mode);
+    return aa == ru::RuProfilerAaMode::Fsr3 || aa == ru::RuProfilerAaMode::Fsr4;
 }
 
 constexpr char kBufferViewerHlsl[] = R"(
@@ -797,23 +794,27 @@ void ApplyConsumerFlagsForMode(BufferViewMode mode) noexcept {
             api->setFsrDebugViewActive(needFsrDebugView);
         }
         if (api->setMvConsumerActive != nullptr) {
-            api->setMvConsumerActive(kMvConsumerProfilerViewer, needMvConsumer);
+            api->setMvConsumerActive(static_cast<uint32_t>(ru::RuProfilerMvConsumer::ProfilerViewer), needMvConsumer);
         }
     }
 }
 
 const char* AaNameForBanner(uint8_t mode, const ru::RuProfilerHostApi* api) noexcept {
-    switch (mode) {
-        case 0u: return "OFF";
-        case 1u: return "FXAA-L";
-        case 2u: return "FXAA-M";
-        case 3u: return "FXAA";
-        case 4u: return "SMAA";
-        case 5u: return "SMAA T2x";
-        case kAaFsr3:
-            return (api != nullptr && api->getFsrDisplayName != nullptr) ? api->getFsrDisplayName(kAaFsr3) : "FSR 3";
-        case kAaFsr4:
-            return (api != nullptr && api->getFsrDisplayName != nullptr) ? api->getFsrDisplayName(kAaFsr4) : "FSR 4";
+    switch (static_cast<ru::RuProfilerAaMode>(mode)) {
+        case ru::RuProfilerAaMode::None:       return "OFF";
+        case ru::RuProfilerAaMode::FxaaLow:    return "FXAA-L";
+        case ru::RuProfilerAaMode::FxaaMedium: return "FXAA-M";
+        case ru::RuProfilerAaMode::Fxaa:       return "FXAA";
+        case ru::RuProfilerAaMode::Smaa:       return "SMAA";
+        case ru::RuProfilerAaMode::SmaaT2x:    return "SMAA T2x";
+        case ru::RuProfilerAaMode::Fsr3:
+            return (api != nullptr && api->getFsrDisplayName != nullptr)
+                ? api->getFsrDisplayName(static_cast<uint8_t>(ru::RuProfilerAaMode::Fsr3))
+                : "FSR 3";
+        case ru::RuProfilerAaMode::Fsr4:
+            return (api != nullptr && api->getFsrDisplayName != nullptr)
+                ? api->getFsrDisplayName(static_cast<uint8_t>(ru::RuProfilerAaMode::Fsr4))
+                : "FSR 4";
         default: return "Unknown";
     }
 }
@@ -1492,7 +1493,7 @@ void ShutdownBufferViewer() noexcept {
             api->setFsrDebugViewActive(false);
         }
         if (api->setMvConsumerActive != nullptr) {
-            api->setMvConsumerActive(kMvConsumerProfilerViewer, false);
+            api->setMvConsumerActive(static_cast<uint32_t>(ru::RuProfilerMvConsumer::ProfilerViewer), false);
         }
     }
     g_mode.store(static_cast<int>(BufferViewMode::Off), std::memory_order_release);

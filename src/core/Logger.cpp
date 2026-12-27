@@ -21,6 +21,7 @@ wchar_t g_logPathW[MAX_PATH * 4]{};
 std::atomic<int>             g_logLevel{static_cast<int>(LogLevel::Info)};
 std::atomic<ExternalLogFn>   g_externalSink{nullptr};
 std::atomic<ExternalFlushFn> g_externalFlush{nullptr};
+std::atomic<ExternalCrashFn> g_externalCrashSink{nullptr};
 constexpr ULONGLONG kBufferedFlushIntervalMs = 250ULL;
 
 LogLevel ClampLogLevel(LogLevel level) noexcept {
@@ -161,6 +162,10 @@ void SetExternalSink(ExternalLogFn sink, ExternalFlushFn flush) noexcept {
     g_externalFlush.store(flush, std::memory_order_release);
 }
 
+void SetExternalCrashSink(ExternalCrashFn crashSink) noexcept {
+    g_externalCrashSink.store(crashSink, std::memory_order_release);
+}
+
 void WriteMessage(LogLevel level, const char* message) noexcept {
     if (!message) {
         return;
@@ -237,6 +242,11 @@ void Debug(const char* fmt, ...) {
 
 void WriteCrashLine(const char* text) noexcept {
     if (!text) {
+        return;
+    }
+
+    if (const ExternalCrashFn crashSink = g_externalCrashSink.load(std::memory_order_acquire); crashSink != nullptr) {
+        crashSink(text);
         return;
     }
 
