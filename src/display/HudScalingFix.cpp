@@ -130,13 +130,19 @@ void OnDrawTonemapCaMid(SafetyHookContext& ctx) {
     }
     // Scale raw pixel offset relative to 1920px baseline so cb0[33].y = offset / 1920.0f
     // regardless of output resolution or ResolutionScale (150%/200% SSAA Photo Mode parity).
-    const float wInt  = 1.0f / invW;
-    const float scale = (std::clamp)(wInt / 1920.0f, 0.25f, 8.0f);
-    ctx.xmm0.f32[0]   = rawOffset * scale;
+    const float wInt = 1.0f / invW;
+    ctx.xmm0.f32[0]  = rawOffset * ComputeChromostereopsisScale(wInt);
 }
 
 
 } // namespace
+
+float ComputeChromostereopsisScale(float viewportWidth) noexcept {
+    if (!std::isfinite(viewportWidth) || viewportWidth <= 0.0f) {
+        return 1.0f;
+    }
+    return (std::clamp)(viewportWidth / 1920.0f, 0.25f, 8.0f);
+}
 
 void InstallHudScalingFix() {
     // Fix UICppScreen::setupViewport (0x14037CAA2) aspect-ratio typo (W / H instead of W / layoutW)

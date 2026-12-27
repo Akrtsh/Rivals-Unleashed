@@ -225,7 +225,6 @@ add_library(ru_window STATIC
     src/display/AntiLag2.cpp
     src/display/NvidiaReflex.cpp
     src/display/DisplayHub.cpp
-    src/display/HudScalingFix.cpp
 )
 ru_configure_static_lib(ru_window)
 target_link_libraries(ru_window PUBLIC ru_core ru_frostbite ru_rhi)
@@ -236,6 +235,8 @@ add_library(ru_render STATIC
     src/display/AutoExposureFix.cpp
     src/display/DiaphragmDof.cpp
     src/display/DynamicEnvmapOpt.cpp
+    src/display/HbaoTemporalFix.cpp
+    src/display/HudScalingFix.cpp
     src/display/JitterController.cpp
     src/display/MotionBlur.cpp
     src/display/MotionVectors.cpp
@@ -258,6 +259,8 @@ add_library(ru_render STATIC
     src/display/UnleashedShadows.cpp
     src/display/Upscaler.cpp
     src/display/Upscaler.h
+    src/display/VehicleRenderFix.cpp
+    src/display/WorldRenderPatches.cpp
     src/display/Gtao.cpp
 )
 ru_configure_static_lib(ru_render)

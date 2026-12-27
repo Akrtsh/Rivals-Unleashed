@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/Tonemapper.h"
 #include "display/D3d11Helpers.h"
+#include "display/HudScalingFix.h"
 
 #include "core/Callbacks.h"
 #include "core/Config.h"
@@ -1096,10 +1097,9 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
         float rawOff = fb::SanitizeFinite(in.chromoOffset, 0.0f);
         const float invW = fb::SanitizeFinite(in.invWidth, 0.0f);
         if (rawOff != 0.0f && invW > 1e-6f && invW < 0.05f) {
-            // Preserve DisplayAndInputFix's 1920px-baseline resolution-invariant CA scaling.
-            const float wInt  = 1.0f / invW;
-            const float scale = (std::clamp)(wInt / 1920.0f, 0.25f, 8.0f);
-            rawOff *= scale;
+            // Match HudScalingFix's 1920px-baseline resolution-invariant CA scaling.
+            const float wInt = 1.0f / invW;
+            rawOff *= ComputeChromostereopsisScale(wInt);
         }
         flags |= kFlagChromo;
         cb.chromoScale   = chromoScale;

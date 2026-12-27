@@ -21,6 +21,7 @@
 #include "display/DisplayHub.h"
 #include "display/DynamicEnvmapOpt.h"
 #include "display/Dx11RhiOpt.h"
+#include "display/HbaoTemporalFix.h"
 #include "display/HudScalingFix.h"
 #include "display/JitterController.h"
 #include "display/LowLatencyCommon.h"
@@ -38,6 +39,8 @@
 #include "display/Tonemapper.h"
 #include "display/UnleashedShadows.h"
 #include "display/Upscaler.h"
+#include "display/VehicleRenderFix.h"
+#include "display/WorldRenderPatches.h"
 #include "display/Gtao.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Bootstrap.h"
@@ -172,6 +175,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::Interpolation,     "GinsuAudioFix",              [](const Config&) { audio::InstallGinsuAudioFix(); } },
     // Phase 4: RHI and WorldRenderer pass pipeline (TemporalAa precedes Upscaler)
     { InitPhase::RenderPipeline,    "Dx11RhiOpt",                 [](const Config&) { display::InstallDx11RhiOpt(); } },
+    { InitPhase::RenderPipeline,    "WorldRenderPatches",         [](const Config&) { display::InstallWorldRenderPatches(); } },
     { InitPhase::RenderPipeline,    "ArOverlayFix",               [](const Config&) { display::InstallArOverlayFix(); } },
     { InitPhase::RenderPipeline,    "JitterController",           [](const Config&) { display::InstallJitterController(); } },
     { InitPhase::RenderPipeline,    "MotionVectors",              [](const Config&) { display::InstallMotionVectors(); } },
@@ -192,10 +196,12 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::RenderPipeline,    "ShadowCascadeCache",         [](const Config&) { display::InstallShadowCascadeCache(); } },
     { InitPhase::RenderPipeline,    "DynamicEnvmapOpt",           [](const Config&) { display::InstallDynamicEnvmapOpt(); } },
     { InitPhase::RenderPipeline,    "Gtao",                       [](const Config&) { display::InstallGtao(); } },
-    // Phase 5: Windowing, swapchain hub (also initializes Reflex/Anti-Lag 2 on device creation), input, HUD
+    { InitPhase::RenderPipeline,    "HbaoTemporalFix",            [](const Config&) { display::InstallHbaoTemporalFix(); } },
+    { InitPhase::RenderPipeline,    "VehicleRenderFix",           [](const Config&) { display::InstallVehicleRenderFix(); } },
+    { InitPhase::RenderPipeline,    "HudScalingFix",              [](const Config&) { display::InstallHudScalingFix(); } },
+    // Phase 5: Windowing, swapchain hub (also initializes Reflex/Anti-Lag 2 on device creation), input
     { InitPhase::WindowAndLatency,  "DisplayHub",                 [](const Config&) { display::InstallDisplayHub(); } },
     { InitPhase::WindowAndLatency,  "RawInputFix",                [](const Config&) { input::InstallRawInputFix(); } },
-    { InitPhase::WindowAndLatency,  "HudScalingFix",              [](const Config&) { display::InstallHudScalingFix(); } },
     { InitPhase::WindowAndLatency,  "LowLatencyCommon",           [](const Config&) { display::InstallLowLatencyCommon(); } },
     { InitPhase::WindowAndLatency,  "AntiLag2",                   [](const Config&) { display::InstallAntiLag2(); } },
     // Phase 6: Photo Mode composition layers
