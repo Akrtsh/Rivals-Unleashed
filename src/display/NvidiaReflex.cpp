@@ -757,6 +757,38 @@ void __fastcall Hooked_GameRendererRender(void* gameRenderer) {
     g_renderThreadId.store(0u, std::memory_order_release);
 }
 
+bool VerifyPdataAndPrologueOrChainedJmp(
+    uintptr_t fnStart,
+    uintptr_t expectedEnd,
+    const uint8_t* expectedPrologue,
+    size_t prologueLen,
+    const char* label) noexcept {
+    if (!ru::hooks::VerifyFunctionPdata(fnStart, expectedEnd, label, true)) {
+        return false;
+    }
+    if (ru::mem::VerifyBytesEqual(fnStart, expectedPrologue, prologueLen)) {
+        return true;
+    }
+    uint8_t head[2]{};
+    if (ru::mem::IsMemoryReadable(fnStart, 5u) && ru::mem::IsExecutableUnpacked()) {
+        std::memcpy(head, reinterpret_cast<const void*>(fnStart), sizeof(head));
+        const bool isNearJmp = (head[0] == 0xE9u);
+        const bool isAbsJmp  = (head[0] == 0xFFu && head[1] == 0x25u);
+        if (isNearJmp || isAbsJmp) {
+            ru::log::Debug(
+                "NvidiaReflex: chaining over existing inline hook on %s @ 0x%llX.",
+                label ? label : "<unnamed>",
+                static_cast<unsigned long long>(fnStart));
+            return true;
+        }
+    }
+    ru::log::Warn(
+        "NvidiaReflex: prologue mismatch on %s @ 0x%llX.",
+        label ? label : "<unnamed>",
+        static_cast<unsigned long long>(fnStart));
+    return false;
+}
+
 void InstallReflexMarkerHooksOnce() noexcept {
     if (g_markerPipelineReady.load(std::memory_order_acquire) ||
         !g_setLatencyMarker ||
@@ -768,20 +800,30 @@ void InstallReflexMarkerHooksOnce() noexcept {
         *reinterpret_cast<const uintptr_t*>(kVtableDx11RenderDevice) != kExpectedDx11DeviceVt0 ||
         *reinterpret_cast<const uintptr_t*>(kVtableSlotDx11FenceWait) != kAddrDx11FenceWait ||
         *reinterpret_cast<const uintptr_t*>(kVtableSlotDx11PresentScreens) != kAddrDx11PresentScreens ||
-        !ru::hooks::VerifyFunctionPdataAndPrologue(
+        !VerifyPdataAndPrologueOrChainedJmp(
             kAddrDx11FenceWait,
             kAddrDx11FenceWaitEnd,
             kSigDx11FenceWait,
             sizeof(kSigDx11FenceWait),
-            "Dx11RenderDevice::vfunc_4 (ReflexFence)",
-            true) ||
-        !ru::hooks::VerifyFunctionPdataAndPrologue(
+            "Dx11RenderDevice::vfunc_4 (ReflexFence)") ||
+        !VerifyPdataAndPrologueOrChainedJmp(
             kAddrDx11PresentScreens,
             kAddrDx11PresentScreensEnd,
             kSigDx11PresentScreens,
             sizeof(kSigDx11PresentScreens),
-            "Dx11RenderDevice::presentScreens (ReflexRenderEnd)",
-            true) ||
+            "Dx11RenderDevice::presentScreens (ReflexRenderEnd)") ||
+        !VerifyPdataAndPrologueOrChainedJmp(
+            kAddrClientUpdateInput,
+            kAddrClientUpdateInputEnd,
+            kSigClientUpdateInput,
+            sizeof(kSigClientUpdateInput),
+            "Client::updateInput (ReflexInputSample)") ||
+        !VerifyPdataAndPrologueOrChainedJmp(
+            kAddrGameRendererRender,
+            kAddrGameRendererRenderEnd,
+            kSigGameRendererRender,
+            sizeof(kSigGameRendererRender),
+            "GameRenderer::render (ReflexRenderPop)") ||
         !ru::hooks::VerifyFunctionPdata(
             kAddrBeginFrame,
             kAddrBeginFrameEnd,
@@ -801,15 +843,11 @@ void InstallReflexMarkerHooksOnce() noexcept {
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeCalls, 200);
-    if (!tx.AddInlineVerified(
+    if (!tx.AddInline(
             g_updateInputHook,
             kAddrClientUpdateInput,
-            kAddrClientUpdateInputEnd,
-            kSigClientUpdateInput,
-            sizeof(kSigClientUpdateInput),
             reinterpret_cast<void*>(&Hooked_ClientUpdateInput),
-            "Client::updateInput (ReflexInputSample)",
-            true) ||
+            "Client::updateInput (ReflexInputSample)") ||
         !tx.AddMidVerified(
             g_beginFrameDispatchHook,
             kAddrBeginFrameDispatch,
@@ -817,15 +855,11 @@ void InstallReflexMarkerHooksOnce() noexcept {
             sizeof(kSigBeginFrameDispatch),
             &OnGameRendererDispatchFrame,
             "GameRenderer::beginFrame dispatch (ReflexFifoPush)") ||
-        !tx.AddInlineVerified(
+        !tx.AddInline(
             g_gameRendererRenderHook,
             kAddrGameRendererRender,
-            kAddrGameRendererRenderEnd,
-            kSigGameRendererRender,
-            sizeof(kSigGameRendererRender),
             reinterpret_cast<void*>(&Hooked_GameRendererRender),
-            "GameRenderer::render (ReflexRenderPop)",
-            true) ||
+            "GameRenderer::render (ReflexRenderPop)") ||
         !tx.AddVtablePatch(
             kVtableSlotDx11FenceWait,
             reinterpret_cast<void*>(&Hooked_Dx11FenceWait),
