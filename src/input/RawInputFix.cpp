@@ -20,7 +20,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <string_view>
 #include <type_traits>
+#include <vector>
 
 namespace ru::input {
 namespace {
@@ -63,6 +66,47 @@ constexpr uintptr_t kAddrXInputPadRead          = 0x14034A510ULL;
 constexpr uintptr_t kAddrXInputPadReadEnd       = 0x14034A571ULL;
 constexpr uint64_t  kXInputDisconnectedBackoffMs = 2000ULL;
 
+// isXInputDeviceViaWmi (.pdata 0x140347C80..0x14034807B):
+// Connects to WMI (\\.\root\cimv2) and synchronously enumerates all Win32_PNPEntity
+// instances (lFlags=0) from scratch per DirectInput game controller, stalling cold boot
+// for ~1.0-1.5s and leaking DeviceID BSTRs. Replace with an in-process Raw Input HID check.
+constexpr uintptr_t kAddrIsXInputDeviceViaWmi    = 0x140347C80ULL;
+constexpr uintptr_t kAddrIsXInputDeviceViaWmiEnd = 0x14034807BULL;
+
+// Split-phase async XInput/DirectInput initialization:
+// - Win32InputDeviceManager::Win32InputDeviceManager (.pdata 0x1403473A0..0x140347A4F)
+//   - XInputGetCapabilities probe inside 4-slot loop : 0x140347426 (skip to 0x14034744F)
+//   - DirectInput8Create + EnumDevices               : 0x140347530 (skip to 0x140347578)
+// - Win32InputDeviceManager::enumDirectInputDevicesCallback (.pdata 0x140343DD0..0x140343EE9)
+// - InputManager::createDevices (.pdata 0x14028B220..0x14028B5B3): join worker before binding pads
+constexpr uintptr_t kAddrW32IdmCtorBegin          = 0x1403473A0ULL;
+constexpr uintptr_t kAddrW32IdmCtorEnd            = 0x140347A4FULL;
+constexpr uintptr_t kAddrW32IdmXInputProbeMid     = 0x140347426ULL;
+constexpr uintptr_t kAddrW32IdmXInputProbeSkip    = 0x14034744FULL;
+constexpr uintptr_t kAddrW32IdmDirectInputMid     = 0x140347530ULL;
+constexpr uintptr_t kAddrW32IdmDirectInputSkip    = 0x140347578ULL;
+constexpr uintptr_t kAddrW32IdmEnumDiCallback     = 0x140343DD0ULL;
+constexpr uintptr_t kAddrW32IdmEnumDiCallbackEnd  = 0x140343EE9ULL;
+constexpr uintptr_t kAddrInputMgrCreateDevices    = 0x14028B220ULL;
+constexpr uintptr_t kAddrInputMgrCreateDevicesEnd = 0x14028B5B3ULL;
+constexpr uintptr_t kIatDirectInput8Create        = 0x1413AA048ULL;
+constexpr uintptr_t kIatXInputGetCapabilities     = 0x1413AB140ULL;
+
+constexpr GUID kIidIDirectInput8A = {
+    0xBF798030u, 0x483Au, 0x4DA2u, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}
+};
+constexpr DWORD  kDirectInputVersion       = 0x0800u;
+constexpr DWORD  kDi8DevClassGameCtrl      = 4u;
+constexpr DWORD  kDiEdflAttachedOnly       = 1u;
+constexpr DWORD  kXInputFlagGamepad        = 1u;
+constexpr size_t kDiDeviceInstanceSize     = 0x244u;
+constexpr size_t kDiGuidProductData1Offset = 0x14u;
+constexpr size_t kXInputCapsSize           = 20u;
+constexpr size_t kOffXInputPadConnected    = 0x0Cu;
+constexpr size_t kOffXInputPadCaps         = 0x20u;
+constexpr size_t kOffW32IdmDirectInput8    = 0x08u;
+constexpr size_t kMaxAsyncDiDevices        = 16u;
+
 // Verified NFS14.exe v1.4.0.0 x64 .rdata IAT slots for XGamepad.dll.
 // XGamepad.dll wraps legacy 2013 ControllerManager.dll (\\.\XboxGIP client).
 // On Windows 10/11, CreateFileW succeeds against inbox xboxgip.sys (skipping the 666 ms
@@ -88,6 +132,10 @@ std::atomic<uint32_t>            g_activeInputCalls{0};
 ru::NoDestruct<SafetyHookInline> g_rawKeyboardUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_xinputPadIsConnectedHook{};
 ru::NoDestruct<SafetyHookInline> g_xinputPadReadHook{};
+ru::NoDestruct<SafetyHookInline> g_isXInputDeviceViaWmiHook{};
+ru::NoDestruct<SafetyHookMid>    g_w32IdmXInputProbeMidHook{};
+ru::NoDestruct<SafetyHookMid>    g_w32IdmDirectInputMidHook{};
+ru::NoDestruct<SafetyHookInline> g_inputMgrCreateDevicesHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawKbKeyUpPauseMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawKbKeyUpMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawMouseButtonsMidHook{};
@@ -113,6 +161,327 @@ void __fastcall Hooked_ReleaseGamepads(void* vec) noexcept {
     }
     if (const FnXGamepadRelease orig = g_origXGamepadRelease.load(std::memory_order_acquire)) {
         orig(vec);
+    }
+}
+
+char ToLowerAscii(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c | 0x20) : c;
+}
+
+size_t FindAsciiCaseInsensitive(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty() || needle.size() > haystack.size()) {
+        return std::string_view::npos;
+    }
+    const size_t lastStart = haystack.size() - needle.size();
+    for (size_t i = 0; i <= lastStart; ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            if (ToLowerAscii(haystack[i + j]) != ToLowerAscii(needle[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+bool ParseHex4AfterTag(std::string_view haystack, std::string_view tag, uint32_t& outVal) noexcept {
+    const size_t pos = FindAsciiCaseInsensitive(haystack, tag);
+    if (pos == std::string_view::npos) {
+        return false;
+    }
+    const size_t start = pos + tag.size();
+    uint32_t value = 0u;
+    size_t digits = 0u;
+    while (digits < 4u && (start + digits) < haystack.size()) {
+        const char ch = ToLowerAscii(haystack[start + digits]);
+        uint32_t nibble = 0u;
+        if (ch >= '0' && ch <= '9') {
+            nibble = static_cast<uint32_t>(ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+            nibble = static_cast<uint32_t>(ch - 'a' + 10);
+        } else {
+            break;
+        }
+        value = (value << 4u) | nibble;
+        ++digits;
+    }
+    if (digits == 0u) {
+        return false;
+    }
+    outVal = value;
+    return true;
+}
+
+bool IsXInputDeviceFast(uint32_t targetVidPid, bool& outEnumOk) {
+    static constexpr UINT kMaxRawInputDevices = 4096u;
+    static constexpr UINT kMaxDeviceNameChars = 4096u;
+
+    outEnumOk = false;
+    std::vector<RAWINPUTDEVICELIST> devices;
+    UINT deviceCount = 0u;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        UINT required = 0u;
+        if (GetRawInputDeviceList(nullptr, &required, sizeof(RAWINPUTDEVICELIST)) == static_cast<UINT>(-1)) {
+            break;
+        }
+        if (required == 0u) {
+            outEnumOk = true;
+            deviceCount = 0u;
+            break;
+        }
+        if (required > kMaxRawInputDevices) {
+            break;
+        }
+        devices.resize(required);
+        UINT count = required;
+        const UINT ret = GetRawInputDeviceList(devices.data(), &count, sizeof(RAWINPUTDEVICELIST));
+        if (ret != static_cast<UINT>(-1)) {
+            outEnumOk = true;
+            deviceCount = (ret <= required) ? ret : required;
+            break;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            break;
+        }
+    }
+
+    if (!outEnumOk || deviceCount == 0u) {
+        return false;
+    }
+
+    std::string nameBuf;
+    for (UINT i = 0; i < deviceCount; ++i) {
+        const RAWINPUTDEVICELIST& dev = devices[i];
+        if (dev.dwType != RIM_TYPEHID) {
+            continue;
+        }
+        UINT nameLen = 0u;
+        if (GetRawInputDeviceInfoA(dev.hDevice, RIDI_DEVICENAME, nullptr, &nameLen) == static_cast<UINT>(-1) ||
+            nameLen == 0u || nameLen > kMaxDeviceNameChars) {
+            continue;
+        }
+        nameBuf.resize(nameLen);
+        UINT copied = nameLen;
+        if (GetRawInputDeviceInfoA(dev.hDevice, RIDI_DEVICENAME, nameBuf.data(), &copied) == static_cast<UINT>(-1) ||
+            copied == 0u) {
+            continue;
+        }
+        const size_t validLen = (copied <= nameBuf.size()) ? static_cast<size_t>(copied) : nameBuf.size();
+        std::string_view view(nameBuf.data(), validLen);
+        while (!view.empty() && view.back() == '\0') {
+            view.remove_suffix(1u);
+        }
+        if (FindAsciiCaseInsensitive(view, "IG_") == std::string_view::npos) {
+            continue;
+        }
+
+        RID_DEVICE_INFO info{};
+        info.cbSize = sizeof(info);
+        UINT infoLen = sizeof(info);
+        if (GetRawInputDeviceInfoA(dev.hDevice, RIDI_DEVICEINFO, &info, &infoLen) != static_cast<UINT>(-1) &&
+            info.dwType == RIM_TYPEHID) {
+            const uint32_t devVidPid =
+                ((info.hid.dwProductId & 0xFFFFu) << 16u) | (info.hid.dwVendorId & 0xFFFFu);
+            if (devVidPid == targetVidPid) {
+                return true;
+            }
+        }
+
+        uint32_t parsedVid = 0u;
+        uint32_t parsedPid = 0u;
+        const bool hasVid = ParseHex4AfterTag(view, "VID_", parsedVid);
+        const bool hasPid = ParseHex4AfterTag(view, "PID_", parsedPid);
+        if (hasVid || hasPid) {
+            const uint32_t tagVidPid = ((parsedPid & 0xFFFFu) << 16u) | (parsedVid & 0xFFFFu);
+            if (tagVidPid == targetVidPid) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool __fastcall Hooked_IsXInputDeviceViaWmi(const uint32_t* vidPid) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeInputCalls);
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vidPid))) {
+        return false;
+    }
+    uint32_t targetVidPid = 0u;
+    if (!ru::seh::SafeReadU32(reinterpret_cast<uintptr_t>(vidPid), targetVidPid)) {
+        return false;
+    }
+    bool enumOk = false;
+    const bool isXInput = IsXInputDeviceFast(targetVidPid, enumOk);
+    if (!enumOk) {
+        return (*g_isXInputDeviceViaWmiHook) ? g_isXInputDeviceViaWmiHook->call<bool>(vidPid) : false;
+    }
+    return isXInput;
+}
+
+using FnXInputGetCapabilities = DWORD(WINAPI*)(DWORD, DWORD, void*);
+using FnDirectInput8Create    = HRESULT(WINAPI*)(HINSTANCE, DWORD, const GUID&, void**, void*);
+using FnDiEnumCallback        = int(__stdcall*)(const void*, void*);
+using FnDiEnumDevices         = HRESULT(__stdcall*)(void*, DWORD, FnDiEnumCallback, void*, DWORD);
+using FnEnumDiDeviceCallback  = int(__fastcall*)(const void*, void*);
+
+struct AsyncInputState {
+    uintptr_t                                               mgrPtr = 0u;
+    uintptr_t                                               xinputPads[4]{};
+    uint8_t                                                 xinputCaps[4][kXInputCapsSize]{};
+    bool                                                    xinputConnected[4]{};
+    void*                                                   directInput8 = nullptr;
+    std::array<std::array<uint8_t, kDiDeviceInstanceSize>,
+               kMaxAsyncDiDevices>                          foundDiDevices{};
+    uint32_t                                                foundDiCount = 0u;
+    HANDLE                                                  workerThread = nullptr;
+    std::atomic<bool>                                       started{false};
+    std::atomic<bool>                                       finalized{false};
+};
+
+ru::NoDestruct<AsyncInputState> g_asyncInput{};
+
+void ProbeXInputSlotsSync() noexcept {
+    uintptr_t fnAddr = 0u;
+    if (!ru::seh::SafeReadPtr(kIatXInputGetCapabilities, fnAddr) || fnAddr == 0u) {
+        return;
+    }
+    const auto fn = reinterpret_cast<FnXInputGetCapabilities>(fnAddr);
+    for (DWORD i = 0u; i < 4u; ++i) {
+        const DWORD rc = fn(i, kXInputFlagGamepad, g_asyncInput->xinputCaps[i]);
+        g_asyncInput->xinputConnected[i] = (rc != ERROR_DEVICE_NOT_CONNECTED);
+    }
+}
+
+void ApplyXInputProbeResults() noexcept {
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uintptr_t pad = g_asyncInput->xinputPads[i];
+        if (!ru::seh::IsPlausibleUserPtr(pad)) {
+            continue;
+        }
+        std::memcpy(reinterpret_cast<void*>(pad + kOffXInputPadCaps),
+                    g_asyncInput->xinputCaps[i],
+                    kXInputCapsSize);
+        *reinterpret_cast<uint32_t*>(pad + kOffXInputPadConnected) =
+            g_asyncInput->xinputConnected[i] ? (i + 1u) : 0u;
+    }
+}
+
+int __stdcall AsyncDiEnumCallback(const void* lpddi, void*) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(lpddi))) {
+        return 1;
+    }
+    uint32_t dwSize = 0u;
+    uint32_t vidPid = 0u;
+    if (!ru::seh::SafeReadU32(reinterpret_cast<uintptr_t>(lpddi), dwSize) ||
+        !ru::seh::SafeReadU32(reinterpret_cast<uintptr_t>(lpddi) + kDiGuidProductData1Offset, vidPid)) {
+        return 1;
+    }
+    bool enumOk = false;
+    const bool isXInput = IsXInputDeviceFast(vidPid, enumOk);
+    if (enumOk && isXInput) {
+        return 1;
+    }
+    if (g_asyncInput->foundDiCount < kMaxAsyncDiDevices) {
+        auto& dst = g_asyncInput->foundDiDevices[g_asyncInput->foundDiCount];
+        dst.fill(0u);
+        const size_t copyLen = (dwSize != 0u && dwSize < kDiDeviceInstanceSize)
+            ? static_cast<size_t>(dwSize)
+            : kDiDeviceInstanceSize;
+        std::memcpy(dst.data(), lpddi, copyLen);
+        ++g_asyncInput->foundDiCount;
+    }
+    return 1;
+}
+
+DWORD WINAPI AsyncInputEnumWorkerProc(LPVOID) {
+    ProbeXInputSlotsSync();
+
+    uintptr_t createAddr = 0u;
+    if (!ru::seh::SafeReadPtr(kIatDirectInput8Create, createAddr) || createAddr == 0u) {
+        return 0u;
+    }
+    const auto fnCreate = reinterpret_cast<FnDirectInput8Create>(createAddr);
+    void* pDI8 = nullptr;
+    const HRESULT hr = fnCreate(
+        GetModuleHandleW(nullptr),
+        kDirectInputVersion,
+        kIidIDirectInput8A,
+        &pDI8,
+        nullptr);
+    if (SUCCEEDED(hr) && pDI8 != nullptr) {
+        g_asyncInput->directInput8 = pDI8;
+        uintptr_t vtable = 0u;
+        uintptr_t enumAddr = 0u;
+        if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(pDI8), vtable) &&
+            ru::seh::SafeReadPtr(vtable + 0x20ULL, enumAddr) &&
+            enumAddr != 0u) {
+            const auto fnEnum = reinterpret_cast<FnDiEnumDevices>(enumAddr);
+            (void)fnEnum(pDI8, kDi8DevClassGameCtrl, &AsyncDiEnumCallback, nullptr, kDiEdflAttachedOnly);
+        }
+    }
+    return 0u;
+}
+
+void OnW32IdmXInputProbeMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeInputCalls);
+    const uint32_t slot = static_cast<uint32_t>(ctx.r13 & 0xFFFFFFFFULL);
+    if (slot < 4u) {
+        g_asyncInput->xinputPads[slot] = ctx.rsi;
+    }
+    ctx.rip = kAddrW32IdmXInputProbeSkip;
+}
+
+void OnW32IdmDirectInputMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeInputCalls);
+    g_asyncInput->mgrPtr = ctx.rbp;
+    if (!g_asyncInput->started.exchange(true, std::memory_order_acq_rel)) {
+        HANDLE hThread = CreateThread(nullptr, 0u, &AsyncInputEnumWorkerProc, nullptr, 0u, nullptr);
+        if (hThread != nullptr) {
+            g_asyncInput->workerThread = hThread;
+            ctx.rip = kAddrW32IdmDirectInputSkip;
+            return;
+        }
+        // Thread creation failed; complete XInput synchronously and let vanilla DirectInput run.
+        ProbeXInputSlotsSync();
+        ApplyXInputProbeResults();
+        g_asyncInput->finalized.store(true, std::memory_order_release);
+    }
+}
+
+void __fastcall Hooked_InputManagerCreateDevices(void* self) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeInputCalls);
+    if (g_asyncInput->started.load(std::memory_order_acquire) &&
+        !g_asyncInput->finalized.exchange(true, std::memory_order_acq_rel)) {
+        HANDLE hThread = g_asyncInput->workerThread;
+        g_asyncInput->workerThread = nullptr;
+        DWORD wr = WAIT_FAILED;
+        if (hThread != nullptr) {
+            wr = WaitForSingleObject(hThread, 5000u);
+            CloseHandle(hThread);
+        }
+        if (wr == WAIT_OBJECT_0) {
+            ApplyXInputProbeResults();
+            const uintptr_t mgrPtr = g_asyncInput->mgrPtr;
+            if (ru::seh::IsPlausibleUserPtr(mgrPtr)) {
+                *reinterpret_cast<void**>(mgrPtr + kOffW32IdmDirectInput8) = g_asyncInput->directInput8;
+                if (g_asyncInput->directInput8 != nullptr && g_asyncInput->foundDiCount != 0u) {
+                    const auto enumCb = reinterpret_cast<FnEnumDiDeviceCallback>(kAddrW32IdmEnumDiCallback);
+                    for (uint32_t i = 0u; i < g_asyncInput->foundDiCount; ++i) {
+                        (void)enumCb(g_asyncInput->foundDiDevices[i].data(), reinterpret_cast<void*>(mgrPtr));
+                    }
+                }
+            }
+        } else {
+            ru::log::Warn("RawInputFix: async input enumeration worker wait failed (status=0x%08lX).",
+                          static_cast<unsigned long>(wr));
+        }
+    }
+    if (*g_inputMgrCreateDevicesHook) {
+        g_inputMgrCreateDevicesHook->call<void>(self);
     }
 }
 
@@ -812,6 +1181,84 @@ void InstallRawInputFix() {
                 g_origXGamepadRelease.store(nullptr, std::memory_order_release);
                 ru::log::Warn("RawInputFix: Failed to bypass XGamepad.dll IAT slots; rolled back.");
             }
+        }
+    }
+
+    // Replace synchronous WMI Win32_PNPEntity enumeration in isXInputDeviceViaWmi (0x140347C80)
+    // with an in-process Raw Input HID IG_ check to eliminate the ~1.0-1.5s cold-boot stall.
+    if (ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigIsXInputDeviceViaWmi[16] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x55, 0x56, 0x57,
+            0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+        };
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeInputCalls, 200);
+        if (tx.AddInlineVerified(
+                g_isXInputDeviceViaWmiHook,
+                kAddrIsXInputDeviceViaWmi,
+                kAddrIsXInputDeviceViaWmiEnd,
+                kSigIsXInputDeviceViaWmi,
+                sizeof(kSigIsXInputDeviceViaWmi),
+                reinterpret_cast<void*>(&Hooked_IsXInputDeviceViaWmi),
+                "isXInputDeviceViaWmi",
+                true)) {
+            tx.Commit();
+            ru::log::Debug("RawInputFix: Replaced WMI isXInputDeviceViaWmi at 0x%llX with in-process Raw Input HID IG_ check.",
+                           static_cast<unsigned long long>(kAddrIsXInputDeviceViaWmi));
+        } else {
+            tx.Rollback();
+            ru::log::Warn("RawInputFix: Failed to hook isXInputDeviceViaWmi at 0x%llX.",
+                          static_cast<unsigned long long>(kAddrIsXInputDeviceViaWmi));
+        }
+    }
+
+    // Overlap XInputGetCapabilities + DirectInput8Create/EnumDevices with GameRenderer::init
+    // while keeping Win32RawKeyboard/Win32RawMouse WndProc subclassing synchronous on Thread 1.
+    // Results are joined and committed at the top of InputManager::createDevices (0x14028B220).
+    if (ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigW32IdmXInputProbe[10] = {
+            0x4C, 0x8D, 0x46, 0x20, 0x41, 0x8B, 0xD4, 0x41, 0x8B, 0xCD,
+        };
+        static constexpr uint8_t kSigW32IdmXInputSkip[8] = {
+            0x48, 0x8B, 0x4D, 0x18, 0x48, 0x3B, 0x4D, 0x20,
+        };
+        static constexpr uint8_t kSigW32IdmDirectInput[9] = {
+            0x4C, 0x89, 0x74, 0x24, 0x20, 0x4C, 0x8D, 0x4D, 0x08,
+        };
+        static constexpr uint8_t kSigW32IdmDirectInputSkip[12] = {
+            0x48, 0x8B, 0x05, 0x51, 0x33, 0x70, 0x01, 0x48, 0x85, 0xC0, 0x75, 0x1A,
+        };
+        static constexpr uint8_t kSigInputMgrCreateDevices[18] = {
+            0x40, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x30,
+            0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF,
+        };
+        if (ru::hooks::VerifyFunctionPdata(kAddrW32IdmCtorBegin, kAddrW32IdmCtorEnd, "Win32InputDeviceManager::ctor", true) &&
+            ru::hooks::VerifyFunctionPdata(kAddrW32IdmEnumDiCallback, kAddrW32IdmEnumDiCallbackEnd, "Win32InputDeviceManager::enumDirectInputDevicesCallback", true) &&
+            ru::hooks::VerifyPrologueBytes(kAddrW32IdmXInputProbeSkip, kSigW32IdmXInputSkip, sizeof(kSigW32IdmXInputSkip), "W32Idm::xinputSkip") &&
+            ru::hooks::VerifyPrologueBytes(kAddrW32IdmDirectInputSkip, kSigW32IdmDirectInputSkip, sizeof(kSigW32IdmDirectInputSkip), "W32Idm::diSkip")) {
+            ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeInputCalls, 200);
+            const bool ok =
+                tx.AddMidVerified(g_w32IdmXInputProbeMidHook, kAddrW32IdmXInputProbeMid, kSigW32IdmXInputProbe, sizeof(kSigW32IdmXInputProbe), &OnW32IdmXInputProbeMid, "W32Idm::xinputProbeAsync") &&
+                tx.AddMidVerified(g_w32IdmDirectInputMidHook, kAddrW32IdmDirectInputMid, kSigW32IdmDirectInput, sizeof(kSigW32IdmDirectInput), &OnW32IdmDirectInputMid, "W32Idm::directInputAsync") &&
+                tx.AddInlineVerified(
+                    g_inputMgrCreateDevicesHook,
+                    kAddrInputMgrCreateDevices,
+                    kAddrInputMgrCreateDevicesEnd,
+                    kSigInputMgrCreateDevices,
+                    sizeof(kSigInputMgrCreateDevices),
+                    reinterpret_cast<void*>(&Hooked_InputManagerCreateDevices),
+                    "InputManager::createDevices",
+                    true);
+            if (ok) {
+                tx.Commit();
+                ru::log::Debug("RawInputFix: Armed split-phase async XInput/DirectInput enumeration (join at InputManager::createDevices).");
+            } else {
+                tx.Rollback();
+                ru::log::Warn("RawInputFix: Failed to arm split-phase async input enumeration; rolled back.");
+            }
+        } else {
+            ru::log::Warn("RawInputFix: .pdata or skip-target mismatch for async input enumeration; skipping.");
         }
     }
 }
