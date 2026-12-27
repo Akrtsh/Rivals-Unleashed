@@ -144,8 +144,8 @@ std::atomic<uint32_t>            g_configuredWorkerCount{5u};
 std::atomic<uint32_t>            g_hwCpuCount{6u};
 
 thread_local uint8_t             tl_pushedJobAffinityMask = 0u;
-std::atomic<uint32_t>            g_inSelectiveWakeCount{0u};
-std::atomic<uint32_t>            g_missedWakeFlag{0u};
+std::atomic<uint64_t>            g_selectiveWakeEpoch{0ULL}; // even = idle, odd = one thread holds detached waiters
+std::atomic<uint32_t>            g_missedNeededMask{0u};     // bits 0..5 worker masks, bit 7 (0x80) = wake-all
 
 int32_t __fastcall Hooked_PriorityJobQueuePush(void* queueSelf, void* jobInstance) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
@@ -180,30 +180,59 @@ uint8_t __fastcall Hooked_PriorityJobQueueWakeWaiters(void* queueSelf) noexcept 
         return 0u;
     }
 
-    uint64_t head = static_cast<uint64_t>(*listHeadPtr);
+    const uint8_t  neededMask = tl_pushedJobAffinityMask;
+    const uint32_t myMask     = (neededMask == 0u || avail >= 16) ? 0x80u : static_cast<uint32_t>(neededMask);
+
+    const uint64_t epoch0 = g_selectiveWakeEpoch.load(std::memory_order_seq_cst);
+    const uint64_t head   = static_cast<uint64_t>(*listHeadPtr);
     if ((head & kPtrMask) == 0ULL) {
-        if (g_inSelectiveWakeCount.load(std::memory_order_seq_cst) == 0u) {
+        const uint64_t epoch1 = g_selectiveWakeEpoch.load(std::memory_order_seq_cst);
+        if ((epoch0 & 1ULL) == 0ULL && epoch0 == epoch1) {
             return 0u;
         }
-        g_missedWakeFlag.store(1u, std::memory_order_seq_cst);
-        head = static_cast<uint64_t>(*listHeadPtr);
-        if ((head & kPtrMask) == 0ULL) {
-            return 0u;
+        g_missedNeededMask.fetch_or(myMask, std::memory_order_seq_cst);
+        if ((g_selectiveWakeEpoch.load(std::memory_order_seq_cst) & 1ULL) == 0ULL &&
+            (static_cast<uint64_t>(*listHeadPtr) & kPtrMask) != 0ULL) {
+            return g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
         }
+        return 0u;
     }
 
-    const uint8_t neededMask = tl_pushedJobAffinityMask;
-    if (neededMask == 0u || avail >= 16) {
+    if (myMask == 0x80u) {
+        if ((g_selectiveWakeEpoch.load(std::memory_order_seq_cst) & 1ULL) != 0ULL) {
+            g_missedNeededMask.fetch_or(0x80u, std::memory_order_seq_cst);
+        }
         return g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
     }
 
-    g_inSelectiveWakeCount.fetch_add(1u, std::memory_order_seq_cst);
+    uint64_t curEpoch = g_selectiveWakeEpoch.load(std::memory_order_seq_cst);
+    if ((curEpoch & 1ULL) != 0ULL ||
+        !g_selectiveWakeEpoch.compare_exchange_strong(
+            curEpoch, curEpoch + 1ULL, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+        g_missedNeededMask.fetch_or(myMask, std::memory_order_seq_cst);
+        if ((g_selectiveWakeEpoch.load(std::memory_order_seq_cst) & 1ULL) == 0ULL &&
+            (static_cast<uint64_t>(*listHeadPtr) & kPtrMask) != 0ULL) {
+            return g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
+        }
+        return 0u;
+    }
+
+    auto releaseEpochAndDrainMissed = [&]() noexcept {
+        if (g_missedNeededMask.exchange(0u, std::memory_order_seq_cst) != 0u) {
+            (void)g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
+        }
+        g_selectiveWakeEpoch.fetch_add(1ULL, std::memory_order_seq_cst);
+        if (g_missedNeededMask.load(std::memory_order_seq_cst) != 0u) {
+            // Leave g_missedNeededMask set because another thread may already hold an odd epoch.
+            (void)g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
+        }
+    };
 
     uint64_t detached = 0ULL;
     for (;;) {
         const long long oldVal = *listHeadPtr;
         if ((static_cast<uint64_t>(oldVal) & kPtrMask) == 0ULL) {
-            g_inSelectiveWakeCount.fetch_sub(1u, std::memory_order_seq_cst);
+            releaseEpochAndDrainMissed();
             return 0u;
         }
         const long long newVal = static_cast<long long>((static_cast<uint64_t>(oldVal) & kTagMask) + kTagInc);
@@ -283,11 +312,7 @@ uint8_t __fastcall Hooked_PriorityJobQueueWakeWaiters(void* queueSelf) noexcept 
         wakeListFn(reinterpret_cast<void*>(overflowTail), queueSelf);
     }
 
-    const bool hadMissed = (keepCount > 0u) && (g_missedWakeFlag.exchange(0u, std::memory_order_seq_cst) != 0u);
-    g_inSelectiveWakeCount.fetch_sub(1u, std::memory_order_seq_cst);
-    if (hadMissed) {
-        (void)g_priorityQueueWakeHook->call<uint8_t>(queueSelf);
-    }
+    releaseEpochAndDrainMissed();
 
     return (toWakeCount > 0u || overflowTail != 0u) ? 1u : 0u;
 }
