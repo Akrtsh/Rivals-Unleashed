@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <type_traits>
 
 namespace ru::frostbite {
 namespace {
@@ -143,7 +144,77 @@ std::atomic<bool>                g_installed{false};
 std::atomic<uint32_t>            g_configuredWorkerCount{5u};
 std::atomic<uint32_t>            g_hwCpuCount{6u};
 
-thread_local uint8_t             tl_pushedJobAffinityMask = 0u;
+// Zero-.tls per-TID state for pushed job affinity mask across nested pushes.
+constexpr size_t kMaxJobAffinityTlsSlots = 64u;
+
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure was padded due to alignment specifier
+struct alignas(64) JobAffinityTlsSlot {
+    std::atomic<DWORD> tid{0u};
+    uint32_t           depth = 0u;
+    uint8_t            mask  = 0u;
+};
+#pragma warning(pop)
+
+static_assert(std::atomic<DWORD>::is_always_lock_free);
+static_assert(std::is_trivially_destructible_v<JobAffinityTlsSlot>);
+
+JobAffinityTlsSlot    g_jobAffinityTlsSlots[kMaxJobAffinityTlsSlots]{};
+std::atomic<uint32_t> g_jobAffinityTlsActiveCount{0u};
+
+JobAffinityTlsSlot* FindJobAffinityTlsSlot() noexcept {
+    if (g_jobAffinityTlsActiveCount.load(std::memory_order_acquire) == 0u) {
+        return nullptr;
+    }
+    const DWORD tid = GetCurrentThreadId();
+    if (tid == 0u) {
+        return nullptr;
+    }
+    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxJobAffinityTlsSlots - 1u);
+    for (size_t probe = 0u; probe < kMaxJobAffinityTlsSlots; ++probe) {
+        auto& slot = g_jobAffinityTlsSlots[(start + probe) & (kMaxJobAffinityTlsSlots - 1u)];
+        if (slot.tid.load(std::memory_order_acquire) == tid) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+JobAffinityTlsSlot* AcquireJobAffinityTlsSlot() noexcept {
+    const DWORD tid = GetCurrentThreadId();
+    if (tid == 0u) {
+        return nullptr;
+    }
+    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxJobAffinityTlsSlots - 1u);
+    if (g_jobAffinityTlsActiveCount.load(std::memory_order_acquire) != 0u) {
+        for (size_t probe = 0u; probe < kMaxJobAffinityTlsSlots; ++probe) {
+            auto& slot = g_jobAffinityTlsSlots[(start + probe) & (kMaxJobAffinityTlsSlots - 1u)];
+            if (slot.tid.load(std::memory_order_acquire) == tid) {
+                return &slot;
+            }
+        }
+    }
+    g_jobAffinityTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
+    for (size_t probe = 0u; probe < kMaxJobAffinityTlsSlots; ++probe) {
+        auto& slot = g_jobAffinityTlsSlots[(start + probe) & (kMaxJobAffinityTlsSlots - 1u)];
+        DWORD expected = 0u;
+        if (slot.tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            slot.depth = 0u;
+            slot.mask  = 0u;
+            return &slot;
+        }
+    }
+    g_jobAffinityTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
+    return nullptr;
+}
+
+void ReleaseJobAffinityTlsSlot(JobAffinityTlsSlot* slot) noexcept {
+    slot->depth = 0u;
+    slot->mask  = 0u;
+    slot->tid.store(0u, std::memory_order_release);
+    g_jobAffinityTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
+}
+
 std::atomic<uint64_t>            g_selectiveWakeEpoch{0ULL}; // even = idle, odd = one thread holds detached waiters
 std::atomic<uint32_t>            g_missedNeededMask{0u};     // bits 0..5 worker masks, bit 7 (0x80) = wake-all
 
@@ -153,10 +224,24 @@ int32_t __fastcall Hooked_PriorityJobQueuePush(void* queueSelf, void* jobInstanc
     if (jobInstance != nullptr) {
         (void)ru::seh::SafeReadU8(reinterpret_cast<uintptr_t>(jobInstance) + 0x83ULL, jobMask);
     }
-    const uint8_t prevMask = tl_pushedJobAffinityMask;
-    tl_pushedJobAffinityMask = jobMask;
+    JobAffinityTlsSlot* slot = FindJobAffinityTlsSlot();
+    if (slot == nullptr && jobMask != 0u) {
+        slot = AcquireJobAffinityTlsSlot();
+    }
+    uint8_t prevMask = 0u;
+    if (slot != nullptr) {
+        prevMask = slot->mask;
+        slot->mask = jobMask;
+        ++slot->depth;
+    }
     const int32_t res = g_priorityQueuePushHook->call<int32_t>(queueSelf, jobInstance);
-    tl_pushedJobAffinityMask = prevMask;
+    if (slot != nullptr) {
+        --slot->depth;
+        slot->mask = prevMask;
+        if (slot->depth == 0u) {
+            ReleaseJobAffinityTlsSlot(slot);
+        }
+    }
     return res;
 }
 
@@ -180,7 +265,8 @@ uint8_t __fastcall Hooked_PriorityJobQueueWakeWaiters(void* queueSelf) noexcept 
         return 0u;
     }
 
-    const uint8_t  neededMask = tl_pushedJobAffinityMask;
+    const JobAffinityTlsSlot* const slot = FindJobAffinityTlsSlot();
+    const uint8_t  neededMask = (slot != nullptr) ? slot->mask : 0u;
     const uint32_t myMask     = (neededMask == 0u || avail >= 16) ? 0x80u : static_cast<uint32_t>(neededMask);
 
     const uint64_t epoch0 = g_selectiveWakeEpoch.load(std::memory_order_seq_cst);

@@ -17,6 +17,7 @@
 #pragma warning(pop)
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -93,9 +94,106 @@ ru::NoDestruct<SafetyHookMid> g_terrainCommitGateHook{};
 std::atomic<uint32_t>         g_activeTerrainCalls{0};
 std::atomic<uint32_t>         g_indirNanHealCount{0};
 std::atomic<int64_t>          g_terrainCommitBudgetTicks{0};
-thread_local int64_t          tl_terrainCommitDeadlineQpc = 0;
-thread_local uint32_t         tl_terrainCommitCount = 0u;
-thread_local bool             tl_terrainCommitExceeded = false;
+// Zero-.tls per-TID state for terrain commit pacing across TerrainStreamingTree::updateInternal.
+constexpr size_t kMaxTerrainCommitTlsSlots = 64u;
+
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure was padded due to alignment specifier
+struct alignas(64) TerrainCommitTlsSlot {
+    std::atomic<DWORD>    tid{0u};
+    std::atomic<int64_t>  deadlineQpc{0};
+    std::atomic<uint32_t> count{0u};
+    std::atomic<uint8_t>  exceeded{0u};
+};
+#pragma warning(pop)
+
+static_assert(std::atomic<DWORD>::is_always_lock_free);
+static_assert(std::atomic<int64_t>::is_always_lock_free);
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static_assert(std::atomic<uint8_t>::is_always_lock_free);
+static_assert(std::is_trivially_destructible_v<TerrainCommitTlsSlot>);
+
+TerrainCommitTlsSlot  g_terrainCommitTlsSlots[kMaxTerrainCommitTlsSlots]{};
+std::atomic<uint32_t> g_terrainCommitTlsActiveCount{0u};
+std::atomic<int64_t>  g_terrainCommitStaleTicks{0};
+
+TerrainCommitTlsSlot* FindTerrainCommitTlsSlot() noexcept {
+    if (g_terrainCommitTlsActiveCount.load(std::memory_order_acquire) == 0u) {
+        return nullptr;
+    }
+    const DWORD tid = GetCurrentThreadId();
+    if (tid == 0u) {
+        return nullptr;
+    }
+    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxTerrainCommitTlsSlots - 1u);
+    for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
+        auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
+        if (slot.tid.load(std::memory_order_acquire) == tid) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+TerrainCommitTlsSlot* AcquireTerrainCommitTlsSlot(int64_t nowQpc) noexcept {
+    const DWORD tid = GetCurrentThreadId();
+    if (tid == 0u) {
+        return nullptr;
+    }
+    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kMaxTerrainCommitTlsSlots - 1u);
+    if (g_terrainCommitTlsActiveCount.load(std::memory_order_acquire) != 0u) {
+        for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
+            auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
+            if (slot.tid.load(std::memory_order_acquire) == tid) {
+                return &slot;
+            }
+        }
+    }
+    g_terrainCommitTlsActiveCount.fetch_add(1u, std::memory_order_acq_rel);
+    for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
+        auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
+        DWORD expected = 0u;
+        if (slot.tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            slot.deadlineQpc.store(0, std::memory_order_relaxed);
+            slot.count.store(0u, std::memory_order_relaxed);
+            slot.exceeded.store(0u, std::memory_order_relaxed);
+            return &slot;
+        }
+    }
+    g_terrainCommitTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
+
+    // TerrainStreamingTree::updateInternal has no exit hook, so recycle slots whose deadline expired >10 s ago.
+    const int64_t staleTicks = g_terrainCommitStaleTicks.load(std::memory_order_acquire);
+    if (staleTicks > 0 && nowQpc > 0) {
+        for (size_t probe = 0u; probe < kMaxTerrainCommitTlsSlots; ++probe) {
+            auto& slot = g_terrainCommitTlsSlots[(start + probe) & (kMaxTerrainCommitTlsSlots - 1u)];
+            DWORD owner = slot.tid.load(std::memory_order_acquire);
+            const int64_t dl = slot.deadlineQpc.load(std::memory_order_acquire);
+            if (owner != 0u && dl > 0 && nowQpc > dl && (nowQpc - dl) > staleTicks &&
+                slot.tid.compare_exchange_strong(owner, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                slot.deadlineQpc.store(0, std::memory_order_relaxed);
+                slot.count.store(0u, std::memory_order_relaxed);
+                slot.exceeded.store(0u, std::memory_order_relaxed);
+                return &slot;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void ReleaseTerrainCommitTlsSlot() noexcept {
+    TerrainCommitTlsSlot* const slot = FindTerrainCommitTlsSlot();
+    if (slot == nullptr) {
+        return;
+    }
+    DWORD expected = GetCurrentThreadId();
+    slot->deadlineQpc.store(0, std::memory_order_relaxed);
+    slot->count.store(0u, std::memory_order_relaxed);
+    slot->exceeded.store(0u, std::memory_order_relaxed);
+    if (slot->tid.compare_exchange_strong(expected, 0u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        g_terrainCommitTlsActiveCount.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+}
 std::atomic<int64_t>          g_hbaoLastQpc{0};
 std::atomic<uint32_t>         g_hbaoEmaDtBits{0x3D088889u}; // 1/30f
 double                        g_hbaoInvQpcFreq = 0.0;
@@ -349,17 +447,19 @@ bool ShouldPaceTerrainCommits() noexcept {
 
 void OnTerrainCommitEntryMid(SafetyHookContext&) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
-    tl_terrainCommitCount = 0u;
-    tl_terrainCommitExceeded = false;
     const int64_t budgetTicks = g_terrainCommitBudgetTicks.load(std::memory_order_relaxed);
     if (ShouldPaceTerrainCommits() && budgetTicks > 0) {
         LARGE_INTEGER now{};
         if (QueryPerformanceCounter(&now)) {
-            tl_terrainCommitDeadlineQpc = now.QuadPart + budgetTicks;
+            if (TerrainCommitTlsSlot* const slot = AcquireTerrainCommitTlsSlot(now.QuadPart); slot != nullptr) {
+                slot->count.store(0u, std::memory_order_relaxed);
+                slot->exceeded.store(0u, std::memory_order_relaxed);
+                slot->deadlineQpc.store(now.QuadPart + budgetTicks, std::memory_order_release);
+            }
             return;
         }
     }
-    tl_terrainCommitDeadlineQpc = 0;
+    ReleaseTerrainCommitTlsSlot();
 }
 
 void OnTerrainCommitGateMid(SafetyHookContext& ctx) noexcept {
@@ -367,19 +467,25 @@ void OnTerrainCommitGateMid(SafetyHookContext& ctx) noexcept {
     if (!ShouldPaceTerrainCommits()) {
         return;
     }
-    if (tl_terrainCommitExceeded) {
+    TerrainCommitTlsSlot* const slot = FindTerrainCommitTlsSlot();
+    if (slot == nullptr) {
+        return;
+    }
+    if (slot->exceeded.load(std::memory_order_relaxed) != 0u) {
         ctx.rip = kAddrTerrainCommitDeferTarget;
         return;
     }
-    if (tl_terrainCommitCount >= 1u && tl_terrainCommitDeadlineQpc > 0) {
+    const uint32_t count = slot->count.load(std::memory_order_relaxed);
+    const int64_t deadlineQpc = slot->deadlineQpc.load(std::memory_order_relaxed);
+    if (count >= 1u && deadlineQpc > 0) {
         LARGE_INTEGER now{};
-        if (QueryPerformanceCounter(&now) && now.QuadPart >= tl_terrainCommitDeadlineQpc) {
-            tl_terrainCommitExceeded = true;
+        if (QueryPerformanceCounter(&now) && now.QuadPart >= deadlineQpc) {
+            slot->exceeded.store(1u, std::memory_order_relaxed);
             ctx.rip = kAddrTerrainCommitDeferTarget;
             return;
         }
     }
-    ++tl_terrainCommitCount;
+    slot->count.store(count + 1u, std::memory_order_relaxed);
 }
 
 } // namespace
@@ -426,6 +532,7 @@ void InstallTerrainVtFix() {
         g_hbaoInvQpcFreq = 1.0 / static_cast<double>(freq.QuadPart);
         // 0.5 ms per-tree terrain tile commit budget during live driving (>= 1 tile guaranteed).
         g_terrainCommitBudgetTicks.store(freq.QuadPart / 2000LL, std::memory_order_release);
+        g_terrainCommitStaleTicks.store(freq.QuadPart * 10LL, std::memory_order_release);
     }
 
     ru::hooks::HookTransaction tx;

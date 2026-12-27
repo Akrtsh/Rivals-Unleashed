@@ -328,6 +328,12 @@ set_target_properties(dinput8 PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
     PDB_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
 )
+add_custom_command(TARGET dinput8 POST_BUILD
+    COMMAND ${CMAKE_COMMAND}
+        "-DPE_PATH=$<TARGET_FILE:dinput8>"
+        -P "${CMAKE_SOURCE_DIR}/cmake/CheckZeroTls.cmake"
+    COMMENT "Checking zero PE TLS directory for dinput8.dll"
+)
 
 # Main mod plugin -> build/<Config>/Scripts/RivalsUnleashed.asi
 add_library(rivals_unleashed_asi SHARED
@@ -356,6 +362,12 @@ set_target_properties(rivals_unleashed_asi PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${RU_STAGING_DIR}/Scripts"
     ARCHIVE_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
     PDB_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
+)
+add_custom_command(TARGET rivals_unleashed_asi POST_BUILD
+    COMMAND ${CMAKE_COMMAND}
+        "-DPE_PATH=$<TARGET_FILE:rivals_unleashed_asi>"
+        -P "${CMAKE_SOURCE_DIR}/cmake/CheckZeroTls.cmake"
+    COMMENT "Checking zero PE TLS directory for RivalsUnleashed.asi"
 )
 
 # Optional Tracy client for standalone profiler plugin
