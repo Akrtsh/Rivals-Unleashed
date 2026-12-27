@@ -1371,7 +1371,7 @@ void ZeroAllWgiMotorsAndHandBackToXInput() noexcept {
 // Hook Callbacks
 // ============================================================================
 
-void __fastcall hkVehicleContinuousRumble(
+float __fastcall hkVehicleContinuousRumble(
     void* vehicleEntity,
     float forwardSpeed,
     float surfaceLow,
@@ -1379,8 +1379,9 @@ void __fastcall hkVehicleContinuousRumble(
     float longitudinalSlip,
     float lateralSlip) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    float ret = 0.0f;
     if (*g_vehicleContinuousRumbleHook) {
-        g_vehicleContinuousRumbleHook->call<void>(
+        ret = g_vehicleContinuousRumbleHook->call<float>(
             vehicleEntity,
             forwardSpeed,
             surfaceLow,
@@ -1390,12 +1391,12 @@ void __fastcall hkVehicleContinuousRumble(
     }
 
     if (!g_enabled.load(std::memory_order_acquire) || ru::state::IsSimulationPaused()) {
-        return;
+        return ret;
     }
 
     RawVehicleComponentProps props{};
     if (!ReadVehicleComponentPropsSeh(vehicleEntity, &props) || !props.valid) {
-        return;
+        return ret;
     }
 
     RawNativeTransmissionState trans{};
@@ -1464,6 +1465,7 @@ void __fastcall hkVehicleContinuousRumble(
 
     g_latestTelemetryTick = nowMs;
     ReleaseSRWLockExclusive(&g_telemetryLock);
+    return ret;
 }
 
 void ClearTelemetryForSimulationPauseOnce() noexcept {
