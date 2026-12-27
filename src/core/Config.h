@@ -128,6 +128,7 @@ struct Config {
     bool skipServerShutdownPopups = true;
     bool skipIntro = false;
     bool singlePlayerPause = true;
+    bool randomizeTimeOfDay = true;
     bool enableDiscordRichPresence = true;
     bool enablePhotoMode = true;
     int photoModeKeyboardKey = 0x3C;   // DirectInput8 DIK scancode (default 0x3C = F2; 1..254, excluding Esc 0x01)

@@ -679,6 +679,8 @@ constexpr ConfigFieldDesc kConfigFields[] = {
      [](std::string_view r, LoadContext& c) { return TryParseScaledFloat(r, c.cfg.photoModeMouseSensitivity, 0.1f, 5.0f, false); },
      [](const Config& c) { return FormatFixedFloatValue(c.photoModeMouseSensitivity); }},
     // INI-only keys: parsed on Load, never written out by Save.
+    {"RandomizeTimeOfDay", "randomizetimeofday", nullptr, SectionScope::Gameplay, InsertTarget::None,
+     "expected true|false", nullptr, &ParseBoolField<&Config::randomizeTimeOfDay>, nullptr},
     {"UseFlipModel", "useflipmodel", nullptr, SectionScope::DisplayAndInput, InsertTarget::None,
      "expected true|false", nullptr, &ParseBoolField<&Config::useFlipModel>, nullptr},
     {"MuteControllerRumbleOnKeyboard", "mutecontrollerrumbleonkeyboard", nullptr, SectionScope::DisplayAndInput, InsertTarget::None,

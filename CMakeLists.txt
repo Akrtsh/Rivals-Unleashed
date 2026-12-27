@@ -188,6 +188,7 @@ add_library(ru_gameplay STATIC
     src/gameplay/LoadingFix.cpp
     src/gameplay/SaveIntegrityFix.cpp
     src/gameplay/SinglePlayerPauseFix.cpp
+    src/gameplay/TimeOfDayRandomizer.cpp
 )
 ru_configure_static_lib(ru_gameplay)
 target_link_libraries(ru_gameplay PUBLIC ru_core ru_frostbite)

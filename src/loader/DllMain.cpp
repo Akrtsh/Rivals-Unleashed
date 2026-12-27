@@ -68,6 +68,7 @@
 #include "gameplay/LoadingFix.h"
 #include "gameplay/SaveIntegrityFix.h"
 #include "gameplay/SinglePlayerPauseFix.h"
+#include "gameplay/TimeOfDayRandomizer.h"
 #include "input/ImpulseTriggerFix.h"
 #include "input/MenuInputFix.h"
 #include "input/RawInputFix.h"
@@ -158,6 +159,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::GameplayAndAudio,  [](const Config&) { gameplay::InstallVideoSlotFix(); } },
     { InitPhase::GameplayAndAudio,  [](const Config&) { gameplay::InstallOnlineNetworkFix(); } },
     { InitPhase::GameplayAndAudio,  [](const Config&) { gameplay::InstallSinglePlayerPauseFix(); } },
+    { InitPhase::GameplayAndAudio,  [](const Config& cfg) { gameplay::InstallTimeOfDayRandomizer(cfg.randomizeTimeOfDay); } },
     { InitPhase::GameplayAndAudio,  [](const Config&) { gameplay::InstallLoadingFix(true); } },
     { InitPhase::GameplayAndAudio,  [](const Config&) { gameplay::InstallSaveIntegrityFix(); } },
     // Phase 3: Frame interpolation and dependent engine-audio timing
@@ -230,7 +232,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, MasterVol=%d, Speakers=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, AO=%d, Tonemapper=%d, Lighting=%d, Reflections=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, SkipIntro=%d, SPPause=%d, DiscordRP=%d, PhotoMode=%d, PhotoKey=0x%02X, PhotoRes=%d, PhotoCrop=%d, PhotoSens=%.2f, LogLevel=%s, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, MasterVol=%d, Speakers=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, AO=%d, Tonemapper=%d, Lighting=%d, Reflections=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, SkipIntro=%d, SPPause=%d, RandToD=%d, DiscordRP=%d, PhotoMode=%d, PhotoKey=0x%02X, PhotoRes=%d, PhotoCrop=%d, PhotoSens=%.2f, LogLevel=%s, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync ? 1 : 0,
@@ -252,6 +254,7 @@ void InitializeAllSubsystems() {
         cfg.skipServerShutdownPopups ? 1 : 0,
         cfg.skipIntro ? 1 : 0,
         cfg.singlePlayerPause ? 1 : 0,
+        cfg.randomizeTimeOfDay ? 1 : 0,
         cfg.enableDiscordRichPresence ? 1 : 0,
         cfg.enablePhotoMode ? 1 : 0,
         cfg.photoModeKeyboardKey,
