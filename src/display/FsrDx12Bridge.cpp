@@ -184,6 +184,16 @@ using FnD3D12CreateDevice = HRESULT(WINAPI*)(
     REFIID riid,
     void** ppDevice);
 
+using FnD3D12GetInterface = HRESULT(WINAPI*)(
+    REFCLSID rclsid,
+    REFIID riid,
+    void** ppvDebug);
+
+constexpr GUID kClsidD3d12DeviceRemovedExtendedData = {
+    0x4a75bbc4u, 0x9ff4u, 0x4ad8u,
+    { 0x9fu, 0x18u, 0xabu, 0xaeu, 0x84u, 0xdcu, 0x5fu, 0xf2u }
+};
+
 using FnFfxCreateContext  = uint32_t(__cdecl*)(void** context, FfxApiHeader* desc, const void* memCb);
 using FnFfxDestroyContext = uint32_t(__cdecl*)(void** context, const void* memCb);
 using FnFfxConfigure      = uint32_t(__cdecl*)(void** context, const FfxApiHeader* desc);
@@ -210,22 +220,52 @@ struct ExternalSharedTexEntry {
     bool             failed   = false;
 };
 
+struct LastFsrDispatchSnapshot {
+    uint64_t         dispatchSeq      = 0ULL;
+    AntiAliasingMode mode             = AntiAliasingMode::None;
+    uint64_t         versionId        = 0ULL;
+    uint32_t         intW             = 0u;
+    uint32_t         intH             = 0u;
+    uint32_t         dspW             = 0u;
+    uint32_t         dspH             = 0u;
+    bool             useR11G11B10     = false;
+    bool             sharedMv         = false;
+    bool             sharedReact      = false;
+    bool             fuseStage24      = false;
+    bool             depthIsRawNdc    = false;
+    bool             enableSharpening = false;
+    bool             reset            = false;
+    float            jitterX          = 0.0f;
+    float            jitterY          = 0.0f;
+    float            dtMs             = 0.0f;
+    float            nearPlane        = 0.0f;
+    float            farPlane         = 0.0f;
+    float            fovY             = 0.0f;
+    float            sharpness        = 0.0f;
+    uint32_t         flags            = 0u;
+    uint64_t         signalD3d11      = 0ULL;
+    uint64_t         signalD3d12      = 0ULL;
+};
+
 struct FsrBridgeState {
     SRWLOCK lock = SRWLOCK_INIT;
 
-    bool bridgeDead     = false;
-    bool loggedActive   = false;
+    bool bridgeDead       = false;
+    bool loggedActive     = false;
     bool loggedDeviceFail = false;
+    bool dredAttempted    = false;
+    bool dredEnabled      = false;
 
-    HMODULE             hUpscalerDll     = nullptr;
-    HMODULE             hD3d12Dll        = nullptr;
-    HMODULE             hAmdxcffxDll     = nullptr;
-    FnD3D12CreateDevice pfnD3d12Create   = nullptr;
-    FnFfxCreateContext  pfnCreateContext = nullptr;
-    FnFfxDestroyContext pfnDestroyContext = nullptr;
-    FnFfxConfigure      pfnConfigure     = nullptr;
-    FnFfxQuery          pfnQuery         = nullptr;
-    FnFfxDispatch       pfnDispatch      = nullptr;
+    HMODULE             hUpscalerDll        = nullptr;
+    HMODULE             hD3d12Dll           = nullptr;
+    HMODULE             hAmdxcffxDll        = nullptr;
+    FnD3D12CreateDevice pfnD3d12Create      = nullptr;
+    FnD3D12GetInterface pfnD3d12GetInterface = nullptr;
+    FnFfxCreateContext  pfnCreateContext    = nullptr;
+    FnFfxDestroyContext pfnDestroyContext   = nullptr;
+    FnFfxConfigure      pfnConfigure        = nullptr;
+    FnFfxQuery          pfnQuery            = nullptr;
+    FnFfxDispatch       pfnDispatch         = nullptr;
 
     void*               ffxContext           = nullptr;
     uint64_t            activeVersionId      = 0ULL;
@@ -269,9 +309,10 @@ struct FsrBridgeState {
     uint32_t            dspW             = 0u;
     uint32_t            dspH             = 0u;
 
-    LARGE_INTEGER       qpcFreq{};
-    LARGE_INTEGER       lastQpc{};
-    bool                hasLastQpc       = false;
+    LARGE_INTEGER           qpcFreq{};
+    LARGE_INTEGER           lastQpc{};
+    bool                    hasLastQpc       = false;
+    LastFsrDispatchSnapshot lastDispatch{};
 };
 
 FsrDx12CapabilityReport MakeInitialCapabilityReport(const char* reason) noexcept {
@@ -301,6 +342,7 @@ std::atomic<bool>                       g_fsr3Failed{false};
 std::atomic<bool>                       g_fsr4Failed{false};
 std::atomic<bool>                       g_bridgeFailed{false};
 std::atomic<bool>                       g_fsrDebugViewActive{false};
+std::atomic<bool>                       g_loggedDredReport{false};
 std::atomic<uint32_t>                   g_ffxMsgCount{0u};
 
 constexpr uint32_t kMaxFfxMessagesPerContext = 64u;
@@ -949,8 +991,450 @@ bool EnsureD3d12CreateLoadedLocked(FsrBridgeState& b) noexcept {
     if (b.hD3d12Dll != nullptr) {
         b.pfnD3d12Create = reinterpret_cast<FnD3D12CreateDevice>(
             GetProcAddress(b.hD3d12Dll, "D3D12CreateDevice"));
+        b.pfnD3d12GetInterface = reinterpret_cast<FnD3D12GetInterface>(
+            GetProcAddress(b.hD3d12Dll, "D3D12GetInterface"));
     }
     return b.pfnD3d12Create != nullptr;
+}
+
+void EnableD3d12DredLocked(FsrBridgeState& b) noexcept {
+    if (b.dredAttempted) {
+        return;
+    }
+    b.dredAttempted = true;
+    b.dredEnabled   = false;
+    if (b.pfnD3d12GetInterface == nullptr) {
+        log::Debug("FsrDx12Bridge: D3D12GetInterface unavailable; DRED disabled.");
+        return;
+    }
+
+    ID3D12DeviceRemovedExtendedDataSettings1* settings1 = nullptr;
+    const HRESULT hr1 = b.pfnD3d12GetInterface(
+        kClsidD3d12DeviceRemovedExtendedData,
+        __uuidof(ID3D12DeviceRemovedExtendedDataSettings1),
+        reinterpret_cast<void**>(&settings1));
+    if (SUCCEEDED(hr1) && settings1 != nullptr) {
+        settings1->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        settings1->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        settings1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        settings1->Release();
+        b.dredEnabled = true;
+        log::Debug("FsrDx12Bridge: D3D12 DRED enabled (settings1: breadcrumbs+pagefault+context).");
+        return;
+    }
+
+    ID3D12DeviceRemovedExtendedDataSettings* settings0 = nullptr;
+    const HRESULT hr0 = b.pfnD3d12GetInterface(
+        kClsidD3d12DeviceRemovedExtendedData,
+        __uuidof(ID3D12DeviceRemovedExtendedDataSettings),
+        reinterpret_cast<void**>(&settings0));
+    if (SUCCEEDED(hr0) && settings0 != nullptr) {
+        settings0->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        settings0->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        settings0->Release();
+        b.dredEnabled = true;
+        log::Debug("FsrDx12Bridge: D3D12 DRED enabled (settings0: breadcrumbs+pagefault).");
+        return;
+    }
+
+    log::Debug("FsrDx12Bridge: D3D12 DRED settings unavailable (hr1=0x%08lX, hr0=0x%08lX).",
+               static_cast<unsigned long>(hr1),
+               static_cast<unsigned long>(hr0));
+}
+
+const char* DredAutoBreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op, char (&fallback)[16]) noexcept {
+    switch (op) {
+        case D3D12_AUTO_BREADCRUMB_OP_SETMARKER:                                   return "SETMARKER";
+        case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT:                                  return "BEGINEVENT";
+        case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT:                                    return "ENDEVENT";
+        case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED:                               return "DRAWINSTANCED";
+        case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED:                        return "DRAWINDEXEDINSTANCED";
+        case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT:                             return "EXECUTEINDIRECT";
+        case D3D12_AUTO_BREADCRUMB_OP_DISPATCH:                                    return "DISPATCH";
+        case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION:                            return "COPYBUFFERREGION";
+        case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION:                           return "COPYTEXTUREREGION";
+        case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE:                                return "COPYRESOURCE";
+        case D3D12_AUTO_BREADCRUMB_OP_COPYTILES:                                   return "COPYTILES";
+        case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE:                          return "RESOLVESUBRESOURCE";
+        case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW:                       return "CLEARRENDERTARGETVIEW";
+        case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW:                    return "CLEARUNORDEREDACCESSVIEW";
+        case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW:                       return "CLEARDEPTHSTENCILVIEW";
+        case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER:                             return "RESOURCEBARRIER";
+        case D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE:                               return "EXECUTEBUNDLE";
+        case D3D12_AUTO_BREADCRUMB_OP_PRESENT:                                     return "PRESENT";
+        case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA:                            return "RESOLVEQUERYDATA";
+        case D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION:                             return "BEGINSUBMISSION";
+        case D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION:                               return "ENDSUBMISSION";
+        case D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE:                        return "WRITEBUFFERIMMEDIATE";
+        case D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE:        return "BUILDRAYTRACINGAS";
+        case D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO: return "EMITRAYTRACINGASINFO";
+        case D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE:         return "COPYRAYTRACINGAS";
+        case D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS:                                return "DISPATCHRAYS";
+        case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEMETACOMMAND:                       return "INITIALIZEMETACOMMAND";
+        case D3D12_AUTO_BREADCRUMB_OP_EXECUTEMETACOMMAND:                          return "EXECUTEMETACOMMAND";
+        case D3D12_AUTO_BREADCRUMB_OP_SETPIPELINESTATE1:                           return "SETPIPELINESTATE1";
+        case D3D12_AUTO_BREADCRUMB_OP_EXECUTEEXTENSIONCOMMAND:                     return "EXECUTEEXTENSIONCOMMAND";
+        case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH:                                return "DISPATCHMESH";
+        case D3D12_AUTO_BREADCRUMB_OP_BARRIER:                                     return "BARRIER";
+        case D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST:                          return "BEGIN_COMMAND_LIST";
+        case D3D12_AUTO_BREADCRUMB_OP_DISPATCHGRAPH:                               return "DISPATCHGRAPH";
+        default:
+            std::snprintf(fallback, sizeof(fallback), "OP_%u", static_cast<unsigned>(op));
+            return fallback;
+    }
+}
+
+const char* DredAllocationTypeName(D3D12_DRED_ALLOCATION_TYPE t, char (&fallback)[16]) noexcept {
+    switch (t) {
+        case D3D12_DRED_ALLOCATION_TYPE_COMMAND_QUEUE:     return "COMMAND_QUEUE";
+        case D3D12_DRED_ALLOCATION_TYPE_COMMAND_ALLOCATOR: return "COMMAND_ALLOCATOR";
+        case D3D12_DRED_ALLOCATION_TYPE_PIPELINE_STATE:    return "PIPELINE_STATE";
+        case D3D12_DRED_ALLOCATION_TYPE_COMMAND_LIST:      return "COMMAND_LIST";
+        case D3D12_DRED_ALLOCATION_TYPE_FENCE:             return "FENCE";
+        case D3D12_DRED_ALLOCATION_TYPE_DESCRIPTOR_HEAP:   return "DESCRIPTOR_HEAP";
+        case D3D12_DRED_ALLOCATION_TYPE_HEAP:              return "HEAP";
+        case D3D12_DRED_ALLOCATION_TYPE_QUERY_HEAP:        return "QUERY_HEAP";
+        case D3D12_DRED_ALLOCATION_TYPE_COMMAND_SIGNATURE: return "COMMAND_SIGNATURE";
+        case D3D12_DRED_ALLOCATION_TYPE_PIPELINE_LIBRARY:  return "PIPELINE_LIBRARY";
+        case D3D12_DRED_ALLOCATION_TYPE_RESOURCE:          return "RESOURCE";
+        case D3D12_DRED_ALLOCATION_TYPE_PASS:              return "PASS";
+        case D3D12_DRED_ALLOCATION_TYPE_STATE_OBJECT:      return "STATE_OBJECT";
+        case D3D12_DRED_ALLOCATION_TYPE_METACOMMAND:       return "METACOMMAND";
+        default:
+            std::snprintf(fallback, sizeof(fallback), "TYPE_%u", static_cast<unsigned>(t));
+            return fallback;
+    }
+}
+
+void CopyDredTextToAscii(const wchar_t* nameW, const char* nameA, char* outBuf, size_t outCap) noexcept {
+    if (outBuf == nullptr || outCap == 0u) {
+        return;
+    }
+    outBuf[0] = '\0';
+    if (nameW != nullptr) {
+        size_t i = 0u;
+        for (; i + 1u < outCap; ++i) {
+            const wchar_t wc = nameW[i];
+            if (wc == L'\0') {
+                break;
+            }
+            outBuf[i] = (wc >= 0x20 && wc < 0x7F) ? static_cast<char>(wc) : '?';
+        }
+        outBuf[i] = '\0';
+        if (i > 0u) {
+            return;
+        }
+    }
+    if (nameA != nullptr) {
+        size_t i = 0u;
+        for (; i + 1u < outCap; ++i) {
+            const char ch = nameA[i];
+            if (ch == '\0') {
+                break;
+            }
+            outBuf[i] = (ch >= 0x20 && ch < 0x7F) ? ch : '?';
+        }
+        outBuf[i] = '\0';
+    }
+}
+
+void LogDredBreadcrumbs1Seh(const D3D12_AUTO_BREADCRUMB_NODE1* head) noexcept {
+    __try {
+        uint32_t nodeIdx = 0u;
+        for (const D3D12_AUTO_BREADCRUMB_NODE1* n = head; n != nullptr && nodeIdx < 8u; n = n->pNext, ++nodeIdx) {
+            char qName[128]{};
+            char clName[128]{};
+            CopyDredTextToAscii(n->pCommandQueueDebugNameW, n->pCommandQueueDebugNameA, qName, sizeof(qName));
+            CopyDredTextToAscii(n->pCommandListDebugNameW, n->pCommandListDebugNameA, clName, sizeof(clName));
+            const uint32_t count = n->BreadcrumbCount;
+            const uint32_t lastCompleted = (n->pLastBreadcrumbValue != nullptr) ? *n->pLastBreadcrumbValue : 0u;
+            log::Error(
+                "FsrDx12Bridge [DRED] Node[%u]: queue='%s' cmdList='%s' breadcrumbs=%u lastCompleted=%u contexts=%u.",
+                nodeIdx,
+                qName[0] != '\0' ? qName : "<unnamed>",
+                clName[0] != '\0' ? clName : "<unnamed>",
+                count,
+                lastCompleted,
+                n->BreadcrumbContextsCount);
+
+            if (n->pBreadcrumbContexts != nullptr && n->BreadcrumbContextsCount > 0u) {
+                bool hasLatestCtx = false;
+                uint32_t latestIdx = 0u;
+                const wchar_t* latestStr = nullptr;
+                for (uint32_t ci = 0u; ci < n->BreadcrumbContextsCount; ++ci) {
+                    const D3D12_DRED_BREADCRUMB_CONTEXT& bc = n->pBreadcrumbContexts[ci];
+                    if (bc.BreadcrumbIndex <= lastCompleted && bc.pContextString != nullptr &&
+                        (!hasLatestCtx || bc.BreadcrumbIndex >= latestIdx)) {
+                        hasLatestCtx = true;
+                        latestIdx    = bc.BreadcrumbIndex;
+                        latestStr    = bc.pContextString;
+                    }
+                }
+                if (hasLatestCtx && latestStr != nullptr) {
+                    char ctxBuf[256]{};
+                    CopyDredTextToAscii(latestStr, nullptr, ctxBuf, sizeof(ctxBuf));
+                    log::Error("FsrDx12Bridge [DRED]   lastContext[@%u]: '%s'", latestIdx, ctxBuf);
+                }
+            }
+
+            if (n->pCommandHistory != nullptr && count > 0u) {
+                const uint32_t winStart = (lastCompleted > 4u) ? (lastCompleted - 4u) : 0u;
+                uint32_t winEnd = lastCompleted + 8u;
+                if (winEnd > count) {
+                    winEnd = count;
+                }
+                if (winStart < winEnd) {
+                    uint32_t printed = 0u;
+                    for (uint32_t i = winStart; i < winEnd && printed < 12u; ++i, ++printed) {
+                        char opFallback[16]{};
+                        const char* opName = DredAutoBreadcrumbOpName(n->pCommandHistory[i], opFallback);
+                        const char* marker = "";
+                        if (lastCompleted > 0u && i + 1u == lastCompleted) {
+                            marker = " <-- lastCompleted";
+                        } else if (i == lastCompleted) {
+                            marker = " <-- in-flight";
+                        }
+                        char ctxSuffix[288]{};
+                        if (n->pBreadcrumbContexts != nullptr) {
+                            for (uint32_t ci = 0u; ci < n->BreadcrumbContextsCount; ++ci) {
+                                const D3D12_DRED_BREADCRUMB_CONTEXT& bc = n->pBreadcrumbContexts[ci];
+                                if (bc.BreadcrumbIndex == i && bc.pContextString != nullptr) {
+                                    char ctxBuf[256]{};
+                                    CopyDredTextToAscii(bc.pContextString, nullptr, ctxBuf, sizeof(ctxBuf));
+                                    std::snprintf(ctxSuffix, sizeof(ctxSuffix), " ctx='%s'", ctxBuf);
+                                    break;
+                                }
+                            }
+                        }
+                        log::Error("FsrDx12Bridge [DRED]   op[%u]=%s%s%s", i, opName, ctxSuffix, marker);
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log::Error("FsrDx12Bridge [DRED]: exception while reading auto-breadcrumbs v1.");
+    }
+}
+
+void LogDredBreadcrumbs0Seh(const D3D12_AUTO_BREADCRUMB_NODE* head) noexcept {
+    __try {
+        uint32_t nodeIdx = 0u;
+        for (const D3D12_AUTO_BREADCRUMB_NODE* n = head; n != nullptr && nodeIdx < 8u; n = n->pNext, ++nodeIdx) {
+            char qName[128]{};
+            char clName[128]{};
+            CopyDredTextToAscii(n->pCommandQueueDebugNameW, n->pCommandQueueDebugNameA, qName, sizeof(qName));
+            CopyDredTextToAscii(n->pCommandListDebugNameW, n->pCommandListDebugNameA, clName, sizeof(clName));
+            const uint32_t count = n->BreadcrumbCount;
+            const uint32_t lastCompleted = (n->pLastBreadcrumbValue != nullptr) ? *n->pLastBreadcrumbValue : 0u;
+            log::Error(
+                "FsrDx12Bridge [DRED] Node[%u]: queue='%s' cmdList='%s' breadcrumbs=%u lastCompleted=%u.",
+                nodeIdx,
+                qName[0] != '\0' ? qName : "<unnamed>",
+                clName[0] != '\0' ? clName : "<unnamed>",
+                count,
+                lastCompleted);
+            if (n->pCommandHistory != nullptr && count > 0u) {
+                const uint32_t winStart = (lastCompleted > 4u) ? (lastCompleted - 4u) : 0u;
+                uint32_t winEnd = lastCompleted + 8u;
+                if (winEnd > count) {
+                    winEnd = count;
+                }
+                uint32_t printed = 0u;
+                for (uint32_t i = winStart; i < winEnd && printed < 12u; ++i, ++printed) {
+                    char opFallback[16]{};
+                    const char* opName = DredAutoBreadcrumbOpName(n->pCommandHistory[i], opFallback);
+                    const char* marker = "";
+                    if (lastCompleted > 0u && i + 1u == lastCompleted) {
+                        marker = " <-- lastCompleted";
+                    } else if (i == lastCompleted) {
+                        marker = " <-- in-flight";
+                    }
+                    log::Error("FsrDx12Bridge [DRED]   op[%u]=%s%s", i, opName, marker);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log::Error("FsrDx12Bridge [DRED]: exception while reading auto-breadcrumbs v0.");
+    }
+}
+
+void LogDredPageFault1Seh(const D3D12_DRED_PAGE_FAULT_OUTPUT1& pf) noexcept {
+    __try {
+        if (pf.PageFaultVA == 0ULL) {
+            log::Error("FsrDx12Bridge [DRED] PageFaultVA=0x0 (no D3D12 page fault).");
+            return;
+        }
+        log::Error("FsrDx12Bridge [DRED] PageFaultVA=0x%llX.", static_cast<unsigned long long>(pf.PageFaultVA));
+        uint32_t idx = 0u;
+        for (const D3D12_DRED_ALLOCATION_NODE1* a = pf.pHeadExistingAllocationNode; a != nullptr && idx < 8u; a = a->pNext, ++idx) {
+            char nameBuf[128]{};
+            char typeFallback[16]{};
+            CopyDredTextToAscii(a->ObjectNameW, a->ObjectNameA, nameBuf, sizeof(nameBuf));
+            log::Error(
+                "FsrDx12Bridge [DRED]   existing[%u]: '%s' (%s)",
+                idx, nameBuf[0] != '\0' ? nameBuf : "<unnamed>", DredAllocationTypeName(a->AllocationType, typeFallback));
+        }
+        idx = 0u;
+        for (const D3D12_DRED_ALLOCATION_NODE1* a = pf.pHeadRecentFreedAllocationNode; a != nullptr && idx < 8u; a = a->pNext, ++idx) {
+            char nameBuf[128]{};
+            char typeFallback[16]{};
+            CopyDredTextToAscii(a->ObjectNameW, a->ObjectNameA, nameBuf, sizeof(nameBuf));
+            log::Error(
+                "FsrDx12Bridge [DRED]   freed[%u]: '%s' (%s)",
+                idx, nameBuf[0] != '\0' ? nameBuf : "<unnamed>", DredAllocationTypeName(a->AllocationType, typeFallback));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log::Error("FsrDx12Bridge [DRED]: exception while reading page-fault output v1.");
+    }
+}
+
+void LogDredPageFault0Seh(const D3D12_DRED_PAGE_FAULT_OUTPUT& pf) noexcept {
+    __try {
+        if (pf.PageFaultVA == 0ULL) {
+            log::Error("FsrDx12Bridge [DRED] PageFaultVA=0x0 (no D3D12 page fault).");
+            return;
+        }
+        log::Error("FsrDx12Bridge [DRED] PageFaultVA=0x%llX.", static_cast<unsigned long long>(pf.PageFaultVA));
+        uint32_t idx = 0u;
+        for (const D3D12_DRED_ALLOCATION_NODE* a = pf.pHeadExistingAllocationNode; a != nullptr && idx < 8u; a = a->pNext, ++idx) {
+            char nameBuf[128]{};
+            char typeFallback[16]{};
+            CopyDredTextToAscii(a->ObjectNameW, a->ObjectNameA, nameBuf, sizeof(nameBuf));
+            log::Error(
+                "FsrDx12Bridge [DRED]   existing[%u]: '%s' (%s)",
+                idx, nameBuf[0] != '\0' ? nameBuf : "<unnamed>", DredAllocationTypeName(a->AllocationType, typeFallback));
+        }
+        idx = 0u;
+        for (const D3D12_DRED_ALLOCATION_NODE* a = pf.pHeadRecentFreedAllocationNode; a != nullptr && idx < 8u; a = a->pNext, ++idx) {
+            char nameBuf[128]{};
+            char typeFallback[16]{};
+            CopyDredTextToAscii(a->ObjectNameW, a->ObjectNameA, nameBuf, sizeof(nameBuf));
+            log::Error(
+                "FsrDx12Bridge [DRED]   freed[%u]: '%s' (%s)",
+                idx, nameBuf[0] != '\0' ? nameBuf : "<unnamed>", DredAllocationTypeName(a->AllocationType, typeFallback));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log::Error("FsrDx12Bridge [DRED]: exception while reading page-fault output v0.");
+    }
+}
+
+void QueryAndLogDredDeviceSeh(ID3D12Device* dev) noexcept {
+    __try {
+        ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
+        const HRESULT hrQi1 = dev->QueryInterface(
+            __uuidof(ID3D12DeviceRemovedExtendedData1), reinterpret_cast<void**>(&dred1));
+        if (SUCCEEDED(hrQi1) && dred1 != nullptr) {
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 bc1{};
+            const HRESULT hrBc1 = dred1->GetAutoBreadcrumbsOutput1(&bc1);
+            if (SUCCEEDED(hrBc1)) {
+                if (bc1.pHeadAutoBreadcrumbNode != nullptr) {
+                    LogDredBreadcrumbs1Seh(bc1.pHeadAutoBreadcrumbNode);
+                } else {
+                    log::Error("FsrDx12Bridge [DRED]: auto-breadcrumbs v1 returned empty list.");
+                }
+            } else {
+                log::Error("FsrDx12Bridge [DRED]: GetAutoBreadcrumbsOutput1 failed (hr=0x%08lX).",
+                           static_cast<unsigned long>(hrBc1));
+            }
+
+            D3D12_DRED_PAGE_FAULT_OUTPUT1 pf1{};
+            const HRESULT hrPf1 = dred1->GetPageFaultAllocationOutput1(&pf1);
+            if (SUCCEEDED(hrPf1)) {
+                LogDredPageFault1Seh(pf1);
+            } else {
+                log::Error("FsrDx12Bridge [DRED]: GetPageFaultAllocationOutput1 failed (hr=0x%08lX).",
+                           static_cast<unsigned long>(hrPf1));
+            }
+            dred1->Release();
+            return;
+        }
+
+        ID3D12DeviceRemovedExtendedData* dred0 = nullptr;
+        const HRESULT hrQi0 = dev->QueryInterface(
+            __uuidof(ID3D12DeviceRemovedExtendedData), reinterpret_cast<void**>(&dred0));
+        if (SUCCEEDED(hrQi0) && dred0 != nullptr) {
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc0{};
+            const HRESULT hrBc0 = dred0->GetAutoBreadcrumbsOutput(&bc0);
+            if (SUCCEEDED(hrBc0)) {
+                if (bc0.pHeadAutoBreadcrumbNode != nullptr) {
+                    LogDredBreadcrumbs0Seh(bc0.pHeadAutoBreadcrumbNode);
+                } else {
+                    log::Error("FsrDx12Bridge [DRED]: auto-breadcrumbs v0 returned empty list.");
+                }
+            } else {
+                log::Error("FsrDx12Bridge [DRED]: GetAutoBreadcrumbsOutput failed (hr=0x%08lX).",
+                           static_cast<unsigned long>(hrBc0));
+            }
+
+            D3D12_DRED_PAGE_FAULT_OUTPUT pf0{};
+            const HRESULT hrPf0 = dred0->GetPageFaultAllocationOutput(&pf0);
+            if (SUCCEEDED(hrPf0)) {
+                LogDredPageFault0Seh(pf0);
+            } else {
+                log::Error("FsrDx12Bridge [DRED]: GetPageFaultAllocationOutput failed (hr=0x%08lX).",
+                           static_cast<unsigned long>(hrPf0));
+            }
+            dred0->Release();
+            return;
+        }
+
+        log::Error("FsrDx12Bridge [DRED]: ID3D12DeviceRemovedExtendedData unavailable (hr1=0x%08lX, hr0=0x%08lX).",
+                   static_cast<unsigned long>(hrQi1),
+                   static_cast<unsigned long>(hrQi0));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log::Error("FsrDx12Bridge [DRED]: exception querying DRED interfaces.");
+    }
+}
+
+void LogDredReportSehLocked(const FsrBridgeState& b, const char* sourceTag, HRESULT d3d11Reason) noexcept {
+    if (g_loggedDredReport.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    const HRESULT d3d12Reason = (b.d3d12Dev != nullptr) ? b.d3d12Dev->GetDeviceRemovedReason() : S_OK;
+    const uint64_t fenceCompleted = (b.d3d12Fence != nullptr) ? b.d3d12Fence->GetCompletedValue() : 0ULL;
+    log::Error(
+        "FsrDx12Bridge [DRED] source='%s' d3d11Reason=0x%08lX d3d12Reason=0x%08lX fenceCompleted=%llu fenceValue=%llu dredEnabled=%d.",
+        sourceTag != nullptr ? sourceTag : "<unknown>",
+        static_cast<unsigned long>(d3d11Reason),
+        static_cast<unsigned long>(d3d12Reason),
+        static_cast<unsigned long long>(fenceCompleted),
+        static_cast<unsigned long long>(b.fenceValue),
+        b.dredEnabled ? 1 : 0);
+
+    const LastFsrDispatchSnapshot& d = b.lastDispatch;
+    log::Error(
+        "FsrDx12Bridge [DRED] lastDispatch seq=%llu mode=%s ver=0x%llX %ux%u->%ux%u fmt=%s "
+        "sharedMv=%d sharedReact=%d fuse24=%d rawDepth=%d sharp=%d(%.2f) reset=%d flags=0x%X "
+        "jitter=(%.4f,%.4f) dt=%.2fms near=%.4f far=%.1f fovY=%.4f sig11=%llu sig12=%llu.",
+        static_cast<unsigned long long>(d.dispatchSeq),
+        GetFsrDisplayName(d.mode),
+        static_cast<unsigned long long>(d.versionId),
+        d.intW, d.intH, d.dspW, d.dspH,
+        d.useR11G11B10 ? "R11G11B10_FLOAT" : "RGBA16F",
+        d.sharedMv ? 1 : 0,
+        d.sharedReact ? 1 : 0,
+        d.fuseStage24 ? 1 : 0,
+        d.depthIsRawNdc ? 1 : 0,
+        d.enableSharpening ? 1 : 0,
+        static_cast<double>(d.sharpness),
+        d.reset ? 1 : 0,
+        d.flags,
+        static_cast<double>(d.jitterX),
+        static_cast<double>(d.jitterY),
+        static_cast<double>(d.dtMs),
+        static_cast<double>(d.nearPlane),
+        static_cast<double>(d.farPlane),
+        static_cast<double>(d.fovY),
+        static_cast<unsigned long long>(d.signalD3d11),
+        static_cast<unsigned long long>(d.signalD3d12));
+
+    if (b.d3d12Dev != nullptr) {
+        QueryAndLogDredDeviceSeh(b.d3d12Dev);
+    } else {
+        log::Error("FsrDx12Bridge [DRED]: d3d12Dev is null.");
+    }
+    log::Flush();
 }
 
 void TryArmAmdDriverBypassIfAmdLocked(FsrBridgeState& b, uint32_t vendorId) noexcept {
@@ -1206,6 +1690,7 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
         if (!EnsureD3d12CreateLoadedLocked(b)) {
             return failWithAdapters("d3d12.dll or D3D12CreateDevice unavailable");
         }
+        EnableD3d12DredLocked(b);
 
         IUnknown* adapterForCreate = (matchedAdapter != nullptr)
             ? static_cast<IUnknown*>(matchedAdapter)
@@ -1239,6 +1724,7 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
         LatchBridgeFailureLocked(b, "CreateCommandQueue failed", hr);
         return false;
     }
+    (void)b.d3d12Queue->SetName(L"RU_FsrDx12Queue");
 
     for (uint32_t i = 0u; i < kAllocatorSlots; ++i) {
         hr = b.d3d12Dev->CreateCommandAllocator(
@@ -1249,6 +1735,9 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
             LatchBridgeFailureLocked(b, "CreateCommandAllocator failed", hr);
             return false;
         }
+        wchar_t allocName[32]{};
+        _snwprintf_s(allocName, _countof(allocName), _TRUNCATE, L"RU_FsrDx12Alloc%u", i);
+        (void)b.d3d12Allocs[i]->SetName(allocName);
         b.allocFenceValues[i] = 0ULL;
     }
     b.allocIndex = 0u;
@@ -1264,6 +1753,7 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
         LatchBridgeFailureLocked(b, "CreateCommandList failed", hr);
         return false;
     }
+    (void)b.d3d12CmdList->SetName(L"RU_FsrDx12CmdList");
     (void)b.d3d12CmdList->Close();
 
     b.fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -1292,6 +1782,7 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
         LatchBridgeFailureLocked(b, "ID3D12Device::OpenSharedHandle(Fence) failed", hr);
         return false;
     }
+    (void)b.d3d12Fence->SetName(L"RU_FsrDx12Fence");
 
     b.colorFmtChecked = true;
     b.useR11G11B10 = false;
@@ -1329,7 +1820,8 @@ bool CreateSharedTexPair(
     UINT bindFlags,
     bool createUav,
     bool createSrv,
-    SharedTexPair& out) noexcept {
+    SharedTexPair& out,
+    const wchar_t* debugName = nullptr) noexcept {
     D3D11_TEXTURE2D_DESC td{};
     td.Width            = width;
     td.Height           = height;
@@ -1380,6 +1872,9 @@ bool CreateSharedTexPair(
         ReleaseSharedPair(out);
         return false;
     }
+    if (debugName != nullptr) {
+        (void)out.d3d12Res->SetName(debugName);
+    }
     return true;
 }
 
@@ -1388,7 +1883,8 @@ ID3D12Resource* TryOpenExternalSharedD3d12Locked(
     ID3D11ShaderResourceView* srv,
     uint32_t                  expectedW,
     uint32_t                  expectedH,
-    DXGI_FORMAT               expectedFmt) noexcept {
+    DXGI_FORMAT               expectedFmt,
+    const wchar_t*            debugName = nullptr) noexcept {
     if (srv == nullptr || b.d3d12Dev == nullptr) {
         return nullptr;
     }
@@ -1472,6 +1968,9 @@ ID3D12Resource* TryOpenExternalSharedD3d12Locked(
     if (FAILED(hrOpen) || d3d12Res == nullptr) {
         return nullptr;
     }
+    if (debugName != nullptr) {
+        (void)d3d12Res->SetName(debugName);
+    }
 
     entry.d3d12Res = d3d12Res;
     entry.failed   = false;
@@ -1529,20 +2028,20 @@ bool EnsureContextAndResourcesLocked(
 
         const UINT inBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
         bool colorOk =
-            CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, allocColorFmt, inBind, true, false, b.inColor) &&
-            CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, dspW, dspH, allocColorFmt, inBind, false, true, b.outColor);
+            CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, allocColorFmt, inBind, true, false, b.inColor, L"RU_FsrInColor") &&
+            CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, dspW, dspH, allocColorFmt, inBind, false, true, b.outColor, L"RU_FsrOutColor");
         if (!colorOk && b.useR11G11B10) {
             ReleaseSharedPair(b.outColor);
             ReleaseSharedPair(b.inColor);
             b.useR11G11B10 = false;
             log::Warn("FsrDx12Bridge: R11G11B10_FLOAT shared texture creation failed; falling back to RGBA16F.");
             colorOk =
-                CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R16G16B16A16_FLOAT, inBind, true, false, b.inColor) &&
-                CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, dspW, dspH, DXGI_FORMAT_R16G16B16A16_FLOAT, inBind, false, true, b.outColor);
+                CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R16G16B16A16_FLOAT, inBind, true, false, b.inColor, L"RU_FsrInColor") &&
+                CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, dspW, dspH, DXGI_FORMAT_R16G16B16A16_FLOAT, inBind, false, true, b.outColor, L"RU_FsrOutColor");
         }
 
         if (!colorOk ||
-            !CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R32_FLOAT, inBind, true, false, b.inDepth)) {
+            !CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R32_FLOAT, inBind, true, false, b.inDepth, L"RU_FsrInDepth")) {
             LatchBridgeFailureLocked(b, "shared D3D11/D3D12 texture allocation failed");
             return false;
         }
@@ -1745,6 +2244,7 @@ const FsrDx12CapabilityReport& ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device)
         } else if (b.cachedProbeD3d12Dev != nullptr && b.cachedProbeD3d11Dev == dx11Device) {
             probeD3d12Dev = b.cachedProbeD3d12Dev;
         } else if (EnsureD3d12CreateLoadedLocked(b)) {
+            EnableD3d12DredLocked(b);
             IUnknown* adapterForCreate = (matchedAdapter != nullptr)
                 ? static_cast<IUnknown*>(matchedAdapter)
                 : static_cast<IUnknown*>(dxgiAdapter);
@@ -2141,12 +2641,23 @@ bool TryDispatchFsrDx12(
         ? std::clamp(sharpness, 0.0f, 1.0f)
         : 0.0f;
     constexpr float kDefaultFovY = 1.04719755f;
-    constexpr float kPi          = 3.14159265f;
-    const float fovY = (std::isfinite(cameraFovAngleVertical) &&
-                        cameraFovAngleVertical > 1e-4f &&
-                        cameraFovAngleVertical <= kPi)
+    const float safeNear = (std::isfinite(input.nearPlane) && input.nearPlane > 1e-4f)
+        ? std::clamp(input.nearPlane, 1e-3f, 100.0f)
+        : 0.1f;
+    const float safeFar = (std::isfinite(input.farPlane) && input.farPlane > safeNear + 1.0f)
+        ? std::clamp(input.farPlane, safeNear + 1.0f, 100000.0f)
+        : (std::max)(safeNear + 100.0f, 1000.0f);
+    const float safeFovY = (std::isfinite(cameraFovAngleVertical) &&
+                            cameraFovAngleVertical >= 0.05f &&
+                            cameraFovAngleVertical <= 3.05f)
         ? cameraFovAngleVertical
         : kDefaultFovY;
+    const float safeJitterX = std::isfinite(input.jitterPxX)
+        ? std::clamp(input.jitterPxX, -0.5f, 0.5f)
+        : 0.0f;
+    const float safeJitterY = std::isfinite(input.jitterPxY)
+        ? std::clamp(input.jitterPxY, -0.5f, 0.5f)
+        : 0.0f;
 
     bool dispatchEnableSharpening = enableSharpening && (clampedSharpness > 0.0f);
     const bool fuseStage24 =
@@ -2154,48 +2665,53 @@ bool TryDispatchFsrDx12(
         (input.stage24ExpectedHdrSrv == input.srcHdrSrv);
     ID3D12Resource* activeMvD3d12    = nullptr;
     ID3D12Resource* activeReactD3d12 = nullptr;
-    uint32_t slot = 0u;
+    bool            usedSharedMv     = false;
+    bool            usedSharedReact  = false;
+    uint64_t        signalD3d11      = 0ULL;
+    uint32_t        slot             = 0u;
     for (int attempt = 0; attempt < 2; ++attempt) {
         ID3D12Resource* extMvD3d12 = TryOpenExternalSharedD3d12Locked(
-            b, input.mvSrv, input.internalWidth, input.internalHeight, DXGI_FORMAT_R16G16_FLOAT);
+            b, input.mvSrv, input.internalWidth, input.internalHeight, DXGI_FORMAT_R16G16_FLOAT, L"RU_FsrExtMv");
         const bool sharedMv = (extMvD3d12 != nullptr);
 
         ID3D12Resource* extReactD3d12 = (!fuseStage24 && input.reactiveSrv != nullptr)
             ? TryOpenExternalSharedD3d12Locked(
-                b, input.reactiveSrv, input.internalWidth, input.internalHeight, DXGI_FORMAT_R8_UNORM)
+                b, input.reactiveSrv, input.internalWidth, input.internalHeight, DXGI_FORMAT_R8_UNORM, L"RU_FsrExtReactive")
             : nullptr;
         const bool sharedReact = (extReactD3d12 != nullptr);
 
         const UINT inBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
         if (!sharedMv && b.inMv.d3d12Res == nullptr) {
             if (!CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, input.internalWidth, input.internalHeight,
-                                     DXGI_FORMAT_R16G16_FLOAT, inBind, true, false, b.inMv)) {
+                                     DXGI_FORMAT_R16G16_FLOAT, inBind, true, false, b.inMv, L"RU_FsrInMv")) {
                 return failBridgeLocked("shared MV fallback texture allocation failed");
             }
         }
         if (!sharedReact && b.inReactive.d3d12Res == nullptr) {
             if (!CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, input.internalWidth, input.internalHeight,
-                                     DXGI_FORMAT_R8_UNORM, inBind, true, false, b.inReactive)) {
+                                     DXGI_FORMAT_R8_UNORM, inBind, true, false, b.inReactive, L"RU_FsrInReactive")) {
                 return failBridgeLocked("shared reactive fallback texture allocation failed");
             }
         }
 
         activeMvD3d12    = sharedMv ? extMvD3d12 : b.inMv.d3d12Res;
         activeReactD3d12 = sharedReact ? extReactD3d12 : b.inReactive.d3d12Res;
+        usedSharedMv     = sharedMv;
+        usedSharedReact  = sharedReact;
 
         if (sharedMv && !b.loggedZeroCopyMv) {
             b.loggedZeroCopyMv = true;
-            log::Info("FsrDx12Bridge: zero-copy shared MV active (%ux%u R16G16_FLOAT).",
+            log::Debug("FsrDx12Bridge: zero-copy shared MV active (%ux%u R16G16_FLOAT).",
                       input.internalWidth, input.internalHeight);
         }
         if (sharedReact && !b.loggedZeroCopyReact) {
             b.loggedZeroCopyReact = true;
-            log::Info("FsrDx12Bridge: zero-copy shared reactive mask active (%ux%u R8_UNORM).",
+            log::Debug("FsrDx12Bridge: zero-copy shared reactive mask active (%ux%u R8_UNORM).",
                       input.internalWidth, input.internalHeight);
         }
         if (fuseStage24 && !b.loggedFusedStage24) {
             b.loggedFusedStage24 = true;
-            log::Info("FsrDx12Bridge: fused Stage 24 reactive accum into CS_FsrPrep (halfRes=%d).",
+            log::Debug("FsrDx12Bridge: fused Stage 24 reactive accum into CS_FsrPrep (halfRes=%d).",
                       input.stage24HalfRes ? 1 : 0);
         }
 
@@ -2226,12 +2742,19 @@ bool TryDispatchFsrDx12(
             input.d3dCtx, b.prep,
             input.srcHdrSrv, depthSrv, depthIsRawNdc, input.mvSrv, input.reactiveSrv,
             fuseStage24 ? input.stage24PreTmSrv : nullptr, input.stage24HalfRes,
-            input.internalWidth, input.internalHeight, input.nearPlane, input.farPlane,
+            input.internalWidth, input.internalHeight, safeNear, safeFar,
             prepUavs, b.useR11G11B10, sharedMv, sharedReact);
 
-        const uint64_t signalD3d11 = ++b.fenceValue;
+        signalD3d11 = ++b.fenceValue;
         HRESULT hr = ctx4->Signal(b.d3d11Fence, signalD3d11);
         if (FAILED(hr)) {
+            const HRESULT hrDev = (b.d3d12Dev != nullptr) ? b.d3d12Dev->GetDeviceRemovedReason() : S_OK;
+            if (FAILED(hrDev) ||
+                hr == DXGI_ERROR_DEVICE_REMOVED ||
+                hr == DXGI_ERROR_DEVICE_RESET ||
+                hr == DXGI_ERROR_DEVICE_HUNG) {
+                LogDredReportSehLocked(b, "FsrDx12Bridge::D3D11Signal", hr);
+            }
             return failBridgeLocked("D3D11 fence Signal failed", hr);
         }
         // Submit the D3D11 prep + Signal before D3D12 waits on it so Signal and the post-FSR
@@ -2241,11 +2764,13 @@ bool TryDispatchFsrDx12(
         slot = b.allocIndex % kAllocatorSlots;
         if (!WaitForD3d12FenceCpu(b, b.allocFenceValues[slot])) {
             const HRESULT hrDev = (b.d3d12Dev != nullptr) ? b.d3d12Dev->GetDeviceRemovedReason() : S_OK;
+            LogDredReportSehLocked(b, "FsrDx12Bridge::FenceWaitTimeout", S_OK);
             return failBridgeLocked("D3D12 command allocator fence wait failed or timed out", hrDev);
         }
 
         hr = b.d3d12Queue->Wait(b.d3d12Fence, signalD3d11);
         if (FAILED(hr)) {
+            LogDredReportSehLocked(b, "FsrDx12Bridge::D3D12QueueWait", hr);
             return failBridgeLocked("D3D12 queue Wait failed", hr);
         }
 
@@ -2256,6 +2781,7 @@ bool TryDispatchFsrDx12(
             hr = b.d3d12CmdList->Reset(curAlloc, nullptr);
         }
         if (FAILED(hr)) {
+            LogDredReportSehLocked(b, "FsrDx12Bridge::CmdListReset", hr);
             return failBridgeLocked("D3D12 command list Reset failed", hr);
         }
 
@@ -2286,8 +2812,8 @@ bool TryDispatchFsrDx12(
             input.displayWidth, input.displayHeight, kFfxResourceStateUnorderedAccess);
 
         dispatchEnableSharpening   = enableSharpening && (clampedSharpness > 0.0f);
-        dd.jitterOffset.x          = -input.jitterPxX;
-        dd.jitterOffset.y          = +input.jitterPxY;
+        dd.jitterOffset.x          = -safeJitterX;
+        dd.jitterOffset.y          = +safeJitterY;
         dd.motionVectorScale.x     = static_cast<float>(input.internalWidth);
         dd.motionVectorScale.y     = static_cast<float>(input.internalHeight);
         dd.renderSize.width        = input.internalWidth;
@@ -2299,9 +2825,9 @@ bool TryDispatchFsrDx12(
         dd.frameTimeDelta          = dtMs;
         dd.preExposure             = 1.0f;
         dd.reset                   = input.historyReset || switchedContext;
-        dd.cameraNear              = input.nearPlane;
-        dd.cameraFar               = input.farPlane;
-        dd.cameraFovAngleVertical  = fovY;
+        dd.cameraNear              = safeNear;
+        dd.cameraFar               = safeFar;
+        dd.cameraFovAngleVertical  = safeFovY;
         dd.viewSpaceToMetersFactor = 1.0f;
         dd.flags                   = wantDebugView ? kFfxUpscaleFlagDrawDebugView : 0u;
 
@@ -2332,8 +2858,34 @@ bool TryDispatchFsrDx12(
 
     HRESULT hr = b.d3d12CmdList->Close();
     if (FAILED(hr)) {
+        LogDredReportSehLocked(b, "FsrDx12Bridge::CmdListClose", hr);
         return failBridgeLocked("D3D12 command list Close failed", hr);
     }
+
+    b.lastDispatch.dispatchSeq      = b.lastDispatch.dispatchSeq + 1ULL;
+    b.lastDispatch.mode             = mode;
+    b.lastDispatch.versionId        = targetVersionId;
+    b.lastDispatch.intW             = input.internalWidth;
+    b.lastDispatch.intH             = input.internalHeight;
+    b.lastDispatch.dspW             = input.displayWidth;
+    b.lastDispatch.dspH             = input.displayHeight;
+    b.lastDispatch.useR11G11B10     = b.useR11G11B10;
+    b.lastDispatch.sharedMv         = usedSharedMv;
+    b.lastDispatch.sharedReact      = usedSharedReact;
+    b.lastDispatch.fuseStage24      = fuseStage24;
+    b.lastDispatch.depthIsRawNdc    = depthIsRawNdc;
+    b.lastDispatch.enableSharpening = dispatchEnableSharpening;
+    b.lastDispatch.reset            = input.historyReset || switchedContext;
+    b.lastDispatch.jitterX          = safeJitterX;
+    b.lastDispatch.jitterY          = safeJitterY;
+    b.lastDispatch.dtMs             = dtMs;
+    b.lastDispatch.nearPlane        = safeNear;
+    b.lastDispatch.farPlane         = safeFar;
+    b.lastDispatch.fovY             = safeFovY;
+    b.lastDispatch.sharpness        = clampedSharpness;
+    b.lastDispatch.flags            = wantDebugView ? kFfxUpscaleFlagDrawDebugView : 0u;
+    b.lastDispatch.signalD3d11      = signalD3d11;
+    b.lastDispatch.signalD3d12      = 0ULL;
 
     ID3D12CommandList* cmdLists[1] = { b.d3d12CmdList };
     b.d3d12Queue->ExecuteCommandLists(1u, cmdLists);
@@ -2341,17 +2893,21 @@ bool TryDispatchFsrDx12(
     const uint64_t signalD3d12 = ++b.fenceValue;
     hr = b.d3d12Queue->Signal(b.d3d12Fence, signalD3d12);
     if (FAILED(hr)) {
+        LogDredReportSehLocked(b, "FsrDx12Bridge::D3D12QueueSignal", hr);
         return failBridgeLocked("D3D12 queue Signal failed", hr);
     }
+    b.lastDispatch.signalD3d12 = signalD3d12;
     b.allocFenceValues[slot] = signalD3d12;
     b.allocIndex = (slot + 1u) % kAllocatorSlots;
     hr = ctx4->Wait(b.d3d11Fence, signalD3d12);
     if (FAILED(hr)) {
+        LogDredReportSehLocked(b, "FsrDx12Bridge::D3D11Wait", hr);
         return failBridgeLocked("D3D11 context Wait failed", hr);
     }
 
     const HRESULT hrDev = b.d3d12Dev->GetDeviceRemovedReason();
     if (FAILED(hrDev)) {
+        LogDredReportSehLocked(b, "FsrDx12Bridge::PostDispatchRemoved", hrDev);
         return failBridgeLocked("D3D12 device removed", hrDev);
     }
 
@@ -2372,6 +2928,19 @@ void SetFsrDebugViewActive(bool active) noexcept {
 
 bool IsFsrDebugViewActive() noexcept {
     return g_fsrDebugViewActive.load(std::memory_order_acquire);
+}
+
+void LogFsrDx12DeviceRemovedDiagnostics(const char* sourceTag, long d3d11Reason) noexcept {
+    if (TryAcquireSRWLockShared(&g_bridge->lock) != 0) {
+        LogDredReportSehLocked(*g_bridge, sourceTag, static_cast<HRESULT>(d3d11Reason));
+        ReleaseSRWLockShared(&g_bridge->lock);
+    } else if (!g_loggedDredReport.exchange(true, std::memory_order_acq_rel)) {
+        log::Error(
+            "FsrDx12Bridge [DRED] source='%s' d3d11Reason=0x%08lX (bridge lock contended; skipped DRED walk).",
+            sourceTag != nullptr ? sourceTag : "<unknown>",
+            static_cast<unsigned long>(d3d11Reason));
+        log::Flush();
+    }
 }
 
 void ShutdownFsrDx12Bridge() noexcept {
@@ -2413,8 +2982,13 @@ void ShutdownFsrDx12Bridge() noexcept {
     g_bridge->pfnConfigure      = nullptr;
     g_bridge->pfnQuery          = nullptr;
     g_bridge->pfnDispatch       = nullptr;
+    g_bridge->pfnD3d12GetInterface = nullptr;
     g_bridge->bridgeDead        = false;
     g_bridge->loggedDeviceFail  = false;
+    g_bridge->dredAttempted     = false;
+    g_bridge->dredEnabled       = false;
+    g_bridge->lastDispatch      = LastFsrDispatchSnapshot{};
+    g_loggedDredReport.store(false, std::memory_order_release);
     g_bridgeFailed.store(false, std::memory_order_release);
     g_fsr3Failed.store(false, std::memory_order_release);
     g_fsr4Failed.store(false, std::memory_order_release);

@@ -130,6 +130,8 @@ constexpr uintptr_t kAddrPostEnterFsCheck           = 0x1405ECCA5ULL;
 constexpr uintptr_t kAddrPostMonitorSwitchFsCheck   = 0x1405ECC56ULL;
 constexpr uintptr_t kAddrRebuildDefaultRenderTarget = 0x1405F44A0ULL;
 constexpr uintptr_t kAddrRebuildDefaultRenderTargetEnd = 0x1405F457FULL;
+constexpr uintptr_t kAddrDxRendererDriverError      = 0x1405EC080ULL;
+constexpr uintptr_t kAddrDxRendererDriverErrorEnd   = 0x1405EC51FULL;
 
 
 using ProfileOptionGetFloatFn = float(__fastcall*)(void* catMap, const char* key, float fallback);
@@ -146,9 +148,11 @@ ru::NoDestruct<SafetyHookInline> g_setFullscreenStateHook{};
 ru::NoDestruct<SafetyHookInline> g_resizeBuffersHook{};
 ru::NoDestruct<SafetyHookInline> g_resizeTargetHook{};
 ru::NoDestruct<SafetyHookInline> g_applyWindowedMoveHook{};
+ru::NoDestruct<SafetyHookInline> g_driverErrorHook{};
 ru::NoDestruct<SafetyHookMid>    g_postEnterFsMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_postMonitorSwitchFsMidHook{};
 bool g_postEnterFsHooked = false;
+bool g_driverErrorHooked = false;
 
 bool InstallInlineHookStartDisabled(
     void* target,
@@ -1100,6 +1104,48 @@ void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
     }
 }
 
+void ReadOptionalCStringSeh(const char* ptr, char* outBuf, size_t outCap) noexcept {
+    if (outBuf == nullptr || outCap == 0u) {
+        return;
+    }
+    outBuf[0] = '\0';
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(ptr))) {
+        return;
+    }
+    __try {
+        size_t i = 0u;
+        for (; i + 1u < outCap; ++i) {
+            const char ch = ptr[i];
+            if (ch == '\0') {
+                break;
+            }
+            outBuf[i] = (ch >= 0x20 && ch < 0x7F) ? ch : '?';
+        }
+        outBuf[i] = '\0';
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outBuf[0] = '\0';
+    }
+}
+
+void __fastcall Hooked_DxRendererDriverError(
+    void* self, uint64_t hrRaw, const char* funcName, const char* extraMsg) {
+    const HRESULT hr = static_cast<HRESULT>(hrRaw);
+    char funcBuf[128]{};
+    char extraBuf[256]{};
+    ReadOptionalCStringSeh(funcName, funcBuf, sizeof(funcBuf));
+    ReadOptionalCStringSeh(extraMsg, extraBuf, sizeof(extraBuf));
+    ru::log::Error(
+        "DisplayHub: DxRenderer::driverError(hr=0x%08lX, func='%s', extra='%s').",
+        static_cast<unsigned long>(hr),
+        funcBuf[0] != '\0' ? funcBuf : "<none>",
+        extraBuf[0] != '\0' ? extraBuf : "<none>");
+    LogFsrDx12DeviceRemovedDiagnostics("DxRenderer::driverError", static_cast<long>(hr));
+    ru::log::Flush();
+    if (*g_driverErrorHook) {
+        g_driverErrorHook->call<void>(self, hrRaw, funcName, extraMsg);
+    }
+}
+
 struct ScopedLowLatencySwapChainTransition {
     explicit ScopedLowLatencySwapChainTransition(IUnknown* pSwapChain) noexcept {
         BeginAntiLag2SwapChainTransition(pSwapChain);
@@ -1560,6 +1606,10 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
                 "DisplayHub: IDXGISwapChain::Present failed with 0x%08lX (DeviceRemovedReason=0x%08lX).",
                 static_cast<unsigned long>(hr),
                 static_cast<unsigned long>(reason));
+            LogFsrDx12DeviceRemovedDiagnostics(
+                "DisplayHub::Present",
+                static_cast<long>(reason != S_OK ? reason : hr));
+            ru::log::Flush();
         }
         SetAntiLag2PresentOccluded(hr == DXGI_STATUS_OCCLUDED || deviceLost);
     }
@@ -1941,6 +1991,36 @@ void InstallDisplayHub() {
         } else {
             ru::log::Warn("DisplayHub: .pdata or prologue mismatch at 0x%llX; skipping MoveWindow guard.",
                           static_cast<unsigned long long>(kAddrApplyWindowedMove));
+        }
+    }
+
+    // Hook fb::DxRenderer::driverError (0x1405EC080) to capture device-removed reasons and
+    // D3D12 DRED breadcrumbs before Frostbite displays its modal dialog and exits.
+    if (!g_driverErrorHooked && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigDriverError[16] = {
+            0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41,
+            0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x60,
+        };
+        if (ru::hooks::VerifyFunctionPdata(kAddrDxRendererDriverError, kAddrDxRendererDriverErrorEnd, "DxRenderer::driverError", true) &&
+            ru::mem::IsMemoryReadable(kAddrDxRendererDriverError, sizeof(kSigDriverError)) &&
+            std::memcmp(
+                reinterpret_cast<const void*>(kAddrDxRendererDriverError),
+                kSigDriverError,
+                sizeof(kSigDriverError)) == 0) {
+            if (InstallInlineHookStartDisabled(
+                    reinterpret_cast<void*>(kAddrDxRendererDriverError),
+                    reinterpret_cast<void*>(&Hooked_DxRendererDriverError),
+                    g_driverErrorHook)) {
+                g_driverErrorHooked = true;
+                ru::log::Debug("DisplayHub: Hooked DxRenderer::driverError at 0x%llX.",
+                              static_cast<unsigned long long>(kAddrDxRendererDriverError));
+            } else {
+                ru::log::Warn("DisplayHub: Failed to hook DxRenderer::driverError at 0x%llX.",
+                              static_cast<unsigned long long>(kAddrDxRendererDriverError));
+            }
+        } else {
+            ru::log::Warn("DisplayHub: .pdata or prologue mismatch at 0x%llX; skipping driverError logger.",
+                          static_cast<unsigned long long>(kAddrDxRendererDriverError));
         }
     }
 

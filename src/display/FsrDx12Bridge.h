@@ -73,6 +73,11 @@ bool TryDispatchFsrDx12(
 void SetFsrDebugViewActive(bool active) noexcept;
 bool IsFsrDebugViewActive() noexcept;
 
+// Logs D3D12 GetDeviceRemovedReason, DRED auto-breadcrumbs / page-fault info (when available),
+// and the last FSR dispatch snapshot once per process lifetime. Safe to call from
+// DisplayHub::Present or fb::DxRenderer::driverError before Frostbite terminates.
+void LogFsrDx12DeviceRemovedDiagnostics(const char* sourceTag, long d3d11Reason) noexcept;
+
 void ShutdownFsrDx12Bridge() noexcept;
 
 } // namespace ru::display
