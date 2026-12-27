@@ -9,7 +9,6 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
-#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/RendererLayout.h"
 

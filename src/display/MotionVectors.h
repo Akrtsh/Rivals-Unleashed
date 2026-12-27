@@ -96,16 +96,6 @@ struct ScopedMotionVectorViewResources {
     ScopedMotionVectorViewResources& operator=(const ScopedMotionVectorViewResources&) = delete;
 };
 
-struct ScopedDebugBufferSrvs {
-    DebugBufferSrvs srvs{};
-
-    explicit ScopedDebugBufferSrvs(const DebugBufferSrvs& s) noexcept : srvs(s) {}
-    ~ScopedDebugBufferSrvs() noexcept { ReleaseViewDebugSrvs(srvs); }
-
-    ScopedDebugBufferSrvs(const ScopedDebugBufferSrvs&)            = delete;
-    ScopedDebugBufferSrvs& operator=(const ScopedDebugBufferSrvs&) = delete;
-};
-
 // Profiler instrumentation hook (no-op when nullptr).
 // passKind: 0 = Stage A (Camera MV), 1 = Stage B (Dynamic MV), 2 = Reactive Mask, 3 = Motion Blur.
 using MvGpuPassHook = void (*)(void* d3dCtx, uint32_t passKind, bool begin);

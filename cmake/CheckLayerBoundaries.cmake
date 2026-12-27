@@ -58,7 +58,6 @@ set(TMAP_photomode_PhotoModeWorldInternal.h "ru_photomode")
 set(TMAP_profiler_ProfilerHostClient.h "rivals_profiler_asi")
 set(TMAP_profiler_ProfilerCommon.h "rivals_profiler_asi")
 set(TMAP_audio_HeadphoneBinauralHrir.h "ru_audio")
-set(TMAP_audio_HeadphoneBinauralHrirData.h "ru_audio")
 
 # Allowed target dependencies (DAG).
 set(ALLOWED_ru_core_base "ru_core_base")

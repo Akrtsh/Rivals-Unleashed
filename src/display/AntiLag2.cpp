@@ -451,24 +451,6 @@ void ShutdownAntiLag2() noexcept {
     }
 }
 
-} // namespace
-
-void InstallAntiLag2() {
-    if (!IsLowLatencyHookArmed()) {
-        ru::log::Warn("AntiLag2: Client::update hook not armed; Anti-Lag 2 disabled.");
-        return;
-    }
-    if (g_registered.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    RegisterLowLatencySwapChainTransition(
-        &BeginAntiLag2SwapChainTransition,
-        &EndAntiLag2SwapChainTransition);
-    RegisterLowLatencyClientUpdate(&OnAntiLag2PreInput);
-    ru::events::RegisterOnCleanExit(&ShutdownAntiLag2);
-}
-
 struct AsyncAntiLagInitParams {
     PfnAmdDxExtCreate11 createExt = nullptr;
     UINT                vendorId  = 0u;
@@ -568,6 +550,24 @@ DWORD WINAPI AntiLag2InitWorkerProc(LPVOID /*param*/) noexcept {
     return 0u;
 }
 
+} // namespace
+
+void InstallAntiLag2() {
+    if (!IsLowLatencyHookArmed()) {
+        ru::log::Warn("AntiLag2: Client::update hook not armed; Anti-Lag 2 disabled.");
+        return;
+    }
+    if (g_registered.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    RegisterLowLatencySwapChainTransition(
+        &BeginAntiLag2SwapChainTransition,
+        &EndAntiLag2SwapChainTransition);
+    RegisterLowLatencyClientUpdate(&OnAntiLag2PreInput);
+    ru::events::RegisterOnCleanExit(&ShutdownAntiLag2);
+}
+
 bool StartAsyncInitAntiLag2(IUnknown* pDevice) noexcept {
     if (!IsLowLatencyHookArmed() || !g_registered.load(std::memory_order_acquire) || !pDevice ||
         g_shuttingDown.load(std::memory_order_acquire)) {
@@ -636,137 +636,6 @@ bool StartAsyncInitAntiLag2(IUnknown* pDevice) noexcept {
     ReleaseSRWLockExclusive(&g_initLock);
 
     return FinalizeAntiLag2Init(g_asyncInitParams, true);
-}
-
-bool TryInitAntiLag2(IUnknown* pDevice) noexcept {
-    if (!IsLowLatencyHookArmed() || !g_registered.load(std::memory_order_acquire) ||
-        g_shuttingDown.load(std::memory_order_acquire)) {
-        return false;
-    }
-    if (g_available.load(std::memory_order_acquire)) {
-        return true;
-    }
-    if (g_initAttempted.load(std::memory_order_acquire)) {
-        return false;
-    }
-
-    AcquireSRWLockExclusive(&g_initLock);
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_initLock);
-        return false;
-    }
-    if (g_available.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_initLock);
-        return true;
-    }
-    if (g_initAttempted.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_initLock);
-        return false;
-    }
-
-    if (!pDevice) {
-        ReleaseSRWLockExclusive(&g_initLock);
-        return false;
-    }
-
-    UINT vendorId = 0u;
-    UINT deviceId = 0u;
-    char adapterName[128]{};
-    if (!QueryDxgiAdapterInfoSeh(pDevice, vendorId, deviceId, adapterName)) {
-        g_initAttempted.store(true, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_initLock);
-        ru::log::Debug("AntiLag2: failed to query active DXGI adapter from D3D11 device; Anti-Lag 2 disabled.");
-        return false;
-    }
-
-    if (vendorId != kPciVendorAmd) {
-        g_initAttempted.store(true, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_initLock);
-        ru::log::Debug(
-            "AntiLag2: active DXGI adapter is non-AMD (vendor=0x%04X, device=0x%04X, '%s'); AMD Anti-Lag 2 DX11 disabled.",
-            vendorId,
-            deviceId,
-            adapterName);
-        return false;
-    }
-
-    HMODULE hAmdDx = GetModuleHandleW(L"amdxx64.dll");
-    if (!hAmdDx) {
-        g_initAttempted.store(true, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_initLock);
-        ru::log::Debug("AntiLag2: amdxx64.dll not loaded; AMD Anti-Lag 2 DX11 unavailable.");
-        return false;
-    }
-
-    const auto createExt = reinterpret_cast<PfnAmdDxExtCreate11>(
-        GetProcAddress(hAmdDx, "AmdDxExtCreate11"));
-    if (!createExt) {
-        g_initAttempted.store(true, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_initLock);
-        ru::log::Debug("AntiLag2: amdxx64.dll!AmdDxExtCreate11 export missing; Anti-Lag 2 unavailable.");
-        return false;
-    }
-
-    IAmdDxExtAntiLagApi* api = nullptr;
-    HRESULT hr = CallAmdDxExtCreate11Seh(createExt, api);
-    const uintptr_t apiVal = reinterpret_cast<uintptr_t>(api);
-    if (hr != S_OK || api == nullptr || apiVal == static_cast<uintptr_t>(kAntiLag2ExtMagic)) {
-        g_initAttempted.store(true, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_initLock);
-        ru::log::Debug(
-            "AntiLag2: AmdDxExtCreate11 did not provide Anti-Lag 2 DX11 interface (hr=0x%08lX).",
-            static_cast<unsigned long>(hr));
-        return false;
-    }
-
-    // Probe interface per AMD specification: initialize in disabled mode (eMode = 2, maxFPS = 0).
-    AntiLag2ApiDataV1 initData{};
-    initData.uiSize             = sizeof(initData);
-    initData.uiVersion          = 1u;
-    initData.eMode              = 2u;
-    initData.sControlStr        = nullptr;
-    initData.uiControlStrLength = 0u;
-    initData.maxFPS             = 0u;
-
-    hr = CallUpdateAntiLagStateSeh(api, &initData);
-    if (hr != S_OK) {
-        (void)CallReleaseAntiLagSeh(api);
-        g_initAttempted.store(true, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_initLock);
-        ru::log::Debug(
-            "AntiLag2: initial UpdateAntiLagStateDx11 probe failed (hr=0x%08lX); driver does not support Anti-Lag 2.",
-            static_cast<unsigned long>(hr));
-        return false;
-    }
-
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
-        ReleaseSRWLockExclusive(&g_initLock);
-        (void)CallReleaseAntiLagSeh(api);
-        return false;
-    }
-
-    g_appliedStateValid.store(false, std::memory_order_release);
-    g_appliedEnabled.store(false, std::memory_order_release);
-    g_appliedMaxFps.store(0u, std::memory_order_release);
-    g_stateTransitionPending.store(false, std::memory_order_release);
-    g_controlStrSent            = false;
-    g_disengagedByFocus         = false;
-    g_foregroundStableSinceTick = 0ULL;
-    g_loggedUserStateValid      = false;
-    g_loggedUserEnabled         = false;
-    g_loggedUserMaxFps          = 0u;
-    g_api.store(api, std::memory_order_release);
-    g_available.store(true, std::memory_order_release);
-    ru::state::SetAntiLag2Available(true);
-    g_initAttempted.store(true, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_initLock);
-
-    ru::log::Info(
-        "AntiLag2: initialized on '%s' (vendor=0x%04X, device=0x%04X).",
-        adapterName,
-        vendorId,
-        deviceId);
-    return true;
 }
 
 bool IsAntiLag2Available() noexcept {

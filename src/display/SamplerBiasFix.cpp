@@ -78,7 +78,6 @@ constexpr uint32_t kMaxShaderDatabases             = 256u;
 constexpr float    kMinMipLodBias                  = -16.0f;
 constexpr float    kMaxMipLodBias                  = 15.99f; // 0x417FD70A in 0x1405FED18
 
-using FnBeginFrame      = uint64_t(__fastcall*)(void* self);
 using FnRebuildSamplers = void(__fastcall*)(void* db);
 using FnMutexOp         = void(__fastcall*)(void* mutex);
 

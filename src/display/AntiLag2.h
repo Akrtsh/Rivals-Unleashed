@@ -8,13 +8,6 @@ namespace ru::display {
 // Registers AMD Anti-Lag 2 DX11 callbacks with LowLatencyCommon.
 void InstallAntiLag2();
 
-// Probes the active D3D11 device's DXGI adapter and amdxx64.dll for AMD Radeon Anti-Lag 2 DX11
-// support (safe to call after D3D11 device/swapchain creation).
-// Strictly rejects non-AMD DX11 adapters (e.g., hybrid AMD iGPU + NVIDIA RTX systems where amdxx64.dll
-// may still be loaded in-process during DXGI enumeration).
-// Returns true if Anti-Lag 2 DX11 is available and initialized for the active AMD adapter.
-bool TryInitAntiLag2(IUnknown* pDevice = nullptr) noexcept;
-
 // Queries the active DXGI adapter synchronously and initializes AMD Anti-Lag 2 DX11 on a worker
 // thread so swapchain creation does not block on amdxx64.dll extension setup.
 // Returns true if the active adapter is AMD and async initialization was started (or completed inline).

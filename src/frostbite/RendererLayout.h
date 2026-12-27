@@ -19,16 +19,6 @@ inline constexpr uint8_t   kSigRenderViewSetViewportOffset[37] = {
 inline constexpr uintptr_t kVtblDx11RenderTarget  = 0x1414E50A0ULL;
 inline constexpr uintptr_t kVtblDxRenderTargetSet = 0x1414E5110ULL;
 
-// Dx11RenderDevice screen table (+0x30 count, +0x38 base pointer, stride 0xF0).
-inline constexpr size_t kOffDx11DeviceScreenCount = 0x0030ULL;
-inline constexpr size_t kOffDx11DeviceScreens     = 0x0038ULL;
-inline constexpr size_t kStrideDx11Screen         = 0x00F0ULL;
-inline constexpr size_t kOffDx11ScreenFullscreen  = 0x0014ULL;
-inline constexpr size_t kOffDx11ScreenNeedResize  = 0x001AULL;
-inline constexpr size_t kOffDx11ScreenWidth       = 0x0020ULL;
-inline constexpr size_t kOffDx11ScreenHeight      = 0x0024ULL;
-inline constexpr size_t kOffDx11ScreenSwapChain   = 0x00B0ULL;
-
 // Dx11RenderContext / Dx11Texture / Dx11RenderTarget offsets.
 inline constexpr size_t kOffDx11CtxD3dContext     = 0x0018ULL;
 inline constexpr size_t kOffDx11TextureD3dRes     = 0x0098ULL;

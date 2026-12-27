@@ -11,6 +11,7 @@
 #include "core/RuntimeState.h"
 #include "display/DiaphragmDof.h"
 #include "display/MotionVectors.h"
+#include "frostbite/MainStateObserver.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "input/RawInputFix.h"
 #include "interpolation/CameraInterpolation.h"
@@ -673,7 +674,7 @@ bool CanEnterPhotoMode() noexcept {
         snap.enterWorldIntroActive ||
         !snap.allDriveDrivingOk || !IsPhotoModeUiReady() ||
         ru::interp::IsActiveCameraTimelineCutscene() || IsModalPopupActiveSeh() ||
-        ru::gameplay::IsScreenFadeActive()) {
+        ru::frostbite::IsScreenFadeActive()) {
         return false;
     }
     return true;

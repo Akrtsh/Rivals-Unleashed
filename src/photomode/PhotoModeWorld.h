@@ -57,9 +57,6 @@ void InstallPhotoModeWorld() noexcept;
 // right after vanilla VisualEnvironmentManager::updateStates populates vem + 0x1150.
 void OnVemUpdateStatesPostHook(void* vem) noexcept;
 
-// Advances the per-frame vehicle SH scaling deduplication epoch once per rendered Present frame.
-void NotifyVehicleShRenderFrame() noexcept;
-
 // Snapshots Time of Day, Weather, Lights/Sirens, and Active Aero state on Photo Mode enter.
 void OnPhotoModeEnterWorld() noexcept;
 

@@ -350,22 +350,6 @@ inline bool UpdateDynamicConstantBuffer(
     return true;
 }
 
-// Trivially destructible Texture2D + view bundle (explicit Release() required).
-struct Texture2DWithViews {
-    ID3D11Texture2D*          tex = nullptr;
-    ID3D11ShaderResourceView* srv = nullptr;
-    ID3D11UnorderedAccessView* uav = nullptr;
-    ID3D11RenderTargetView*   rtv = nullptr;
-
-    void Release() noexcept {
-        SafeRelease(rtv);
-        SafeRelease(uav);
-        SafeRelease(srv);
-        SafeRelease(tex);
-    }
-};
-static_assert(std::is_trivially_destructible_v<Texture2DWithViews>);
-
 bool CreateTex2dRtSrv(
     ID3D11Device* dev,
     uint32_t width,

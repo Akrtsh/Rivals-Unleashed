@@ -563,10 +563,6 @@ void InstallPhotoModeWorld() noexcept {
         okSeq ? 1 : 0, okFloatTrack ? 1 : 0, okValTrack ? 1 : 0);
 }
 
-void NotifyVehicleShRenderFrame() noexcept {
-    ru::display::NotifyVehicleShRenderFrame();
-}
-
 void OnVemUpdateStatesPostHook(void* vem) noexcept {
     if (!g_worldHooksInstalled.load(std::memory_order_acquire) || vem == nullptr) {
         return;

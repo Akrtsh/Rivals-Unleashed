@@ -3015,36 +3015,4 @@ void SetPhotoModeTimeScale(float scale) noexcept {
     g_photoModeTimeScaleActive.store(true, std::memory_order_release);
 }
 
-bool IsScreenFadeActive() noexcept {
-    return ru::frostbite::IsScreenFadeActive();
-}
-
-bool IsUiContextStateReady() noexcept {
-    return ru::state::IsUiContextStateReady();
-}
-
-bool IsInGarageOrHideout() noexcept {
-    return ru::state::IsInGarageOrHideout();
-}
-
-bool IsDrivingMenuOpen() noexcept {
-    return ru::state::IsDrivingMenuOpen();
-}
-
-bool IsScreenFadeActiveCached() noexcept {
-    return ru::state::IsScreenFadeActiveCached();
-}
-
-bool IsWeatherStateValid() noexcept {
-    return ru::state::IsWeatherStateValid();
-}
-
-bool IsWeatherWet() noexcept {
-    return ru::state::IsWeatherWet();
-}
-
-uint64_t GetMainFrameSequence() noexcept {
-    return ru::state::GetMainFrameSequence();
-}
-
 } // namespace ru::gameplay
