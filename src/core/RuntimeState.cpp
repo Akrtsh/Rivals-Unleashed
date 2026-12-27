@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "core/RuntimeState.h"
+#include "core/Locks.h"
+#include "core/Time.h"
 
 #include <windows.h>
 
@@ -15,7 +17,6 @@ std::atomic<bool>     g_photoModeActive{false};
 std::atomic<bool>     g_photoModeCaptureBusy{false};
 std::atomic<bool>     g_simulationPaused{false};
 std::atomic<uint64_t> g_pausedSceneRevision{1ULL};
-std::atomic<int64_t>  g_qpcFreq{0};
 std::atomic<int64_t>  g_lastGameplaySimQpc{0};
 std::atomic<float>    g_smoothedFrameDelta{1.0f / 30.0f};
 std::atomic<bool>     g_loadingBurstWindowActive{true};
@@ -24,6 +25,7 @@ std::atomic<bool>     g_opaqueLoadingOverlayActive{false};
 std::atomic<bool>     g_uiContextStateReady{false};
 std::atomic<bool>     g_inGarageOrHideout{false};
 std::atomic<bool>     g_drivingMenuOpen{false};
+std::atomic<bool>     g_menuRootActive{false};
 std::atomic<bool>     g_screenFadeActiveCached{false};
 std::atomic<bool>     g_weatherStateValid{false};
 std::atomic<bool>     g_weatherWet{false};
@@ -38,6 +40,8 @@ char                  g_fsr4DisplayName[32] = "FSR 4";
 std::atomic<uint32_t> g_dxAsyncInFlightCount{0u};
 std::atomic<bool>     g_keyboardActiveInputDevice{false};
 std::atomic<uintptr_t> g_gameWindowHwnd{0};
+std::atomic<bool>     g_gameWindowForegroundKnown{false};
+std::atomic<bool>     g_gameWindowForeground{false};
 
 void CopyFixedName(char* out, size_t cap, const char* src) noexcept {
     if (out == nullptr || cap == 0u) {
@@ -49,19 +53,6 @@ void CopyFixedName(char* out, size_t cap, const char* src) noexcept {
         std::memcpy(out, src, copyLen);
     }
     out[copyLen] = '\0';
-}
-
-int64_t GetQpcFrequencyCached() noexcept {
-    int64_t freq = g_qpcFreq.load(std::memory_order_acquire);
-    if (freq > 0) {
-        return freq;
-    }
-    LARGE_INTEGER li{};
-    if (QueryPerformanceFrequency(&li) && li.QuadPart > 0) {
-        freq = li.QuadPart;
-        g_qpcFreq.store(freq, std::memory_order_release);
-    }
-    return freq;
 }
 
 } // namespace
@@ -99,14 +90,11 @@ uint64_t GetPausedSceneRevision() noexcept {
 }
 
 void NotifyGameplaySimTick() noexcept {
-    (void)GetQpcFrequencyCached();
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    g_lastGameplaySimQpc.store(now.QuadPart, std::memory_order_relaxed);
+    g_lastGameplaySimQpc.store(ru::time::NowQpc(), std::memory_order_relaxed);
 }
 
 bool IsGameplaySimActive() noexcept {
-    const int64_t qpcFreq = GetQpcFrequencyCached();
+    const int64_t qpcFreq = ru::time::QpcFreq();
     if (qpcFreq <= 0) {
         return false;
     }
@@ -114,10 +102,9 @@ bool IsGameplaySimActive() noexcept {
     if (lastSim <= 0) {
         return false;
     }
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
+    const int64_t now = ru::time::NowQpc();
     // Active if a 30 Hz vehicle simulation tick ran within the last 0.20 seconds (6 physics ticks).
-    return now.QuadPart >= lastSim && (now.QuadPart - lastSim) <= (qpcFreq / 5);
+    return now >= lastSim && (now - lastSim) <= (qpcFreq / 5);
 }
 
 void UpdateFrameDelta(float dtSeconds) noexcept {
@@ -186,6 +173,14 @@ void SetDrivingMenuOpen(bool open) noexcept {
     g_drivingMenuOpen.store(open, std::memory_order_release);
 }
 
+bool IsMenuRootActive() noexcept {
+    return g_menuRootActive.load(std::memory_order_acquire);
+}
+
+void SetMenuRootActive(bool active) noexcept {
+    g_menuRootActive.store(active, std::memory_order_release);
+}
+
 bool IsScreenFadeActiveCached() noexcept {
     return g_screenFadeActiveCached.load(std::memory_order_acquire);
 }
@@ -252,28 +247,24 @@ void SetFsr4Supported(bool supported) noexcept {
 
 void SetFsr3DisplayName(const char* name) noexcept {
     const char* effective = (name != nullptr && name[0] != '\0') ? name : "FSR 3.1";
-    AcquireSRWLockExclusive(&g_fsrNameLock);
+    ru::SrwExclusiveLock lock(g_fsrNameLock);
     CopyFixedName(g_fsr3DisplayName, sizeof(g_fsr3DisplayName), effective);
-    ReleaseSRWLockExclusive(&g_fsrNameLock);
 }
 
 void CopyFsr3DisplayName(char* out, size_t cap) noexcept {
-    AcquireSRWLockShared(&g_fsrNameLock);
+    ru::SrwSharedLock lock(g_fsrNameLock);
     CopyFixedName(out, cap, g_fsr3DisplayName);
-    ReleaseSRWLockShared(&g_fsrNameLock);
 }
 
 void SetFsr4DisplayName(const char* name) noexcept {
     const char* effective = (name != nullptr && name[0] != '\0') ? name : "FSR 4";
-    AcquireSRWLockExclusive(&g_fsrNameLock);
+    ru::SrwExclusiveLock lock(g_fsrNameLock);
     CopyFixedName(g_fsr4DisplayName, sizeof(g_fsr4DisplayName), effective);
-    ReleaseSRWLockExclusive(&g_fsrNameLock);
 }
 
 void CopyFsr4DisplayName(char* out, size_t cap) noexcept {
-    AcquireSRWLockShared(&g_fsrNameLock);
+    ru::SrwSharedLock lock(g_fsrNameLock);
     CopyFixedName(out, cap, g_fsr4DisplayName);
-    ReleaseSRWLockShared(&g_fsrNameLock);
 }
 
 uint32_t GetDxAsyncInFlightCount() noexcept {
@@ -314,7 +305,15 @@ void* GetGameWindowHwnd() noexcept {
     return reinterpret_cast<void*>(g_gameWindowHwnd.load(std::memory_order_acquire));
 }
 
+void SetGameWindowForeground(bool foreground) noexcept {
+    g_gameWindowForeground.store(foreground, std::memory_order_release);
+    g_gameWindowForegroundKnown.store(true, std::memory_order_release);
+}
+
 bool IsGameWindowForeground() noexcept {
+    if (g_gameWindowForegroundKnown.load(std::memory_order_acquire)) {
+        return g_gameWindowForeground.load(std::memory_order_acquire);
+    }
     const auto hwnd = reinterpret_cast<HWND>(g_gameWindowHwnd.load(std::memory_order_acquire));
     if (hwnd && IsWindow(hwnd)) {
         if (IsIconic(hwnd)) {

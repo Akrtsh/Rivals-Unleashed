@@ -4,6 +4,7 @@
 #include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -37,6 +38,7 @@ constexpr size_t    kHotThreadMaxRetries   = 3;
 constexpr DWORD     kHotThreadRetryDelayMs = 3;
 
 std::atomic<bool>     g_installed{false};
+std::atomic<bool>     g_watchdogActive{false};
 std::atomic<uint64_t> g_presentCount{0};
 std::atomic<int64_t>  g_lastPresentQpc{0};
 std::atomic<uintptr_t> g_gameHwnd{0};
@@ -866,18 +868,19 @@ DWORD WINAPI HangWatchdogThreadProc(LPVOID) {
 
 void ShutdownHangDebugger() noexcept {
     HANDLE hThread = nullptr;
-    AcquireSRWLockExclusive(&g_watchdogLock);
-    if (g_watchdogShutdownStarted) {
-        ReleaseSRWLockExclusive(&g_watchdogLock);
-        return;
+    {
+        ru::SrwExclusiveLock lock(g_watchdogLock);
+        if (g_watchdogShutdownStarted) {
+            return;
+        }
+        g_watchdogShutdownStarted = true;
+        g_watchdogActive.store(false, std::memory_order_release);
+        hThread = g_watchdogThread;
+        g_watchdogThread = nullptr;
+        if (g_stopEvent != nullptr) {
+            SetEvent(g_stopEvent);
+        }
     }
-    g_watchdogShutdownStarted = true;
-    hThread = g_watchdogThread;
-    g_watchdogThread = nullptr;
-    if (g_stopEvent != nullptr) {
-        SetEvent(g_stopEvent);
-    }
-    ReleaseSRWLockExclusive(&g_watchdogLock);
 
     bool joined = false;
     if (hThread != nullptr) {
@@ -897,10 +900,12 @@ void ShutdownHangDebugger() noexcept {
     }
 
     if (joined) {
-        AcquireSRWLockExclusive(&g_watchdogLock);
-        HANDLE eventToClose = g_stopEvent;
-        g_stopEvent = nullptr;
-        ReleaseSRWLockExclusive(&g_watchdogLock);
+        HANDLE eventToClose = nullptr;
+        {
+            ru::SrwExclusiveLock lock(g_watchdogLock);
+            eventToClose = g_stopEvent;
+            g_stopEvent = nullptr;
+        }
         if (eventToClose != nullptr) {
             CloseHandle(eventToClose);
         }
@@ -922,18 +927,20 @@ void InstallHangDebugger() {
 
     if (Config::Get().hangWatchdog) {
         bool watchdogStarted = false;
-        AcquireSRWLockExclusive(&g_watchdogLock);
-        g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (g_stopEvent) {
-            g_watchdogThread = CreateThread(nullptr, 0, &HangWatchdogThreadProc, nullptr, 0, nullptr);
-            if (g_watchdogThread) {
-                watchdogStarted = true;
-            } else {
-                CloseHandle(g_stopEvent);
-                g_stopEvent = nullptr;
+        {
+            ru::SrwExclusiveLock lock(g_watchdogLock);
+            g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (g_stopEvent) {
+                g_watchdogThread = CreateThread(nullptr, 0, &HangWatchdogThreadProc, nullptr, 0, nullptr);
+                if (g_watchdogThread) {
+                    g_watchdogActive.store(true, std::memory_order_release);
+                    watchdogStarted = true;
+                } else {
+                    CloseHandle(g_stopEvent);
+                    g_stopEvent = nullptr;
+                }
             }
         }
-        ReleaseSRWLockExclusive(&g_watchdogLock);
         if (watchdogStarted) {
             ru::events::RegisterOnCleanExit(&ShutdownHangDebugger);
         }
@@ -946,6 +953,9 @@ void InstallHangDebugger() {
 }
 
 void NotifyPresentFrame(void* hwnd) noexcept {
+    if (!g_watchdogActive.load(std::memory_order_relaxed)) {
+        return;
+    }
     if (hwnd != nullptr) {
         g_gameHwnd.store(reinterpret_cast<uintptr_t>(hwnd), std::memory_order_relaxed);
     }

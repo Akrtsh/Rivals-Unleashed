@@ -102,6 +102,7 @@ add_library(ru_core_base STATIC
     src/core/SehMemory.cpp
     src/core/HookTransaction.cpp
     src/core/RuntimeState.cpp
+    src/core/UnpackBarrier.cpp
 )
 ru_configure_static_lib(ru_core_base)
 target_link_libraries(ru_core_base PUBLIC

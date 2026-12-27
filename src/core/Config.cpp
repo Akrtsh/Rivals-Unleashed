@@ -50,9 +50,28 @@ struct LoadContext {
 SRWLOCK g_configLock = SRWLOCK_INIT;
 SRWLOCK g_saveLock = SRWLOCK_INIT;
 Config g_config{};
+static_assert(std::is_trivially_copyable_v<Config>, "Config must remain trivially copyable for lock-free reads");
+constexpr size_t kConfigWordCount = (sizeof(Config) + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+std::atomic<uint64_t> g_configSeq{0u};
+std::atomic<uint64_t> g_configWords[kConfigWordCount]{};
+std::atomic<bool>     g_configPublished{false};
 IniLoadReport g_loadReport{};
 std::atomic<bool> g_singlePlayerPauseEnabled{true};
 ru::NoDestruct<std::filesystem::path> g_iniPath{};
+
+// Call only while holding g_configLock exclusively.
+void PublishConfigSnapshotLocked(const Config& cfg) noexcept {
+    uint64_t words[kConfigWordCount]{};
+    std::memcpy(words, &cfg, sizeof(Config));
+    const uint64_t seq = g_configSeq.load(std::memory_order_relaxed);
+    g_configSeq.store(seq + 1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    for (size_t i = 0u; i < kConfigWordCount; ++i) {
+        g_configWords[i].store(words[i], std::memory_order_relaxed);
+    }
+    g_configSeq.store(seq + 2u, std::memory_order_release);
+    g_configPublished.store(true, std::memory_order_release);
+}
 
 void RecordLoadWarning(
     IniLoadReport& rep,
@@ -729,8 +748,28 @@ std::string ReplaceKeyLineValue(std::string_view rawLine, std::string_view canon
 } // namespace
 
 Config Config::Get() {
-    SrwSharedLock lock(g_configLock);
-    return g_config;
+    if (!g_configPublished.load(std::memory_order_acquire)) {
+        SrwSharedLock lock(g_configLock);
+        return g_config;
+    }
+    uint64_t words[kConfigWordCount]{};
+    for (;;) {
+        const uint64_t seq0 = g_configSeq.load(std::memory_order_acquire);
+        if ((seq0 & 1u) != 0u) {
+            YieldProcessor();
+            continue;
+        }
+        for (size_t i = 0u; i < kConfigWordCount; ++i) {
+            words[i] = g_configWords[i].load(std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t seq1 = g_configSeq.load(std::memory_order_relaxed);
+        if (seq0 == seq1) {
+            Config out{};
+            std::memcpy(&out, words, sizeof(Config));
+            return out;
+        }
+    }
 }
 
 Config Config::GetShippedDefaults() {
@@ -747,6 +786,7 @@ void Config::Update(const Config& updated) {
     {
         SrwExclusiveLock lock(g_configLock);
         g_config = sanitized;
+        PublishConfigSnapshotLocked(sanitized);
         g_singlePlayerPauseEnabled.store(sanitized.singlePlayerPause, std::memory_order_release);
     }
     ru::state::NotifyPausedSceneDirty();
@@ -760,6 +800,7 @@ bool Config::IsSinglePlayerPauseEnabled() noexcept {
 void Config::SetSinglePlayerPauseEnabled(bool enabled) noexcept {
     SrwExclusiveLock lock(g_configLock);
     g_config.singlePlayerPause = enabled;
+    PublishConfigSnapshotLocked(g_config);
     g_singlePlayerPauseEnabled.store(enabled, std::memory_order_release);
 }
 
@@ -836,6 +877,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         SrwExclusiveLock lock(g_configLock);
         g_config     = loadCtx.cfg;
         g_loadReport = loadCtx.report;
+        PublishConfigSnapshotLocked(loadCtx.cfg);
         g_singlePlayerPauseEnabled.store(loadCtx.cfg.singlePlayerPause, std::memory_order_release);
         return false;
     }
@@ -847,6 +889,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         SrwExclusiveLock lock(g_configLock);
         g_config     = loadCtx.cfg;
         g_loadReport = loadCtx.report;
+        PublishConfigSnapshotLocked(loadCtx.cfg);
         g_singlePlayerPauseEnabled.store(loadCtx.cfg.singlePlayerPause, std::memory_order_release);
         return false;
     }
@@ -945,6 +988,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
     SrwExclusiveLock lock(g_configLock);
     g_config     = loadCtx.cfg;
     g_loadReport = loadCtx.report;
+    PublishConfigSnapshotLocked(loadCtx.cfg);
     g_singlePlayerPauseEnabled.store(loadCtx.cfg.singlePlayerPause, std::memory_order_release);
     return true;
 }

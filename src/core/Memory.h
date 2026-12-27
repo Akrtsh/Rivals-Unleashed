@@ -47,6 +47,12 @@ private:
 // Converts a UTF-16 string to UTF-8 (returns empty string on empty input or error).
 std::string WideToUtf8(std::wstring_view wide) noexcept;
 
+// Returns the parent directory of a loaded module (or the main executable when mod is nullptr).
+std::wstring GetModuleDirectoryW(HINSTANCE__* mod) noexcept;
+
+// Returns a loaded XInput DLL's export by name without calling LoadLibrary.
+void* FindLoadedXInputProc(const char* procName) noexcept;
+
 // Safely patches memory, restoring original VirtualProtect permissions and flushing icache.
 bool PatchBytes(uintptr_t address, const void* data, size_t size);
 

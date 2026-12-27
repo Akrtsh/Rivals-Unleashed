@@ -47,6 +47,9 @@ void SetInGarageOrHideout(bool inGarage) noexcept;
 bool IsDrivingMenuOpen() noexcept;
 void SetDrivingMenuOpen(bool open) noexcept;
 
+bool IsMenuRootActive() noexcept;
+void SetMenuRootActive(bool active) noexcept;
+
 bool IsScreenFadeActiveCached() noexcept;
 void SetScreenFadeActiveCached(bool active) noexcept;
 
@@ -87,6 +90,7 @@ bool IsKeyboardActiveInputDevice() noexcept;
 
 void SetGameWindowHwnd(void* hwnd) noexcept;
 void* GetGameWindowHwnd() noexcept;
+void SetGameWindowForeground(bool foreground) noexcept;
 bool IsGameWindowForeground() noexcept;
 
 } // namespace ru::state

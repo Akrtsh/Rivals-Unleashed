@@ -186,6 +186,38 @@ std::string WideToUtf8(std::wstring_view wide) noexcept {
     }
 }
 
+std::wstring GetModuleDirectoryW(HINSTANCE__* mod) noexcept {
+    wchar_t buf[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(mod, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0u || len >= std::size(buf)) {
+        return {};
+    }
+    std::wstring path(buf, len);
+    const size_t sep = path.find_last_of(L"\\/");
+    return (sep != std::wstring::npos) ? path.substr(0u, sep) : std::wstring{};
+}
+
+void* FindLoadedXInputProc(const char* procName) noexcept {
+    if (procName == nullptr || procName[0] == '\0') {
+        return nullptr;
+    }
+    static constexpr const wchar_t* kXInputDlls[] = {
+        L"xinput1_4.dll",
+        L"xinput1_3.dll",
+        L"xinput9_1_0.dll",
+    };
+    for (const wchar_t* dllName : kXInputDlls) {
+        HMODULE mod = GetModuleHandleW(dllName);
+        if (mod == nullptr) {
+            continue;
+        }
+        if (FARPROC proc = GetProcAddress(mod, procName)) {
+            return reinterpret_cast<void*>(proc);
+        }
+    }
+    return nullptr;
+}
+
 namespace {
 
 SRWLOCK g_patchLock = SRWLOCK_INIT;

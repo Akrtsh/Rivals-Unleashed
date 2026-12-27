@@ -21,7 +21,7 @@ public:
     static constexpr size_t kMask     = Capacity - 1u;
 
     SlotT* Find(DWORD tid) noexcept {
-        if (tid == 0u) {
+        if (tid == 0u || m_activeCount.load(std::memory_order_acquire) == 0u) {
             return nullptr;
         }
         const size_t start = static_cast<size_t>(tid) & kMask;
@@ -34,15 +34,25 @@ public:
         return nullptr;
     }
 
+    bool HasActiveSlots() const noexcept {
+        return m_activeCount.load(std::memory_order_acquire) != 0u;
+    }
+
+    uint32_t ActiveCount() const noexcept {
+        return m_activeCount.load(std::memory_order_acquire);
+    }
+
     SlotT* Acquire(DWORD tid) noexcept {
         if (tid == 0u) {
             return nullptr;
         }
         const size_t start = static_cast<size_t>(tid) & kMask;
-        for (size_t i = 0u; i < Capacity; ++i) {
-            SlotT& s = m_slots[(start + i) & kMask];
-            if (s.tid.load(std::memory_order_acquire) == tid) {
-                return &s;
+        if (m_activeCount.load(std::memory_order_acquire) != 0u) {
+            for (size_t i = 0u; i < Capacity; ++i) {
+                SlotT& s = m_slots[(start + i) & kMask];
+                if (s.tid.load(std::memory_order_acquire) == tid) {
+                    return &s;
+                }
             }
         }
         for (size_t i = 0u; i < Capacity; ++i) {
@@ -50,6 +60,7 @@ public:
             DWORD expected = 0u;
             if (s.tid.compare_exchange_strong(
                     expected, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                m_activeCount.fetch_add(1u, std::memory_order_release);
                 return &s;
             }
             if (expected == tid) {
@@ -83,7 +94,10 @@ public:
 
     void Release(SlotT* slot) noexcept {
         if (slot != nullptr) {
-            slot->tid.store(0u, std::memory_order_release);
+            const DWORD prev = slot->tid.exchange(0u, std::memory_order_acq_rel);
+            if (prev != 0u) {
+                m_activeCount.fetch_sub(1u, std::memory_order_release);
+            }
         }
     }
 
@@ -94,6 +108,7 @@ public:
 
 private:
     SlotT m_slots[Capacity]{};
+    std::atomic<uint32_t> m_activeCount{0u};
 };
 
 } // namespace ru
