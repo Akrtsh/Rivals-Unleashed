@@ -71,81 +71,65 @@ void DumpFaultSummary() noexcept {
     }
 }
 
-bool SafeReadPtr(uintptr_t addr, uintptr_t& out) noexcept {
-    if (!IsPlausibleAlignedPtr(addr, sizeof(uintptr_t))) {
+namespace {
+
+template <typename T>
+bool ReadScalarSeh(uintptr_t addr, T& out) noexcept {
+    if constexpr (sizeof(T) > 1u && sizeof(T) != 2u) {
+        if (!IsPlausibleAlignedPtr(addr, sizeof(T))) {
+            return false;
+        }
+    } else if (!IsPlausibleUserRange(addr, sizeof(T))) {
         return false;
     }
     __try {
-        out = *reinterpret_cast<const uintptr_t*>(addr);
+        out = *reinterpret_cast<const T*>(addr);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+} // namespace
+
+bool SafeReadPtr(uintptr_t addr, uintptr_t& out) noexcept {
+    return ReadScalarSeh(addr, out);
 }
 
 bool SafeReadU8(uintptr_t addr, uint8_t& out) noexcept {
-    if (!IsPlausibleUserPtr(addr)) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uint8_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return ReadScalarSeh(addr, out);
 }
 
 bool SafeReadU16(uintptr_t addr, uint16_t& out) noexcept {
-    if (!IsPlausibleUserPtr(addr) || addr > (0x00007FFFFFFEFFFFULL - sizeof(uint16_t))) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uint16_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return ReadScalarSeh(addr, out);
 }
 
 bool SafeReadI32(uintptr_t addr, int32_t& out) noexcept {
-    if (!IsPlausibleAlignedPtr(addr, sizeof(int32_t))) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const int32_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return ReadScalarSeh(addr, out);
 }
 
 bool SafeReadU32(uintptr_t addr, uint32_t& out) noexcept {
-    if (!IsPlausibleAlignedPtr(addr, sizeof(uint32_t))) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uint32_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return ReadScalarSeh(addr, out);
 }
 
 bool SafeReadU64(uintptr_t addr, uint64_t& out) noexcept {
-    uintptr_t val = 0;
-    if (!SafeReadPtr(addr, val)) {
-        return false;
-    }
-    out = static_cast<uint64_t>(val);
-    return true;
+    return ReadScalarSeh(addr, out);
 }
 
 bool SafeReadF32(uintptr_t addr, float& out) noexcept {
-    if (!IsPlausibleAlignedPtr(addr, sizeof(float))) {
+    return ReadScalarSeh(addr, out);
+}
+
+bool SafeReadF64(uintptr_t addr, double& out) noexcept {
+    return ReadScalarSeh(addr, out);
+}
+
+bool SafeReadBytes(uintptr_t addr, void* dst, size_t size) noexcept {
+    if (dst == nullptr || size == 0u || !IsPlausibleUserRange(addr, size)) {
         return false;
     }
     __try {
-        out = *reinterpret_cast<const float*>(addr);
+        std::memcpy(dst, reinterpret_cast<const void*>(addr), size);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -172,16 +156,34 @@ bool SafeReadCStr(uintptr_t ptrAddr, const char*& outStr, size_t maxLen) noexcep
     }
 }
 
-bool SafeWriteU8(uintptr_t addr, uint8_t val) noexcept {
-    if (!IsPlausibleUserPtr(addr)) {
+bool SafeReadCStrCopy(uintptr_t ptrAddr, char* dst, size_t dstSize) noexcept {
+    if (dst == nullptr || dstSize == 0u) {
+        return false;
+    }
+    dst[0] = '\0';
+    uintptr_t strPtr = 0;
+    if (!IsPlausibleUserPtr(ptrAddr) || !SafeReadPtr(ptrAddr, strPtr) || !IsPlausibleUserPtr(strPtr)) {
         return false;
     }
     __try {
-        *reinterpret_cast<uint8_t*>(addr) = val;
+        const char* src = reinterpret_cast<const char*>(strPtr);
+        for (size_t i = 0; i + 1u < dstSize; ++i) {
+            const char c = src[i];
+            dst[i] = c;
+            if (c == '\0') {
+                return i > 0u;
+            }
+        }
+        dst[dstSize - 1u] = '\0';
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        dst[0] = '\0';
         return false;
     }
+}
+
+bool SafeWriteU8(uintptr_t addr, uint8_t val) noexcept {
+    return WriteFieldSafeNoProtect<uint8_t>(addr, val);
 }
 
 } // namespace ru::seh

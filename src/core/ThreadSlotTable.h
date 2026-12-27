@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+namespace ru {
+
+// Zero-.tls$ lock-free per-thread open-addressed slot table.
+// SlotT must expose `std::atomic<DWORD> tid{0u};` (0 = free).
+template <typename SlotT, size_t Capacity>
+class ThreadSlotTable {
+    static_assert(Capacity >= 2u && (Capacity & (Capacity - 1u)) == 0u,
+                  "ThreadSlotTable capacity must be a power of two");
+
+public:
+    static constexpr size_t kCapacity = Capacity;
+    static constexpr size_t kMask     = Capacity - 1u;
+
+    SlotT* Find(DWORD tid) noexcept {
+        if (tid == 0u) {
+            return nullptr;
+        }
+        const size_t start = static_cast<size_t>(tid) & kMask;
+        for (size_t i = 0u; i < Capacity; ++i) {
+            SlotT& s = m_slots[(start + i) & kMask];
+            if (s.tid.load(std::memory_order_acquire) == tid) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    SlotT* Acquire(DWORD tid) noexcept {
+        if (tid == 0u) {
+            return nullptr;
+        }
+        const size_t start = static_cast<size_t>(tid) & kMask;
+        for (size_t i = 0u; i < Capacity; ++i) {
+            SlotT& s = m_slots[(start + i) & kMask];
+            if (s.tid.load(std::memory_order_acquire) == tid) {
+                return &s;
+            }
+        }
+        for (size_t i = 0u; i < Capacity; ++i) {
+            SlotT& s = m_slots[(start + i) & kMask];
+            DWORD expected = 0u;
+            if (s.tid.compare_exchange_strong(
+                    expected, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return &s;
+            }
+            if (expected == tid) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    template <typename IsStaleFn>
+    SlotT* AcquireOrRecycle(DWORD tid, IsStaleFn&& isStale) noexcept {
+        if (SlotT* existing = Acquire(tid)) {
+            return existing;
+        }
+        if (tid == 0u) {
+            return nullptr;
+        }
+        const size_t start = static_cast<size_t>(tid) & kMask;
+        for (size_t i = 0u; i < Capacity; ++i) {
+            SlotT& s = m_slots[(start + i) & kMask];
+            DWORD owner = s.tid.load(std::memory_order_acquire);
+            if (owner != 0u && isStale(s)) {
+                if (s.tid.compare_exchange_strong(
+                        owner, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return &s;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    void Release(SlotT* slot) noexcept {
+        if (slot != nullptr) {
+            slot->tid.store(0u, std::memory_order_release);
+        }
+    }
+
+    SlotT* Data() noexcept { return m_slots; }
+    const SlotT* Data() const noexcept { return m_slots; }
+    SlotT& operator[](size_t i) noexcept { return m_slots[i]; }
+    const SlotT& operator[](size_t i) const noexcept { return m_slots[i]; }
+
+private:
+    SlotT m_slots[Capacity]{};
+};
+
+} // namespace ru

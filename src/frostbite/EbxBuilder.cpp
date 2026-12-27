@@ -118,4 +118,63 @@ void* GetEmptyFbArray() noexcept {
     return s_emptyArrayBuf + 16;
 }
 
+void InitUIElementBase(
+    uintptr_t addr,
+    uintptr_t vft,
+    const char* instName,
+    float x,
+    float y,
+    float w,
+    float h,
+    bool visible,
+    float anchorX,
+    float anchorY,
+    float rotZDeg) noexcept {
+    const char* const emptyStr = GetEmptyFbCString();
+    *reinterpret_cast<uintptr_t*>(addr + 0x00)   = vft;
+    PinDataContainerRefCount(reinterpret_cast<void*>(addr));
+    *reinterpret_cast<uint32_t*>(addr + 0x10)    = 0x02000000U; // EntityData::Flags
+    *reinterpret_cast<const char**>(addr + 0x18) = (instName && instName[0] != '\0') ? instName : emptyStr;
+    // UIElementTransform (+0x20): Rotation (+0x20), RotationPivot (+0x30 = {0.5, 0.5, 0.0}), Z (+0x40), PropertyName (+0x48)
+    *reinterpret_cast<float*>(addr + 0x28)       = rotZDeg;
+    *reinterpret_cast<float*>(addr + 0x30)       = 0.5f;
+    *reinterpret_cast<float*>(addr + 0x34)       = 0.5f;
+    *reinterpret_cast<float*>(addr + 0x38)       = 0.0f;
+    *reinterpret_cast<const char**>(addr + 0x48) = emptyStr;
+    // UIElementColor (+0x50): white (1,1,1,1), PropertyName=""
+    *reinterpret_cast<float*>(addr + 0x50)       = 1.0f;
+    *reinterpret_cast<float*>(addr + 0x54)       = 1.0f;
+    *reinterpret_cast<float*>(addr + 0x58)       = 1.0f;
+    *reinterpret_cast<float*>(addr + 0x60)       = 1.0f;
+    *reinterpret_cast<const char**>(addr + 0x68) = emptyStr;
+    // InstanceNameHash, Size, LayoutMode (AnchorOffset=0), Offset, Anchor
+    *reinterpret_cast<uint32_t*>(addr + 0x90)    = HashString32(instName);
+    *reinterpret_cast<float*>(addr + 0x94)       = w;
+    *reinterpret_cast<float*>(addr + 0x98)       = h;
+    *reinterpret_cast<int32_t*>(addr + 0x9C)     = 0;
+    *reinterpret_cast<float*>(addr + 0xA0)       = x;
+    *reinterpret_cast<float*>(addr + 0xA4)       = y;
+    *reinterpret_cast<float*>(addr + 0xA8)       = anchorX;
+    *reinterpret_cast<float*>(addr + 0xAC)       = anchorY;
+    *reinterpret_cast<uint8_t*>(addr + 0xC8)     = visible ? 1u : 0u;
+}
+
+void InitRaceUIElementPart(
+    uintptr_t addr,
+    float tintR,
+    float tintG,
+    float tintB,
+    float alpha,
+    int32_t blendMode) noexcept {
+    // Tint (+0xD0), Scale (+0xE0 = {1,1,1}), Alpha (+0xF0), BlendMode (+0xF4)
+    *reinterpret_cast<float*>(addr + 0xD0)   = tintR;
+    *reinterpret_cast<float*>(addr + 0xD4)   = tintG;
+    *reinterpret_cast<float*>(addr + 0xD8)   = tintB;
+    *reinterpret_cast<float*>(addr + 0xE0)   = 1.0f;
+    *reinterpret_cast<float*>(addr + 0xE4)   = 1.0f;
+    *reinterpret_cast<float*>(addr + 0xE8)   = 1.0f;
+    *reinterpret_cast<float*>(addr + 0xF0)   = alpha;
+    *reinterpret_cast<int32_t*>(addr + 0xF4) = blendMode;
+}
+
 } // namespace ru::frostbite

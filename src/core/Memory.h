@@ -81,6 +81,33 @@ inline bool AsciiEqualsIgnoreCase(const char* a, const char* b, size_t maxLen = 
     return false;
 }
 
+inline bool AsciiStartsWithIgnoreCase(const char* str, const char* prefix) noexcept {
+    if (!str || !prefix) {
+        return false;
+    }
+    for (size_t i = 0;; ++i) {
+        const char cb = AsciiLower(prefix[i]);
+        if (cb == '\0') {
+            return true;
+        }
+        if (AsciiLower(str[i]) != cb) {
+            return false;
+        }
+    }
+}
+
+inline bool AsciiContainsIgnoreCase(const char* haystack, const char* needle) noexcept {
+    if (!haystack || !needle || needle[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0; haystack[i] != '\0'; ++i) {
+        if (AsciiStartsWithIgnoreCase(haystack + i, needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline void CopySafeAsciiName(const char* src, char* dst, size_t dstSize) noexcept {
     if (!dst || dstSize == 0u) {
         return;

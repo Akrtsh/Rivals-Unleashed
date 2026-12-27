@@ -57,6 +57,28 @@ const char* GetEmptyFbCString() noexcept;
 void* CloneDataContainer(const void* src, size_t byteSize) noexcept;
 void* GetEmptyFbArray() noexcept;
 
+// Initializes common UIElementEntityData (+0x00..+0xC8) and RaceUIElementEntityData (+0xD0..+0xF4) fields.
+void InitUIElementBase(
+    uintptr_t addr,
+    uintptr_t vft,
+    const char* instName,
+    float x,
+    float y,
+    float w,
+    float h,
+    bool visible,
+    float anchorX = 0.0f,
+    float anchorY = 0.0f,
+    float rotZDeg = 0.0f) noexcept;
+
+void InitRaceUIElementPart(
+    uintptr_t addr,
+    float tintR,
+    float tintG,
+    float tintB,
+    float alpha,
+    int32_t blendMode = 0) noexcept;
+
 // Allocates a Frostbite array with a 16-byte prefix so m_firstElement is 16-byte aligned
 // and [-1] stores the element count. Returns GetEmptyFbArray() for count == 0 and nullptr on error.
 template <typename T>

@@ -27,27 +27,36 @@ inline bool IsGameShuttingDownSeh() noexcept {
     return ru::seh::SafeReadU8(kGlobalGameShutdownFlag, flag) && (flag != 0u);
 }
 
+inline uintptr_t QuerySettingsContainerSafe(uintptr_t typeInfoAddr) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(typeInfoAddr)) {
+        return 0u;
+    }
+    uintptr_t settingsMgr = 0u;
+    uintptr_t bucketsPtr  = 0u;
+    uint32_t  bucketCount = 0u;
+    // Validate SettingsManager hash-table header before calling getContainer outside SEH (+0x40 CS).
+    if (!ru::seh::SafeReadPtr(kGlobalSettingsManager, settingsMgr) ||
+        !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
+        !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+        !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
+        bucketCount == 0u || bucketCount > 65536u) {
+        return 0u;
+    }
+    using GetContainerFn = uintptr_t(__fastcall*)(uintptr_t, uintptr_t);
+    const uintptr_t container = reinterpret_cast<GetContainerFn>(kAddrSettingsGetContainer)(
+        settingsMgr, typeInfoAddr);
+    return ru::seh::IsPlausibleUserPtr(container) ? container : 0u;
+}
+
 inline bool IsVisualFrameInterpolationEnabled() noexcept {
     constexpr uintptr_t kCachedClientSettingsAddr = 0x141A4A8D0ULL;
     constexpr uintptr_t kClientSettingsTypeInfo   = 0x141F717F0ULL;
-    using GetContainerFn = uintptr_t(__fastcall*)(uintptr_t, uintptr_t);
 
     uintptr_t container = 0u;
     if (!ru::seh::SafeReadPtr(kCachedClientSettingsAddr, container) || container == 0u) {
-        uintptr_t settingsMgr = 0u;
-        uintptr_t bucketsPtr  = 0u;
-        uint32_t  bucketCount = 0u;
-        if (!ru::seh::SafeReadPtr(kGlobalSettingsManager, settingsMgr) ||
-            !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
-            !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
-            !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
-            !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
-            bucketCount == 0u || bucketCount > 65536u) {
-            return false;
-        }
-        container = reinterpret_cast<GetContainerFn>(kAddrSettingsGetContainer)(
-            settingsMgr, kClientSettingsTypeInfo);
-        if (!ru::seh::IsPlausibleUserPtr(container)) {
+        container = QuerySettingsContainerSafe(kClientSettingsTypeInfo);
+        if (container == 0u) {
             return false;
         }
         _InterlockedExchange64(

@@ -68,4 +68,8 @@ private:
     alignas(T) unsigned char m_storage[sizeof(T)];
 };
 
+// Trivial destructibility holds unconditionally for all T because ~NoDestruct() is defaulted
+// and storage is a raw byte array.
+static_assert(std::is_trivially_destructible_v<NoDestruct<int>>);
+
 } // namespace ru

@@ -7,14 +7,22 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 namespace ru::seh {
 
+inline constexpr uintptr_t kMinUserAddr = 0x10000ULL;
+inline constexpr uintptr_t kMaxUserAddr = 0x00007FFFFFFEFFFFULL;
+
 // Validates that an address lies in canonical Win64 user-mode virtual address space
 // (above the 64 KiB null guard page and below the kernel boundary).
 constexpr bool IsPlausibleUserPtr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+    return addr >= kMinUserAddr && addr <= kMaxUserAddr;
+}
+
+constexpr bool IsPlausibleUserRange(uintptr_t addr, size_t size) noexcept {
+    return IsPlausibleUserPtr(addr) && size <= (kMaxUserAddr - addr + 1u);
 }
 
 constexpr bool IsPlausibleAlignedPtr(uintptr_t addr, size_t alignment) noexcept {
@@ -49,15 +57,25 @@ bool SafeReadI32(uintptr_t addr, int32_t& out) noexcept;
 bool SafeReadU32(uintptr_t addr, uint32_t& out) noexcept;
 bool SafeReadU64(uintptr_t addr, uint64_t& out) noexcept;
 bool SafeReadF32(uintptr_t addr, float& out) noexcept;
+bool SafeReadF64(uintptr_t addr, double& out) noexcept;
+bool SafeReadBytes(uintptr_t addr, void* dst, size_t size) noexcept;
 bool SafeReadCStr(uintptr_t ptrAddr, const char*& outStr, size_t maxLen = 256u) noexcept;
+bool SafeReadCStrCopy(uintptr_t ptrAddr, char* dst, size_t dstSize) noexcept;
 bool SafeWriteU8(uintptr_t addr, uint8_t val) noexcept;
+
+// SEH-guarded scalar/POD read supporting unaligned addresses safely.
+template <typename T>
+bool ReadFieldSafe(uintptr_t fieldAddr, T& out) noexcept {
+    static_assert(std::is_trivially_copyable_v<T>, "ReadFieldSafe requires trivially copyable types");
+    return SafeReadBytes(fieldAddr, &out, sizeof(T));
+}
 
 // SEH-guarded scalar write for writable runtime objects ONLY (no VirtualProtect fallback).
 // Returns false on access violation so a bad pointer never corrupts read-only data or code.
 template <typename T>
 bool WriteFieldSafeNoProtect(uintptr_t fieldAddr, const T& value) noexcept {
     static_assert(std::is_trivially_copyable_v<T>, "WriteFieldSafeNoProtect requires trivially copyable types");
-    if (!IsPlausibleUserPtr(fieldAddr) || fieldAddr > (0x00007FFFFFFEFFFFULL - sizeof(T))) {
+    if (!IsPlausibleUserRange(fieldAddr, sizeof(T))) {
         return false;
     }
     __try {

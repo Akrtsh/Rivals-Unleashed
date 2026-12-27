@@ -72,6 +72,40 @@ bool InstallMidHook(
     safetyhook::MidHookFn detour,
     const char* label) noexcept;
 
+struct InlineHookSpec {
+    ru::NoDestruct<SafetyHookInline>* slot = nullptr;
+    uintptr_t                         target = 0;
+    uintptr_t                         expectedEnd = 0;
+    const uint8_t*                    sig = nullptr;
+    size_t                            sigLen = 0;
+    void*                             detour = nullptr;
+    const char*                       label = nullptr;
+    bool                              exactEnd = true;
+};
+
+struct MidHookSpec {
+    ru::NoDestruct<SafetyHookMid>* slot = nullptr;
+    uintptr_t                      target = 0;
+    uintptr_t                      funcBegin = 0;
+    uintptr_t                      funcEnd = 0;
+    const uint8_t*                 sig = nullptr;
+    size_t                         sigLen = 0;
+    safetyhook::MidHookFn          detour = nullptr;
+    const char*                    label = nullptr;
+    bool                           exactEnd = true;
+};
+
+struct VtablePatchSpec {
+    uintptr_t   slotAddr = 0;
+    uintptr_t   expectedFunc = 0;
+    void*       newFunc = nullptr;
+    void**      outOrig = nullptr;
+    const char* label = nullptr;
+};
+
+size_t InstallInlineHookTable(const InlineHookSpec* specs, size_t count) noexcept;
+size_t InstallMidHookTable(const MidHookSpec* specs, size_t count) noexcept;
+
 // Stack-only RAII active-call counter guard paired with DrainActiveCalls().
 template <typename CounterT>
 class ScopedActiveCall {
@@ -196,6 +230,21 @@ public:
         size_t expectedLen,
         safetyhook::MidHookFn detour,
         const char* label) noexcept;
+
+    bool AddMidInFunctionVerified(
+        ru::NoDestruct<SafetyHookMid>& slot,
+        uintptr_t target,
+        uintptr_t funcBegin,
+        uintptr_t funcEnd,
+        const uint8_t* expectedBytes,
+        size_t expectedLen,
+        safetyhook::MidHookFn detour,
+        const char* label,
+        bool exactEnd = true) noexcept;
+
+    bool AddInlineTable(const InlineHookSpec* specs, size_t count) noexcept;
+    bool AddMidTable(const MidHookSpec* specs, size_t count) noexcept;
+    bool AddVtablePatchTable(const VtablePatchSpec* specs, size_t count) noexcept;
 
     bool AddVtablePatch(
         uintptr_t slotAddr,

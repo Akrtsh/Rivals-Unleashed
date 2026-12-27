@@ -124,19 +124,13 @@ void HookTransaction::SetDrainCounter(StripedCallCounter* counter, int maxWaitMs
     m_drainMs      = maxWaitMs;
 }
 
-bool HookTransaction::AddInline(
+namespace {
+
+bool CreateAndEnableInlineHook(
     ru::NoDestruct<SafetyHookInline>& slot,
     uintptr_t target,
     void* detour,
     const char* label) noexcept {
-    if (m_count >= kMaxEntries) {
-        ru::log::Error(
-            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
-            m_count,
-            kMaxEntries,
-            label ? label : "<unnamed>");
-        return false;
-    }
     if (target == 0 || detour == nullptr) {
         return false;
     }
@@ -156,6 +150,49 @@ bool HookTransaction::AddInline(
             "HookTransaction: SafetyHookInline enable failed for %s @ 0x%llX.",
             label ? label : "<unnamed>",
             static_cast<unsigned long long>(target));
+        return false;
+    }
+    return true;
+}
+
+bool CreateAndEnableMidHook(
+    ru::NoDestruct<SafetyHookMid>& slot,
+    uintptr_t target,
+    safetyhook::MidHookFn detour,
+    const char* label) noexcept {
+    if (target == 0 || detour == nullptr) {
+        return false;
+    }
+    auto* effectiveDetour = reinterpret_cast<safetyhook::MidHookFn>(
+        ru::events::WrapMidHookIfObserved(target, reinterpret_cast<void*>(detour), label));
+    auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), effectiveDetour);
+    if (!res) {
+        ru::log::Error(
+            "HookTransaction: SafetyHookMid failed for %s @ 0x%llX.",
+            label ? label : "<unnamed>",
+            static_cast<unsigned long long>(target));
+        return false;
+    }
+    slot = std::move(*res);
+    return true;
+}
+
+} // namespace
+
+bool HookTransaction::AddInline(
+    ru::NoDestruct<SafetyHookInline>& slot,
+    uintptr_t target,
+    void* detour,
+    const char* label) noexcept {
+    if (m_count >= kMaxEntries) {
+        ru::log::Error(
+            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
+            m_count,
+            kMaxEntries,
+            label ? label : "<unnamed>");
+        return false;
+    }
+    if (!CreateAndEnableInlineHook(slot, target, detour, label)) {
         return false;
     }
     Entry& e = m_entries[m_count++];
@@ -195,20 +232,9 @@ bool HookTransaction::AddMid(
             label ? label : "<unnamed>");
         return false;
     }
-    if (target == 0 || detour == nullptr) {
+    if (!CreateAndEnableMidHook(slot, target, detour, label)) {
         return false;
     }
-    auto* effectiveDetour = reinterpret_cast<safetyhook::MidHookFn>(
-        ru::events::WrapMidHookIfObserved(target, reinterpret_cast<void*>(detour), label));
-    auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), effectiveDetour);
-    if (!res) {
-        ru::log::Error(
-            "HookTransaction: SafetyHookMid failed for %s @ 0x%llX.",
-            label ? label : "<unnamed>",
-            static_cast<unsigned long long>(target));
-        return false;
-    }
-    slot = std::move(*res);
     Entry& e = m_entries[m_count++];
     e.kind             = Kind::Mid;
     e.slotPtr          = &slot;
@@ -231,40 +257,77 @@ bool HookTransaction::AddMidVerified(
     return AddMid(slot, target, detour, label);
 }
 
+bool HookTransaction::AddMidInFunctionVerified(
+    ru::NoDestruct<SafetyHookMid>& slot,
+    uintptr_t target,
+    uintptr_t funcBegin,
+    uintptr_t funcEnd,
+    const uint8_t* expectedBytes,
+    size_t expectedLen,
+    safetyhook::MidHookFn detour,
+    const char* label,
+    bool exactEnd) noexcept {
+    if (!VerifyFunctionPdataContaining(target, funcBegin, funcEnd, label, exactEnd) ||
+        !VerifyPrologueBytes(target, expectedBytes, expectedLen, label)) {
+        return false;
+    }
+    return AddMid(slot, target, detour, label);
+}
+
+bool HookTransaction::AddInlineTable(const InlineHookSpec* specs, size_t count) noexcept {
+    if (specs == nullptr && count > 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const InlineHookSpec& s = specs[i];
+        if (!s.slot ||
+            !AddInlineVerified(*s.slot, s.target, s.expectedEnd, s.sig, s.sigLen, s.detour, s.label, s.exactEnd)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HookTransaction::AddMidTable(const MidHookSpec* specs, size_t count) noexcept {
+    if (specs == nullptr && count > 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const MidHookSpec& s = specs[i];
+        if (!s.slot ||
+            !AddMidInFunctionVerified(
+                *s.slot, s.target, s.funcBegin, s.funcEnd, s.sig, s.sigLen, s.detour, s.label, s.exactEnd)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HookTransaction::AddVtablePatchTable(const VtablePatchSpec* specs, size_t count) noexcept {
+    if (specs == nullptr && count > 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const VtablePatchSpec& s = specs[i];
+        if (s.expectedFunc != 0u) {
+            if (!AddVtablePatchVerified(s.slotAddr, s.expectedFunc, s.newFunc, s.outOrig, s.label)) {
+                return false;
+            }
+        } else {
+            if (!AddVtablePatch(s.slotAddr, s.newFunc, s.outOrig, s.label)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool HookTransaction::AddVtablePatch(
     uintptr_t slotAddr,
     void* newFunc,
     void** outOrig,
     const char* label) noexcept {
-    if (m_count >= kMaxEntries) {
-        ru::log::Error(
-            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
-            m_count,
-            kMaxEntries,
-            label ? label : "<unnamed>");
-        return false;
-    }
-    if (slotAddr == 0 || newFunc == nullptr) {
-        return false;
-    }
-    void* prev = nullptr;
-    if (!ru::mem::PatchVtableSlot(slotAddr, newFunc, &prev)) {
-        ru::log::Error(
-            "HookTransaction: PatchVtableSlot failed for %s @ 0x%llX.",
-            label ? label : "<unnamed>",
-            static_cast<unsigned long long>(slotAddr));
-        return false;
-    }
-    if (outOrig != nullptr && prev != nullptr && prev != newFunc) {
-        *outOrig = prev;
-    }
-    Entry& e = m_entries[m_count++];
-    e.kind             = Kind::Vtable;
-    e.target           = slotAddr;
-    e.origPtr          = prev;
-    e.label            = label;
-    e.revertOnRollback = (prev != nullptr && prev != newFunc);
-    return true;
+    return AddVtablePatchVerified(slotAddr, 0u, newFunc, outOrig, label);
 }
 
 bool HookTransaction::AddVtablePatchVerified(
@@ -285,7 +348,16 @@ bool HookTransaction::AddVtablePatchVerified(
         return false;
     }
     void* prev = nullptr;
-    if (!ru::mem::PatchVtableSlotVerified(slotAddr, expectedFunc, newFunc, &prev, label)) {
+    const bool ok = (expectedFunc != 0u)
+        ? ru::mem::PatchVtableSlotVerified(slotAddr, expectedFunc, newFunc, &prev, label)
+        : ru::mem::PatchVtableSlot(slotAddr, newFunc, &prev);
+    if (!ok) {
+        if (expectedFunc == 0u) {
+            ru::log::Error(
+                "HookTransaction: PatchVtableSlot failed for %s @ 0x%llX.",
+                label ? label : "<unnamed>",
+                static_cast<unsigned long long>(slotAddr));
+        }
         return false;
     }
     if (outOrig != nullptr && prev != nullptr && prev != newFunc) {
@@ -438,25 +510,7 @@ bool InstallInlineHook(
     uintptr_t target,
     void* detour,
     const char* label) noexcept {
-    if (target == 0 || detour == nullptr) {
-        return false;
-    }
-    auto res = safetyhook::InlineHook::create(
-        reinterpret_cast<void*>(target), detour, safetyhook::InlineHook::StartDisabled);
-    if (!res) {
-        ru::log::Error(
-            "HookTransaction: SafetyHookInline failed for %s @ 0x%llX.",
-            label ? label : "<unnamed>",
-            static_cast<unsigned long long>(target));
-        return false;
-    }
-    slot = std::move(*res);
-    if (const auto enableRes = slot->enable(); !enableRes) {
-        slot->reset();
-        ru::log::Error(
-            "HookTransaction: SafetyHookInline enable failed for %s @ 0x%llX.",
-            label ? label : "<unnamed>",
-            static_cast<unsigned long long>(target));
+    if (!CreateAndEnableInlineHook(slot, target, detour, label)) {
         return false;
     }
     ru::events::NotifyHookInstalled(0u, target, label);
@@ -483,22 +537,43 @@ bool InstallMidHook(
     uintptr_t target,
     safetyhook::MidHookFn detour,
     const char* label) noexcept {
-    if (target == 0 || detour == nullptr) {
+    if (!CreateAndEnableMidHook(slot, target, detour, label)) {
         return false;
     }
-    auto* effectiveDetour = reinterpret_cast<safetyhook::MidHookFn>(
-        ru::events::WrapMidHookIfObserved(target, reinterpret_cast<void*>(detour), label));
-    auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), effectiveDetour);
-    if (!res) {
-        ru::log::Error(
-            "HookTransaction: SafetyHookMid failed for %s @ 0x%llX.",
-            label ? label : "<unnamed>",
-            static_cast<unsigned long long>(target));
-        return false;
-    }
-    slot = std::move(*res);
     ru::events::NotifyHookInstalled(1u, target, label);
     return true;
+}
+
+size_t InstallInlineHookTable(const InlineHookSpec* specs, size_t count) noexcept {
+    if (specs == nullptr || count == 0u) {
+        return 0u;
+    }
+    size_t installed = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        const InlineHookSpec& s = specs[i];
+        if (s.slot &&
+            InstallInlineHookVerified(*s.slot, s.target, s.expectedEnd, s.sig, s.sigLen, s.detour, s.label, s.exactEnd)) {
+            ++installed;
+        }
+    }
+    return installed;
+}
+
+size_t InstallMidHookTable(const MidHookSpec* specs, size_t count) noexcept {
+    if (specs == nullptr || count == 0u) {
+        return 0u;
+    }
+    size_t installed = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        const MidHookSpec& s = specs[i];
+        if (s.slot &&
+            VerifyFunctionPdataContaining(s.target, s.funcBegin, s.funcEnd, s.label, s.exactEnd) &&
+            VerifyPrologueBytes(s.target, s.sig, s.sigLen, s.label) &&
+            InstallMidHook(*s.slot, s.target, s.detour, s.label)) {
+            ++installed;
+        }
+    }
+    return installed;
 }
 
 } // namespace ru::hooks

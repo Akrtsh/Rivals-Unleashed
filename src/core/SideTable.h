@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "core/Locks.h"
+
 #include <windows.h>
 
 #include <atomic>
@@ -26,7 +28,7 @@ public:
         if (m_size.load(std::memory_order_acquire) == 0u) {
             return false;
         }
-        SrwSharedGuard guard(m_lock);
+        ru::SrwSharedLock guard(m_lock);
         auto it = m_map.find(key);
         if (it == m_map.end() || !it->second) {
             return false;
@@ -40,7 +42,7 @@ public:
         if (m_size.load(std::memory_order_acquire) == 0u) {
             return false;
         }
-        SrwExclusiveGuard guard(m_lock);
+        ru::SrwExclusiveLock guard(m_lock);
         auto it = m_map.find(key);
         if (it == m_map.end() || !it->second) {
             return false;
@@ -51,7 +53,7 @@ public:
 
     template <typename Fn>
     void WithOrCreateMut(const Key* key, Fn&& fn) {
-        SrwExclusiveGuard guard(m_lock);
+        ru::SrwExclusiveLock guard(m_lock);
         auto& slot = m_map[key];
         if (!slot) {
             slot = std::make_shared<Value>();
@@ -66,7 +68,7 @@ public:
         }
         std::shared_ptr<Value> removed;
         {
-            SrwExclusiveGuard guard(m_lock);
+            ru::SrwExclusiveLock guard(m_lock);
             auto it = m_map.find(key);
             if (it != m_map.end()) {
                 removed = std::move(it->second);
@@ -82,7 +84,7 @@ public:
         if (m_size.load(std::memory_order_acquire) == 0u) {
             return;
         }
-        SrwSharedGuard guard(m_lock);
+        ru::SrwSharedLock guard(m_lock);
         for (const auto& kv : m_map) {
             if (kv.second) {
                 fn(kv.first, static_cast<const Value&>(*kv.second));
@@ -91,22 +93,6 @@ public:
     }
 
 private:
-    struct SrwSharedGuard {
-        SRWLOCK& lock;
-        explicit SrwSharedGuard(SRWLOCK& l) noexcept : lock(l) { AcquireSRWLockShared(&lock); }
-        ~SrwSharedGuard() noexcept { ReleaseSRWLockShared(&lock); }
-        SrwSharedGuard(const SrwSharedGuard&) = delete;
-        SrwSharedGuard& operator=(const SrwSharedGuard&) = delete;
-    };
-
-    struct SrwExclusiveGuard {
-        SRWLOCK& lock;
-        explicit SrwExclusiveGuard(SRWLOCK& l) noexcept : lock(l) { AcquireSRWLockExclusive(&lock); }
-        ~SrwExclusiveGuard() noexcept { ReleaseSRWLockExclusive(&lock); }
-        SrwExclusiveGuard(const SrwExclusiveGuard&) = delete;
-        SrwExclusiveGuard& operator=(const SrwExclusiveGuard&) = delete;
-    };
-
     mutable SRWLOCK m_lock = SRWLOCK_INIT;
     std::atomic<size_t> m_size{0u};
     std::unordered_map<const Key*, std::shared_ptr<Value>> m_map;
