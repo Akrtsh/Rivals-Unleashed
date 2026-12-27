@@ -80,7 +80,8 @@ constexpr uint32_t  kEntityFlagPendingDestroy = 0x0400U; // Queued for deferred 
 // Verified via ClientEventBroadcasterEntity::onEvent (0x140898DB0) -> getInstance (0x14089A030) -> broadcast (0x140897FE0)
 constexpr uintptr_t kGlobalEventBroadcasterMgr      = 0x141D8F948ULL; // EventBroadcasterManager*
 constexpr uintptr_t kDx11RenderDeviceGlobalPtr      = ru::frostbite::kGlobalDx11DisplayManager;
-constexpr uintptr_t kAddrEventBroadcasterBroadcast  = 0x140897FE0ULL; // .pdata 0x140897FE0..0x140898052
+constexpr uintptr_t kAddrEventBroadcasterBroadcast    = 0x140897FE0ULL; // .pdata 0x140897FE0..0x140898052
+constexpr uintptr_t kAddrEventBroadcasterBroadcastEnd = 0x140898052ULL;
 constexpr uint32_t  kUiAudioAssetHash               = 0xCF9CDE5CU;    // FNV1("Audio/EventBroadcasters/UiEventBroadcaster")
 constexpr uint32_t  kUiSfxMenuOpen                  = 0x6F309B20U;    // UEB[35] -> audio/ui/fe/fe_menu_popupwindowshow_config
 constexpr uint32_t  kUiSfxMenuBack                  = 0x7C80A7CEU;    // UEB[11] -> audio/ui/fe/fe_menu_back_config
@@ -2600,11 +2601,11 @@ void InstallPhotoModeUi() {
     // Verify native Frostbite EventBroadcasterManager::broadcast (0x140897FE0) once for resident UI menu audio
     const bool audioVerified = ru::hooks::VerifyFunctionPdataAndPrologue(
         kAddrEventBroadcasterBroadcast,
-        kAddrEventBroadcasterBroadcast,
+        kAddrEventBroadcasterBroadcastEnd,
         kPrologEventBroadcasterBroadcast,
         sizeof(kPrologEventBroadcasterBroadcast),
         "EventBroadcasterManager::broadcast",
-        false);
+        true);
     g_uiAudioReady.store(audioVerified, std::memory_order_release);
 
     const bool factoryFlagVerified =

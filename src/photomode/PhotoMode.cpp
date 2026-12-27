@@ -81,12 +81,7 @@ constexpr size_t    kOffPopupListKeyboard       = 0x1C0ULL;
 constexpr size_t    kOffPopupListQrCode         = 0x1E8ULL;
 
 // AllDrive world-entry intro widget (ClientUIEnterWorldServerListWidgetEntity in win32/levels/hp2/uienterworldserverlist)
-// and flow LetterBoxUpdater (ClientLetterBoxEntity singleton)
 constexpr uint32_t  kConceptMenu                 = 81u; // InputConceptIdentifiers::ConceptMenu
-constexpr uintptr_t kGlobalLetterBoxUpdater      = 0x141D8B898ULL;
-constexpr uintptr_t kVtableLetterBoxUpdater      = 0x141539290ULL;
-constexpr size_t    kOffLetterBoxCurHeight       = 0x88ULL;
-constexpr size_t    kOffLetterBoxTargetHeight    = 0x8CULL;
 
 constexpr uintptr_t kVtableEnterWorldCreator     = 0x14157B4C0ULL;
 constexpr uintptr_t kExpectedEnterWorldCreator0  = 0x1403CFB90ULL;
@@ -445,7 +440,6 @@ struct SessionSafetySnapshot {
     bool drivingMenuOpen          = false;
     bool inGarage                 = false;
     bool enterWorldIntroActive    = false;
-    bool cinematicLetterBoxActive = false;
     bool allDriveDrivingOk        = true;
 };
 
@@ -509,20 +503,6 @@ bool IsEnterWorldVtableSeh(uintptr_t entityAddr) noexcept {
     }
 }
 
-bool IsCinematicLetterBoxActiveSeh() noexcept {
-    __try {
-        const uintptr_t lb = *reinterpret_cast<const uintptr_t*>(kGlobalLetterBoxUpdater);
-        if (!ru::seh::IsPlausibleUserPtr(lb) || *reinterpret_cast<const uintptr_t*>(lb) != kVtableLetterBoxUpdater) {
-            return false;
-        }
-        const float cur    = *reinterpret_cast<const float*>(lb + kOffLetterBoxCurHeight);
-        const float target = *reinterpret_cast<const float*>(lb + kOffLetterBoxTargetHeight);
-        return (std::isfinite(cur) && cur > 0.001f) || (std::isfinite(target) && target > 0.001f);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool ReadMenuRootStateSeh(bool& outInGarage, bool& outDrivingMenuOpen) noexcept {
     outInGarage        = false;
     outDrivingMenuOpen = false;
@@ -549,8 +529,7 @@ bool ReadMenuRootStateSeh(bool& outInGarage, bool& outDrivingMenuOpen) noexcept 
 
 bool ShouldSuppressMenuConceptInIntro() noexcept {
     const bool introEntityAlive = g_enterWorldIntroActive.load(std::memory_order_acquire);
-    const bool letterBoxActive  = IsCinematicLetterBoxActiveSeh();
-    if (!introEntityAlive && !letterBoxActive) {
+    if (!introEntityAlive) {
         return false;
     }
 
@@ -581,7 +560,7 @@ bool ShouldSuppressMenuConceptInIntro() noexcept {
         return false;
     }
 
-    return introEntityAlive || letterBoxActive;
+    return introEntityAlive;
 }
 
 bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
@@ -615,12 +594,9 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
             if (g_enterWorldIntroActive.load(std::memory_order_acquire)) {
                 ClearEnterWorldEntities();
             }
-            out.enterWorldIntroActive    = false;
-            out.cinematicLetterBoxActive = false;
+            out.enterWorldIntroActive = false;
         } else {
             out.enterWorldIntroActive = g_enterWorldIntroActive.load(std::memory_order_acquire);
-            out.cinematicLetterBoxActive =
-                (!out.inGarage && !out.drivingMenuOpen) && IsCinematicLetterBoxActiveSeh();
         }
 
         // Default true when OnlineManager / AllDriveSM is null so offline/early states never false-fail.
@@ -694,7 +670,7 @@ bool CanEnterPhotoMode() noexcept {
     }
     if (!snap.inGame || !snap.serverReady || !snap.hasPlayerCar ||
         snap.inGarage || snap.drivingMenuOpen ||
-        snap.enterWorldIntroActive || snap.cinematicLetterBoxActive ||
+        snap.enterWorldIntroActive ||
         !snap.allDriveDrivingOk || !IsPhotoModeUiReady() ||
         ru::interp::IsActiveCameraTimelineCutscene() || IsModalPopupActiveSeh() ||
         ru::gameplay::IsScreenFadeActive()) {
@@ -710,7 +686,7 @@ bool IsSessionStillSafeWhileActive() noexcept {
     }
     return snap.inGame && snap.serverReady && snap.hasPlayerCar &&
            !snap.inGarage && !snap.drivingMenuOpen &&
-           !snap.enterWorldIntroActive && !snap.cinematicLetterBoxActive &&
+           !snap.enterWorldIntroActive &&
            snap.allDriveDrivingOk &&
            !ru::interp::IsActiveCameraTimelineCutscene() && !IsModalPopupActiveSeh();
 }

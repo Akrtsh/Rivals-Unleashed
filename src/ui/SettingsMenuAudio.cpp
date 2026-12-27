@@ -19,6 +19,7 @@ namespace ru::ui::detail {
 namespace {
 
 constexpr uintptr_t kAddrUpdateMasterPatchParams      = 0x14075C560ULL; // .pdata 0x14075C560..0x14075C5A6
+constexpr uintptr_t kAddrUpdateMasterPatchParamsEnd   = 0x14075C5A6ULL;
 constexpr uintptr_t kAddrMasterPatchSpeakerChunkBegin = 0x14075C5BAULL; // .pdata 0x14075C5BA..0x14075C65F
 constexpr uintptr_t kAddrMasterPatchSpeakerChunkEnd   = 0x14075C65FULL;
 constexpr uintptr_t kAddrMasterPatchSpeakerHook       = 0x14075C654ULL; // mov rcx, rbx; call [rax+0x18]; movaps xmm6, [rsp+0x30]
@@ -198,11 +199,12 @@ size_t InstallAudioSettingsHooks() {
     const size_t inlineCount = ru::hooks::InstallInlineHookVerified(
         g_updateMasterPatchHook,
         kAddrUpdateMasterPatchParams,
-        kAddrUpdateMasterPatchParams,
+        kAddrUpdateMasterPatchParamsEnd,
         kPrologUpdateMasterPatchParams,
         sizeof(kPrologUpdateMasterPatchParams),
         reinterpret_cast<void*>(&Hooked_UpdateMasterPatchParams),
-        "RaceAudio::updateMasterPatchParams") ? 1u : 0u;
+        "RaceAudio::updateMasterPatchParams",
+        true) ? 1u : 0u;
 
     bool speakerMidOk = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
