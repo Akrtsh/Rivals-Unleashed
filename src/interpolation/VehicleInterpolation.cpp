@@ -24,6 +24,7 @@
 #include "core/Time.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/EngineAddresses.h"
+#include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 #include "interpolation/InterpCommon.h"
 
@@ -37,7 +38,7 @@ constexpr fb::PropertyId kFieldHash_InterpolatedRpm       = static_cast<fb::Prop
 // Frostbite 3 exact 32-bit integer sentinel stored in LinearTransform::trans.w (+0x3C) to mark a
 // transform as already in world space (checked via integer cmp against 0xAFAFAFAF in both
 // FullEntityBus::getTransform @ 0x140240A9A and TransformMultiplierEntity::writeOut @ 0x14022A116).
-constexpr uint32_t kWorldSpaceTransformTag = 0xAFAFAFAFU;
+// kWorldSpaceTransformTag is defined in InterpCommon.h.
 
 // > 20m jump in a single 30 Hz physics tick (> 600 m/s = 2160 km/h) indicates a teleport,
 // respawn, wreck reset, or garage car switch; snap history immediately to prevent streaking.
@@ -450,37 +451,30 @@ void __fastcall hkOnFrameInterpolationUpdate(
     RecordRenderFrameDeltaOncePerFrame(updateInfo.deltaTime);
 
     bool hasValid = false;
-    bool isRep = false;
     bool seededNow = false;
     uint32_t rawBodyTagW = 0;
-    (void)g_vehicleExtra->WithFoundConst(self, [&](const VehicleExtraState& extra) {
+    bool isRep = false;
+    (void)g_vehicleExtra->WithFoundMut(self, [&](VehicleExtraState& extra) {
         hasValid    = extra.hasValidHistory.load(std::memory_order_acquire);
-        isRep       = extra.isReplicated;
         rawBodyTagW = extra.rawBodyTagW;
-    });
-    if (hasValid && isRep && std::isfinite(updateInfo.interpolationFactor)) {
-        (void)g_vehicleExtra->WithFoundMut(self, [&](VehicleExtraState& extra) {
-            hasValid    = extra.hasValidHistory.load(std::memory_order_acquire);
-            isRep       = extra.isReplicated;
-            rawBodyTagW = extra.rawBodyTagW;
-            if (hasValid && extra.isReplicated) {
-                const float clampedT = fb::clamp(updateInfo.interpolationFactor, 0.0f, 1.0f);
-                if (extra.lastInterpFactor >= 0.0f &&
-                    clampedT < extra.lastInterpFactor - 0.05f &&
-                    !extra.postPhysicsSeenSinceWrap) {
-                    // Replicated vehicle skipped postPhysicsSync across a 30 Hz sim boundary (Havok asleep/parked).
-                    // Snap prev = current so stationary replicated vehicles do not oscillate across their last tick.
-                    self->m_vehicleTransformHistory.m_prevPosition           = self->m_vehicleTransformHistory.m_currentPosition;
-                    self->m_vehicleTransformHistory.m_prevOrientation        = self->m_vehicleTransformHistory.m_currentOrientation;
-                    self->m_vehicleBodyTransformHistory.m_prevPosition       = self->m_vehicleBodyTransformHistory.m_currentPosition;
-                    self->m_vehicleBodyTransformHistory.m_prevOrientation    = self->m_vehicleBodyTransformHistory.m_currentOrientation;
-                    self->m_prevRpm                                          = self->m_currentRpm;
-                }
-                extra.lastInterpFactor = clampedT;
-                extra.postPhysicsSeenSinceWrap = false;
+        isRep       = extra.isReplicated;
+        if (hasValid && extra.isReplicated && std::isfinite(updateInfo.interpolationFactor)) {
+            const float clampedT = fb::clamp(updateInfo.interpolationFactor, 0.0f, 1.0f);
+            if (extra.lastInterpFactor >= 0.0f &&
+                clampedT < extra.lastInterpFactor - 0.05f &&
+                !extra.postPhysicsSeenSinceWrap) {
+                // Replicated vehicle skipped postPhysicsSync across a 30 Hz sim boundary (Havok asleep/parked).
+                // Snap prev = current so stationary replicated vehicles do not oscillate across their last tick.
+                self->m_vehicleTransformHistory.m_prevPosition        = self->m_vehicleTransformHistory.m_currentPosition;
+                self->m_vehicleTransformHistory.m_prevOrientation     = self->m_vehicleTransformHistory.m_currentOrientation;
+                self->m_vehicleBodyTransformHistory.m_prevPosition    = self->m_vehicleBodyTransformHistory.m_currentPosition;
+                self->m_vehicleBodyTransformHistory.m_prevOrientation = self->m_vehicleBodyTransformHistory.m_currentOrientation;
+                self->m_prevRpm                                       = self->m_currentRpm;
             }
-        });
-    }
+            extra.lastInterpFactor = clampedT;
+            extra.postPhysicsSeenSinceWrap = false;
+        }
+    });
 
     // If a newly spawned vehicle hits a 0-tick render frame before its first postPhysicsSync,
     // seed history directly from IRaceVehicle so HUD/UI readers of m_interpolatedTransform (+0x13F0)
@@ -1007,13 +1001,11 @@ void OnProjAttachSyncTransformMid(SafetyHookContext& ctx) {
     //   rdx = &creator->ComponentCollection->worldTransform
     // Resolve creator ClientRaceVehicleEntity via [rbx + 0x7F0] WeakToken -> (realptr - 8) -> [+0xA18].
     uintptr_t weakTok = 0ULL;
-    uintptr_t realPtr = 0ULL;
+    uintptr_t creatorEntity = 0ULL;
     uintptr_t creatorVeh = 0ULL;
     if (!ru::seh::SafeReadPtr(ctx.rbx + 0x7F0ULL, weakTok) ||
-        !ru::seh::IsPlausibleUserPtr(weakTok) ||
-        !ru::seh::SafeReadPtr(weakTok, realPtr) ||
-        !ru::seh::IsPlausibleUserPtr(realPtr) ||
-        !ru::seh::SafeReadPtr((realPtr - 8ULL) + 0xA18ULL, creatorVeh) ||
+        !ru::frostbite::ResolveWeakPtrSeh(weakTok, creatorEntity) ||
+        !ru::seh::SafeReadPtr(creatorEntity + 0xA18ULL, creatorVeh) ||
         !ru::seh::IsPlausibleUserPtr(creatorVeh)) {
         return;
     }

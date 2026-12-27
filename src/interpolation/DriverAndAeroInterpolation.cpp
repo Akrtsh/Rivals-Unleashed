@@ -234,15 +234,24 @@ static_assert(offsetof(ClientAnimationComponentLayout, m_highSpeedWingMovement) 
               "Wrong ClientAnimationComponent::m_highSpeedWingMovement offset!");
 
 struct AeroHistoryState {
-    float highSpeedWingMovementPrev             = 0.0f;
-    float highSpeedWingMovementSimplePrev       = 0.0f;
-    float airbrakeMovementPrev                  = 0.0f;
-    float airbrakeMovementSimplePrev            = 0.0f;
-    float airbrakeSimplePlusHighSpeedSimplePrev = 0.0f;
-    float airbrakeSimplePlusHighSpeedPrev       = 0.0f;
-    float airbrakePlusHighSpeedSimplePrev       = 0.0f;
-    float airbrakePlusHighSpeedPrev             = 0.0f;
-    bool initialized                            = false;
+    float prev[8]{};
+    bool initialized = false;
+};
+
+struct AeroChannelDesc {
+    fb::ProxyPropertyWriter<float> ClientAnimationComponentLayout::* prop;
+    float ClientAnimationComponentLayout::* value;
+};
+
+constexpr AeroChannelDesc kAeroChannels[8] = {
+    {&ClientAnimationComponentLayout::m_highSpeedWingMovementProperty,             &ClientAnimationComponentLayout::m_highSpeedWingMovement},
+    {&ClientAnimationComponentLayout::m_highSpeedWingMovementSimpleProperty,       &ClientAnimationComponentLayout::m_highSpeedWingMovementSimple},
+    {&ClientAnimationComponentLayout::m_airbrakeMovementProperty,                  &ClientAnimationComponentLayout::m_airbrakeMovement},
+    {&ClientAnimationComponentLayout::m_airbrakeMovementSimpleProperty,            &ClientAnimationComponentLayout::m_airbrakeMovementSimple},
+    {&ClientAnimationComponentLayout::m_airbrakeSimplePlusHighSpeedSimpleProperty, &ClientAnimationComponentLayout::m_airbrakeSimplePlusHighSpeedSimple},
+    {&ClientAnimationComponentLayout::m_airbrakeSimplePlusHighSpeedProperty,       &ClientAnimationComponentLayout::m_airbrakeSimplePlusHighSpeed},
+    {&ClientAnimationComponentLayout::m_airbrakePlusHighSpeedSimpleProperty,       &ClientAnimationComponentLayout::m_airbrakePlusHighSpeedSimple},
+    {&ClientAnimationComponentLayout::m_airbrakePlusHighSpeedProperty,             &ClientAnimationComponentLayout::m_airbrakePlusHighSpeed},
 };
 
 using AnimOnDeinitFn     = void(__fastcall*)(ClientAnimationComponentLayout* self);
@@ -305,39 +314,12 @@ void ApplyAeroInterpolation(
     float rawFactor,
     bool forceWrite) {
     const float t = fb::clamp(rawFactor, 0.0f, 1.0f);
-
-    WriteFloatPropertyIfChanged(
-        self->m_airbrakeMovementProperty,
-        fb::lerp(st.airbrakeMovementPrev, self->m_airbrakeMovement, t),
-        forceWrite);
-    WriteFloatPropertyIfChanged(
-        self->m_highSpeedWingMovementProperty,
-        fb::lerp(st.highSpeedWingMovementPrev, self->m_highSpeedWingMovement, t),
-        forceWrite);
-    WriteFloatPropertyIfChanged(
-        self->m_airbrakeMovementSimpleProperty,
-        fb::lerp(st.airbrakeMovementSimplePrev, self->m_airbrakeMovementSimple, t),
-        forceWrite);
-    WriteFloatPropertyIfChanged(
-        self->m_highSpeedWingMovementSimpleProperty,
-        fb::lerp(st.highSpeedWingMovementSimplePrev, self->m_highSpeedWingMovementSimple, t),
-        forceWrite);
-    WriteFloatPropertyIfChanged(
-        self->m_airbrakeSimplePlusHighSpeedSimpleProperty,
-        fb::lerp(st.airbrakeSimplePlusHighSpeedSimplePrev, self->m_airbrakeSimplePlusHighSpeedSimple, t),
-        forceWrite);
-    WriteFloatPropertyIfChanged(
-        self->m_airbrakeSimplePlusHighSpeedProperty,
-        fb::lerp(st.airbrakeSimplePlusHighSpeedPrev, self->m_airbrakeSimplePlusHighSpeed, t),
-        forceWrite);
-    WriteFloatPropertyIfChanged(
-        self->m_airbrakePlusHighSpeedSimpleProperty,
-        fb::lerp(st.airbrakePlusHighSpeedSimplePrev, self->m_airbrakePlusHighSpeedSimple, t),
-        forceWrite);
-    WriteFloatPropertyIfChanged(
-        self->m_airbrakePlusHighSpeedProperty,
-        fb::lerp(st.airbrakePlusHighSpeedPrev, self->m_airbrakePlusHighSpeed, t),
-        forceWrite);
+    for (size_t i = 0; i < 8; ++i) {
+        WriteFloatPropertyIfChanged(
+            self->*kAeroChannels[i].prop,
+            fb::lerp(st.prev[i], self->*kAeroChannels[i].value, t),
+            forceWrite);
+    }
 }
 
 void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self) {
@@ -423,14 +405,9 @@ void __fastcall hkAnimOnPostPhysicsUpdateSync(
     g_aeroStates->WithOrCreateMut(self, [&](AeroHistoryState& st) {
         firstTick = !st.initialized;
 
-        st.highSpeedWingMovementPrev             = self->m_highSpeedWingMovement;
-        st.highSpeedWingMovementSimplePrev       = self->m_highSpeedWingMovementSimple;
-        st.airbrakeMovementPrev                  = self->m_airbrakeMovement;
-        st.airbrakeMovementSimplePrev            = self->m_airbrakeMovementSimple;
-        st.airbrakeSimplePlusHighSpeedSimplePrev = self->m_airbrakeSimplePlusHighSpeedSimple;
-        st.airbrakeSimplePlusHighSpeedPrev       = self->m_airbrakeSimplePlusHighSpeed;
-        st.airbrakePlusHighSpeedSimplePrev       = self->m_airbrakePlusHighSpeedSimple;
-        st.airbrakePlusHighSpeedPrev             = self->m_airbrakePlusHighSpeed;
+        for (size_t i = 0; i < 8; ++i) {
+            st.prev[i] = self->*kAeroChannels[i].value;
+        }
 
         const float maxStep = fb::max(0.0f, data.getWingMovementSpeed() * updateInfo.deltaTime);
 
@@ -467,15 +444,10 @@ void __fastcall hkAnimOnPostPhysicsUpdateSync(
             self->m_airbrakePlusHighSpeed, targetAirPlusHigh, maxStep);
 
         if (firstTick) {
-            st.highSpeedWingMovementPrev             = self->m_highSpeedWingMovement;
-            st.highSpeedWingMovementSimplePrev       = self->m_highSpeedWingMovementSimple;
-            st.airbrakeMovementPrev                  = self->m_airbrakeMovement;
-            st.airbrakeMovementSimplePrev            = self->m_airbrakeMovementSimple;
-            st.airbrakeSimplePlusHighSpeedSimplePrev = self->m_airbrakeSimplePlusHighSpeedSimple;
-            st.airbrakeSimplePlusHighSpeedPrev       = self->m_airbrakeSimplePlusHighSpeed;
-            st.airbrakePlusHighSpeedSimplePrev       = self->m_airbrakePlusHighSpeedSimple;
-            st.airbrakePlusHighSpeedPrev             = self->m_airbrakePlusHighSpeed;
-            st.initialized                           = true;
+            for (size_t i = 0; i < 8; ++i) {
+                st.prev[i] = self->*kAeroChannels[i].value;
+            }
+            st.initialized = true;
         }
         localSt = st;
     });
@@ -660,15 +632,10 @@ void SyncActiveAeroHistory(void* animComponent, const float values[8]) noexcept 
     }
     auto* comp = static_cast<ClientAnimationComponentLayout*>(animComponent);
     g_aeroStates->WithOrCreateMut(comp, [&](AeroHistoryState& st) {
-        st.highSpeedWingMovementPrev             = values[0];
-        st.highSpeedWingMovementSimplePrev       = values[1];
-        st.airbrakeMovementPrev                  = values[2];
-        st.airbrakeMovementSimplePrev            = values[3];
-        st.airbrakeSimplePlusHighSpeedSimplePrev = values[4];
-        st.airbrakeSimplePlusHighSpeedPrev       = values[5];
-        st.airbrakePlusHighSpeedSimplePrev       = values[6];
-        st.airbrakePlusHighSpeedPrev             = values[7];
-        st.initialized                           = true;
+        for (size_t i = 0; i < 8; ++i) {
+            st.prev[i] = values[i];
+        }
+        st.initialized = true;
     });
 }
 

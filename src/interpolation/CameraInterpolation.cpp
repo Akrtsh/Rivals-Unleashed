@@ -58,10 +58,7 @@ private:
 static_assert(sizeof(CinebotCameraNative) == 0x670, "Unexpected CinebotCamera size");
 
 struct alignas(16) CinebotInterpState {
-    fb::Quat prevOrientation{};
-    fb::Quat currentOrientation{};
-    fb::Vec3 prevPosition{};
-    fb::Vec3 currentPosition{};
+    PoseHistory pose{};
     fb::Vec3 prevFocusPos{};
     fb::Vec3 currentFocusPos{};
     fb::Vec3 currentSafeTarget{};
@@ -114,6 +111,8 @@ std::atomic<bool>                    g_renderViewSetNearPlaneVerified{false};
 std::atomic<bool>                    g_renderViewSetAspectRatioVerified{false};
 std::atomic<bool>                    g_renderViewCopyAssignVerified{false};
 std::atomic<float>                   g_liveViewportAspect{0.0f};
+std::atomic<uint64_t>                g_lastAspectDims{0};
+std::atomic<uintptr_t>               g_lastAspectView{0};
 std::atomic<uintptr_t>               g_lastPrimaryActiveCamera{0};
 std::atomic<bool>                    g_cameraCutPending{false};
 std::atomic<int64_t>                 g_pmLastFrameQpc{0};
@@ -345,9 +344,6 @@ constexpr uint8_t kSigBuildFrustumAspect[10] = {
 constexpr uint32_t kEvent_CinebotStateStart   = 0x0C9380A2U; // "Start"
 constexpr uint32_t kLink_CinebotCameraTarget  = 0x85DD5EE7U;
 
-constexpr uintptr_t kAddrEntityBusLinkHandleCtor   = 0x14020FCF0ULL;
-constexpr uintptr_t kAddrEntityBusLinkHandleGet    = 0x140214830ULL;
-constexpr uintptr_t kAddrEntityBusLinkHandleDtor   = 0x140210E50ULL;
 constexpr uintptr_t kAddrCinebotTargetLinkTypeInfo = 0x141C82140ULL;
 constexpr uintptr_t kAddrCinebotBusTypeInfo        = 0x141F2AF70ULL;
 
@@ -393,53 +389,27 @@ struct alignas(8) EntityLinkSpec {
 };
 static_assert(sizeof(EntityLinkSpec) == 0x10, "Unexpected EntityLinkSpec size");
 
-void* ResolveCinebotStateTargetInner(void* entityBus, const void* entityData) noexcept {
-    using LinkHandleCtorFn = void*(__fastcall*)(
-        void* outHandle,
-        const void* targetTypeInfo,
-        const EntityLinkSpec* spec,
-        const void* busTypeInfo,
-        void* bus);
-    using LinkHandleGetFn  = void*(__fastcall*)(void* handle, uint8_t createIfMissing);
-    using LinkHandleDtorFn = void(__fastcall*)(void* handle);
-
-    const auto linkCtor = reinterpret_cast<LinkHandleCtorFn>(kAddrEntityBusLinkHandleCtor);
-    const auto linkGet  = reinterpret_cast<LinkHandleGetFn>(kAddrEntityBusLinkHandleGet);
-    const auto linkDtor = reinterpret_cast<LinkHandleDtorFn>(kAddrEntityBusLinkHandleDtor);
-
+void* ResolveCinebotStateTargetSeh(void* entityBus, const void* entityData) noexcept {
     const EntityLinkSpec spec{
         entityData,
         kLink_CinebotCameraTarget,
         0U,
     };
-    // EntityBusLinkHandle writes up to +0x48 (sizeof = 0x50 in 0x140102960 & 0x140105AC0); 0x60 gives 16B slack.
-    alignas(16) uint8_t handleBuf[0x60]{};
-    bool constructed = false;
-    void* target = nullptr;
-
+    void* resolvedTarget = nullptr;
     __try {
-        linkCtor(
-            handleBuf,
+        (void)ru::frostbite::ResolveEntityBusLinkTargetSeh(
+            entityBus,
             reinterpret_cast<const void*>(kAddrCinebotTargetLinkTypeInfo),
             &spec,
             reinterpret_cast<const void*>(kAddrCinebotBusTypeInfo),
-            entityBus);
-        constructed = true;
-        target = linkGet(handleBuf, 0U);
-    } __finally {
-        if (constructed) {
-            linkDtor(handleBuf);
-        }
-    }
-    return target;
-}
-
-void* ResolveCinebotStateTargetSeh(void* entityBus, const void* entityData) noexcept {
-    __try {
-        return ResolveCinebotStateTargetInner(entityBus, entityData);
+            [&resolvedTarget](void* target) noexcept -> bool {
+                resolvedTarget = target;
+                return target != nullptr;
+            });
     } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return nullptr;
     }
+    return resolvedTarget;
 }
 
 bool IsHandleTopActiveOnTargetSeh(uintptr_t targetAddr, uint32_t stateHandleId) noexcept {
@@ -482,15 +452,8 @@ bool IsHandleTopActiveOnTargetSeh(uintptr_t targetAddr, uint32_t stateHandleId) 
             }
 
             const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(targetAddr + 0x38ULL);
-            if (!ru::seh::IsPlausibleUserPtr(weakSlot)) {
-                return false;
-            }
-            const uintptr_t weakToken = *reinterpret_cast<const uintptr_t*>(weakSlot);
-            if (!ru::seh::IsPlausibleUserPtr(weakToken) || weakToken < 8ULL) {
-                return false;
-            }
-            const uintptr_t camEntityAddr = weakToken - 8ULL;
-            if (!ru::seh::IsPlausibleUserPtr(camEntityAddr) ||
+            uintptr_t camEntityAddr = 0;
+            if (!ru::frostbite::ResolveWeakPtrSeh(weakSlot, camEntityAddr) ||
                 *reinterpret_cast<const uintptr_t*>(camEntityAddr) != kVtableCinebotCameraEntity) {
                 return false;
             }
@@ -781,7 +744,13 @@ void SyncClientCameraViewAspectSeh(void* viewPtr) noexcept {
         }
         const float aspect = fb::clamp(rawAspect, 0.5f, 6.0f);
         g_liveViewportAspect.store(aspect, std::memory_order_release);
-        if (g_renderViewSetAspectRatioVerified.load(std::memory_order_acquire)) {
+        const uint64_t dims = (static_cast<uint64_t>(width) << 32) | static_cast<uint64_t>(height);
+        const auto viewAddr = reinterpret_cast<uintptr_t>(viewPtr);
+        if (g_renderViewSetAspectRatioVerified.load(std::memory_order_acquire) &&
+            (g_lastAspectDims.load(std::memory_order_acquire) != dims ||
+             g_lastAspectView.load(std::memory_order_acquire) != viewAddr)) {
+            g_lastAspectDims.store(dims, std::memory_order_release);
+            g_lastAspectView.store(viewAddr, std::memory_order_release);
             auto* renderView = reinterpret_cast<uint8_t*>(viewPtr) + kOffClientCameraViewRenderView;
             (void)reinterpret_cast<SetAspectFn>(kAddrRenderViewSetAspectRatio)(renderView, aspect);
         }
@@ -910,9 +879,11 @@ void __fastcall Hooked_ClientCameraView_PostFrameUpdate(
         }
     }
 
-    const bool cutsceneActive = IsViewActiveCameraTimelineCutsceneSeh(view);
-    const float pmNear = cutsceneActive ? 0.0f : g_activePhotoModeNearPlane.load(std::memory_order_acquire);
-    if (pmNear > 0.0f && std::isfinite(pmNear)) {
+    const float rawPmNear = g_activePhotoModeNearPlane.load(std::memory_order_acquire);
+    const float pmNear = (rawPmNear > 0.0f && std::isfinite(rawPmNear) && !IsViewActiveCameraTimelineCutsceneSeh(view))
+                             ? rawPmNear
+                             : 0.0f;
+    if (pmNear > 0.0f) {
         ApplyRenderViewNearPlaneSeh(view, pmNear, /*saveOriginal=*/true);
     } else if (g_hasSavedNearPlane) {
         const float restoreNear = g_savedNearPlane;
@@ -1091,8 +1062,9 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
         if (snap.hasValidShot) {
             const float rawFactor = std::isfinite(info.interpolationFactor) ? info.interpolationFactor : 1.0f;
             const float t = fb::clamp(rawFactor, 0.0f, 1.0f);
-            const fb::Vec3 interpPos = fb::LerpVec3(snap.prevPosition, snap.currentPosition, t);
-            const fb::Quat interpRot = fb::slerp(snap.prevOrientation, snap.currentOrientation, t);
+            fb::Vec3 interpPos{};
+            fb::Quat interpRot{};
+            snap.pose.Eval(t, interpPos, interpRot);
             const fb::LinearTransform interpTransform(interpRot, interpPos);
             const float interpFov = fb::lerp(snap.prevFov, snap.currentFov, t);
             if (fb::IsFiniteLinearTransform(interpTransform)) {
@@ -1141,7 +1113,7 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
             pubIsExternalDriving = snap.currentIsExternalDriving;
             if (snap.currentHasFocusPos && fb::IsFiniteVec3(snap.currentFocusPos)) {
                 pubFocusWorld = snap.currentFocusPos;
-                const float distSq = fb::DistanceSqVec3(pubFocusWorld, snap.currentPosition);
+                const float distSq = fb::DistanceSqVec3(pubFocusWorld, snap.pose.currPos);
                 if (std::isfinite(distSq) && distSq > 1e-4f) {
                     pubFocusDist = std::sqrt(distSq);
                     hasPubFocus  = true;
@@ -1266,11 +1238,11 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
             !st.hasValidShot ||
             st.cameraCut ||
             isZeroTickCut ||
-            (fb::DistanceSqVec3(newT.trans, st.currentPosition) > kTeleportThresholdSq);
+            (fb::DistanceSqVec3(newT.trans, st.pose.currPos) > kTeleportThresholdSq);
         const bool isOrientationSnap =
             st.hasValidShot &&
             !isHardCut &&
-            (std::fabs(fb::dot(st.currentOrientation, newRot)) < kOrientationSnapDotThreshold);
+            (std::fabs(fb::dot(st.pose.currRot, newRot)) < kOrientationSnapDotThreshold);
         const bool isDiscontinuous = isHardCut || isOrientationSnap;
 
         // On a pure orientation snap (Look Back press/release) attached to a moving vehicle, freezing
@@ -1301,8 +1273,8 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
                       shotFocusPos.z - targetDelta.z)
                 : shotFocusPos;
 
-            st.prevPosition = shiftedPrevPos;
-            st.currentPosition = newT.trans;
+            st.pose.prevPos = shiftedPrevPos;
+            st.pose.currPos = newT.trans;
             st.prevFocusPos = shiftedPrevFocus;
             st.currentFocusPos = shotFocusPos;
             st.prevHasFocusPos = shotHasFocusPos;
@@ -1310,8 +1282,9 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
             st.currentSafeTarget = shot.safeTarget;
             st.hasSafeTarget = true;
             st.currentIsExternalDriving = shot.safeTargetValid;
-            st.prevOrientation = newRot;
-            st.currentOrientation = newRot;
+            st.pose.prevRot = newRot;
+            st.pose.currRot = newRot;
+            st.pose.valid = true;
             st.prevFov = shot.fov;
             st.currentFov = shot.fov;
             st.prevTargetDist = shotTargetDist;
@@ -1322,8 +1295,8 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
                 immediateTransform.trans = shiftedPrevPos;
             }
         } else if (isDiscontinuous) {
-            st.prevPosition = newT.trans;
-            st.currentPosition = newT.trans;
+            st.pose.prevPos = newT.trans;
+            st.pose.currPos = newT.trans;
             st.prevFocusPos = shotFocusPos;
             st.currentFocusPos = shotFocusPos;
             st.prevHasFocusPos = shotHasFocusPos;
@@ -1331,8 +1304,9 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
             st.currentSafeTarget = shotHasSafeTarget ? shot.safeTarget : fb::Vec3{};
             st.hasSafeTarget = shotHasSafeTarget;
             st.currentIsExternalDriving = shot.safeTargetValid;
-            st.prevOrientation = newRot;
-            st.currentOrientation = newRot;
+            st.pose.prevRot = newRot;
+            st.pose.currRot = newRot;
+            st.pose.valid = true;
             st.prevFov = shot.fov;
             st.currentFov = shot.fov;
             st.prevTargetDist = shotTargetDist;
@@ -1340,8 +1314,8 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
             st.cameraCut = false;
             st.hasValidShot = true;
         } else {
-            st.prevPosition = st.currentPosition;
-            st.currentPosition = newT.trans;
+            st.pose.prevPos = st.pose.currPos;
+            st.pose.currPos = newT.trans;
             st.prevFocusPos = st.currentFocusPos;
             st.currentFocusPos = shotFocusPos;
             st.prevHasFocusPos = st.currentHasFocusPos;
@@ -1349,8 +1323,9 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
             st.currentSafeTarget = shotHasSafeTarget ? shot.safeTarget : fb::Vec3{};
             st.hasSafeTarget = shotHasSafeTarget;
             st.currentIsExternalDriving = shot.safeTargetValid;
-            st.prevOrientation = st.currentOrientation;
-            st.currentOrientation = newRot;
+            st.pose.prevRot = st.pose.currRot;
+            st.pose.currRot = newRot;
+            st.pose.valid = true;
             st.prevFov = st.currentFov;
             st.currentFov = shot.fov;
             st.prevTargetDist = st.currentTargetDist;
@@ -1380,24 +1355,23 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
     }
 }
 
-void OnBouncePitchAlphaMid(SafetyHookContext& ctx) {
+template <auto XmmMember, bool PreserveIfNonFinite = false>
+void OnClampXmmUnitMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
-    // Clamp landing-bounce alpha = lerp(0.05, 1.0, t) * (dt * 60.0) <= 1.0f so 30 Hz
-    // PostSimUpdate never produces alpha = 1.98 and negative (1 - alpha) overshoot.
-    const float alpha = ctx.xmm0.f32[0];
-    if (std::isfinite(alpha)) {
-        ctx.xmm0.f32[0] = (std::clamp)(alpha, 0.0f, 1.0f);
+    float& lane = (ctx.*XmmMember).f32[0];
+    if (std::isfinite(lane)) {
+        lane = (std::clamp)(lane, 0.0f, 1.0f);
+    } else if constexpr (!PreserveIfNonFinite) {
+        lane = 0.0f;
     }
 }
 
-void OnImpactShakeDecayMid(SafetyHookContext& ctx) {
+template <uintptr_t ResumeAddr>
+void OnExtDriveMul2DtMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
-    // Clamp decay = 1.0 - dt * DropOffFactor * 60.0 >= 0.0f so DropOffFactor > 0.505 never
-    // flips impact shake intensity negative at 30 Hz.
-    const float decay = ctx.xmm7.f32[0];
-    if (std::isfinite(decay)) {
-        ctx.xmm7.f32[0] = (std::clamp)(decay, 0.0f, 1.0f);
-    }
+    // Replace dt * 60.0f with constant 2.0f for 30 Hz 1.0x parity.
+    ctx.xmm0.f32[0] *= 2.0f;
+    ctx.rip          = ResumeAddr;
 }
 
 void OnHighSpeedShakeClampMid(SafetyHookContext& ctx) {
@@ -1443,12 +1417,6 @@ void OnTorusTransposerDtMid(SafetyHookContext& ctx) {
     }
 }
 
-void OnExtDriveAlphaClampMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
-    const float alpha = ctx.xmm0.f32[0];
-    ctx.xmm0.f32[0]   = std::isfinite(alpha) ? (std::clamp)(alpha, 0.0f, 1.0f) : 0.0f;
-}
-
 void OnExtDriveSpringClampMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     float pos = 0.0f;
@@ -1467,13 +1435,6 @@ void OnExtDriveCollDtMid(SafetyHookContext& ctx) {
     ctx.xmm0.f32[0] = 1.0f / 30.0f;
 }
 
-void OnExtDriveBrakeDiveMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
-    // Pitch/gradient Site A: replace dt * 60.0f with constant 2.0f (exact 30 Hz 1.0x parity).
-    ctx.xmm0.f32[0] *= 2.0f;
-    ctx.rip          = kAddrExtDriveBrakeResume;
-}
-
 void OnExtDriveGradSmoothMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     // Pitch/gradient Site B: replace quadratic 360 * dt^2 (inverts on hitches > 52.7 ms, freezes 100x in
@@ -1486,13 +1447,6 @@ void OnExtDriveGradSmoothMid(SafetyHookContext& ctx) {
         ctx.xmm3.f32[0] = 0.0f;
     }
     ctx.rip = kAddrExtDriveGradResume;
-}
-
-void OnExtDriveBounceTargetMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
-    // Pitch/gradient Site C: replace dt * 60.0f with constant 2.0f (exact 30 Hz 1.0x parity).
-    ctx.xmm0.f32[0] *= 2.0f;
-    ctx.rip          = kAddrExtDriveBounceTargetResume;
 }
 
 void OnGameplayShakeEpsMid(SafetyHookContext& ctx) {
@@ -1509,20 +1463,6 @@ void OnGameplayShakeLoopSubDtMid(SafetyHookContext& ctx) {
     if (std::isfinite(rem) && rem > 0.0f) {
         ctx.xmm6.f32[0] = (std::min)(rem, 1.0f / 60.0f);
     }
-}
-
-void OnExtDriveLerp72Mid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
-    // Clamp dt * 7.2f to [0, 1] to prevent inversion on hitches > 139 ms.
-    const float a = ctx.xmm4.f32[0];
-    ctx.xmm4.f32[0] = std::isfinite(a) ? (std::clamp)(a, 0.0f, 1.0f) : 0.0f;
-}
-
-void OnExtDriveLerp60Mid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
-    // Clamp dt * 6.0f to [0, 1] to prevent inversion on hitches > 167 ms.
-    const float a = ctx.xmm7.f32[0];
-    ctx.xmm7.f32[0] = std::isfinite(a) ? (std::clamp)(a, 0.0f, 1.0f) : 0.0f;
 }
 
 void OnCinebotDamperDivGuardMid(SafetyHookContext& ctx) {
@@ -1664,22 +1604,22 @@ void InstallCameraShakeFixes() {
     };
 
     const ru::hooks::MidHookSpec kSingleSpecs[] = {
-        {&g_bouncePitchClampHook, kAddrBouncePitchAlphaSite, kAddrBouncePitchChunkStart, kAddrBouncePitchChunkEnd, kSigBouncePitchAlpha, sizeof(kSigBouncePitchAlpha), &OnBouncePitchAlphaMid, "updatePitchAndGradient bounce clamp", true},
-        {&g_impactShakeClampHook, kAddrImpactShakeDecaySite, kAddrImpactShakeStart, kAddrImpactShakeEnd, kSigImpactShakeDecay, sizeof(kSigImpactShakeDecay), &OnImpactShakeDecayMid, "applyImpactShake decay clamp", true},
+        {&g_bouncePitchClampHook, kAddrBouncePitchAlphaSite, kAddrBouncePitchChunkStart, kAddrBouncePitchChunkEnd, kSigBouncePitchAlpha, sizeof(kSigBouncePitchAlpha), &OnClampXmmUnitMid<&SafetyHookContext::xmm0, true>, "updatePitchAndGradient bounce clamp", true},
+        {&g_impactShakeClampHook, kAddrImpactShakeDecaySite, kAddrImpactShakeStart, kAddrImpactShakeEnd, kSigImpactShakeDecay, sizeof(kSigImpactShakeDecay), &OnClampXmmUnitMid<&SafetyHookContext::xmm7, true>, "applyImpactShake decay clamp", true},
         {&g_highSpeedShakeClampHook, kAddrHighSpeedShakeClampSite, kAddrHighSpeedShakeChunkStart, kAddrHighSpeedShakeChunkEnd, kSigHighSpeedShakeClamp, sizeof(kSigHighSpeedShakeClamp), &OnHighSpeedShakeClampMid, "HighSpeedCameraShake clamp", true},
         {&g_gameplayShakeSignVelHook, kAddrGameplayShakeSignVelSite, kAddrGameplayShakeStepStart, kAddrGameplayShakeStepEnd, kSigGameplayShakeSignVel, sizeof(kSigGameplayShakeSignVel), &OnGameplayShakeSignVelMid, "CameraGameplayShake sign_vel", true},
         {&g_torusTransposerDtHook, kAddrTorusTransposerDtSite, kAddrTorusTransposerStart, kAddrTorusTransposerEnd, kSigTorusTransposerDt, sizeof(kSigTorusTransposerDt), &OnTorusTransposerDtMid, "TorusTransposerEntity dt", true},
-        {&g_extDriveLerpClampHook, kAddrExtDriveLerpSite, kAddrExtDriveSpringChunkStart, kAddrExtDriveSpringChunkEnd, kSigExtDriveLerp, sizeof(kSigExtDriveLerp), &OnExtDriveAlphaClampMid, "ExternalDriving spring lerp clamp", true},
+        {&g_extDriveLerpClampHook, kAddrExtDriveLerpSite, kAddrExtDriveSpringChunkStart, kAddrExtDriveSpringChunkEnd, kSigExtDriveLerp, sizeof(kSigExtDriveLerp), &OnClampXmmUnitMid<&SafetyHookContext::xmm0, false>, "ExternalDriving spring lerp clamp", true},
         {&g_extDriveSpringClampHook, kAddrExtDriveSpringClampSite, kAddrExtDriveSpringChunkStart, kAddrExtDriveSpringChunkEnd, kSigExtDriveSpringClamp, sizeof(kSigExtDriveSpringClamp), &OnExtDriveSpringClampMid, "ExternalDriving spring +/-8m clamp", true},
-        {&g_extDriveFovLerpClampHook, kAddrExtDriveFovLerpSite, kAddrExtDriveFovStart, kAddrExtDriveFovEnd, kSigExtDriveFovLerp, sizeof(kSigExtDriveFovLerp), &OnExtDriveAlphaClampMid, "ExternalDriving FOV lerp clamp", true},
+        {&g_extDriveFovLerpClampHook, kAddrExtDriveFovLerpSite, kAddrExtDriveFovStart, kAddrExtDriveFovEnd, kSigExtDriveFovLerp, sizeof(kSigExtDriveFovLerp), &OnClampXmmUnitMid<&SafetyHookContext::xmm0, false>, "ExternalDriving FOV lerp clamp", true},
         {&g_extDriveCollDtHook, kAddrExtDriveCollDtSite, kAddrExtDriveCollChunkStart, kAddrExtDriveCollChunkEnd, kSigExtDriveCollDt, sizeof(kSigExtDriveCollDt), &OnExtDriveCollDtMid, "ExternalDriving onCollisionImpulse dt", true},
-        {&g_extDriveBrakeDiveHook, kAddrExtDriveBrakeSite, kAddrExtDriveBrakeChunkStart, kAddrExtDriveBrakeChunkEnd, kSigExtDriveBrakeDive, sizeof(kSigExtDriveBrakeDive), &OnExtDriveBrakeDiveMid, "ExternalDriving brake dive", true},
+        {&g_extDriveBrakeDiveHook, kAddrExtDriveBrakeSite, kAddrExtDriveBrakeChunkStart, kAddrExtDriveBrakeChunkEnd, kSigExtDriveBrakeDive, sizeof(kSigExtDriveBrakeDive), &OnExtDriveMul2DtMid<kAddrExtDriveBrakeResume>, "ExternalDriving brake dive", true},
         {&g_extDriveGradSmoothHook, kAddrExtDriveGradSite, kAddrExtDriveGradChunkStart, kAddrExtDriveGradChunkEnd, kSigExtDriveGradSmooth, sizeof(kSigExtDriveGradSmooth), &OnExtDriveGradSmoothMid, "ExternalDriving gradient smoother", true},
-        {&g_extDriveBounceTargetHook, kAddrExtDriveBounceTargetSite, kAddrBouncePitchChunkStart, kAddrBouncePitchChunkEnd, kSigExtDriveBounceTarget, sizeof(kSigExtDriveBounceTarget), &OnExtDriveBounceTargetMid, "ExternalDriving bounce target", true},
+        {&g_extDriveBounceTargetHook, kAddrExtDriveBounceTargetSite, kAddrBouncePitchChunkStart, kAddrBouncePitchChunkEnd, kSigExtDriveBounceTarget, sizeof(kSigExtDriveBounceTarget), &OnExtDriveMul2DtMid<kAddrExtDriveBounceTargetResume>, "ExternalDriving bounce target", true},
         {&g_gameplayShakeEpsHook, kAddrGameplayShakeEpsSite, kAddrGameplayShakeEpsStart, kAddrGameplayShakeEpsEnd, kSigGameplayShakeEps, sizeof(kSigGameplayShakeEps), &OnGameplayShakeEpsMid, "CameraGameplayShake eps", true},
         {&g_gameplayShakeLoopHook, kAddrGameplayShakeLoopSite, kAddrGameplayShakeLoopStart, kAddrGameplayShakeLoopEnd, kSigGameplayShakeLoop, sizeof(kSigGameplayShakeLoop), &OnGameplayShakeLoopSubDtMid, "CameraGameplayShake subDt", true},
-        {&g_extDriveLerp72Hook, kAddrExtDriveLerp72Site, kAddrExtDriveCamUpdStart, kAddrExtDriveCamUpdEnd, kSigExtDriveLerp72, sizeof(kSigExtDriveLerp72), &OnExtDriveLerp72Mid, "ExternalDriving lerp7.2 clamp", true},
-        {&g_extDriveLerp60Hook, kAddrExtDriveLerp60Site, kAddrExtDriveSubStart, kAddrExtDriveSubEnd, kSigExtDriveLerp60, sizeof(kSigExtDriveLerp60), &OnExtDriveLerp60Mid, "ExternalDriving lerp6.0 clamp", true},
+        {&g_extDriveLerp72Hook, kAddrExtDriveLerp72Site, kAddrExtDriveCamUpdStart, kAddrExtDriveCamUpdEnd, kSigExtDriveLerp72, sizeof(kSigExtDriveLerp72), &OnClampXmmUnitMid<&SafetyHookContext::xmm4, false>, "ExternalDriving lerp7.2 clamp", true},
+        {&g_extDriveLerp60Hook, kAddrExtDriveLerp60Site, kAddrExtDriveSubStart, kAddrExtDriveSubEnd, kSigExtDriveLerp60, sizeof(kSigExtDriveLerp60), &OnClampXmmUnitMid<&SafetyHookContext::xmm7, false>, "ExternalDriving lerp6.0 clamp", true},
         {&g_cinebotDamperDivGuardHook, kAddrCinebotDamperDivSite, kAddrCinebotDamperStart, kAddrCinebotDamperEnd, kSigCinebotDamperDiv, sizeof(kSigCinebotDamperDiv), &OnCinebotDamperDivGuardMid, "CinebotDamper zero-dt guard", true},
         {&g_camFovDivGuardHook, kAddrCamFovDivSite, kAddrCamFovDivStart, kAddrCamFovDivEnd, kSigCamFovDiv, sizeof(kSigCamFovDiv), &OnCamFovDivGuardMid, "CameraFovController zero-duration guard", true},
         {&g_camCloudClampHook, kAddrCamCloudClampSite, kAddrCamCloudChunkStart, kAddrCamCloudChunkEnd, kSigCamCloudClamp, sizeof(kSigCamCloudClamp), &OnCamCloudClampMid, "CameraCloudController 0.033f clamp", true},
@@ -1903,10 +1843,10 @@ bool TryEvaluateInterpolatedCameraTransform(
             if (!st.useFrameInterpolation || !st.hasValidShot) {
                 return;
             }
-            prevPos   = st.prevPosition;
-            currPos   = st.currentPosition;
-            prevRot   = st.prevOrientation;
-            currRot   = st.currentOrientation;
+            prevPos   = st.pose.prevPos;
+            currPos   = st.pose.currPos;
+            prevRot   = st.pose.prevRot;
+            currRot   = st.pose.currRot;
             hasInterp = true;
         });
     if (!hasInterp) {

@@ -1495,7 +1495,8 @@ void __fastcall Hooked_ContactTrailManager_AddTrailPoint(
 
     ContactTrailNativeSlot* nativeSlot = nullptr;
     size_t slotIdx = 0;
-    if (!pt || !IsContactTrailPointFinite(*pt) || !TryGetContactTrailSlot(mgr, handle, nativeSlot, slotIdx)) {
+    if (!ru::frostbite::IsVisualFrameInterpolationEnabled() ||
+        !pt || !IsContactTrailPointFinite(*pt) || !TryGetContactTrailSlot(mgr, handle, nativeSlot, slotIdx)) {
         callOrig(pt, isLocalPlayer);
         return;
     }
@@ -1514,15 +1515,6 @@ void __fastcall Hooked_ContactTrailManager_AddTrailPoint(
 
     PopTempTrailHead(st, ribbon);
 
-    auto storeSlotState = [&]() {
-        (void)g_contactTrailMgrStates->WithFoundMut(mgr, [&](ContactTrailManagerState& mgrState) {
-            ContactTrailSlotInterp& slot = mgrState.slots[slotIdx];
-            if (slot.handle == handle && slot.ribbon == ribbon) {
-                slot = st;
-            }
-        });
-    };
-
     uintptr_t ptsBegin = 0, vertsBegin = 0;
     size_t ptCount = 0, vertCount = 0;
     const bool hasRibbonCounts = TryGetRibbonCounts(ribbon, ptsBegin, ptCount, vertsBegin, vertCount);
@@ -1531,13 +1523,18 @@ void __fastcall Hooked_ContactTrailManager_AddTrailPoint(
     // first interpolated segment (including material-transition bridge pushes).
     if (!st.hasCommitted || !hasRibbonCounts || ptCount == 0u) {
         callOrig(pt, isLocalPlayer);
-        st.prevPt                    = *pt;
-        st.isLocalPlayer             = (isLocalPlayer != 0u);
-        st.hasCommitted              = true;
-        st.hasPending                = false;
-        st.pushedThisTick            = false;
-        st.hasSeenPostFrameAfterPush = false;
-        storeSlotState();
+        (void)g_contactTrailMgrStates->WithFoundMut(mgr, [&](ContactTrailManagerState& mgrState) {
+            ContactTrailSlotInterp& slot = mgrState.slots[slotIdx];
+            if (slot.handle == handle && slot.ribbon == ribbon) {
+                slot.prevPt                    = *pt;
+                slot.isLocalPlayer             = (isLocalPlayer != 0u);
+                slot.hasCommitted              = true;
+                slot.hasPending                = false;
+                slot.tempHeadActive            = false;
+                slot.pushedThisTick            = false;
+                slot.hasSeenPostFrameAfterPush = false;
+            }
+        });
         return;
     }
 
@@ -1554,25 +1551,36 @@ void __fastcall Hooked_ContactTrailManager_AddTrailPoint(
     constexpr float kSkidTeleportDistSq = 400.0f;
     if (st.prevPt.transform.trans.distanceSq(pt->transform.trans) > kSkidTeleportDistSq) {
         callOrig(pt, isLocalPlayer);
-        st.prevPt                    = *pt;
-        st.isLocalPlayer             = (isLocalPlayer != 0u);
-        st.hasPending                = false;
-        st.pushedThisTick            = false;
-        st.hasSeenPostFrameAfterPush = false;
-        storeSlotState();
+        (void)g_contactTrailMgrStates->WithFoundMut(mgr, [&](ContactTrailManagerState& mgrState) {
+            ContactTrailSlotInterp& slot = mgrState.slots[slotIdx];
+            if (slot.handle == handle && slot.ribbon == ribbon) {
+                slot.prevPt                    = *pt;
+                slot.isLocalPlayer             = (isLocalPlayer != 0u);
+                slot.hasPending                = false;
+                slot.tempHeadActive            = false;
+                slot.pushedThisTick            = false;
+                slot.hasSeenPostFrameAfterPush = false;
+            }
+        });
         return;
     }
 
     // Keep the native trail alive (matching 0x140750992 `slot->age = 0.0f`) while holding tick-N
     // as the interpolation target for UpdatePass_PostFrame.
-    nativeSlot->age              = 0.0f;
-    st.currPt                    = *pt;
-    st.isLocalPlayer             = (isLocalPlayer != 0u);
-    st.hasPending                = true;
-    st.pushedThisTick            = true;
-    st.hasSeenPostFrameAfterPush = false;
-    st.lastInterpT               = 0.0f;
-    storeSlotState();
+    nativeSlot->age = 0.0f;
+    (void)g_contactTrailMgrStates->WithFoundMut(mgr, [&](ContactTrailManagerState& mgrState) {
+        ContactTrailSlotInterp& slot = mgrState.slots[slotIdx];
+        if (slot.handle == handle && slot.ribbon == ribbon) {
+            slot.prevPt                    = st.prevPt;
+            slot.currPt                    = *pt;
+            slot.isLocalPlayer             = (isLocalPlayer != 0u);
+            slot.hasPending                = true;
+            slot.tempHeadActive            = false;
+            slot.pushedThisTick            = true;
+            slot.hasSeenPostFrameAfterPush = false;
+            slot.lastInterpT               = 0.0f;
+        }
+    });
 }
 
 void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noexcept {
@@ -1667,7 +1675,10 @@ void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noe
             (void)g_contactTrailMgrStates->WithFoundMut(mgr, [&](ContactTrailManagerState& mgrState) {
                 ContactTrailSlotInterp& slot = mgrState.slots[i];
                 if (slot.handle == st.handle && slot.ribbon == st.ribbon) {
-                    slot = st;
+                    slot.prevPt                    = st.currPt;
+                    slot.hasPending                = false;
+                    slot.hasSeenPostFrameAfterPush = false;
+                    slot.tempHeadActive            = st.tempHeadActive;
                 }
             });
             continue;
@@ -1690,7 +1701,17 @@ void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noe
         (void)g_contactTrailMgrStates->WithFoundMut(mgr, [&](ContactTrailManagerState& mgrState) {
             ContactTrailSlotInterp& slot = mgrState.slots[i];
             if (slot.handle == st.handle && slot.ribbon == st.ribbon) {
-                slot = st;
+                slot.pushedThisTick            = false;
+                slot.hasSeenPostFrameAfterPush = true;
+                slot.lastInterpT               = t;
+                slot.tempHeadActive            = st.tempHeadActive;
+                if (st.tempHeadActive) {
+                    slot.savedPointCount = st.savedPointCount;
+                    slot.savedVertCount  = st.savedVertCount;
+                    slot.savedAccumLen   = st.savedAccumLen;
+                    std::memcpy(slot.savedAabbMin, st.savedAabbMin, sizeof(slot.savedAabbMin));
+                    std::memcpy(slot.savedAabbMax, st.savedAabbMax, sizeof(slot.savedAabbMax));
+                }
             }
         });
     }
@@ -1702,6 +1723,7 @@ void __fastcall Hooked_ContactTrailUpdater_Update(void* self, const fb::UpdateIn
         orig(self, info);
     }
     if (!info || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(self)) ||
+        !ru::frostbite::IsVisualFrameInterpolationEnabled() ||
         ru::state::IsSimulationPaused() || info->deltaTime <= 1e-6f) {
         return;
     }

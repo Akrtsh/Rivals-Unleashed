@@ -13,6 +13,7 @@
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/EngineAddresses.h"
 #include "frostbite/HavokPhysicsFix.h"
+#include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 #include "interpolation/CameraInterpolation.h"
 #include "interpolation/InterpCommon.h"
@@ -374,7 +375,6 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
 // ============================================================================
 
 constexpr int32_t kFieldHash_InterpolatedOut = 0x1DD6C2C8;
-constexpr uint32_t kWorldSpaceTransformTag = 0xAFAFAFAFU;
 
 struct alignas(16) TransformMultiplierEntityDataNative {
     char m_entityDataBase[0x18];   // 0x00..0x18 (GameObjectData / EntityData)
@@ -406,26 +406,18 @@ static_assert(sizeof(TransformMultiplierNative) == 0x58, "Unexpected native Tran
 struct alignas(16) TransformMulInterpState {
     fb::PropertyWriter<fb::LinearTransform> interpolatedOut{};
     fb::LinearTransform outCache{fb::LinearTransform::Identity};
-    fb::Quat prevOrientation{};
-    fb::Quat currentOrientation{};
-    fb::Vec3 prevPosition{};
-    fb::Vec3 currentPosition{};
+    PoseHistory pose{};
     fb::Updater* registeredUpdater = nullptr;
     std::atomic<bool> registeredInUpdater{false};
     bool optedIn = false;
-    bool hasValidHistory = false;
 
     void ResetForCreate() noexcept {
         interpolatedOut = fb::PropertyWriter<fb::LinearTransform>{};
         outCache = fb::LinearTransform(fb::LinearTransform::Identity);
-        prevOrientation = fb::Quat{};
-        currentOrientation = fb::Quat{};
-        prevPosition = fb::Vec3{};
-        currentPosition = fb::Vec3{};
+        pose.Reset();
         registeredUpdater = nullptr;
         registeredInUpdater.store(false, std::memory_order_relaxed);
         optedIn = false;
-        hasValidHistory = false;
     }
 };
 
@@ -458,7 +450,7 @@ bool __fastcall IsTransformMulInstanceActive(const TransformMultiplierNative* se
 void UnregisterTransformMulFromUpdater(TransformMultiplierNative* self) {
     DualPassSideTableReg::Unregister(
         *g_transformMulStates, g_transformMulUpdater, self, [](TransformMulInterpState& st) {
-            st.hasValidHistory = false;
+            st.pose.Reset();
         });
 }
 
@@ -475,27 +467,6 @@ void __fastcall Hooked_TransformMul_OnCreate(TransformMultiplierNative* self, co
     }
 
     ru::frostbite::NotifyEntityBus(info.entityBus, self->m_data);
-
-    if (ru::frostbite::IsInterpolatedMultiplierData(self->m_data)) {
-        fb::PropertyWriter<fb::LinearTransform> createdOut{};
-        fb::LinearTransform ident(fb::LinearTransform::Identity);
-        using CreateFieldOverrideFn = fb::PropertyWriterBase*(__fastcall*)(
-            void*, fb::PropertyWriterBase*, void*, int32_t, uintptr_t, void*);
-        auto createFieldOverride = reinterpret_cast<CreateFieldOverrideFn>(0x14023FC00ULL);
-        createFieldOverride(
-            info.entityBus,
-            &createdOut,
-            self->m_data,
-            kFieldHash_InterpolatedOut,
-            0x1419F5640ULL,
-            &ident);
-
-        g_transformMulStates->WithOrCreateMut(self, [&createdOut](TransformMulInterpState& st) {
-            st.ResetForCreate();
-            st.optedIn = true;
-            st.interpolatedOut = createdOut;
-        });
-    }
 }
 
 void __fastcall Hooked_TransformMul_OnInit(TransformMultiplierNative* self, const EntityInitInfo& info) {
@@ -505,53 +476,36 @@ void __fastcall Hooked_TransformMul_OnInit(TransformMultiplierNative* self, cons
     }
 
     bool shouldRegister = false;
-    (void)g_transformMulStates->WithFoundConst(self, [&shouldRegister](const TransformMulInterpState& st) {
+    (void)g_transformMulStates->WithFoundMut(self, [&shouldRegister](TransformMulInterpState& st) {
         shouldRegister = st.optedIn && st.interpolatedOut.hasOutgoingConnections();
+        if (shouldRegister) {
+            st.pose.Reset();
+        }
     });
     if (!shouldRegister) {
         return;
     }
 
-    fb::UpdaterSrwLockGuard guard(TransformMulDualUpdater::lock());
-    bool optedIn = false;
-    const bool found = g_transformMulStates->WithFoundMut(self, [&optedIn](TransformMulInterpState& st) {
-        optedIn = st.optedIn && st.interpolatedOut.hasOutgoingConnections();
-        if (optedIn) {
-            st.hasValidHistory = false;
-        }
-    });
-    if (!found || !optedIn) {
-        return;
-    }
-
-    if (!g_transformMulUpdater && fb::s_levelArena) {
-        g_transformMulUpdater = new (*fb::s_levelArena) TransformMulDualUpdater(
-            fb::Realm_Client,
-            fb::UpdatePass_PostSim,
-            fb::UpdatePass_PostFrame,
-            "TransformMultiplierEntityUpdater",
-            1,
-            reinterpret_cast<fb::Updater**>(&g_transformMulUpdater),
-            &IsTransformMulInstanceActive);
-    }
-
-    if (g_transformMulUpdater) {
-        auto* updaterAsBase = static_cast<fb::Updater*>(g_transformMulUpdater);
-        bool needsAdd = false;
-        (void)g_transformMulStates->WithFoundConst(self, [&](const TransformMulInterpState& st) {
-            needsAdd = st.optedIn &&
-                       st.interpolatedOut.hasOutgoingConnections() &&
-                       (!st.registeredInUpdater.load(std::memory_order_relaxed) ||
-                        st.registeredUpdater != updaterAsBase);
+    (void)DualPassSideTableReg::EnsureRegistered<
+        TransformMultiplierNative, TransformMulInterpState, TransformMulDualUpdater>(
+        *g_transformMulStates,
+        self,
+        []() noexcept -> TransformMulDualUpdater* {
+            if (!g_transformMulUpdater && fb::s_levelArena) {
+                g_transformMulUpdater = new (*fb::s_levelArena) TransformMulDualUpdater(
+                    fb::Realm_Client,
+                    fb::UpdatePass_PostSim,
+                    fb::UpdatePass_PostFrame,
+                    "TransformMultiplierEntityUpdater",
+                    1,
+                    reinterpret_cast<fb::Updater**>(&g_transformMulUpdater),
+                    &IsTransformMulInstanceActive);
+            }
+            return g_transformMulUpdater;
+        },
+        [](TransformMulInterpState& st) noexcept {
+            st.pose.Reset();
         });
-        if (needsAdd) {
-            g_transformMulUpdater->addInstance(self);
-            (void)g_transformMulStates->WithFoundMut(self, [updaterAsBase](TransformMulInterpState& st) {
-                st.registeredUpdater = updaterAsBase;
-                st.registeredInUpdater.store(true, std::memory_order_release);
-            });
-        }
-    }
 }
 
 void __fastcall Hooked_TransformMul_OnDeinit(TransformMultiplierNative* self, const EntityDeinitInfo& info) {
@@ -612,65 +566,32 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
 
     if (info.updatePass == fb::UpdatePass_PostSim) {
-        bool active = false;
-        fb::LinearTransform outCacheSnapshot(fb::LinearTransform::Identity);
-        (void)g_transformMulStates->WithFoundConst(this, [&](const TransformMulInterpState& st) {
+        constexpr float kTeleportThresholdSq = 400.0f;
+        (void)g_transformMulStates->WithFoundMut(this, [&](TransformMulInterpState& st) {
             if (!st.optedIn ||
                 !st.registeredInUpdater.load(std::memory_order_acquire) ||
                 !st.interpolatedOut.hasOutgoingConnections()) {
                 return;
             }
-            outCacheSnapshot = st.outCache;
-            active = true;
-        });
-        if (!active) {
-            return;
-        }
-
-        const fb::Quat curRot(outCacheSnapshot);
-        constexpr float kTeleportThresholdSq = 400.0f;
-        (void)g_transformMulStates->WithFoundMut(this, [&](TransformMulInterpState& st) {
-            if (!st.optedIn ||
-                !st.registeredInUpdater.load(std::memory_order_relaxed) ||
-                !st.interpolatedOut.hasOutgoingConnections()) {
-                return;
-            }
-            if (!st.hasValidHistory ||
-                fb::DistanceSqVec3(outCacheSnapshot.trans, st.currentPosition) > kTeleportThresholdSq) {
-                st.prevPosition = outCacheSnapshot.trans;
-                st.currentPosition = outCacheSnapshot.trans;
-                st.prevOrientation = curRot;
-                st.currentOrientation = curRot;
-                st.hasValidHistory = true;
-            } else {
-                st.prevPosition = st.currentPosition;
-                st.currentPosition = outCacheSnapshot.trans;
-                st.prevOrientation = st.currentOrientation;
-                st.currentOrientation = curRot;
-            }
+            const fb::Quat curRot(st.outCache);
+            st.pose.Step(st.outCache.trans, curRot, kTeleportThresholdSq);
         });
         return;
     }
 
     if (info.updatePass == fb::UpdatePass_PostFrame && !ru::state::IsSimulationPaused()) {
         bool active = false;
-        fb::Vec3 prevPos{};
-        fb::Vec3 currPos{};
-        fb::Quat prevRot{};
-        fb::Quat currRot{};
+        PoseHistory poseSnap{};
         uint32_t outCacheTagW = 0u;
         fb::PropertyWriter<fb::LinearTransform> outWriter{};
         (void)g_transformMulStates->WithFoundConst(this, [&](const TransformMulInterpState& st) {
             if (!st.optedIn ||
                 !st.registeredInUpdater.load(std::memory_order_acquire) ||
                 !st.interpolatedOut.hasOutgoingConnections() ||
-                !st.hasValidHistory) {
+                !st.pose.valid) {
                 return;
             }
-            prevPos = st.prevPosition;
-            currPos = st.currentPosition;
-            prevRot = st.prevOrientation;
-            currRot = st.currentOrientation;
+            poseSnap = st.pose;
             outCacheTagW = st.outCache.trans.simdValue.m128_u32[3];
             outWriter = st.interpolatedOut;
             active = true;
@@ -680,8 +601,9 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
         }
 
         const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
-        const fb::Vec3 interpPos = fb::LerpVec3(prevPos, currPos, t);
-        const fb::Quat interpRot = fb::slerp(prevRot, currRot, t);
+        fb::Vec3 interpPos{};
+        fb::Quat interpRot{};
+        poseSnap.Eval(t, interpPos, interpRot);
         fb::LinearTransform interpT(interpRot, interpPos);
         if (outCacheTagW == kWorldSpaceTransformTag) {
             interpT.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
@@ -754,16 +676,8 @@ std::atomic<EmpTargetOnDeinitFn> o_empTargetOnDeinit{nullptr};
 std::atomic<EmpTargetDtorFn>     o_empTargetDtor{nullptr};
 
 uintptr_t ResolveWeakEntityPtrSeh(uintptr_t weakTokSlotAddr) noexcept {
-    uintptr_t weakTok = 0ULL;
-    uintptr_t realPtr = 0ULL;
-    if (!ru::seh::SafeReadPtr(weakTokSlotAddr, weakTok) ||
-        !ru::seh::IsPlausibleUserPtr(weakTok) ||
-        !ru::seh::SafeReadPtr(weakTok, realPtr) ||
-        !ru::seh::IsPlausibleUserPtr(realPtr) ||
-        realPtr < 8ULL) {
-        return 0ULL;
-    }
-    return realPtr - 8ULL;
+    uintptr_t obj = 0ULL;
+    return ru::frostbite::ResolveWeakPtrSeh(weakTokSlotAddr, obj) ? obj : 0ULL;
 }
 
 bool __fastcall IsEmpTargetInstanceActive(const EmpTargetEntityNative* self) {
@@ -884,7 +798,6 @@ void __fastcall Hooked_TargetSlot_Update(void* slot, const fb::UpdateInfo& info)
         ? beforeLoseElapsed
         : ((!sameTarget && afterLoseElapsed > 0.0f && afterLoseElapsed < 0.05f) ? 0.0f : afterLoseElapsed);
 
-    fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
     g_empTargetStates->WithOrCreateMut(targetEntity, [&](EmpTargetInterpState& st) {
         st.targetVehComp       = reinterpret_cast<const void*>(vehCompAddr);
         st.prevLockElapsed     = prevLock;
@@ -897,32 +810,24 @@ void __fastcall Hooked_TargetSlot_Update(void* slot, const fb::UpdateInfo& info)
         st.postSimSeenThisTick = true;
     });
 
-    if (!g_empTargetUpdater && fb::s_levelArena) {
-        g_empTargetUpdater = new (*fb::s_levelArena) EmpTargetPostFrameUpdater(
-            fb::Realm_Client,
-            fb::UpdatePass_PostFrame,
-            fb::UpdatePass_PostFrame,
-            "EmpTargetReticleUpdater",
-            0,
-            reinterpret_cast<fb::Updater**>(&g_empTargetUpdater),
-            &IsEmpTargetInstanceActive);
-    }
-
-    if (g_empTargetUpdater) {
-        auto* updaterAsBase = static_cast<fb::Updater*>(g_empTargetUpdater);
-        bool needsAdd = false;
-        (void)g_empTargetStates->WithFoundConst(targetEntity, [&](const EmpTargetInterpState& st) {
-            needsAdd = !st.registeredInUpdater.load(std::memory_order_relaxed) ||
-                       st.registeredUpdater != updaterAsBase;
-        });
-        if (needsAdd) {
-            g_empTargetUpdater->addInstance(targetEntity);
-            (void)g_empTargetStates->WithFoundMut(targetEntity, [updaterAsBase](EmpTargetInterpState& st) {
-                st.registeredUpdater = updaterAsBase;
-                st.registeredInUpdater.store(true, std::memory_order_release);
-            });
-        }
-    }
+    (void)DualPassSideTableReg::EnsureRegistered<
+        EmpTargetEntityNative, EmpTargetInterpState, EmpTargetPostFrameUpdater>(
+        *g_empTargetStates,
+        targetEntity,
+        []() noexcept -> EmpTargetPostFrameUpdater* {
+            if (!g_empTargetUpdater && fb::s_levelArena) {
+                g_empTargetUpdater = new (*fb::s_levelArena) EmpTargetPostFrameUpdater(
+                    fb::Realm_Client,
+                    fb::UpdatePass_PostFrame,
+                    fb::UpdatePass_PostFrame,
+                    "EmpTargetReticleUpdater",
+                    0,
+                    reinterpret_cast<fb::Updater**>(&g_empTargetUpdater),
+                    &IsEmpTargetInstanceActive);
+            }
+            return g_empTargetUpdater;
+        },
+        [](EmpTargetInterpState&) noexcept {});
 }
 
 void EmpTargetEntityNative::update(const fb::UpdateInfo& info) {
@@ -1159,14 +1064,17 @@ SRWLOCK g_hudGaugeLock = SRWLOCK_INIT;
 HudGaugeSlot g_hudGaugeCache[kHudGaugeSets][kHudGaugeWays]{};
 
 float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
+    if (!key || !std::isfinite(rawVal) || ru::state::IsSimulationPaused() ||
+        !ru::frostbite::IsVisualFrameInterpolationEnabled()) {
+        return rawVal;
+    }
     const int64_t qpcFreq = ru::time::QpcFreq();
-    if (!key || !std::isfinite(rawVal) || qpcFreq <= 0) {
+    if (qpcFreq <= 0) {
         return rawVal;
     }
 
     const int64_t now = ru::time::NowQpc();
     const double freq = static_cast<double>(qpcFreq);
-    const bool paused = ru::state::IsSimulationPaused();
 
     const size_t setIdx = ((key >> 4) ^ (key >> 11) ^ (key >> 18)) & (kHudGaugeSets - 1u);
     float outVal = rawVal;
@@ -1222,7 +1130,7 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
     constexpr double kSlowChangeSnapSec = 0.12;
     constexpr float kLargeJumpThreshold = 0.25f;
 
-    if (paused || dtCall > kIdleSnapSec || delta > kLargeJumpThreshold) {
+    if (dtCall > kIdleSnapSec || delta > kLargeJumpThreshold) {
         slot->prevVal = rawVal;
         slot->currVal = rawVal;
         slot->lastOut = rawVal;

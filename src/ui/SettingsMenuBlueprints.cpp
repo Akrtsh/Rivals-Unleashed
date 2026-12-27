@@ -127,26 +127,6 @@ SRWLOCK g_scrollTemplateLock = SRWLOCK_INIT;
 ru::NoDestruct<DisplayScrollTemplate> g_displayScrollTemplate{};
 std::atomic<bool> g_hasScrollTemplate{false};
 
-template <typename ConnT, typename FilterFn, typename RemapFn>
-void RemapConnections(
-    const ConnT* src,
-    size_t count,
-    std::vector<ConnT>& dst,
-    FilterFn&& keep,
-    RemapFn&& remap) {
-    for (size_t i = 0; i < count; ++i) {
-        if (!keep(src[i])) {
-            continue;
-        }
-        ConnT mapped = src[i];
-        mapped.source = remap(mapped.source);
-        mapped.target = remap(mapped.target);
-        if (mapped.source && mapped.target) {
-            dst.push_back(mapped);
-        }
-    }
-}
-
 struct SubMenuPatchBuilder {
     std::vector<void*>                  elems;
     std::vector<void*>                  comps;

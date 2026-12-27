@@ -27,7 +27,6 @@ namespace ru::interp {
 namespace {
 
 constexpr int32_t  kFieldHash_InterpolatedTransform = static_cast<int32_t>(0xDCAE85AAU);
-constexpr uint32_t kWorldSpaceTransformTag          = 0xAFAFAFAFu;
 
 static_assert(offsetof(fb::EntityFactoryParams, base) == 0x10, "Unexpected EntityFactoryParams::base offset");
 static_assert(offsetof(fb::EntityFactoryParams, data) == 0xB0, "Unexpected EntityFactoryParams::data offset");
@@ -44,12 +43,8 @@ static_assert(sizeof(ClientVehicleWeaponEntityNative) == 0x710, "Unexpected nati
 
 struct alignas(16) WeaponInterpState {
     fb::PropertyWriter<fb::LinearTransform> interpolatedTransform{};
-    fb::Quat prevOrientation{};
-    fb::Quat currentOrientation{};
-    fb::Vec3 prevPosition{};
-    fb::Vec3 currentPosition{};
+    PoseHistory pose{};
     uint32_t transTagW = kWorldSpaceTransformTag;
-    bool hasValidHistory = false;
 };
 
 ru::NoDestruct<ru::SideTable<ClientVehicleWeaponEntityNative, WeaponInterpState>> g_weaponStates{};
@@ -83,21 +78,18 @@ constexpr uintptr_t kExpectedWeaponSubC8    = 0x1408F77B4ULL;
 
 struct WeaponInterpSnapshot {
     fb::PropertyWriter<fb::LinearTransform> writer{};
-    fb::Quat prevOrientation{};
-    fb::Quat currentOrientation{};
-    fb::Vec3 prevPosition{};
-    fb::Vec3 currentPosition{};
+    PoseHistory pose{};
     uint32_t transTagW = kWorldSpaceTransformTag;
-    bool hasValidHistory = false;
 };
 
 void ApplyWeaponStateInterpolation(WeaponInterpSnapshot& snap, float interpolationFactor) {
-    if (!snap.hasValidHistory || !snap.writer.hasOutgoingConnections()) {
+    if (!snap.pose.valid || !snap.writer.hasOutgoingConnections()) {
         return;
     }
     const float t = fb::clamp(interpolationFactor, 0.0f, 1.0f);
-    const fb::Vec3 interpPos = fb::LerpVec3(snap.prevPosition, snap.currentPosition, t);
-    const fb::Quat interpRot = fb::slerp(snap.prevOrientation, snap.currentOrientation, t);
+    fb::Vec3 interpPos{};
+    fb::Quat interpRot{};
+    snap.pose.Eval(t, interpPos, interpRot);
     fb::LinearTransform interpT(interpRot, interpPos);
     interpT.trans.simdValue.m128_u32[3] = snap.transTagW;
     // PropertyWriter assignment invokes CacheData listeners into engine code, so callers run this unlocked.
@@ -119,16 +111,12 @@ void __fastcall Hooked_Weapon_FrameInterpolationUpdate(
 
     WeaponInterpSnapshot snap{};
     const bool found = g_weaponStates->WithFoundConst(self, [&snap](const WeaponInterpState& st) {
-        if (!st.hasValidHistory || !st.interpolatedTransform.hasOutgoingConnections()) {
+        if (!st.pose.valid || !st.interpolatedTransform.hasOutgoingConnections()) {
             return;
         }
-        snap.writer             = st.interpolatedTransform;
-        snap.prevOrientation    = st.prevOrientation;
-        snap.currentOrientation = st.currentOrientation;
-        snap.prevPosition       = st.prevPosition;
-        snap.currentPosition    = st.currentPosition;
-        snap.transTagW          = st.transTagW;
-        snap.hasValidHistory    = true;
+        snap.writer    = st.interpolatedTransform;
+        snap.pose      = st.pose;
+        snap.transTagW = st.transTagW;
     });
     if (found) {
         ApplyWeaponStateInterpolation(snap, info.interpolationFactor);
@@ -140,7 +128,7 @@ void __fastcall Hooked_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, co
     (void)g_weaponStates->WithFoundMut(self, [](WeaponInterpState& st) {
         // Keep st.interpolatedTransform's m_cache intact so deinit->reinit without destruction
         // (createFieldOverride only runs at entity creation) never permanently breaks TargetingAreaScreenRoot.
-        st.hasValidHistory = false;
+        st.pose.Reset();
     });
     if (const WeaponOnDeinitFn orig = o_weaponOnDeinit.load(std::memory_order_acquire)) {
         orig(self, info);
@@ -266,26 +254,11 @@ void InstallWeaponInterpolation() {
                     st.transTagW = currTrans.trans.simdValue.m128_u32[3];
 
                     constexpr float kTeleportThresholdSq = 400.0f;
-                    if (!st.hasValidHistory || fb::DistanceSqVec3(currTrans.trans, st.currentPosition) > kTeleportThresholdSq) {
-                        st.prevPosition = currTrans.trans;
-                        st.currentPosition = currTrans.trans;
-                        st.prevOrientation = currRot;
-                        st.currentOrientation = currRot;
-                        st.hasValidHistory = true;
-                    } else {
-                        st.prevPosition = st.currentPosition;
-                        st.currentPosition = currTrans.trans;
-                        st.prevOrientation = st.currentOrientation;
-                        st.currentOrientation = currRot;
-                    }
+                    st.pose.Step(currTrans.trans, currRot, kTeleportThresholdSq);
 
-                    snap.writer             = st.interpolatedTransform;
-                    snap.prevOrientation    = st.prevOrientation;
-                    snap.currentOrientation = st.currentOrientation;
-                    snap.prevPosition       = st.prevPosition;
-                    snap.currentPosition    = st.currentPosition;
-                    snap.transTagW          = st.transTagW;
-                    snap.hasValidHistory    = st.hasValidHistory;
+                    snap.writer    = st.interpolatedTransform;
+                    snap.pose      = st.pose;
+                    snap.transTagW = st.transTagW;
                 });
                 if (found) {
                     ApplyWeaponStateInterpolation(snap, updateInfo->interpolationFactor);

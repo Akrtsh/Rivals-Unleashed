@@ -18,9 +18,7 @@
 namespace ru::ui::detail {
 namespace {
 
-// Gamepad diagram live-refresh and Keyboard virtual-row hooks (NFS14.exe v1.4.0.0)
-constexpr uintptr_t kAddrRaceTextFieldDraw          = 0x140913B20ULL; // vt[24] .pdata 0x140913B20..0x140913C61
-constexpr uintptr_t kAddrRaceTextFieldDrawEnd       = 0x140913C61ULL;
+// Keyboard virtual-row hooks (NFS14.exe v1.4.0.0)
 constexpr uintptr_t kAddrKbGetRowCount              = 0x1409A9F30ULL; // vt[45] LEAF (45B before 0xCC)
 constexpr uintptr_t kAddrKbGetRowLabelSid           = 0x1409AA050ULL; // vt[62] LEAF (18B before 0xCC)
 constexpr uintptr_t kAddrKbGetRowKeyName            = 0x1409AA090ULL; // helper .pdata 0x1409AA090..0x1409AA0F3
@@ -31,9 +29,6 @@ constexpr uintptr_t kAddrKbApplyCapturedKey         = 0x1409A6E00ULL; // helper 
 constexpr uintptr_t kAddrKbApplyCapturedKeyEnd      = 0x1409A7097ULL;
 constexpr uintptr_t kAddrCustomInputProxyOnEvent    = 0x1409A9010ULL; // vt[5]  .pdata 0x1409A9010..0x1409A905B
 constexpr uintptr_t kAddrCustomInputProxyOnEventEnd = 0x1409A905BULL;
-constexpr uintptr_t kAddrEntityBusLinkHandleCtor    = 0x14020FCF0ULL;
-constexpr uintptr_t kAddrEntityBusLinkHandleGet     = 0x140214830ULL;
-constexpr uintptr_t kAddrEntityBusLinkHandleDtor    = 0x140210E50ULL;
 constexpr uintptr_t kAddrButtonListRefreshList      = 0x1409C6E90ULL;
 constexpr uintptr_t kAddrKeybindingListenerLinkType = 0x141C82140ULL;
 constexpr uintptr_t kAddrKeybindingListenerTarget   = 0x141FE97C0ULL;
@@ -46,10 +41,6 @@ constexpr uintptr_t kAddrInputKeyGetDisplayName     = 0x14028C690ULL; // direct 
 constexpr uintptr_t kAddrInputKeyGetDisplayNameEnd  = 0x14028C790ULL;
 constexpr uint32_t  kDikPhotoModeDefault            = 0x3CU;          // DirectInput8 DIK_F2 / IDK_F2
 
-constexpr uint8_t kPrologRaceTextFieldDraw[16] = {
-    0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x90,
-    0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x4E, 0x56,
-};
 constexpr uint8_t kPrologKbGetRowCount[16] = {
     0x48, 0x8B, 0xC1, 0x48, 0x8B, 0x89, 0x00, 0x03,
     0x00, 0x00, 0x48, 0x2B, 0x88, 0xF8, 0x02, 0x00,
@@ -80,15 +71,9 @@ constexpr uint8_t kPrologInputKeyGetDisplayName[16] = {
 };
 
 using FnInputKeyGetDisplayName = void*(__fastcall*)(void*, uint32_t);
-using FnLinkHandleCtor         = void*(__fastcall*)(void*, const void*, const void*, const void*, void*);
-using FnLinkHandleGet          = void*(__fastcall*)(void*, uint8_t);
-using FnLinkHandleDtor         = void(__fastcall*)(void*);
 using FnGetTypeInfo            = const void*(__fastcall*)(const void*);
 using FnButtonListRefreshList  = void(__fastcall*)(void*, uint32_t, uint32_t);
 
-std::atomic<uint32_t> g_lastSyncedL3State{0xFFFFFFFFU};
-
-ru::NoDestruct<SafetyHookInline> g_raceTextFieldDrawHook{};
 ru::NoDestruct<SafetyHookInline> g_kbGetRowCountHook{};
 ru::NoDestruct<SafetyHookInline> g_kbGetRowLabelSidHook{};
 ru::NoDestruct<SafetyHookInline> g_kbGetRowKeyNameHook{};
@@ -110,61 +95,58 @@ struct KeybindingListenerLinkSpec {
     uint32_t    pad;
 };
 
+bool ReadCapturedActionDikUnchecked(void* listener, uint32_t& outDik) noexcept {
+    if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(listener))) {
+        return false;
+    }
+    const void* action = *reinterpret_cast<const void* const*>(
+        reinterpret_cast<uintptr_t>(listener) + 0x40ULL);
+    if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(action))) {
+        return false;
+    }
+    const uintptr_t actionVft = *reinterpret_cast<const uintptr_t*>(action);
+    if (!mem::IsRangeWithin(actionVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+        return false;
+    }
+    const auto fnGetType = *reinterpret_cast<FnGetTypeInfo const*>(actionVft);
+    const void* typeInfo = fnGetType ? fnGetType(action) : nullptr;
+    if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(typeInfo))) {
+        return false;
+    }
+    const uint16_t typeId = *reinterpret_cast<const uint16_t*>(
+        reinterpret_cast<uintptr_t>(typeInfo) + 0x28ULL);
+    const uint16_t minId = *reinterpret_cast<const uint16_t*>(kAddrKeyboardActionTypeIdMin);
+    const uint16_t maxId = *reinterpret_cast<const uint16_t*>(kAddrKeyboardActionTypeIdMax);
+    if (static_cast<uint32_t>(typeId - minId) > static_cast<uint32_t>(maxId - minId)) {
+        return false;
+    }
+    outDik = *reinterpret_cast<const uint32_t*>(
+        reinterpret_cast<uintptr_t>(action) + 0x18ULL);
+    return true;
+}
+
 bool TryReadCapturedKeyboardDikSeh(void* kbWidget, uint32_t& outDik) noexcept {
     outDik = 0u;
     if (!kbWidget) {
         return false;
     }
+    const auto base = reinterpret_cast<uintptr_t>(kbWidget);
+    uintptr_t busAddr = 0;
+    uintptr_t dataAddr = 0;
+    if (!SafeReadPtr(base + 0x20ULL, busAddr) || !SafeReadPtr(base + 0x28ULL, dataAddr) ||
+        !IsPlausibleUserPtr(busAddr) || !IsPlausibleUserPtr(dataAddr)) {
+        return false;
+    }
+    KeybindingListenerLinkSpec spec{reinterpret_cast<const void*>(dataAddr), kLinkHashKeybindingListener, 0u};
     __try {
-        const auto base = reinterpret_cast<uintptr_t>(kbWidget);
-        void* bus = *reinterpret_cast<void* const*>(base + 0x20ULL);
-        const void* data = *reinterpret_cast<const void* const*>(base + 0x28ULL);
-        if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(bus)) ||
-            !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(data))) {
-            return false;
-        }
-
-        alignas(16) uint8_t linkHandleBuf[0x50]{};
-        KeybindingListenerLinkSpec spec{data, kLinkHashKeybindingListener, 0u};
-
-        const auto fnCtor = reinterpret_cast<FnLinkHandleCtor>(kAddrEntityBusLinkHandleCtor);
-        const auto fnGet  = reinterpret_cast<FnLinkHandleGet>(kAddrEntityBusLinkHandleGet);
-        const auto fnDtor = reinterpret_cast<FnLinkHandleDtor>(kAddrEntityBusLinkHandleDtor);
-
-        fnCtor(
-            linkHandleBuf,
+        return ru::frostbite::ResolveEntityBusLinkTargetSeh(
+            reinterpret_cast<void*>(busAddr),
             reinterpret_cast<const void*>(kAddrKeybindingListenerLinkType),
             &spec,
             reinterpret_cast<const void*>(kAddrKeybindingListenerTarget),
-            bus);
-
-        bool captured = false;
-        void* listener = fnGet(linkHandleBuf, 0u);
-        if (IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(listener))) {
-            const void* action = *reinterpret_cast<const void* const*>(
-                reinterpret_cast<uintptr_t>(listener) + 0x40ULL);
-            if (IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(action))) {
-                const uintptr_t actionVft = *reinterpret_cast<const uintptr_t*>(action);
-                if (mem::IsRangeWithin(actionVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-                    const auto fnGetType = *reinterpret_cast<FnGetTypeInfo const*>(actionVft);
-                    const void* typeInfo = fnGetType ? fnGetType(action) : nullptr;
-                    if (IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(typeInfo))) {
-                        const uint16_t typeId = *reinterpret_cast<const uint16_t*>(
-                            reinterpret_cast<uintptr_t>(typeInfo) + 0x28ULL);
-                        const uint16_t minId = *reinterpret_cast<const uint16_t*>(kAddrKeyboardActionTypeIdMin);
-                        const uint16_t maxId = *reinterpret_cast<const uint16_t*>(kAddrKeyboardActionTypeIdMax);
-                        if (static_cast<uint32_t>(typeId - minId) <= static_cast<uint32_t>(maxId - minId)) {
-                            outDik = *reinterpret_cast<const uint32_t*>(
-                                reinterpret_cast<uintptr_t>(action) + 0x18ULL);
-                            captured = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        fnDtor(linkHandleBuf);
-        return captured;
+            [&outDik](void* listener) noexcept -> bool {
+                return ReadCapturedActionDikUnchecked(listener, outDik);
+            });
     } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         outDik = 0u;
         return false;
@@ -231,43 +213,6 @@ int64_t ReadKeyboardVanillaRowCountSeh(const void* kbWidget) noexcept {
         return 0;
     }
     return static_cast<int64_t>((mpEnd - mpBegin) / kRowStride);
-}
-
-// Live same-session Scaleform dirty-flag and Color.Alpha refresh for Gamepad diagram L3 callout
-// (ClientRaceUIElementTextFieldEntity::vt24_draw @ 0x140913B20, 6 args from UIDrawList::dispatch 0x140376E22:
-//  rcx=drawSubObj, rdx=a2, r8=a3, r9=drawItem (+0x50=RGBA, +0x5C=Alpha), a5=UIRenderContext*, a6=elemCtx).
-void __fastcall Hooked_RaceTextFieldDraw(
-    void* drawSubObj,
-    uintptr_t a2,
-    uintptr_t a3,
-    uintptr_t drawItem,
-    uintptr_t a5,
-    uintptr_t a6) {
-    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
-    if (drawSubObj != nullptr) {
-        const void* const l3Data = g_xbox360L3TextData.load(std::memory_order_acquire);
-        if (l3Data != nullptr) {
-            const auto subAddr = reinterpret_cast<uintptr_t>(drawSubObj);
-            uintptr_t mData = 0;
-            if (SafeReadPtr(subAddr - 0x08ULL, mData) && mData != 0) {
-                if (reinterpret_cast<const void*>(mData) == l3Data) {
-                    const Config cfg = Config::Get();
-                    const bool l3Active = cfg.enablePhotoMode;
-                    const uint32_t curState = l3Active ? 1U : 0U;
-                    const uint32_t prevState = g_lastSyncedL3State.exchange(curState, std::memory_order_acq_rel);
-                    if (prevState != curState) {
-                        SyncXbox360L3VisualAlpha();
-                        (void)ru::seh::SafeWriteU8(subAddr + 0x90ULL, uint8_t{1}); // m_textDirty -> syncText
-                        (void)ru::seh::SafeWriteU8(subAddr + 0x91ULL, uint8_t{1}); // m_colorDirty -> setColor
-                        if (IsPlausibleUserPtr(drawItem)) {
-                            WriteFieldSafe<float>(drawItem + 0x5CULL, l3Active ? 1.0f : 0.0f);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    g_raceTextFieldDrawHook->call<void>(drawSubObj, a2, a3, drawItem, a5, a6);
 }
 
 // Keyboard Configuration pure virtual-row overlay (zero eastl::vector mutation):
@@ -520,24 +465,12 @@ void SyncXbox360L3VisualAlpha() noexcept {
 void OnXbox360CalloutTextDataPatched(const void* l3TextData) noexcept {
     if (l3TextData != nullptr) {
         g_xbox360L3TextData.store(l3TextData, std::memory_order_release);
-        g_lastSyncedL3State.store(0xFFFFFFFFU, std::memory_order_release);
     }
     SyncXbox360L3VisualAlpha();
 }
 
 size_t InstallControlsSettingsHooks() {
-    size_t hooked = 0;
-    hooked += ru::hooks::InstallInlineHookVerified(
-        g_raceTextFieldDrawHook,
-        kAddrRaceTextFieldDraw,
-        kAddrRaceTextFieldDrawEnd,
-        kPrologRaceTextFieldDraw,
-        sizeof(kPrologRaceTextFieldDraw),
-        reinterpret_cast<void*>(&Hooked_RaceTextFieldDraw),
-        "RaceUIElementTextField::vt24_draw",
-        true) ? 1u : 0u;
-    hooked += TryInstallKeyboardVirtualRowHooksAtomic();
-    return hooked;
+    return TryInstallKeyboardVirtualRowHooksAtomic();
 }
 
 } // namespace ru::ui::detail

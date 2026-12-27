@@ -14,6 +14,56 @@
 
 namespace ru::interp {
 
+inline constexpr uint32_t kWorldSpaceTransformTag = 0xAFAFAFAFu;
+
+// Reusable two-sample world pose history with teleport-snap detection and lerp/slerp evaluation.
+struct PoseHistory {
+    bool     valid = false;
+    fb::Vec3 prevPos{};
+    fb::Vec3 currPos{};
+    fb::Quat prevRot{0.0f, 0.0f, 0.0f, 1.0f};
+    fb::Quat currRot{0.0f, 0.0f, 0.0f, 1.0f};
+
+    void Reset() noexcept {
+        valid   = false;
+        prevPos = {};
+        currPos = {};
+        prevRot = {0.0f, 0.0f, 0.0f, 1.0f};
+        currRot = {0.0f, 0.0f, 0.0f, 1.0f};
+    }
+
+    void Step(const fb::Vec3& pos, const fb::Quat& rot, float snapDistSq = 625.0f) noexcept {
+        if (!valid) {
+            prevPos = pos;
+            currPos = pos;
+            prevRot = rot;
+            currRot = rot;
+            valid   = true;
+            return;
+        }
+        const float dx = pos.x - currPos.x;
+        const float dy = pos.y - currPos.y;
+        const float dz = pos.z - currPos.z;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (!(d2 <= snapDistSq)) {
+            prevPos = pos;
+            prevRot = rot;
+        } else {
+            prevPos = currPos;
+            prevRot = currRot;
+        }
+        currPos = pos;
+        currRot = rot;
+    }
+
+    void Eval(float t, fb::Vec3& outPos, fb::Quat& outRot) const noexcept {
+        outPos.x = prevPos.x + (currPos.x - prevPos.x) * t;
+        outPos.y = prevPos.y + (currPos.y - prevPos.y) * t;
+        outPos.z = prevPos.z + (currPos.z - prevPos.z) * t;
+        outRot   = fb::slerp(prevRot, currRot, t);
+    }
+};
+
 // SEH-guarded raw byte write for writable runtime objects (no VirtualProtect fallback).
 // Uses memcpy so unaligned LinearTransform or float[16] destinations cannot fault on alignment.
 inline bool SafeWriteBytesNoProtect(uintptr_t addr, const void* src, size_t size) noexcept {
@@ -124,6 +174,33 @@ struct DualPassSideTableReg {
             registeredUpdater == static_cast<fb::Updater*>(updater)) {
             updater->removeInstance(self);
         }
+    }
+
+    template <typename EntityT, typename StateT, typename UpdaterT, typename GetOrCreateFn, typename OnRegisteredFn>
+    static bool EnsureRegistered(
+        ru::SideTable<EntityT, StateT>& states,
+        EntityT* self,
+        GetOrCreateFn&& getOrCreateUpdater,
+        OnRegisteredFn&& onRegistered) noexcept {
+        fb::UpdaterSrwLockGuard guard(UpdaterT::lock());
+        UpdaterT* updater = getOrCreateUpdater();
+        if (updater == nullptr) {
+            return false;
+        }
+        bool shouldAdd = false;
+        states.WithOrCreateMut(self, [&](StateT& st) {
+            if (!st.registeredInUpdater.load(std::memory_order_relaxed) ||
+                st.registeredUpdater != static_cast<fb::Updater*>(updater)) {
+                st.registeredUpdater = static_cast<fb::Updater*>(updater);
+                st.registeredInUpdater.store(true, std::memory_order_release);
+                onRegistered(st);
+                shouldAdd = true;
+            }
+        });
+        if (shouldAdd) {
+            updater->addInstance(self);
+        }
+        return shouldAdd;
     }
 };
 

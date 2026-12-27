@@ -187,12 +187,12 @@ void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) {
     }
     *reinterpret_cast<void***>(subAddr + 0x30) = compsArr;
 
+    auto keepAll = [](const auto&) noexcept { return true; };
+
     if (propCount > 0 && origProps) {
-        std::vector<fb::PropertyConnection> newProps(origProps, origProps + propCount);
-        for (auto& pc : newProps) {
-            pc.source = remapPtr(pc.source);
-            pc.target = remapPtr(pc.target);
-        }
+        std::vector<fb::PropertyConnection> newProps;
+        newProps.reserve(propCount);
+        RemapConnections(origProps, propCount, newProps, keepAll, remapPtr);
         fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
         if (!propsArr) {
             return nullptr;
@@ -202,25 +202,22 @@ void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) {
 
     std::vector<fb::LinkConnection> newLinks;
     newLinks.reserve(linkCount);
-    for (size_t i = 0; i < linkCount; ++i) {
-        fb::LinkConnection lc = origLinks[i];
-        // Skip any extra ButtonInterfaces beyond our 4 chapters
-        if (lc.source == reinterpret_cast<const void*>(srcSubMenu) && lc.sourceFieldId == kLink_ButtonInterfaces) {
-            bool isOneOfFour = false;
-            for (size_t k = 0; k < 4; ++k) {
-                if (lc.target == origBtns[k]) {
-                    isOneOfFour = true;
-                    break;
+    RemapConnections(
+        origLinks, linkCount, newLinks,
+        [&](const fb::LinkConnection& lc) noexcept {
+            // Skip any extra ButtonInterfaces beyond the four chapters.
+            if (lc.source == reinterpret_cast<const void*>(srcSubMenu) &&
+                lc.sourceFieldId == kLink_ButtonInterfaces) {
+                for (size_t k = 0; k < 4; ++k) {
+                    if (lc.target == origBtns[k]) {
+                        return true;
+                    }
                 }
+                return false;
             }
-            if (!isOneOfFour) {
-                continue;
-            }
-        }
-        lc.source = remapPtr(lc.source);
-        lc.target = remapPtr(lc.target);
-        newLinks.push_back(lc);
-    }
+            return true;
+        },
+        remapPtr);
     fb::LinkConnection* linksArr = AllocFbArray(newLinks.data(), newLinks.size());
     if (!linksArr) {
         return nullptr;
@@ -228,11 +225,9 @@ void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) {
     *reinterpret_cast<fb::LinkConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x20) = linksArr;
 
     if (eventCount > 0 && origEvents) {
-        std::vector<EventConnection> newEvents(origEvents, origEvents + eventCount);
-        for (auto& ec : newEvents) {
-            ec.source = remapPtr(ec.source);
-            ec.target = remapPtr(ec.target);
-        }
+        std::vector<EventConnection> newEvents;
+        newEvents.reserve(eventCount);
+        RemapConnections(origEvents, eventCount, newEvents, keepAll, remapPtr);
         EventConnection* eventsArr = AllocFbArray(newEvents.data(), newEvents.size());
         if (!eventsArr) {
             return nullptr;

@@ -656,15 +656,15 @@ bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& o
     if (!SafeReadPtr(reinterpret_cast<uintptr_t>(ifaceEntity) + 0x28, dataPtr) || !IsPlausibleUserPtr(dataPtr)) {
         return false;
     }
-    AcquireSRWLockShared(&g_uiLock);
-    for (size_t i = 0; i < kSelectorKindCount; ++i) {
-        if (g_selectorIfaceDataPtrs[i] == reinterpret_cast<const void*>(dataPtr)) {
-            outKind = static_cast<CustomSelectorKind>(i);
-            ReleaseSRWLockShared(&g_uiLock);
-            return true;
+    {
+        ru::SrwSharedLock lock(g_uiLock);
+        for (size_t i = 0; i < kSelectorKindCount; ++i) {
+            if (g_selectorIfaceDataPtrs[i] == reinterpret_cast<const void*>(dataPtr)) {
+                outKind = static_cast<CustomSelectorKind>(i);
+                return true;
+            }
         }
     }
-    ReleaseSRWLockShared(&g_uiLock);
 
     const char* sid = nullptr;
     if (!SafeReadCStr(dataPtr + 0x18, sid) || !sid) {
@@ -737,14 +737,15 @@ bool TryEvalProfileEnumBoundsSeh(const void* ifaceEntity, bool& outCanPrev, bool
     }
 
     const void* optAsset = nullptr;
-    AcquireSRWLockShared(&g_uiLock);
-    for (size_t i = 0; i < g_enumSelectorBindingCount; ++i) {
-        if (g_enumSelectorBindings[i].listIfaceData == reinterpret_cast<const void*>(ifaceData)) {
-            optAsset = g_enumSelectorBindings[i].optionAsset;
-            break;
+    {
+        ru::SrwSharedLock lock(g_uiLock);
+        for (size_t i = 0; i < g_enumSelectorBindingCount; ++i) {
+            if (g_enumSelectorBindings[i].listIfaceData == reinterpret_cast<const void*>(ifaceData)) {
+                optAsset = g_enumSelectorBindings[i].optionAsset;
+                break;
+            }
         }
     }
-    ReleaseSRWLockShared(&g_uiLock);
 
     if (!optAsset) {
         const char* labelSid = nullptr;
@@ -1161,10 +1162,11 @@ void RefreshTrackedSelectorWidgetSeh(CustomSelectorKind kind) noexcept {
     const size_t idx = static_cast<size_t>(kind);
     std::array<void*, kMaxTrackedWidgetSlots> widgets{};
     bool selectable = true;
-    AcquireSRWLockShared(&g_uiLock);
-    widgets = g_activeSelectorWidgets[idx];
-    selectable = !IsSelectorKindLockedLocked(kind);
-    ReleaseSRWLockShared(&g_uiLock);
+    {
+        ru::SrwSharedLock lock(g_uiLock);
+        widgets = g_activeSelectorWidgets[idx];
+        selectable = !IsSelectorKindLockedLocked(kind);
+    }
 
     for (void* widget : widgets) {
         if (!widget) {
@@ -1191,10 +1193,11 @@ void RefreshTrackedSelectorWidgetSeh(CustomSelectorKind kind) noexcept {
 int DetectCurrentGraphicsPreset() noexcept {
     AntiAliasingMode curAa = AntiAliasingMode::Smaa;
     TonemapperMode curTonemap = TonemapperMode::Default;
-    AcquireSRWLockShared(&g_uiLock);
-    curAa = g_stagedDisplay.antiAliasing;
-    curTonemap = g_stagedDisplay.tonemapper;
-    ReleaseSRWLockShared(&g_uiLock);
+    {
+        ru::SrwSharedLock lock(g_uiLock);
+        curAa = g_stagedDisplay.antiAliasing;
+        curTonemap = g_stagedDisplay.tonemapper;
+    }
 
     if (IsFidelityFxTemporalUpscaler(curAa)) {
         return 5;
@@ -1349,9 +1352,10 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
 
 void RefreshTrackedScreenResArrowsSeh() noexcept {
     std::array<void*, kMaxTrackedWidgetSlots> widgets{};
-    AcquireSRWLockShared(&g_uiLock);
-    widgets = g_activeScreenResWidgets;
-    ReleaseSRWLockShared(&g_uiLock);
+    {
+        ru::SrwSharedLock lock(g_uiLock);
+        widgets = g_activeScreenResWidgets;
+    }
 
     for (void* widget : widgets) {
         if (!widget) {
@@ -1963,6 +1967,41 @@ bool __fastcall Hooked_SelectorListSelNext(void* self) {
     return g_selectorSelNextHook->call<bool>(self);
 }
 
+bool MatchesAnchorOption(
+    uintptr_t selfData,
+    uintptr_t optPtr,
+    const std::atomic<const void*>& anchorDataAtom,
+    const std::atomic<const void*>& anchorOptAtom) noexcept {
+    const void* anchorData = anchorDataAtom.load(std::memory_order_acquire);
+    const void* anchorOpt  = anchorOptAtom.load(std::memory_order_acquire);
+    return (anchorData != nullptr && reinterpret_cast<const void*>(selfData) == anchorData) ||
+           (anchorOpt != nullptr && optPtr != 0 && reinterpret_cast<const void*>(optPtr) == anchorOpt);
+}
+
+bool IsRenderPresetBoolOptionSeh(uintptr_t optPtr) noexcept {
+    int32_t cat = -1;
+    const char* uid = nullptr;
+    return IsPlausibleUserPtr(optPtr) &&
+           SafeReadI32(optPtr + 0x20, cat) && cat == 1 &&
+           SafeReadCStr(optPtr + 0x18, uid) && uid &&
+           (std::strcmp(uid, "HeadlightShadowsEnabled") == 0 ||
+            std::strcmp(uid, "MotionBlurEnabled") == 0);
+}
+
+void RegisterRenderBoolEntity(void* self) noexcept {
+    ru::SrwExclusiveLock lock(g_uiLock);
+    RegisterEntitySlotLocked(g_activeRenderBoolEntities, self, kVtableProfileOptionEntityBool);
+}
+
+const CustomSliderDesc* FindCustomSliderDescSeh(void* widget) noexcept {
+    for (const auto& desc : kCustomSliders) {
+        if (IsCustomSliderWidgetSeh(widget, *desc.ifaceData, desc.sid)) {
+            return &desc;
+        }
+    }
+    return nullptr;
+}
+
 void __fastcall Hooked_SelectorIfaceOnPropChanged(void* self, const uint32_t* propIdPtr) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     uint32_t propId = 0;
@@ -1977,20 +2016,27 @@ void __fastcall Hooked_SelectorIfaceOnPropChanged(void* self, const uint32_t* pr
     if (!self || static_cast<fb::s32>(propId) != kProp_Value) {
         return;
     }
-    bool resScaleLocked = false;
-    AcquireSRWLockShared(&g_uiLock);
-    resScaleLocked = IsResolutionScaleLocked(g_stagedDisplay);
-    ReleaseSRWLockShared(&g_uiLock);
-    if (resScaleLocked) {
-        RefreshTrackedResScaleSlidersSeh();
+    CustomSelectorKind kind{};
+    const bool isDisplaySelector =
+        IsScreenResSelectorIfaceSeh(self) ||
+        (TryFindCustomSelectorKindSeh(self, kind) &&
+         (kind == CustomSelectorKind::AntiAliasing || kind == CustomSelectorKind::UpscalerPreset));
+    if (isDisplaySelector) {
+        bool resScaleLocked = false;
+        {
+            ru::SrwSharedLock lock(g_uiLock);
+            resScaleLocked = IsResolutionScaleLocked(g_stagedDisplay);
+        }
+        if (resScaleLocked) {
+            RefreshTrackedResScaleSlidersSeh();
+        }
     }
     uintptr_t weakToken = 0;
-    uintptr_t rawTarget = 0;
-    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x80, weakToken) || !IsPlausibleUserPtr(weakToken) ||
-        !SafeReadPtr(weakToken, rawTarget) || rawTarget <= 8ULL) {
+    uintptr_t widgetAddr = 0;
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x80, weakToken) ||
+        !ru::frostbite::ResolveWeakPtrSeh(weakToken, widgetAddr)) {
         return;
     }
-    const uintptr_t widgetAddr = rawTarget - 8ULL;
     uintptr_t widgetVft = 0;
     if (SafeReadPtr(widgetAddr, widgetVft) && widgetVft == kVtableSelectorWidget) {
         InvokeSelectorArrowsRefreshSeh(reinterpret_cast<void*>(widgetAddr));
@@ -2006,16 +2052,9 @@ void __fastcall Hooked_ProfileOptionBoolSyncOutput(void* self) {
     }
     uintptr_t selfData = 0;
     uintptr_t optPtr = 0;
-    int32_t cat = -1;
-    const char* uid = nullptr;
     if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleUserPtr(selfData) &&
-        SafeReadPtr(selfData + 0x18, optPtr) && IsPlausibleUserPtr(optPtr) &&
-        SafeReadI32(optPtr + 0x20, cat) && cat == 1 &&
-        SafeReadCStr(optPtr + 0x18, uid) && uid &&
-        (std::strcmp(uid, "HeadlightShadowsEnabled") == 0 || std::strcmp(uid, "MotionBlurEnabled") == 0)) {
-        AcquireSRWLockExclusive(&g_uiLock);
-        RegisterEntitySlotLocked(g_activeRenderBoolEntities, self, kVtableProfileOptionEntityBool);
-        ReleaseSRWLockExclusive(&g_uiLock);
+        SafeReadPtr(selfData + 0x18, optPtr) && IsRenderPresetBoolOptionSeh(optPtr)) {
+        RegisterRenderBoolEntity(self);
     }
 }
 
@@ -2040,10 +2079,10 @@ void __fastcall Hooked_ProfileOptionResOnEvent(void* self, const void* entityEve
 
 void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
+    int32_t cat = -1;
     if (self) {
         uintptr_t selfData = 0;
         uintptr_t optPtr = 0;
-        int32_t cat = -1;
         const char* uid = nullptr;
         if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleUserPtr(selfData) &&
             SafeReadPtr(selfData + 0x18, optPtr) && IsPlausibleUserPtr(optPtr) &&
@@ -2070,18 +2109,11 @@ void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
 
     g_profileOptionEnumSyncOutHook->call<void>(self);
 
-    if (!self) {
-        return;
-    }
-    uintptr_t selfData = 0;
-    uintptr_t optPtr = 0;
-    int32_t cat = -1;
-    if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleUserPtr(selfData) &&
-        SafeReadPtr(selfData + 0x18, optPtr) && IsPlausibleUserPtr(optPtr) &&
-        SafeReadI32(optPtr + 0x20, cat) && cat == 1) {
-        AcquireSRWLockExclusive(&g_uiLock);
-        RegisterEntitySlotLocked(g_activeRenderEnumEntities, self, kVtableProfileOptionEntityEnum);
-        ReleaseSRWLockExclusive(&g_uiLock);
+    if (self && cat == 1) {
+        {
+            ru::SrwExclusiveLock lock(g_uiLock);
+            RegisterEntitySlotLocked(g_activeRenderEnumEntities, self, kVtableProfileOptionEntityEnum);
+        }
 
         if (!g_applyingGraphicsPreset.load(std::memory_order_acquire)) {
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
@@ -2100,9 +2132,10 @@ void __fastcall Hooked_SelectorWidgetOnInit(void* widget) {
         return;
     }
     if (IsScreenResSelectorIfaceSeh(reinterpret_cast<const void*>(ifaceAddr))) {
-        AcquireSRWLockExclusive(&g_uiLock);
-        RegisterEntitySlotLocked(g_activeScreenResWidgets, widget, kVtableSelectorWidget);
-        ReleaseSRWLockExclusive(&g_uiLock);
+        {
+            ru::SrwExclusiveLock lock(g_uiLock);
+            RegisterEntitySlotLocked(g_activeScreenResWidgets, widget, kVtableSelectorWidget);
+        }
 
         InvokeSelectorArrowsRefreshSeh(widget);
         return;
@@ -2112,19 +2145,20 @@ void __fastcall Hooked_SelectorWidgetOnInit(void* widget) {
         return;
     }
     bool upscalerVisible = true;
-    AcquireSRWLockExclusive(&g_uiLock);
-    if (kind == CustomSelectorKind::AntiAliasing) {
-        const bool fsr3Supported = state::IsFsr3Supported();
-        const bool fsr4Supported = state::IsFsr4Supported();
-        if (g_aaBuiltFsr3 != fsr3Supported || g_aaBuiltFsr4 != fsr4Supported) {
-            RebuildAaChoicesLocked(g_stagedDisplay.antiAliasing);
+    {
+        ru::SrwExclusiveLock lock(g_uiLock);
+        if (kind == CustomSelectorKind::AntiAliasing) {
+            const bool fsr3Supported = state::IsFsr3Supported();
+            const bool fsr4Supported = state::IsFsr4Supported();
+            if (g_aaBuiltFsr3 != fsr3Supported || g_aaBuiltFsr4 != fsr4Supported) {
+                RebuildAaChoicesLocked(g_stagedDisplay.antiAliasing);
+            }
+        } else if (kind == CustomSelectorKind::UpscalerPreset) {
+            upscalerVisible = !IsUpscalerPresetLocked(g_stagedDisplay);
         }
-    } else if (kind == CustomSelectorKind::UpscalerPreset) {
-        upscalerVisible = !IsUpscalerPresetLocked(g_stagedDisplay);
+        RegisterEntitySlotLocked(
+            g_activeSelectorWidgets[static_cast<size_t>(kind)], widget, kVtableSelectorWidget);
     }
-    RegisterEntitySlotLocked(
-        g_activeSelectorWidgets[static_cast<size_t>(kind)], widget, kVtableSelectorWidget);
-    ReleaseSRWLockExclusive(&g_uiLock);
 
     if (kind == CustomSelectorKind::UpscalerPreset) {
         ApplyMenuItemVisibilitySeh(widget, upscalerVisible);
@@ -2154,14 +2188,15 @@ void __fastcall Hooked_SubMenuStaticOnEnter(void* self, void* arg2, uint32_t* se
         std::array<void*, kMaxDisplayMenuRows> allItems{};
         size_t allCount = 0;
         bool matchesTracked = false;
-        AcquireSRWLockShared(&g_uiLock);
-        if (self == g_activeDisplaySubMenu && g_displayAllMenuItemCount > 0) {
-            matchesTracked = true;
-            beginSnap = g_displayMenuItemsBeginSnapshot;
-            allItems = g_displayAllMenuItems;
-            allCount = g_displayAllMenuItemCount;
+        {
+            ru::SrwSharedLock lock(g_uiLock);
+            if (self == g_activeDisplaySubMenu && g_displayAllMenuItemCount > 0) {
+                matchesTracked = true;
+                beginSnap = g_displayMenuItemsBeginSnapshot;
+                allItems = g_displayAllMenuItems;
+                allCount = g_displayAllMenuItemCount;
+            }
         }
-        ReleaseSRWLockShared(&g_uiLock);
 
         if (matchesTracked) {
             const auto sAddr = reinterpret_cast<uintptr_t>(self);
@@ -2207,9 +2242,10 @@ void __fastcall Hooked_SubMenuStaticOnEnter(void* self, void* arg2, uint32_t* se
     void* resScaleIfaceData = g_resScaleIfaceData.load(std::memory_order_acquire);
     void* sharpnessIfaceData = g_sharpnessIfaceData.load(std::memory_order_acquire);
     const void* upscalerIfaceData = nullptr;
-    AcquireSRWLockShared(&g_uiLock);
-    upscalerIfaceData = g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::UpscalerPreset)];
-    ReleaseSRWLockShared(&g_uiLock);
+    {
+        ru::SrwSharedLock lock(g_uiLock);
+        upscalerIfaceData = g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::UpscalerPreset)];
+    }
 
     auto matchDisplayRowItem = [](uintptr_t itemAddr, void* rowRef, uintptr_t ifaceOff, const void* ifaceData) noexcept -> bool {
         uintptr_t refPtr = 0;
@@ -2255,7 +2291,7 @@ void __fastcall Hooked_SubMenuStaticOnEnter(void* self, void* arg2, uint32_t* se
     }
 
     if (foundUpscaler || foundResScale || foundSharpness) {
-        AcquireSRWLockExclusive(&g_uiLock);
+        ru::SrwExclusiveLock lock(g_uiLock);
         g_activeDisplaySubMenu = self;
         g_displayMenuItemsBeginSnapshot = itemsBegin;
         g_displayAllMenuItems = captured;
@@ -2263,7 +2299,6 @@ void __fastcall Hooked_SubMenuStaticOnEnter(void* self, void* arg2, uint32_t* se
         g_displayUpscalerMenuItem = foundUpscaler;
         g_displayResScaleMenuItem = foundResScale;
         g_displaySharpnessMenuItem = foundSharpness;
-        ReleaseSRWLockExclusive(&g_uiLock);
     }
 
     SyncDisplayConditionalRowsVisibilitySeh();
@@ -2271,45 +2306,37 @@ void __fastcall Hooked_SubMenuStaticOnEnter(void* self, void* arg2, uint32_t* se
 
 void __fastcall Hooked_SliderWidgetOnInit(void* widget) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
-    for (const auto& desc : kCustomSliders) {
-        if (void* iface = desc.ifaceData->load(std::memory_order_acquire); iface != nullptr) {
+    const CustomSliderDesc* matched = FindCustomSliderDescSeh(widget);
+    if (matched) {
+        if (void* iface = matched->ifaceData->load(std::memory_order_acquire); iface != nullptr) {
             bool locked = false;
             WriteFieldSafe<float>(
                 reinterpret_cast<uintptr_t>(iface) + 0x30,
-                desc.getNormAndLocked(locked));
+                matched->getNormAndLocked(locked));
         }
     }
 
     g_sliderWidgetOnInitHook->call<void>(widget);
 
-    for (const auto& desc : kCustomSliders) {
-        if (!IsCustomSliderWidgetSeh(widget, *desc.ifaceData, desc.sid)) {
-            continue;
-        }
-        {
-            ru::SrwExclusiveLock lock(g_uiLock);
-            RegisterEntitySlotLocked(*desc.trackedWidgets, widget, kVtableSliderWidget);
-        }
-        bool locked = false;
-        const float norm = desc.getNormAndLocked(locked);
-        SyncCustomSliderWidgetVisuals(
-            widget, *desc.ifaceData, desc.sid, norm, desc.syncAlpha, !locked);
-        if (desc.hideWhenLocked) {
-            ApplyMenuItemVisibilitySeh(widget, !locked);
-        }
+    if (!matched) {
         return;
+    }
+    {
+        ru::SrwExclusiveLock lock(g_uiLock);
+        RegisterEntitySlotLocked(*matched->trackedWidgets, widget, kVtableSliderWidget);
+    }
+    bool locked = false;
+    const float norm = matched->getNormAndLocked(locked);
+    SyncCustomSliderWidgetVisuals(
+        widget, *matched->ifaceData, matched->sid, norm, matched->syncAlpha, !locked);
+    if (matched->hideWhenLocked) {
+        ApplyMenuItemVisibilitySeh(widget, !locked);
     }
 }
 
 bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
-    const CustomSliderDesc* matched = nullptr;
-    for (const auto& desc : kCustomSliders) {
-        if (IsCustomSliderWidgetSeh(widget, *desc.ifaceData, desc.sid)) {
-            matched = &desc;
-            break;
-        }
-    }
+    const CustomSliderDesc* matched = FindCustomSliderDescSeh(widget);
     if (!matched) {
         return g_sliderWidgetOnInputHook->call<bool>(widget, action);
     }
@@ -2381,23 +2408,25 @@ void HandleDisplayAnchorEvent(fb::s32 evId) noexcept {
         const ReflectionQualityMode wantReflection =
             (curRefl == 4) ? ReflectionQualityMode::Unleashed : ReflectionQualityMode::Default;
         StagedDisplayState toApply{};
-        AcquireSRWLockExclusive(&g_uiLock);
-        g_stagedDisplay.ambientOcclusion  = wantAo;
-        g_stagedDisplay.lightingQuality   = wantLighting;
-        g_stagedDisplay.reflectionQuality = wantReflection;
-        toApply = g_stagedDisplay;
-        g_snapshotDisplay = toApply;
-        ReleaseSRWLockExclusive(&g_uiLock);
+        {
+            ru::SrwExclusiveLock lock(g_uiLock);
+            g_stagedDisplay.ambientOcclusion  = wantAo;
+            g_stagedDisplay.lightingQuality   = wantLighting;
+            g_stagedDisplay.reflectionQuality = wantReflection;
+            toApply = g_stagedDisplay;
+            g_snapshotDisplay = toApply;
+        }
 
         CommitDisplayStateLive(toApply, true);
         (void)Config::Save();
         ru::state::NotifyPausedSceneDirty();
     } else if (evId == kEvent_Revert) {
         StagedDisplayState restored{};
-        AcquireSRWLockExclusive(&g_uiLock);
-        g_stagedDisplay = g_snapshotDisplay;
-        restored = g_stagedDisplay;
-        ReleaseSRWLockExclusive(&g_uiLock);
+        {
+            ru::SrwExclusiveLock lock(g_uiLock);
+            g_stagedDisplay = g_snapshotDisplay;
+            restored = g_stagedDisplay;
+        }
 
         CommitDisplayStateLive(restored, false);
         RefreshAllDisplayCustomWidgets();
@@ -2408,20 +2437,21 @@ void HandleDisplayAnchorEvent(fb::s32 evId) noexcept {
         const bool defaultVsync = shipped.vsync;
         const int defaultScale = ClampResolutionScaleStep(shipped.resolutionScale, shipped.antiAliasing);
 
-        AcquireSRWLockExclusive(&g_uiLock);
-        g_stagedDisplay.windowMode = shipped.windowMode;
-        g_stagedDisplay.vsyncOn = defaultVsync;
-        g_stagedDisplay.antiLag2 = shipped.antiLag2;
-        g_stagedDisplay.nvidiaReflex = shipped.nvidiaReflex;
-        g_stagedDisplay.upscalerPreset = NormalizeFidelityFxPreset(shipped.upscalerPreset);
-        g_stagedDisplay.resolutionScale = defaultScale;
-        g_stagedDisplay.upscalerSharpness = shipped.upscalerSharpness;
-        g_stagedDisplay.ambientOcclusion = shipped.ambientOcclusion;
-        g_stagedDisplay.lightingQuality = shipped.lightingQuality;
-        g_stagedDisplay.reflectionQuality = shipped.reflectionQuality;
-        g_stagedDisplay.tonemapper = shipped.tonemapper;
-        RebuildDisplayChoiceTablesLocked(shipped.maxFps, shipped.antiAliasing, refreshHz);
-        ReleaseSRWLockExclusive(&g_uiLock);
+        {
+            ru::SrwExclusiveLock lock(g_uiLock);
+            g_stagedDisplay.windowMode = shipped.windowMode;
+            g_stagedDisplay.vsyncOn = defaultVsync;
+            g_stagedDisplay.antiLag2 = shipped.antiLag2;
+            g_stagedDisplay.nvidiaReflex = shipped.nvidiaReflex;
+            g_stagedDisplay.upscalerPreset = NormalizeFidelityFxPreset(shipped.upscalerPreset);
+            g_stagedDisplay.resolutionScale = defaultScale;
+            g_stagedDisplay.upscalerSharpness = shipped.upscalerSharpness;
+            g_stagedDisplay.ambientOcclusion = shipped.ambientOcclusion;
+            g_stagedDisplay.lightingQuality = shipped.lightingQuality;
+            g_stagedDisplay.reflectionQuality = shipped.reflectionQuality;
+            g_stagedDisplay.tonemapper = shipped.tonemapper;
+            RebuildDisplayChoiceTablesLocked(shipped.maxFps, shipped.antiAliasing, refreshHz);
+        }
 
         // Override vanilla's FullscreenEnabled = 1 default with shipped Borderless (0) & VSync = On (1)
         SetRenderProfileBoolSeh("FullscreenEnabled", shipped.windowMode == WindowMode::Fullscreen);
@@ -2451,10 +2481,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
     (void)SafeReadPtr(selfData + 0x18, optPtr);
 
     // 1. GAME Settings Reset to Default (anchored on Gameplay Bool option across all compartments)
-    const void* gpAnchorData = g_gameplayAnchorBoolData.load(std::memory_order_acquire);
-    const void* gpAnchorOpt  = g_gameplayAnchorOptionAsset.load(std::memory_order_acquire);
-    if ((gpAnchorData != nullptr && reinterpret_cast<const void*>(selfData) == gpAnchorData) ||
-        (gpAnchorOpt != nullptr && optPtr != 0 && reinterpret_cast<const void*>(optPtr) == gpAnchorOpt)) {
+    if (MatchesAnchorOption(selfData, optPtr, g_gameplayAnchorBoolData, g_gameplayAnchorOptionAsset)) {
         if (evId == kEvent_RestoreDefault) {
             HandleGameplayRestoreDefault();
         }
@@ -2462,11 +2489,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
     }
 
     // 1b. AUDIO Settings Reset to Default (anchored on Obj[56] VoipEnabled across all compartments)
-    const void* auAnchorData = g_audioAnchorBoolData.load(std::memory_order_acquire);
-    const void* auAnchorOpt  = g_audioAnchorOptionAsset.load(std::memory_order_acquire);
-    bool isAudioAnchor =
-        (auAnchorData != nullptr && reinterpret_cast<const void*>(selfData) == auAnchorData) ||
-        (auAnchorOpt != nullptr && optPtr != 0 && reinterpret_cast<const void*>(optPtr) == auAnchorOpt);
+    bool isAudioAnchor = MatchesAnchorOption(selfData, optPtr, g_audioAnchorBoolData, g_audioAnchorOptionAsset);
     if (!isAudioAnchor && IsPlausibleUserPtr(optPtr)) {
         int32_t cat = -1;
         const char* uid = nullptr;
@@ -2483,26 +2506,13 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
     }
 
     // Track HeadlightShadowsEnabled & MotionBlurEnabled bool changes so Graphics Preset stays live-synced
-    bool isRenderPresetBool = false;
-    if (IsPlausibleUserPtr(optPtr)) {
-        int32_t cat = -1;
-        const char* uid = nullptr;
-        if (SafeReadI32(optPtr + 0x20, cat) && cat == 1 &&
-            SafeReadCStr(optPtr + 0x18, uid) && uid &&
-            (std::strcmp(uid, "HeadlightShadowsEnabled") == 0 || std::strcmp(uid, "MotionBlurEnabled") == 0)) {
-            isRenderPresetBool = true;
-            AcquireSRWLockExclusive(&g_uiLock);
-            RegisterEntitySlotLocked(g_activeRenderBoolEntities, self, kVtableProfileOptionEntityBool);
-            ReleaseSRWLockExclusive(&g_uiLock);
-        }
+    const bool isRenderPresetBool = IsRenderPresetBoolOptionSeh(optPtr);
+    if (isRenderPresetBool) {
+        RegisterRenderBoolEntity(self);
     }
 
     // 2. PC SETTINGS Lifecycle (anchored on Obj[79] MotionBlurEnabled across all compartments)
-    const void* dispAnchorData = g_displayAnchorBoolData.load(std::memory_order_acquire);
-    const void* dispAnchorOpt  = g_displayAnchorOptionAsset.load(std::memory_order_acquire);
-    bool isDisplayAnchor =
-        (dispAnchorData != nullptr && reinterpret_cast<const void*>(selfData) == dispAnchorData) ||
-        (dispAnchorOpt != nullptr && optPtr != 0 && reinterpret_cast<const void*>(optPtr) == dispAnchorOpt);
+    bool isDisplayAnchor = MatchesAnchorOption(selfData, optPtr, g_displayAnchorBoolData, g_displayAnchorOptionAsset);
     if (!isDisplayAnchor && IsPlausibleUserPtr(optPtr)) {
         int32_t cat = -1;
         const char* uid = nullptr;
@@ -2577,11 +2587,10 @@ void RegisterEnumSelectorBinding(const void* listIfaceData, const void* optionAs
     if (!listIfaceData || !optionAsset) {
         return;
     }
-    AcquireSRWLockExclusive(&g_uiLock);
+    ru::SrwExclusiveLock lock(g_uiLock);
     for (size_t i = 0; i < g_enumSelectorBindingCount; ++i) {
         if (g_enumSelectorBindings[i].listIfaceData == listIfaceData) {
             g_enumSelectorBindings[i].optionAsset = optionAsset;
-            ReleaseSRWLockExclusive(&g_uiLock);
             return;
         }
     }
@@ -2593,7 +2602,6 @@ void RegisterEnumSelectorBinding(const void* listIfaceData, const void* optionAs
         }
         g_enumSelectorBindings[kMaxEnumSelectorBindings - 1] = {listIfaceData, optionAsset};
     }
-    ReleaseSRWLockExclusive(&g_uiLock);
 }
 
 
@@ -2601,22 +2609,24 @@ void SyncStagedStateFromLiveConfig() noexcept {
     const Config cfg = Config::Get();
     const double refreshHz = frostbite::GetPrimaryDisplayRefreshHz();
 
-    AcquireSRWLockExclusive(&g_uiLock);
-    g_stagedDisplay.windowMode = cfg.windowMode;
-    g_stagedDisplay.vsyncOn = cfg.vsync;
-    g_stagedDisplay.antiLag2 = cfg.antiLag2;
-    g_stagedDisplay.nvidiaReflex = cfg.nvidiaReflex;
-    g_stagedDisplay.upscalerPreset = NormalizeFidelityFxPreset(cfg.upscalerPreset);
-    g_stagedDisplay.resolutionScale = ClampResolutionScaleStep(cfg.resolutionScale, cfg.antiAliasing);
-    g_stagedDisplay.upscalerSharpness = std::clamp(cfg.upscalerSharpness, 0.0f, 1.0f);
-    g_stagedDisplay.ambientOcclusion = cfg.ambientOcclusion;
-    g_stagedDisplay.lightingQuality = cfg.lightingQuality;
-    g_stagedDisplay.reflectionQuality = cfg.reflectionQuality;
-    g_stagedDisplay.tonemapper = cfg.tonemapper;
-    RebuildDisplayChoiceTablesLocked(cfg.maxFps, cfg.antiAliasing, refreshHz);
-    g_snapshotDisplay = g_stagedDisplay;
-    const int displayedScale = ResolveDisplayedResolutionScale(g_stagedDisplay);
-    ReleaseSRWLockExclusive(&g_uiLock);
+    int displayedScale = 100;
+    {
+        ru::SrwExclusiveLock lock(g_uiLock);
+        g_stagedDisplay.windowMode = cfg.windowMode;
+        g_stagedDisplay.vsyncOn = cfg.vsync;
+        g_stagedDisplay.antiLag2 = cfg.antiLag2;
+        g_stagedDisplay.nvidiaReflex = cfg.nvidiaReflex;
+        g_stagedDisplay.upscalerPreset = NormalizeFidelityFxPreset(cfg.upscalerPreset);
+        g_stagedDisplay.resolutionScale = ClampResolutionScaleStep(cfg.resolutionScale, cfg.antiAliasing);
+        g_stagedDisplay.upscalerSharpness = std::clamp(cfg.upscalerSharpness, 0.0f, 1.0f);
+        g_stagedDisplay.ambientOcclusion = cfg.ambientOcclusion;
+        g_stagedDisplay.lightingQuality = cfg.lightingQuality;
+        g_stagedDisplay.reflectionQuality = cfg.reflectionQuality;
+        g_stagedDisplay.tonemapper = cfg.tonemapper;
+        RebuildDisplayChoiceTablesLocked(cfg.maxFps, cfg.antiAliasing, refreshHz);
+        g_snapshotDisplay = g_stagedDisplay;
+        displayedScale = ResolveDisplayedResolutionScale(g_stagedDisplay);
+    }
 
     if (void* resIface = g_resScaleIfaceData.load(std::memory_order_acquire); resIface != nullptr) {
         WriteFieldSafe<float>(

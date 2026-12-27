@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include <windows.h>
 
@@ -187,9 +188,29 @@ using ru::frostbite::ReadFbArraySpan;
 // ============================================================================
 
 // SettingsMenuLoc.cpp
-bool SafeCopyCustomStringSeh(const char* sid, char* outBuf, uint32_t bufSize) noexcept;
-bool ResolveCustomStringOrFallbackSeh(const char*& ioSid, char* outBuf, uint32_t bufSize) noexcept;
+bool ResolveCustomStringOrFallbackSeh(const char* sid, char* outBuf, uint32_t bufSize) noexcept;
 void LocalizeSidToBuffer(const char* sid, char* outBuf, uint32_t bufSize) noexcept;
+
+// Shared connection remapper used across blueprint builders.
+template <typename ConnT, typename FilterFn, typename RemapFn>
+void RemapConnections(
+    const ConnT* src,
+    size_t count,
+    std::vector<ConnT>& dst,
+    FilterFn&& keep,
+    RemapFn&& remap) {
+    for (size_t i = 0; i < count; ++i) {
+        if (!keep(src[i])) {
+            continue;
+        }
+        ConnT mapped = src[i];
+        mapped.source = remap(mapped.source);
+        mapped.target = remap(mapped.target);
+        if (mapped.source && mapped.target) {
+            dst.push_back(mapped);
+        }
+    }
+}
 
 // SettingsMenuBlueprints.cpp
 void EnterBlueprintCs() noexcept;

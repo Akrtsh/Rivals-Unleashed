@@ -49,38 +49,22 @@ constexpr LocEntry kCustomStrings[] = {
     // Controls Configuration - Keyboard virtual row
     {"ID_RU_CTRL_KB_PHOTO_MODE", "Photo Mode / Quick Snapshot"},
 
-    // Photo Mode UI - Tabs
-    {"ID_RU_PHOTO_MODE_TAB_FILTERS", "FILTERS"},
-    {"ID_RU_PHOTO_MODE_TAB_CAMERA", "CAMERA"},
-    {"ID_RU_PHOTO_MODE_TAB_COLOR", "COLOR"},
-    {"ID_RU_PHOTO_MODE_TAB_WORLD", "WORLD & CAR"},
-
-    // Photo Mode UI - Sliders & Selectors
+    // Photo Mode UI - Active localized labels
     {"ID_RU_PHOTO_MODE_LUT", "Color Filter (LUT)"},
     {"ID_RU_PHOTO_MODE_LUT_STRENGTH", "Filter Strength"},
     {"ID_RU_PHOTO_MODE_CAMERA_MODE", "Camera Mode"},
-    {"ID_RU_PHOTO_MODE_CAM_ORBIT", "Orbit"},
-    {"ID_RU_PHOTO_MODE_CAM_FREEFLY", "Free-Fly"},
     {"ID_RU_PHOTO_MODE_FOCAL_LENGTH", "Focal Length"},
     {"ID_RU_PHOTO_MODE_ROLL", "Camera Roll"},
-    {"ID_RU_PHOTO_MODE_DOF_ENABLE", "Depth of Field"},
-    {"ID_RU_PHOTO_MODE_DOF_MODE", "DoF Method"},
-    {"ID_RU_PHOTO_MODE_DOF_BOKEH", "Bokeh"},
-    {"ID_RU_PHOTO_MODE_DOF_GAUSSIAN", "Gaussian Near+Far"},
     {"ID_RU_PHOTO_MODE_APERTURE", "Aperture"},
     {"ID_RU_PHOTO_MODE_SHUTTER", "Shutter Speed"},
     {"ID_RU_PHOTO_MODE_FOCUS_MODE", "Focus Mode"},
-    {"ID_RU_PHOTO_MODE_FOCUS_AF", "Auto Focus"},
-    {"ID_RU_PHOTO_MODE_FOCUS_MF", "Manual Focus"},
     {"ID_RU_PHOTO_MODE_FOCUS_DIST", "Focus Distance"},
     {"ID_RU_PHOTO_MODE_VIGNETTE", "Vignette"},
     {"ID_RU_PHOTO_MODE_FILM_GRAIN", "Film Grain"},
     {"ID_RU_PHOTO_MODE_CHROMATIC_AB", "Chromatic Aberration"},
-    {"ID_RU_PHOTO_MODE_LENS_DISTORT", "Lens Distortion"},
     {"ID_RU_PHOTO_MODE_LENS_FLARE", "Lens Flare"},
     {"ID_RU_PHOTO_MODE_EXPOSURE", "Exposure (EV)"},
     {"ID_RU_PHOTO_MODE_CONTRAST", "Contrast"},
-    {"ID_RU_PHOTO_MODE_BRIGHTNESS", "Brightness"},
     {"ID_RU_PHOTO_MODE_SATURATION", "Saturation"},
     {"ID_RU_PHOTO_MODE_HUE", "Hue Shift"},
     {"ID_RU_PHOTO_MODE_TINT_R", "Red Tint"},
@@ -91,54 +75,10 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_PHOTO_MODE_WORLD_PAUSE", "World Simulation"},
     {"ID_RU_PHOTO_MODE_TIME_SCALE", "Slow-Motion"},
     {"ID_RU_PHOTO_MODE_TOD", "Time of Day"},
-    {"ID_RU_PHOTO_MODE_WEATHER", "Weather"},
     {"ID_RU_PHOTO_MODE_DRIVER", "Driver Visibility"},
-    {"ID_RU_PHOTO_MODE_LIGHTS", "Vehicle Lights"},
     {"ID_RU_PHOTO_MODE_AERO", "Active Aero"},
     {"ID_RU_PHOTO_MODE_GUIDE", "Composition Guide"},
-    {"ID_RU_PHOTO_MODE_GUIDE_OFF", "Off"},
-    {"ID_RU_PHOTO_MODE_GUIDE_THIRDS", "Rule of Thirds"},
-    {"ID_RU_PHOTO_MODE_GUIDE_GOLDEN", "Golden Ratio"},
-    {"ID_RU_PHOTO_MODE_GUIDE_239", "2.39:1 Cinemascope"},
-    {"ID_RU_PHOTO_MODE_GUIDE_45", "4:5 Portrait"},
     {"ID_RU_PHOTO_MODE_RESET_ALL", "Reset Effects"},
-
-    // Photo Mode UI - Optical Primes & F-Stops
-    {"ID_RU_PHOTO_MODE_PRIME_14", "14mm"},
-    {"ID_RU_PHOTO_MODE_PRIME_18", "18mm"},
-    {"ID_RU_PHOTO_MODE_PRIME_24", "24mm"},
-    {"ID_RU_PHOTO_MODE_PRIME_28", "28mm"},
-    {"ID_RU_PHOTO_MODE_PRIME_35", "35mm"},
-    {"ID_RU_PHOTO_MODE_PRIME_50", "50mm"},
-    {"ID_RU_PHOTO_MODE_PRIME_55", "55mm"},
-    {"ID_RU_PHOTO_MODE_PRIME_85", "85mm"},
-    {"ID_RU_PHOTO_MODE_PRIME_105", "105mm"},
-    {"ID_RU_PHOTO_MODE_PRIME_135", "135mm"},
-    {"ID_RU_PHOTO_MODE_PRIME_200", "200mm"},
-    {"ID_RU_PHOTO_MODE_FSTOP_OFF", "OFF"},
-    {"ID_RU_PHOTO_MODE_FSTOP_14", "f/1.4"},
-    {"ID_RU_PHOTO_MODE_FSTOP_20", "f/2.0"},
-    {"ID_RU_PHOTO_MODE_FSTOP_28", "f/2.8"},
-    {"ID_RU_PHOTO_MODE_FSTOP_40", "f/4.0"},
-    {"ID_RU_PHOTO_MODE_FSTOP_56", "f/5.6"},
-    {"ID_RU_PHOTO_MODE_FSTOP_80", "f/8.0"},
-    {"ID_RU_PHOTO_MODE_FSTOP_11", "f/11"},
-    {"ID_RU_PHOTO_MODE_FSTOP_16", "f/16"},
-    {"ID_RU_PHOTO_MODE_FSTOP_22", "f/22"},
-
-    // Photo Mode UI - Controls Legend, Prompts & Toasts
-    {"ID_RU_PHOTO_MODE_CTRL_TITLE", "CAMERA & UI CONTROLS"},
-    {"ID_RU_PHOTO_MODE_PROMPT_SNAP", "TAKE SNAPSHOT"},
-    {"ID_RU_PHOTO_MODE_PROMPT_EFFECTS", "EFFECTS"},
-    {"ID_RU_PHOTO_MODE_PROMPT_CONTROLS", "CONTROLS"},
-    {"ID_RU_PHOTO_MODE_PROMPT_HIDE_UI", "HIDE UI"},
-    {"ID_RU_PHOTO_MODE_PROMPT_PAUSE", "PAUSE / +1 TICK"},
-    {"ID_RU_PHOTO_MODE_PROMPT_RESET", "RESET CAMERA"},
-    {"ID_RU_PHOTO_MODE_PROMPT_EXIT", "EXIT"},
-    {"ID_RU_PHOTO_MODE_BADGE_PAUSED", "PAUSED"},
-    {"ID_RU_PHOTO_MODE_BADGE_LIVE", "LIVE"},
-    {"ID_RU_PHOTO_MODE_TOAST_SAVED", "SNAPSHOT SAVED"},
-    {"ID_RU_PHOTO_MODE_TOAST_LIVE", "LIVE SESSION: PAUSE DISABLED"},
 
     // AUDIO Settings
     {"ID_RU_AUDIO_SPEAKERS_HELP",
@@ -207,8 +147,6 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_AA_FXAA", "FXAA"},
     {"ID_RU_AA_SMAA", "SMAA"},
     {"ID_RU_AA_SMAA_T2X", "SMAA T2x"},
-    {"ID_RU_AA_FSR3", "FSR 3.1"},
-    {"ID_RU_AA_FSR4", "FSR 4"},
 
     {"ID_RU_TONEMAPPER", "Tonemapper"},
     {"ID_RU_TONEMAPPER_HELP",
@@ -277,38 +215,13 @@ constexpr LocEntry kCustomStrings[] = {
      "See you on Kingfisher Road. Drive safe, or don't."},
 };
 
-const char* LookupCustomString(const char* sid) noexcept {
-    if (!sid || sid[0] != 'I' || sid[1] != 'D' || sid[2] != '_') {
-        return nullptr;
-    }
-    if (!((sid[3] == 'R' && sid[4] == 'U' && sid[5] == '_') ||
-          (sid[3] == 'M' && sid[4] == 'E' && sid[5] == 'N'))) {
-        return nullptr;
-    }
-    const std::string_view target{sid};
-    for (const auto& entry : kCustomStrings) {
-        if (entry.key == target) {
-            return entry.value;
-        }
-    }
-    return nullptr;
-}
-
-
-bool IsDynamicSidMatchSeh(const char* sid, const char* expected) noexcept {
-    if (!sid || !expected) {
-        return false;
-    }
-    __try {
-        if (sid[0] != 'I' || sid[1] != 'D' || sid[2] != '_' ||
-            sid[3] != 'R' || sid[4] != 'U' || sid[5] != '_') {
-            return false;
-        }
-        return std::strcmp(sid, expected) == 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
+enum class CustomStringMatch : uint8_t {
+    None = 0,
+    Static,
+    PadL3,
+    Fsr3,
+    Fsr4,
+};
 
 bool CopyLiteralToOutBufSeh(const char* text, char* outBuf, uint32_t bufSize) noexcept {
     if (!text || !outBuf || bufSize == 0) {
@@ -329,40 +242,64 @@ bool CopyLiteralToOutBufSeh(const char* text, char* outBuf, uint32_t bufSize) no
 
 } // namespace
 
-bool SafeCopyCustomStringSeh(const char* sid, char* outBuf, uint32_t bufSize) noexcept {
+bool ResolveCustomStringOrFallbackSeh(const char* sid, char* outBuf, uint32_t bufSize) noexcept {
     if (!sid || !outBuf || bufSize == 0) {
         return false;
     }
-    const char* resolved = nullptr;
+
+    CustomStringMatch match = CustomStringMatch::None;
+    const char* resolvedStatic = nullptr;
     __try {
-        resolved = LookupCustomString(sid);
+        if (sid[0] != 'I' || sid[1] != 'D' || sid[2] != '_') {
+            return false;
+        }
+        const bool isRuPrefix  = (sid[3] == 'R' && sid[4] == 'U' && sid[5] == '_');
+        const bool isMenPrefix = (sid[3] == 'M' && sid[4] == 'E' && sid[5] == 'N');
+        if (!isRuPrefix && !isMenPrefix) {
+            return false;
+        }
+        if (isRuPrefix) {
+            if (std::strcmp(sid, "ID_RU_CTRL_PAD_L3") == 0) {
+                match = CustomStringMatch::PadL3;
+            } else if (std::strcmp(sid, "ID_RU_AA_FSR3") == 0) {
+                match = CustomStringMatch::Fsr3;
+            } else if (std::strcmp(sid, "ID_RU_AA_FSR4") == 0) {
+                match = CustomStringMatch::Fsr4;
+            }
+        }
+        if (match == CustomStringMatch::None) {
+            const std::string_view target{sid};
+            for (const auto& entry : kCustomStrings) {
+                if (entry.key == target) {
+                    resolvedStatic = entry.value;
+                    match = CustomStringMatch::Static;
+                    break;
+                }
+            }
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
-    return CopyLiteralToOutBufSeh(resolved, outBuf, bufSize);
-}
 
-bool ResolveCustomStringOrFallbackSeh(const char*& ioSid, char* outBuf, uint32_t bufSize) noexcept {
-    if (!ioSid || !outBuf || bufSize == 0) {
-        return false;
-    }
-    if (IsDynamicSidMatchSeh(ioSid, "ID_RU_CTRL_PAD_L3")) {
-        const Config cfg = Config::Get();
-        return CopyLiteralToOutBufSeh(cfg.enablePhotoMode ? "Photo Mode" : "", outBuf, bufSize);
-    }
-    if (IsDynamicSidMatchSeh(ioSid, "ID_RU_AA_FSR3")) {
+    switch (match) {
+    case CustomStringMatch::Static:
+        return CopyLiteralToOutBufSeh(resolvedStatic, outBuf, bufSize);
+    case CustomStringMatch::PadL3:
+        return CopyLiteralToOutBufSeh(Config::Get().enablePhotoMode ? "Photo Mode" : "", outBuf, bufSize);
+    case CustomStringMatch::Fsr3: {
         char buf[32]{};
         ru::state::CopyFsr3DisplayName(buf, sizeof(buf));
         return CopyLiteralToOutBufSeh(buf, outBuf, bufSize);
     }
-    if (IsDynamicSidMatchSeh(ioSid, "ID_RU_AA_FSR4")) {
+    case CustomStringMatch::Fsr4: {
         char buf[32]{};
         ru::state::CopyFsr4DisplayName(buf, sizeof(buf));
         return CopyLiteralToOutBufSeh(buf, outBuf, bufSize);
     }
-    return SafeCopyCustomStringSeh(ioSid, outBuf, bufSize);
+    default:
+        return false;
+    }
 }
-
 
 void LocalizeSidToBuffer(const char* sid, char* outBuf, uint32_t bufSize) noexcept {
     if (!outBuf || bufSize == 0) {
@@ -372,15 +309,14 @@ void LocalizeSidToBuffer(const char* sid, char* outBuf, uint32_t bufSize) noexce
     if (!sid || sid[0] == '\0') {
         return;
     }
-    const char* effectiveSid = sid;
-    if (ResolveCustomStringOrFallbackSeh(effectiveSid, outBuf, bufSize)) {
+    if (ResolveCustomStringOrFallbackSeh(sid, outBuf, bufSize)) {
         return;
     }
     __try {
         const auto fn = reinterpret_cast<FnGetStringById>(kAddrGetStringById);
-        fn(effectiveSid, outBuf, bufSize);
+        fn(sid, outBuf, bufSize);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        std::snprintf(outBuf, bufSize, "%s", effectiveSid);
+        std::snprintf(outBuf, bufSize, "%s", sid);
     }
 }
 
