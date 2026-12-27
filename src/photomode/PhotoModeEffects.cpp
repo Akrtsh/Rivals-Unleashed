@@ -329,9 +329,9 @@ SRWLOCK g_effectsLock = SRWLOCK_INIT;
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_lutHooksReady{false};
 std::atomic<bool> g_effectsActive{false};
-std::atomic<bool> g_globalSpriteDofLogged{false};
-std::atomic<int>  g_activeHookCalls{0};
-std::atomic<int>  g_pendingSentinelUnlocks{0};
+std::atomic<bool>      g_globalSpriteDofLogged{false};
+std::atomic<uintptr_t> g_lastAppliedSpriteDofGpps{0};
+std::atomic<int>       g_activeHookCalls{0};
 
 // Atomic fast-path fields read by render-thread hooks:
 std::atomic<int>   g_activeLutIndex{0};
@@ -466,15 +466,23 @@ bool IsGlobalSpriteDofPerfFixActiveSeh(const uint8_t* gpps) noexcept {
 }
 
 
-void ApplyGlobalSpriteDofPerfFix() noexcept {
+void ApplyGlobalSpriteDofPerfFix(bool forceRecheck = false) noexcept {
     uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
     if (gpps == nullptr) {
         return;
     }
 
-    // Lock-free read-only fast path: zero locks and zero writes once applied & logged.
+    const uintptr_t gppsAddr = reinterpret_cast<uintptr_t>(gpps);
+    if (!forceRecheck &&
+        g_globalSpriteDofLogged.load(std::memory_order_acquire) &&
+        g_lastAppliedSpriteDofGpps.load(std::memory_order_acquire) == gppsAddr) {
+        return;
+    }
+
+    // Lock-free read-only fast path once applied and logged for the current GPPS instance.
     if (g_globalSpriteDofLogged.load(std::memory_order_acquire) &&
         IsGlobalSpriteDofPerfFixActiveSeh(gpps)) {
+        g_lastAppliedSpriteDofGpps.store(gppsAddr, std::memory_order_release);
         return;
     }
 
@@ -489,6 +497,7 @@ void ApplyGlobalSpriteDofPerfFix() noexcept {
         float prevR1   = 33.0f;
         float prevR2   = 33.0f;
         if (TryApplyGlobalSpriteDofPerfFixSeh(gpps, &didWrite, &prevR1, &prevR2)) {
+            g_lastAppliedSpriteDofGpps.store(gppsAddr, std::memory_order_release);
             if (!g_globalSpriteDofSnapshot.captured) {
                 g_globalSpriteDofSnapshot.origMinRadiusLayer1 = prevR1;
                 g_globalSpriteDofSnapshot.origMinRadiusLayer2 = prevR2;
@@ -1050,7 +1059,6 @@ void OnCguColorCubeBlendLockMid(SafetyHookContext& ctx) noexcept {
     if (const uint8_t* pixels = LookupShippedLutPixels(tex); pixels != nullptr) {
         const uintptr_t origRsp = static_cast<uintptr_t>(ctx.rsp) + kSafetyHookMidRspShift;
         if (WriteMappedLutSeh(origRsp + 0x58ULL, pixels)) {
-            g_pendingSentinelUnlocks.fetch_add(1, std::memory_order_acq_rel);
             ctx.rip = kAddrCguLockInputLutSkip;
         }
     }
@@ -1064,10 +1072,6 @@ void OnCguWaitAndUnlockMid(SafetyHookContext& ctx) noexcept {
     if (ru::seh::IsPlausibleUserPtr(nodeAddr) &&
         ru::seh::SafeReadPtr(nodeAddr + 0x18ULL, texAddr) &&
         IsShippedLutSentinelTexture(reinterpret_cast<void*>(texAddr))) {
-        int cur = g_pendingSentinelUnlocks.load(std::memory_order_acquire);
-        while (cur > 0 && !g_pendingSentinelUnlocks.compare_exchange_weak(
-                   cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-        }
         ctx.rip = kAddrCguUnlockLutSkip;
     }
 }
@@ -1228,21 +1232,7 @@ void InstallPhotoModeEffects() noexcept {
         return;
     }
 
-    auto installOne = [](
-        ru::NoDestruct<SafetyHookInline>& slot,
-        uintptr_t addr,
-        uintptr_t minEnd,
-        const uint8_t prologue[16],
-        void* detour,
-        const char* label) -> bool {
-        if (!ru::hooks::VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, 16, label, false)) {
-            return false;
-        }
-        return ru::hooks::InstallInlineHook(slot, addr, detour, label);
-    };
-
     g_lutHooksReady.store(false, std::memory_order_release);
-    g_pendingSentinelUnlocks.store(0, std::memory_order_release);
 
     // Install ColorGradingUpdater lock/unlock mid-hooks (both tracked under g_activeHookCalls) BEFORE
     // ColorGradingUpdater::update so sentinel LUT keys can never reach unhooked Dx11RenderDevice::lock/unlock,
@@ -1317,7 +1307,6 @@ void InstallPhotoModeEffects() noexcept {
         ru::display::SetColorGradingTrackerActive(true);
     } else {
         g_lutHooksReady.store(false, std::memory_order_release);
-    g_pendingSentinelUnlocks.store(0, std::memory_order_release);
         ru::display::SetColorGradingTrackerActive(false);
         lutTx.Rollback();
         ru::log::Error(
@@ -1325,9 +1314,10 @@ void InstallPhotoModeEffects() noexcept {
             okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0);
     }
 
-    const bool okVem = installOne(
+    const bool okVem = ru::hooks::InstallInlineHookVerified(
         g_vemUpdateStatesHook, kAddrVemUpdateStates, kAddrVemUpdateStatesEnd,
-        kPrologueVemUpdateStates, reinterpret_cast<void*>(&Hooked_Vem_UpdateStates),
+        kPrologueVemUpdateStates, sizeof(kPrologueVemUpdateStates),
+        reinterpret_cast<void*>(&Hooked_Vem_UpdateStates),
         "VisualEnvironmentManager::updateStates");
 
     g_hooksInstalled.store(true, std::memory_order_release);
@@ -1337,7 +1327,7 @@ void InstallPhotoModeEffects() noexcept {
         g_lutHooksReady.load(std::memory_order_acquire) ? 1 : 0);
 
     // Apply global lossless SpriteDof 3-layer pyramid fix immediately if SettingsManager is already live.
-    ApplyGlobalSpriteDofPerfFix();
+    ApplyGlobalSpriteDofPerfFix(true);
 }
 
 void OnPhotoModeEnterEffects() noexcept {
@@ -1345,7 +1335,7 @@ void OnPhotoModeEnterEffects() noexcept {
     EnsureShippedLutsLoaded();
 
     // Ensure the global SpriteDof 3-layer pyramid fix is captured & applied before snapshotting GPPS.
-    ApplyGlobalSpriteDofPerfFix();
+    ApplyGlobalSpriteDofPerfFix(true);
 
     uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
     uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
@@ -1540,33 +1530,33 @@ void ApplyPhotoModeEffects(
         gpps, wrs, &gppsSnap, &state,
         fMm, focusDist, dofDisabled, &baseTm, snapExposureNow);
 
-    // Publish Tonemapper override after ForceTonemapMethod is updated so switching AgX/GT7 -> Linear
-    // never flashes a single frame of vanilla Filmic.
-    ru::display::TonemapperOverride tmOverride = ru::display::TonemapperOverride::Default;
-    if (state.tonemapMethod == kPhotoModeTonemapAgX) {
-        tmOverride = ru::display::TonemapperOverride::AgX;
-    } else if (state.tonemapMethod == kPhotoModeTonemapGT7) {
-        tmOverride = ru::display::TonemapperOverride::GT7;
-    }
-    ru::display::SetPhotoModeTonemapperOverride(tmOverride);
-
-    ru::display::DiaphragmDofPhotoParams dofParams{};
-    dofParams.active        = true;
-    dofParams.disableDof    = dofDisabled;
-    dofParams.useAutoFocus  = isAutoFocus;
-    dofParams.focalLengthMm = fMm;
-    dofParams.fStop         = N;
-    dofParams.focusDistM    = S;
-    dofParams.captureBoost  = capBusy;
-    ru::display::SetDiaphragmDofPhotoParams(dofParams);
-
-    ru::display::PhotoModeMotionBlurParams mbParams{};
-    mbParams.active       = true;
-    mbParams.blurScale    = GetShutterSpeedBlurScale(state.shutterSpeedIndex);
-    mbParams.maxBlurScale = GetShutterSpeedMaxBlurScale(state.shutterSpeedIndex);
-    ru::display::SetPhotoModeMotionBlurParams(mbParams);
-
     if (fxDirty) {
+        // Publish Tonemapper override after ForceTonemapMethod is updated so switching AgX/GT7 -> Linear
+        // never flashes a single frame of vanilla Filmic.
+        ru::display::TonemapperOverride tmOverride = ru::display::TonemapperOverride::Default;
+        if (state.tonemapMethod == kPhotoModeTonemapAgX) {
+            tmOverride = ru::display::TonemapperOverride::AgX;
+        } else if (state.tonemapMethod == kPhotoModeTonemapGT7) {
+            tmOverride = ru::display::TonemapperOverride::GT7;
+        }
+        ru::display::SetPhotoModeTonemapperOverride(tmOverride);
+
+        ru::display::DiaphragmDofPhotoParams dofParams{};
+        dofParams.active        = true;
+        dofParams.disableDof    = dofDisabled;
+        dofParams.useAutoFocus  = isAutoFocus;
+        dofParams.focalLengthMm = fMm;
+        dofParams.fStop         = N;
+        dofParams.focusDistM    = S;
+        dofParams.captureBoost  = capBusy;
+        ru::display::SetDiaphragmDofPhotoParams(dofParams);
+
+        ru::display::PhotoModeMotionBlurParams mbParams{};
+        mbParams.active       = true;
+        mbParams.blurScale    = GetShutterSpeedBlurScale(state.shutterSpeedIndex);
+        mbParams.maxBlurScale = GetShutterSpeedMaxBlurScale(state.shutterSpeedIndex);
+        ru::display::SetPhotoModeMotionBlurParams(mbParams);
+
         ru::state::NotifyPausedSceneDirty();
     }
 }

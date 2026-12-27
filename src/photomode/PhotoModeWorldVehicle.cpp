@@ -522,6 +522,8 @@ void RunLiveLightPostPhysicsSyncSeh(
     }
 }
 
+} // namespace
+
 int CollectComponentsByVtableSeh(
     void* entity,
     uintptr_t expectedVtable,
@@ -552,6 +554,8 @@ int CollectComponentsByVtableSeh(
     }
     return found;
 }
+
+namespace {
 
 void* ReadCarEntityBusSeh(void* car) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(car))) {
@@ -1035,14 +1039,18 @@ int CollectLocalPlayerDriversSeh(
     return driverCount;
 }
 
-int HideLocalDriversSeh(
+int HideCollectedDriversSeh(
+    void* const drivers[kMaxHiddenDrivers],
+    int driverCount,
+    int hasLocalVehicle,
+    int driverCompCount,
     HiddenDriverEntry outEntries[kMaxHiddenDrivers],
     DriverScanStats* outStats,
     int maxToHide) noexcept {
-    void* drivers[kMaxHiddenDrivers]{};
     DriverScanStats stats{};
-    stats.driverEntityCount = CollectLocalPlayerDriversSeh(
-        drivers, &stats.hasLocalVehicle, &stats.driverCompCount);
+    stats.hasLocalVehicle   = hasLocalVehicle;
+    stats.driverCompCount   = driverCompCount;
+    stats.driverEntityCount = driverCount;
 
     const int limit = (std::min)(maxToHide, kMaxHiddenDrivers);
     int hiddenCount = 0;
@@ -1534,26 +1542,15 @@ bool CheckIsCopVehicleSeh(void* car) noexcept {
 
 VehicleHookInstallResult InstallVehicleHooks() noexcept {
     VehicleHookInstallResult res{};
-    auto installOne = [](
-        ru::NoDestruct<SafetyHookInline>& slot,
-        uintptr_t addr,
-        uintptr_t minEnd,
-        const uint8_t prologue[16],
-        void* detour,
-        const char* label) -> bool {
-        if (!ru::hooks::VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, 16, label, false)) {
-            return false;
-        }
-        return ru::hooks::InstallInlineHook(slot, addr, detour, label);
-    };
-
-    res.okDriver = installOne(
+    res.okDriver = ru::hooks::InstallInlineHookVerified(
         g_driverPostPhysSyncHook, kAddrDriverPostPhysSync, kAddrDriverPostPhysSyncEnd,
-        kPrologueDriverPostPhysSync, reinterpret_cast<void*>(&Hooked_Driver_OnPostPhysicsUpdateSync),
+        kPrologueDriverPostPhysSync, sizeof(kPrologueDriverPostPhysSync),
+        reinterpret_cast<void*>(&Hooked_Driver_OnPostPhysicsUpdateSync),
         "ClientAnimatedDriverComponent::onPostPhysicsUpdateSync");
-    res.okLight = installOne(
+    res.okLight = ru::hooks::InstallInlineHookVerified(
         g_lightPostPhysSyncHook, kAddrLightPostPhysSync, kAddrLightPostPhysSyncEnd,
-        kPrologueLightPostPhysSync, reinterpret_cast<void*>(&Hooked_Light_OnPostPhysicsUpdateSync),
+        kPrologueLightPostPhysSync, sizeof(kPrologueLightPostPhysSync),
+        reinterpret_cast<void*>(&Hooked_Light_OnPostPhysicsUpdateSync),
         "ClientRaceLightComponent::onPostPhysicsUpdateSync");
     return res;
 }

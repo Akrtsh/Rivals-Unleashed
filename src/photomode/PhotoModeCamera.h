@@ -29,16 +29,11 @@ struct CameraInput {
 struct CameraTelemetry {
     CameraMode          mode              = CameraMode::Orbit;
     fb::LinearTransform transform{};
-    fb::Vec3            carPosition{};
-    bool                hasPlayerCar      = false;
     int                 primeIndex        = 4;     // 0..10 into kPrimeFocalLengthsMm (default 35mm)
     float               focalLengthMm     = 35.0f; // target 35mm equivalent focal length
     float               liveFovDegrees    = 37.85f;// smoothed vertical FoV in degrees
     float               rollDegrees       = 0.0f;  // [-90, +90]
     float               autoFocusDistance = 4.5f;  // meters from camera to player car center
-    float               nearPlane         = 0.05f; // active adaptive near plane in meters
-    float               orbitRadius       = 4.8f;
-    float               distanceFromCar   = 4.8f;
 };
 
 class PhotoModeCamera {

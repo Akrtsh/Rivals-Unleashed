@@ -1013,16 +1013,11 @@ CameraTelemetry PhotoModeCamera::GetTelemetry() const noexcept {
     AcquireSRWLockShared(&m_lock);
     t.mode              = m_mode;
     t.transform         = m_liveTransform;
-    t.carPosition       = m_carPos;
-    t.hasPlayerCar      = m_hasCar;
     t.primeIndex        = m_primeIndex;
     t.focalLengthMm     = kPrimeFocalLengthsMm[fb::clamp(m_primeIndex, 0, kPrimeCount - 1)];
     t.liveFovDegrees    = m_liveFovDeg;
     t.rollDegrees       = m_rollDeg;
     t.autoFocusDistance = m_liveAutoFocusDist;
-    t.nearPlane         = m_liveNearPlane;
-    t.orbitRadius       = m_orbitRadius;
-    t.distanceFromCar   = (m_anchorPos - m_liveTransform.trans).length();
     ReleaseSRWLockShared(&m_lock);
     return t;
 }

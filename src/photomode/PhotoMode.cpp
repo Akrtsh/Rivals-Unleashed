@@ -13,6 +13,7 @@
 #include "core/Time.h"
 #include "display/DiaphragmDof.h"
 #include "display/MotionVectors.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/MainStateObserver.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "input/RawInputFix.h"
@@ -54,27 +55,6 @@ constexpr size_t    kOffMainServer              = 0x50ULL;
 constexpr size_t    kOffMainClient              = 0x58ULL;
 constexpr size_t    kOffClientState             = 0x338ULL;
 constexpr int32_t   kClientStateIngame          = 11;
-
-constexpr uintptr_t kGlobalMenuRootWidgetPtr    = 0x141D9ECF0ULL; // ClientUIMenuRootWidgetEntity*
-constexpr uintptr_t kVtableMenuRootWidget       = 0x1415BE8A0ULL;
-constexpr size_t    kOffEntityData              = 0x28ULL;
-constexpr size_t    kOffMenuRootIsInGarage      = 0xC0ULL;
-
-// Authoritative AllDrive / Online StateMachine chain (verified via 0x140A1955F & 0x140854900)
-constexpr uintptr_t kGlobalOnlineInitFlag       = 0x141D8D888ULL; // uint32 bit 0 == initialized
-constexpr uintptr_t kGlobalOnlineMgrPtr         = 0x141D8D870ULL; // OnlineManager*
-constexpr size_t    kOffOnlineMgrRoot           = 0x58ULL;        // OnlineRoot* (vtable 0x141526150)
-constexpr uintptr_t kVtableOnlineRoot           = 0x141526150ULL;
-constexpr size_t    kOffOnlineRootController    = 0x1518ULL;      // OnlineController*
-constexpr size_t    kOffOnlineCtrlStateMach     = 0x40ULL;        // AllDriveSM* (vtable 0x1415CCAA0)
-constexpr uintptr_t kVtableAllDriveSM           = 0x1415CCAA0ULL;
-constexpr size_t    kOffSMCurrentState          = 0x68ULL;        // StateMachineEngine::m_currentState
-constexpr size_t    kOffSMIdleState             = 0x80ULL;        // IdleState*
-constexpr size_t    kOffSMSinglePlayerState     = 0xA8ULL;        // SinglePlayerGameState*
-constexpr uintptr_t kVtableSinglePlayerState    = 0x1415CCF08ULL;
-constexpr uintptr_t kVtableMultiplayerState     = 0x1415CCE30ULL; // MultiplayerGameState (nested SM at +0xE0)
-constexpr size_t    kOffMpSubSMCurrentState     = 0xE0ULL;        // MultiplayerGameState nested SM currentState
-constexpr size_t    kOffStateName               = 0x98ULL;        // State::m_name (const char*)
 
 constexpr uintptr_t kGlobalLocalPlayerVehicle   = ru::frostbite::kGlobalLocalPlayerVehicle;
 constexpr uintptr_t kGlobalPopupRootWidgetPtr   = 0x141D9ECE8ULL; // ClientUIMenuPopupRootWidgetEntity*
@@ -247,17 +227,40 @@ std::atomic<ULONGLONG>        g_releaseLatchUntilMs{0};
 std::atomic<bool>             g_latchKbClear{true};
 std::atomic<bool>             g_latchPadClear{true};
 
-// Trigger hold state machines (guarded by g_inputLock)
-SRWLOCK              g_inputLock = SRWLOCK_INIT;
-bool                 g_kbF2Down      = false;
-bool                 g_kbF2FiredHold = false;
-ULONGLONG            g_kbF2PressMs   = 0;
-std::atomic<bool>    g_kbF2DownHint{false};
+// Per-frame edge-triggered & continuous input snapshot consumed by Photo Mode UI dispatch.
+struct UiInputSnapshot {
+    bool navUp         = false;
+    bool navDown       = false;
+    bool navLeft       = false;
+    bool navRight      = false;
+    bool tabPrev       = false;
+    bool tabNext       = false;
+    bool accept        = false;
+    bool cancel        = false;
+    bool toggleUi      = false;
+    bool toggleDrawer  = false;
+    bool shutter       = false;
+    bool toggleCamMode = false;
+    bool togglePause   = false;
+};
 
-bool                 g_padTrigDown      = false;
-bool                 g_padTrigFiredHold = false;
-ULONGLONG            g_padTrigPressMs   = 0;
-std::atomic<bool>    g_padTrigDownHint{false};
+struct TriggerHoldState {
+    bool              down      = false;
+    bool              firedHold = false;
+    ULONGLONG         pressMs   = 0;
+    std::atomic<bool> downHint{false};
+
+    void ResetLocked() noexcept {
+        down      = false;
+        firedHold = false;
+        downHint.store(false, std::memory_order_release);
+    }
+};
+
+// Trigger hold state machines (guarded by g_inputLock)
+SRWLOCK          g_inputLock = SRWLOCK_INIT;
+TriggerHoldState g_kbTrig{};
+TriggerHoldState g_padTrig{};
 DWORD                g_activePadSlot    = 0;
 bool                 g_hasPadSnapshot   = false;
 RawXInputGamepad     g_latestPad{};
@@ -468,30 +471,6 @@ bool IsEnterWorldVtableSeh(uintptr_t entityAddr) noexcept {
     }
 }
 
-bool ReadMenuRootStateSeh(bool& outInGarage, bool& outDrivingMenuOpen) noexcept {
-    outInGarage        = false;
-    outDrivingMenuOpen = false;
-    __try {
-        const uintptr_t menuRoot = *reinterpret_cast<const uintptr_t*>(kGlobalMenuRootWidgetPtr);
-        if (ru::seh::IsPlausibleUserPtr(menuRoot) && *reinterpret_cast<const uintptr_t*>(menuRoot) == kVtableMenuRootWidget) {
-            const uintptr_t menuData = *reinterpret_cast<const uintptr_t*>(menuRoot + kOffEntityData);
-            if (ru::seh::IsPlausibleUserPtr(menuData)) {
-                const uint8_t isInGarage = *reinterpret_cast<const uint8_t*>(menuData + kOffMenuRootIsInGarage);
-                if (isInGarage != 0u) {
-                    outInGarage = true;
-                } else {
-                    outDrivingMenuOpen = true;
-                }
-            }
-        }
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        outInGarage        = false;
-        outDrivingMenuOpen = false;
-        return false;
-    }
-}
-
 bool ShouldSuppressMenuConceptInIntro() noexcept {
     const bool introEntityAlive = g_enterWorldIntroActive.load(std::memory_order_acquire);
     if (!introEntityAlive) {
@@ -518,10 +497,7 @@ bool ShouldSuppressMenuConceptInIntro() noexcept {
         return false;
     }
 
-    bool inGarage        = false;
-    bool drivingMenuOpen = false;
-    (void)ReadMenuRootStateSeh(inGarage, drivingMenuOpen);
-    if (inGarage || drivingMenuOpen) {
+    if (ru::state::IsInGarageOrHideout() || ru::state::IsDrivingMenuOpen()) {
         return false;
     }
 
@@ -553,7 +529,8 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
         const uintptr_t localCar = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehicle);
         out.hasPlayerCar = ru::seh::IsPlausibleUserPtr(localCar);
 
-        (void)ReadMenuRootStateSeh(out.inGarage, out.drivingMenuOpen);
+        out.inGarage        = ru::state::IsInGarageOrHideout();
+        out.drivingMenuOpen = ru::state::IsDrivingMenuOpen();
 
         if (!out.inGame) {
             if (g_enterWorldIntroActive.load(std::memory_order_acquire)) {
@@ -566,56 +543,19 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
 
         // Default true when OnlineManager / AllDriveSM is null so offline/early states never false-fail.
         out.allDriveDrivingOk = true;
-        if ((*reinterpret_cast<const uint32_t*>(kGlobalOnlineInitFlag) & 1u) != 0u) {
-            const uintptr_t onlineMgr = *reinterpret_cast<const uintptr_t*>(kGlobalOnlineMgrPtr);
-            if (ru::seh::IsPlausibleUserPtr(onlineMgr)) {
-                const uintptr_t onlineRoot = *reinterpret_cast<const uintptr_t*>(onlineMgr + kOffOnlineMgrRoot);
-                if (ru::seh::IsPlausibleUserPtr(onlineRoot) &&
-                    *reinterpret_cast<const uintptr_t*>(onlineRoot) == kVtableOnlineRoot) {
-                    const uintptr_t onlineCtrl = *reinterpret_cast<const uintptr_t*>(onlineRoot + kOffOnlineRootController);
-                    if (ru::seh::IsPlausibleUserPtr(onlineCtrl)) {
-                        const uintptr_t candidateSM = *reinterpret_cast<const uintptr_t*>(onlineCtrl + kOffOnlineCtrlStateMach);
-                        if (candidateSM != 0ULL) {
-                            if (!ru::seh::IsPlausibleUserPtr(candidateSM) ||
-                                *reinterpret_cast<const uintptr_t*>(candidateSM) != kVtableAllDriveSM) {
-                                out.allDriveDrivingOk = false;
-                            } else {
-                                const uintptr_t curState  = *reinterpret_cast<const uintptr_t*>(candidateSM + kOffSMCurrentState);
-                                const uintptr_t spState   = *reinterpret_cast<const uintptr_t*>(candidateSM + kOffSMSinglePlayerState);
-                                const uintptr_t idleState = *reinterpret_cast<const uintptr_t*>(candidateSM + kOffSMIdleState);
-                                if (!ru::seh::IsPlausibleUserPtr(curState) || curState == idleState) {
-                                    out.allDriveDrivingOk = false;
-                                } else {
-                                    const bool isSpState =
-                                        (curState == spState &&
-                                         *reinterpret_cast<const uintptr_t*>(curState) == kVtableSinglePlayerState);
-                                    char stateNameBuf[64]{};
-                                    const char* stateNamePtr = *reinterpret_cast<const char* const*>(curState + kOffStateName);
-                                    ru::mem::CopySafeAsciiName(stateNamePtr, stateNameBuf);
-
-                                    bool isMpState = (std::strcmp(stateNameBuf, "MultiplayerGameState") == 0);
-                                    if (isMpState &&
-                                        *reinterpret_cast<const uintptr_t*>(curState) == kVtableMultiplayerState) {
-                                        const uintptr_t mpSubState =
-                                            *reinterpret_cast<const uintptr_t*>(curState + kOffMpSubSMCurrentState);
-                                        if (ru::seh::IsPlausibleUserPtr(mpSubState)) {
-                                            char subNameBuf[64]{};
-                                            const char* subNamePtr =
-                                                *reinterpret_cast<const char* const*>(mpSubState + kOffStateName);
-                                            ru::mem::CopySafeAsciiName(subNamePtr, subNameBuf);
-                                            if (std::strcmp(subNameBuf, "WaitingForHostMigration") == 0 ||
-                                                std::strcmp(subNameBuf, "HostMigration") == 0) {
-                                                isMpState = false;
-                                            }
-                                        }
-                                    }
-
-                                    out.allDriveDrivingOk = isSpState || isMpState;
-                                }
-                            }
-                        }
-                    }
-                }
+        ru::frostbite::AllDriveSessionInfo sessionInfo{};
+        ru::frostbite::ReadAllDriveSessionInfoUnchecked(
+            ru::frostbite::kGlobalOnlineInitFlag,
+            ru::frostbite::kGlobalOnlineMgrPtr,
+            sessionInfo);
+        if (sessionInfo.onlineReady) {
+            if (!sessionInfo.smLayoutValid) {
+                out.allDriveDrivingOk = false;
+            } else if (sessionInfo.allDriveSM != 0ULL) {
+                out.allDriveDrivingOk =
+                    ru::seh::IsPlausibleUserPtr(sessionInfo.curState) &&
+                    !sessionInfo.isIdleState &&
+                    (sessionInfo.isSpState || sessionInfo.isMpDriving);
             }
         }
         return true;
@@ -735,6 +675,23 @@ fb::Vec3 ExtractCameraLookDir(const fb::LinearTransform& xf) noexcept {
     return fb::Vec3{0.0f, 0.0f, -1.0f};
 }
 
+bool TryValidateCarBasis(
+    const fb::LinearTransform& carXf,
+    float& outRSq,
+    float& outUSq,
+    float& outFSq) noexcept {
+    const float rx = carXf.left.x,    ry = carXf.left.y,    rz = carXf.left.z;
+    const float ux = carXf.up.x,      uy = carXf.up.y,      uz = carXf.up.z;
+    const float fx = carXf.forward.x, fy = carXf.forward.y, fz = carXf.forward.z;
+    outRSq = rx * rx + ry * ry + rz * rz;
+    outUSq = ux * ux + uy * uy + uz * uz;
+    outFSq = fx * fx + fy * fy + fz * fz;
+    return std::isfinite(outRSq) && std::isfinite(outUSq) && std::isfinite(outFSq) &&
+           outRSq > 0.5f && outRSq < 2.0f && outUSq > 0.5f && outUSq < 2.0f &&
+           outFSq > 0.5f && outFSq < 2.0f &&
+           std::isfinite(carXf.trans.x) && std::isfinite(carXf.trans.y) && std::isfinite(carXf.trans.z);
+}
+
 float ComputeAfLockPlanarDistanceMeters(const CameraTelemetry& camTel) noexcept {
     if (!g_afLockActive) {
         return camTel.autoFocusDistance;
@@ -747,21 +704,12 @@ float ComputeAfLockPlanarDistanceMeters(const CameraTelemetry& camTel) noexcept 
     fb::Vec3 worldPt = g_afLockWorldPos;
     if (g_afLockOnCar) {
         fb::LinearTransform carXf{};
-        if (PhotoModeCamera::TryReadPlayerCarTransform(carXf)) {
-            const float rx  = carXf.left.x,    ry = carXf.left.y,    rz = carXf.left.z;
-            const float ux  = carXf.up.x,      uy = carXf.up.y,      uz = carXf.up.z;
-            const float fx  = carXf.forward.x, fy = carXf.forward.y, fz = carXf.forward.z;
-            const float rSq = rx * rx + ry * ry + rz * rz;
-            const float uSq = ux * ux + uy * uy + uz * uz;
-            const float fSq = fx * fx + fy * fy + fz * fz;
-            if (std::isfinite(rSq) && std::isfinite(uSq) && std::isfinite(fSq) &&
-                rSq > 0.5f && rSq < 2.0f && uSq > 0.5f && uSq < 2.0f && fSq > 0.5f && fSq < 2.0f &&
-                std::isfinite(carXf.trans.x) && std::isfinite(carXf.trans.y) && std::isfinite(carXf.trans.z)) {
-                worldPt.x = carXf.trans.x + rx * g_afLockCarRel.x + ux * g_afLockCarRel.y + fx * g_afLockCarRel.z;
-                worldPt.y = carXf.trans.y + ry * g_afLockCarRel.x + uy * g_afLockCarRel.y + fy * g_afLockCarRel.z;
-                worldPt.z = carXf.trans.z + rz * g_afLockCarRel.x + uz * g_afLockCarRel.y + fz * g_afLockCarRel.z;
-                g_afLockWorldPos = worldPt;
-            }
+        float rSq = 0.0f, uSq = 0.0f, fSq = 0.0f;
+        if (PhotoModeCamera::TryReadPlayerCarTransform(carXf) && TryValidateCarBasis(carXf, rSq, uSq, fSq)) {
+            worldPt.x = carXf.trans.x + carXf.left.x * g_afLockCarRel.x + carXf.up.x * g_afLockCarRel.y + carXf.forward.x * g_afLockCarRel.z;
+            worldPt.y = carXf.trans.y + carXf.left.y * g_afLockCarRel.x + carXf.up.y * g_afLockCarRel.y + carXf.forward.y * g_afLockCarRel.z;
+            worldPt.z = carXf.trans.z + carXf.left.z * g_afLockCarRel.x + carXf.up.z * g_afLockCarRel.y + carXf.forward.z * g_afLockCarRel.z;
+            g_afLockWorldPos = worldPt;
         }
     }
 
@@ -830,26 +778,17 @@ void EngageAfLockFromCrosshair(const CameraTelemetry& camTel) noexcept {
     // Anchor car-surface locks in player-car local space so Live-Action / Online MP shots keep
     // tracking the exact locked headlight, emblem, or wheel while the car moves.
     fb::LinearTransform carXf{};
-    if (PhotoModeCamera::TryReadPlayerCarTransform(carXf)) {
-        const float rx  = carXf.left.x,    ry = carXf.left.y,    rz = carXf.left.z;
-        const float ux  = carXf.up.x,      uy = carXf.up.y,      uz = carXf.up.z;
-        const float fx  = carXf.forward.x, fy = carXf.forward.y, fz = carXf.forward.z;
-        const float rSq = rx * rx + ry * ry + rz * rz;
-        const float uSq = ux * ux + uy * uy + uz * uz;
-        const float fSq = fx * fx + fy * fy + fz * fz;
-        if (std::isfinite(rSq) && std::isfinite(uSq) && std::isfinite(fSq) &&
-            rSq > 0.5f && rSq < 2.0f && uSq > 0.5f && uSq < 2.0f && fSq > 0.5f && fSq < 2.0f &&
-            std::isfinite(carXf.trans.x) && std::isfinite(carXf.trans.y) && std::isfinite(carXf.trans.z)) {
-            const float dx = worldPt.x - carXf.trans.x;
-            const float dy = worldPt.y - carXf.trans.y;
-            const float dz = worldPt.z - carXf.trans.z;
-            const float lx = (dx * rx + dy * ry + dz * rz) / rSq;
-            const float ly = (dx * ux + dy * uy + dz * uz) / uSq;
-            const float lz = (dx * fx + dy * fy + dz * fz) / fSq;
-            if (std::fabs(lx) <= 1.35f && ly >= -0.25f && ly <= 1.75f && std::fabs(lz) <= 2.75f) {
-                g_afLockOnCar  = true;
-                g_afLockCarRel = fb::Vec3{lx, ly, lz};
-            }
+    float rSq = 0.0f, uSq = 0.0f, fSq = 0.0f;
+    if (PhotoModeCamera::TryReadPlayerCarTransform(carXf) && TryValidateCarBasis(carXf, rSq, uSq, fSq)) {
+        const float dx = worldPt.x - carXf.trans.x;
+        const float dy = worldPt.y - carXf.trans.y;
+        const float dz = worldPt.z - carXf.trans.z;
+        const float lx = (dx * carXf.left.x + dy * carXf.left.y + dz * carXf.left.z) / rSq;
+        const float ly = (dx * carXf.up.x + dy * carXf.up.y + dz * carXf.up.z) / uSq;
+        const float lz = (dx * carXf.forward.x + dy * carXf.forward.y + dz * carXf.forward.z) / fSq;
+        if (std::fabs(lx) <= 1.35f && ly >= -0.25f && ly <= 1.75f && std::fabs(lz) <= 2.75f) {
+            g_afLockOnCar  = true;
+            g_afLockCarRel = fb::Vec3{lx, ly, lz};
         }
     }
 }
@@ -1794,12 +1733,8 @@ void EnterPhotoModeLocked(
 
     {
         ru::SrwExclusiveLock lock(g_inputLock);
-        g_kbF2Down                = false;
-        g_kbF2FiredHold           = false;
-        g_kbF2DownHint.store(false, std::memory_order_release);
-        g_padTrigDown             = false;
-        g_padTrigFiredHold        = false;
-        g_padTrigDownHint.store(false, std::memory_order_release);
+        g_kbTrig.ResetLocked();
+        g_padTrig.ResetLocked();
         g_prevPadButtons          = g_hasPadSnapshot ? g_latestPad.wButtons : 0u;
         g_entryWaitPadTrigRelease = g_hasPadSnapshot && ((g_latestPad.wButtons & kXInputLeftThumb) != 0u);
     }
@@ -1851,12 +1786,8 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
 
     {
         ru::SrwExclusiveLock lock(g_inputLock);
-        g_kbF2Down         = false;
-        g_kbF2FiredHold    = false;
-        g_kbF2DownHint.store(false, std::memory_order_release);
-        g_padTrigDown      = false;
-        g_padTrigFiredHold = false;
-        g_padTrigDownHint.store(false, std::memory_order_release);
+        g_kbTrig.ResetLocked();
+        g_padTrig.ResetLocked();
     }
 
     ArmReleaseLatch();
@@ -1895,6 +1826,59 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
 // Low-Level Input Interception Hooks (XInput IAT, InputCache::getLevel, DI8 KB)
 // ============================================================================
 
+bool PollTriggerHold(
+    TriggerHoldState& st,
+    bool isDown,
+    bool featureEnabled,
+    bool& outMask,
+    bool& outFireEnterPm,
+    bool& outFireQuickSnap) noexcept {
+    outMask          = false;
+    outFireEnterPm   = false;
+    outFireQuickSnap = false;
+    if (!isDown && !st.downHint.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!featureEnabled) {
+        if (st.downHint.load(std::memory_order_acquire)) {
+            ru::SrwExclusiveLock lock(g_inputLock);
+            st.ResetLocked();
+        }
+        return false;
+    }
+
+    const bool focused    = IsWindowFocusedSeh();
+    const bool canOpen    = focused && CanEnterPhotoMode();
+    const ULONGLONG nowMs = GetMonotonicTimeMs();
+
+    ru::SrwExclusiveLock lock(g_inputLock);
+    if (!focused) {
+        st.ResetLocked();
+    } else if (isDown) {
+        if (!st.down) {
+            if (canOpen) {
+                st.down      = true;
+                st.firedHold = false;
+                st.pressMs   = nowMs;
+                st.downHint.store(true, std::memory_order_release);
+                outMask      = true;
+            }
+        } else {
+            outMask = true;
+            if (!st.firedHold && (nowMs - st.pressMs) >= kHoldThresholdMs) {
+                st.firedHold   = true;
+                outFireEnterPm = true;
+            }
+        }
+    } else if (st.down) {
+        if (!st.firedHold && (nowMs - st.pressMs) < kHoldThresholdMs && canOpen) {
+            outFireQuickSnap = true;
+        }
+        st.ResetLocked();
+    }
+    return true;
+}
+
 DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
     ru::hooks::ScopedActiveCall<uint32_t> callGuard(g_activeHookCalls);
     const FnXInputGetState orig = g_origXInputGetState.load(std::memory_order_acquire);
@@ -1912,14 +1896,12 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
         {
             ru::SrwExclusiveLock lock(g_inputLock);
             if (g_hasPadSnapshot && dwUserIndex == g_activePadSlot) {
-                g_hasPadSnapshot   = false;
-                g_latestPad        = {};
-                g_padTrigDown      = false;
-                g_padTrigFiredHold = false;
+                g_hasPadSnapshot = false;
+                g_latestPad      = {};
+                g_padTrig.ResetLocked();
                 g_hasPadSnapshotAtomic.store(false, std::memory_order_release);
                 g_lastPadButtonsAtomic.store(0u, std::memory_order_relaxed);
-                g_padTrigDownHint.store(false, std::memory_order_release);
-                clearedActivePad   = true;
+                clearedActivePad = true;
             }
         }
         if (clearedActivePad) {
@@ -1990,58 +1972,11 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
 
     // Inactive gameplay fast path: skip focus/session checks, QPC, and g_inputLock unless L3 is pressed or held.
     const bool trigDown = (raw.wButtons & kXInputLeftThumb) != 0u;
-    if (!trigDown && !g_padTrigDownHint.load(std::memory_order_acquire)) {
-        return res;
-    }
-
-    if (!ru::Config::Get().enablePhotoMode) {
-        if (g_padTrigDownHint.load(std::memory_order_acquire)) {
-            ru::SrwExclusiveLock lock(g_inputLock);
-            g_padTrigDown      = false;
-            g_padTrigFiredHold = false;
-            g_padTrigDownHint.store(false, std::memory_order_release);
-        }
-        return res;
-    }
-
-    const bool focused    = IsWindowFocusedSeh();
-    const bool canOpen    = focused && CanEnterPhotoMode();
-    const ULONGLONG nowMs = GetMonotonicTimeMs();
-
     bool fireQuickSnap = false;
     bool fireEnterPm   = false;
     bool maskFromGame  = false;
-
-    {
-        ru::SrwExclusiveLock lock(g_inputLock);
-        if (!focused) {
-            g_padTrigDown      = false;
-            g_padTrigFiredHold = false;
-            g_padTrigDownHint.store(false, std::memory_order_release);
-        } else if (trigDown) {
-            if (!g_padTrigDown) {
-                if (canOpen) {
-                    g_padTrigDown      = true;
-                    g_padTrigFiredHold = false;
-                    g_padTrigPressMs   = nowMs;
-                    g_padTrigDownHint.store(true, std::memory_order_release);
-                    maskFromGame       = true;
-                }
-            } else {
-                maskFromGame = true;
-                if (!g_padTrigFiredHold && (nowMs - g_padTrigPressMs) >= kHoldThresholdMs) {
-                    g_padTrigFiredHold = true;
-                    fireEnterPm        = true;
-                }
-            }
-        } else if (g_padTrigDown) {
-            if (!g_padTrigFiredHold && (nowMs - g_padTrigPressMs) < kHoldThresholdMs && canOpen) {
-                fireQuickSnap = true;
-            }
-            g_padTrigDown      = false;
-            g_padTrigFiredHold = false;
-            g_padTrigDownHint.store(false, std::memory_order_release);
-        }
+    if (!PollTriggerHold(g_padTrig, trigDown, ru::Config::Get().enablePhotoMode, maskFromGame, fireEnterPm, fireQuickSnap)) {
+        return res;
     }
 
     if (maskFromGame) {
@@ -2215,59 +2150,11 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
     }
 
     const bool f2Down = KeyDown(rawKeys, toggleDik);
-    if (!f2Down && !g_kbF2DownHint.load(std::memory_order_acquire)) {
-        return false;
-    }
-
-    if (!cfg.enablePhotoMode) {
-        if (g_kbF2DownHint.load(std::memory_order_acquire)) {
-            ru::SrwExclusiveLock lock(g_inputLock);
-            g_kbF2Down      = false;
-            g_kbF2FiredHold = false;
-            g_kbF2DownHint.store(false, std::memory_order_release);
-        }
-        return false;
-    }
-
-    // Inactive gameplay: handle configured key Tap (<350ms Quick Snapshot) vs Hold (>=350ms Photo Mode)
-    const bool focused    = IsWindowFocusedSeh();
-    const bool canOpen    = focused && CanEnterPhotoMode();
-    const ULONGLONG nowMs = GetMonotonicTimeMs();
-
     bool fireQuickSnap = false;
     bool fireEnterPm   = false;
     bool maskF2        = false;
-
-    {
-        ru::SrwExclusiveLock lock(g_inputLock);
-        if (!focused) {
-            g_kbF2Down      = false;
-            g_kbF2FiredHold = false;
-            g_kbF2DownHint.store(false, std::memory_order_release);
-        } else if (f2Down) {
-            if (!g_kbF2Down) {
-                if (canOpen) {
-                    g_kbF2Down      = true;
-                    g_kbF2FiredHold = false;
-                    g_kbF2PressMs   = nowMs;
-                    g_kbF2DownHint.store(true, std::memory_order_release);
-                    maskF2          = true;
-                }
-            } else {
-                maskF2 = true;
-                if (!g_kbF2FiredHold && (nowMs - g_kbF2PressMs) >= kHoldThresholdMs) {
-                    g_kbF2FiredHold = true;
-                    fireEnterPm     = true;
-                }
-            }
-        } else if (g_kbF2Down) {
-            if (!g_kbF2FiredHold && (nowMs - g_kbF2PressMs) < kHoldThresholdMs && canOpen) {
-                fireQuickSnap = true;
-            }
-            g_kbF2Down      = false;
-            g_kbF2FiredHold = false;
-            g_kbF2DownHint.store(false, std::memory_order_release);
-        }
+    if (!PollTriggerHold(g_kbTrig, f2Down, cfg.enablePhotoMode, maskF2, fireEnterPm, fireQuickSnap)) {
+        return false;
     }
 
     if (maskF2 && mutableGameKeys != nullptr) {
@@ -2462,7 +2349,6 @@ bool OnCameraPostFrameUpdate(
 
         // 4. Build UI input snapshot (discrete tap + controlled key-repeat for all menus/sliders)
         UiInputSnapshot uiIn{};
-        uiIn.usingGamepad = g_usingGamepad.load(std::memory_order_acquire);
 
         const bool rawNavUp    = KeyDown(keys, kDikUp)    || PadDown(padBtns, kXInputDpadUp);
         const bool rawNavDown  = KeyDown(keys, kDikDown)  || PadDown(padBtns, kXInputDpadDown);
@@ -2867,15 +2753,22 @@ void InstallPhotoMode() noexcept {
         g_origXInputGetState.store(reinterpret_cast<FnXInputGetState>(currentSlotFn), std::memory_order_release);
 
         void* origXInput = nullptr;
-        if (ru::mem::PatchVtableSlot(
+        ru::hooks::HookTransaction xinputTx;
+        xinputTx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (xinputTx.AddVtablePatch(
                 kAddrXInputGetStateIatSlot,
                 reinterpret_cast<void*>(&Hooked_XInputGetState),
-                &origXInput)) {
+                &origXInput,
+                "XInputGetState IAT")) {
+            xinputTx.Commit();
             if (origXInput != nullptr) {
                 g_origXInputGetState.store(reinterpret_cast<FnXInputGetState>(origXInput), std::memory_order_release);
             }
         } else {
-            g_origXInputGetState.store(nullptr, std::memory_order_release);
+            xinputTx.Rollback();
+            if (g_activeHookCalls.load(std::memory_order_acquire) == 0u) {
+                g_origXInputGetState.store(nullptr, std::memory_order_release);
+            }
             ru::log::Warn("PhotoMode: Failed to patch XInputGetState IAT slot (0x1413AB150); controller shortcut unavailable.");
         }
     } else {

@@ -18,6 +18,7 @@ namespace ru::photomode::world_detail {
 
 // Shared NFS14.exe v1.4.0.0 x64 addresses, vtables, and entity offsets.
 constexpr uintptr_t kGlobalLocalPlayerVehiclePtr  = ru::frostbite::kGlobalLocalPlayerVehicle;
+constexpr uintptr_t kGlobalVemPtr                 = 0x141D3BA10ULL; // VisualEnvironmentManager*
 constexpr uintptr_t kVtClientRaceLightComp        = 0x141541170ULL;
 
 constexpr size_t   kOffCompCollectionPtr          = 0x008ULL; // Component::m_collection ([col + 0x00] = owner Entity*)
@@ -150,7 +151,15 @@ extern ru::seh::FaultSite g_entityWalkFault;
 void  MarkVemDirtySeh() noexcept;
 void  MarkVemDirtySeh(uint8_t* vem) noexcept;
 void  PublishFloatCacheData(void* cacheDataPtr, float val) noexcept;
-void* FindComponentByVtableSeh(void* entity, uintptr_t expectedVtable) noexcept;
+int   CollectComponentsByVtableSeh(
+    void* entity,
+    uintptr_t expectedVtable,
+    void* outComps[kMaxAeroComps],
+    int maxComps) noexcept;
+inline void* FindComponentByVtableSeh(void* entity, uintptr_t expectedVtable) noexcept {
+    void* comp = nullptr;
+    return (CollectComponentsByVtableSeh(entity, expectedVtable, &comp, 1) == 1) ? comp : nullptr;
+}
 void* GetLocalPlayerVehicleSeh() noexcept;
 
 // ============================================================================
@@ -169,7 +178,6 @@ extern std::atomic<bool>     g_weatherOverrideActive;
 extern std::atomic<uint32_t> g_weatherLiveDirtyMask;
 extern std::atomic<float>    g_weatherTargetRain;
 extern std::atomic<float>    g_weatherTargetCarWetness;
-extern std::atomic<float>    g_lastVanillaVeCarWetness;
 
 extern std::atomic<bool> g_loggedWeatherApplyOnce;
 extern std::atomic<bool> g_loggedWetVeApplyOnce;
@@ -193,6 +201,7 @@ bool  ApplyCarWetnessToVeStateSeh(
     float targetRain,
     float* outVanillaCarWetness,
     CarWetVeDiagStats* outDiag) noexcept;
+bool  ReadVanillaVeCarWetnessSeh(float* outVanillaCarWetness) noexcept;
 void  BeginTodRestore(float targetHours, bool writeGlobalTime) noexcept;
 void  CancelTodRestore() noexcept;
 
@@ -216,7 +225,11 @@ int CollectLocalPlayerDriversSeh(
     void* outDrivers[kMaxHiddenDrivers],
     int* outHasLocalVehicle,
     int* outDriverCompCount) noexcept;
-int HideLocalDriversSeh(
+int HideCollectedDriversSeh(
+    void* const drivers[kMaxHiddenDrivers],
+    int driverCount,
+    int hasLocalVehicle,
+    int driverCompCount,
     HiddenDriverEntry outEntries[kMaxHiddenDrivers],
     DriverScanStats* outStats,
     int maxToHide) noexcept;

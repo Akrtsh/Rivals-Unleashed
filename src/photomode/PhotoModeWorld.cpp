@@ -2,6 +2,7 @@
 #include "photomode/PhotoModeWorld.h"
 #include "photomode/PhotoModeWorldInternal.h"
 
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/RuntimeState.h"
 #include "display/VehicleRenderFix.h"
@@ -28,7 +29,6 @@ namespace {
 // Verified Coordinator & Culling Bypass Addresses
 // ============================================================================
 
-constexpr uintptr_t kGlobalVemPtr                 = 0x141D3BA10ULL; // VisualEnvironmentManager*
 constexpr uintptr_t kTiClientRaceVehicleEntity    = 0x141FA41F0ULL; // classId @ +0x28 (verified via 0x1407BF7E0)
 constexpr uintptr_t kVtClientRaceVehicleEntity    = 0x14152E290ULL;
 constexpr uintptr_t kAddrVemSetDirty              = 0x1406D2DA0ULL; // leaf: vem+0x2750 = 1
@@ -414,33 +414,6 @@ void PublishFloatCacheData(void* cacheDataPtr, float val) noexcept {
     callListeners(cachePtr, firstWrite);
 }
 
-void* FindComponentByVtableSeh(void* entity, uintptr_t expectedVtable) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(entity))) {
-        return nullptr;
-    }
-    __try {
-        auto* col = *reinterpret_cast<uint8_t* const*>(
-            static_cast<const uint8_t*>(entity) + kOffEntityComponentCollection);
-        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(col))) {
-            return nullptr;
-        }
-        const uint8_t count = col[0x08];
-        for (uint8_t i = 0; i < count; ++i) {
-            const uint8_t* entry = col + 0x10 + static_cast<size_t>(i) * 0x10;
-            void* comp = *reinterpret_cast<void* const*>(entry + 0x08);
-            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(comp))) {
-                continue;
-            }
-            if (*reinterpret_cast<const uintptr_t*>(comp) == expectedVtable) {
-                return comp;
-            }
-        }
-        return nullptr;
-    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
-        return nullptr;
-    }
-}
-
 void* GetLocalPlayerVehicleSeh() noexcept {
     __try {
         const uintptr_t car = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehiclePtr);
@@ -498,11 +471,13 @@ bool TryReadCurrentWeather(float& outRain, float& outSnow, float& outCarWetness)
     }
     // In vanilla NFS Rivals, WeatherGlobalEntity::m_wetness (+0x48) is often 0.0 even on wet
     // Forest/Mountain regions where VisualEnvironment ShaderParams ("WetCarAmount") is 1.0.
-    const float liveVeWet = g_lastVanillaVeCarWetness.load(std::memory_order_acquire);
-    if (std::isfinite(liveVeWet) && liveVeWet > outCarWetness) {
+    // Query vem + 0x1150 on demand instead of scanning shader params every VEM update while inactive.
+    float liveVeWet = 0.0f;
+    const bool hasVeWet = ReadVanillaVeCarWetnessSeh(&liveVeWet);
+    if (hasVeWet && std::isfinite(liveVeWet) && liveVeWet > outCarWetness) {
         outCarWetness = (std::clamp)(liveVeWet, 0.0f, 1.0f);
     }
-    return hasEntity || (liveVeWet > 0.0f);
+    return hasEntity || (hasVeWet && liveVeWet > 0.0f);
 }
 
 bool IsPlayerVehicleCop() noexcept {
@@ -576,21 +551,20 @@ void OnVemUpdateStatesPostHook(void* vem) noexcept {
     const bool overrideActive =
         g_worldActive.load(std::memory_order_acquire) &&
         g_weatherOverrideActive.load(std::memory_order_acquire);
+    if (!overrideActive) {
+        return;
+    }
 
-    float vanillaCarWet = 0.0f;
     CarWetVeDiagStats diag{};
-
     const bool applied = ApplyCarWetnessToVeStateSeh(
         static_cast<uint8_t*>(vem),
-        overrideActive,
+        true,
         g_weatherTargetCarWetness.load(std::memory_order_acquire),
         g_weatherTargetRain.load(std::memory_order_acquire),
-        &vanillaCarWet,
+        nullptr,
         &diag);
 
-    if (!overrideActive) {
-        g_lastVanillaVeCarWetness.store(vanillaCarWet, std::memory_order_release);
-    } else if (applied) {
+    if (applied) {
         if (!g_loggedWetVeApplyOnce.exchange(true, std::memory_order_acq_rel)) {
             ru::log::Debug(
                 "PhotoModeWorld: Live GPU Car Wetness active (VEM ShaderParams %u->%u [upserted=%u: WetCarAmount/rainIntensity], carWet=%.2f, rainInt=%.2f).",
@@ -612,13 +586,14 @@ void OnPhotoModeEnterWorld() noexcept {
     if (g_todRestoring.exchange(false, std::memory_order_acq_rel) && withinDeadline) {
         uintptr_t trackedAddrs[kMaxTrackedTodEntities]{};
         int trackedCount = 0;
-        AcquireSRWLockShared(&g_todRestoreLock);
-        for (const auto& sl : g_todRestoreSlots) {
-            if (sl.active && sl.entityAddr != 0ULL) {
-                trackedAddrs[trackedCount++] = sl.entityAddr;
+        {
+            ru::SrwSharedLock lock(g_todRestoreLock);
+            for (const auto& sl : g_todRestoreSlots) {
+                if (sl.active && sl.entityAddr != 0ULL) {
+                    trackedAddrs[trackedCount++] = sl.entityAddr;
+                }
             }
         }
-        ReleaseSRWLockShared(&g_todRestoreLock);
         for (int i = 0; i < trackedCount; ++i) {
             if (IsTodEntityAliveInUpdaterSeh(trackedAddrs[i])) {
                 wasRestoringTod = true;
@@ -649,36 +624,37 @@ void OnPhotoModeEnterWorld() noexcept {
     const int weatherCount = CollectWeatherGlobalEntitiesSeh(weatherList);
     void* car = GetLocalPlayerVehicleSeh();
 
-    AcquireSRWLockExclusive(&g_worldLock);
-    g_todSnap = TodSnapshot{};
-    if (hasTod) {
-        g_todSnap.valid       = true;
-        g_todSnap.currentTime = liveTodHours;
-    }
+    {
+        ru::SrwExclusiveLock lock(g_worldLock);
+        g_todSnap = TodSnapshot{};
+        if (hasTod) {
+            g_todSnap.valid       = true;
+            g_todSnap.currentTime = liveTodHours;
+        }
 
-    g_weatherSnap = WeatherSnapshot{};
-    if (weatherCount > 0 &&
-        ReadWeatherSeh(weatherList[0], &g_weatherSnap.rain, &g_weatherSnap.snow, &g_weatherSnap.wetness)) {
-        g_weatherSnap.valid = true;
-    }
+        g_weatherSnap = WeatherSnapshot{};
+        if (weatherCount > 0 &&
+            ReadWeatherSeh(weatherList[0], &g_weatherSnap.rain, &g_weatherSnap.snow, &g_weatherSnap.wetness)) {
+            g_weatherSnap.valid = true;
+        }
 
-    g_lightSnap = LightSnapshot{};
-    if (car != nullptr) {
-        SnapshotLightsSeh(car, &g_lightSnap);
-    }
+        g_lightSnap = LightSnapshot{};
+        if (car != nullptr) {
+            SnapshotLightsSeh(car, &g_lightSnap);
+        }
 
-    g_aeroSnap = AeroSnapshot{};
-    if (car != nullptr) {
-        SnapshotAeroSeh(car, &g_aeroSnap);
-    }
+        g_aeroSnap = AeroSnapshot{};
+        if (car != nullptr) {
+            SnapshotAeroSeh(car, &g_aeroSnap);
+        }
 
-    g_hasLastAppliedState   = false;
-    g_todWasOverridden      = wasRestoringTod;
-    g_weatherWasOverridden  = false;
-    g_lightsWereOverridden  = false;
-    g_aeroWasOverridden     = false;
-    g_hiddenDriverCount     = 0;
-    ReleaseSRWLockExclusive(&g_worldLock);
+        g_hasLastAppliedState   = false;
+        g_todWasOverridden      = wasRestoringTod;
+        g_weatherWasOverridden  = false;
+        g_lightsWereOverridden  = false;
+        g_aeroWasOverridden     = false;
+        g_hiddenDriverCount     = 0;
+    }
 
     g_todOverrideActive.store(false, std::memory_order_release);
     g_todSyncGlobalTime.store(false, std::memory_order_release);
@@ -725,31 +701,32 @@ void OnPhotoModeExitWorld() noexcept {
     const bool todRestoreInFlight = g_todRestoring.load(std::memory_order_acquire);
     const uint32_t dirtyWeatherMask = g_weatherLiveDirtyMask.exchange(0u, std::memory_order_acq_rel);
 
-    AcquireSRWLockExclusive(&g_worldLock);
-    todCopy            = g_todSnap;
-    weatherCopy        = g_weatherSnap;
-    lightCopy          = g_lightSnap;
-    aeroCopy           = g_aeroSnap;
-    todWasOverridden   = (g_todWasOverridden || todRestoreInFlight);
-    weatherWasOverridden = g_weatherWasOverridden;
-    restoreLights      = g_lightsWereOverridden && g_lightSnap.valid;
-    restoreAero        = g_aeroWasOverridden && g_aeroSnap.valid;
-    hiddenCount        = g_hiddenDriverCount;
-    if (hiddenCount > 0) {
-        std::memcpy(hiddenCopy, g_hiddenDrivers, static_cast<size_t>(hiddenCount) * sizeof(HiddenDriverEntry));
-    }
+    {
+        ru::SrwExclusiveLock lock(g_worldLock);
+        todCopy              = g_todSnap;
+        weatherCopy          = g_weatherSnap;
+        lightCopy            = g_lightSnap;
+        aeroCopy             = g_aeroSnap;
+        todWasOverridden     = (g_todWasOverridden || todRestoreInFlight);
+        weatherWasOverridden = g_weatherWasOverridden;
+        restoreLights        = g_lightsWereOverridden && g_lightSnap.valid;
+        restoreAero          = g_aeroWasOverridden && g_aeroSnap.valid;
+        hiddenCount          = g_hiddenDriverCount;
+        if (hiddenCount > 0) {
+            std::memcpy(hiddenCopy, g_hiddenDrivers, static_cast<size_t>(hiddenCount) * sizeof(HiddenDriverEntry));
+        }
 
-    g_todSnap.valid         = false;
-    g_weatherSnap.valid     = false;
-    g_lightSnap.valid       = false;
-    g_aeroSnap.valid        = false;
-    g_hasLastAppliedState   = false;
-    g_todWasOverridden      = false;
-    g_weatherWasOverridden  = false;
-    g_lightsWereOverridden  = false;
-    g_aeroWasOverridden     = false;
-    g_hiddenDriverCount     = 0;
-    ReleaseSRWLockExclusive(&g_worldLock);
+        g_todSnap.valid         = false;
+        g_weatherSnap.valid     = false;
+        g_lightSnap.valid       = false;
+        g_aeroSnap.valid        = false;
+        g_hasLastAppliedState   = false;
+        g_todWasOverridden      = false;
+        g_weatherWasOverridden  = false;
+        g_lightsWereOverridden  = false;
+        g_aeroWasOverridden     = false;
+        g_hiddenDriverCount     = 0;
+    }
 
     // 1. Always restore all hidden local drivers on exit.
     if (hiddenCount > 0) {
@@ -855,18 +832,21 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     bool            weatherWasOverridden = false;
     bool            lightsWereOverridden = false;
     bool            aeroWasOverridden    = false;
+    int             existingHiddenCount  = 0;
 
-    AcquireSRWLockShared(&g_worldLock);
-    prev                 = g_lastAppliedState;
-    hasPrev              = g_hasLastAppliedState;
-    todSnap              = g_todSnap;
-    weatherSnap          = g_weatherSnap;
-    lightSnap            = g_lightSnap;
-    aeroSnap             = g_aeroSnap;
-    weatherWasOverridden = g_weatherWasOverridden;
-    lightsWereOverridden = g_lightsWereOverridden;
-    aeroWasOverridden    = g_aeroWasOverridden;
-    ReleaseSRWLockShared(&g_worldLock);
+    {
+        ru::SrwSharedLock lock(g_worldLock);
+        prev                 = g_lastAppliedState;
+        hasPrev              = g_hasLastAppliedState;
+        todSnap              = g_todSnap;
+        weatherSnap          = g_weatherSnap;
+        lightSnap            = g_lightSnap;
+        aeroSnap             = g_aeroSnap;
+        weatherWasOverridden = g_weatherWasOverridden;
+        lightsWereOverridden = g_lightsWereOverridden;
+        aeroWasOverridden    = g_aeroWasOverridden;
+        existingHiddenCount  = g_hiddenDriverCount;
+    }
 
     const bool isSoloSp = ru::gameplay::IsPhotoModePauseEligible();
     bool needVemDirty = false;
@@ -890,9 +870,10 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
             if (isSoloSp) {
                 WriteTodGlobalTimeOnlySeh(clampedTod);
             }
-            AcquireSRWLockExclusive(&g_worldLock);
-            g_todWasOverridden = true;
-            ReleaseSRWLockExclusive(&g_worldLock);
+            {
+                ru::SrwExclusiveLock lock(g_worldLock);
+                g_todWasOverridden = true;
+            }
             needVemDirty = true;
             if (!g_loggedTodApplyOnce.exchange(true, std::memory_order_acq_rel)) {
                 ru::log::Debug("PhotoModeWorld: ToD override active (target=%.2fh, orig=%.2fh, soloSp=%d).",
@@ -920,9 +901,10 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                 g_todSyncGlobalTime.store(false, std::memory_order_release);
                 CancelTodRestore();
             }
-            AcquireSRWLockExclusive(&g_worldLock);
-            g_todWasOverridden = false;
-            ReleaseSRWLockExclusive(&g_worldLock);
+            {
+                ru::SrwExclusiveLock lock(g_worldLock);
+                g_todWasOverridden = false;
+            }
         }
     }
 
@@ -952,20 +934,22 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                 if (CollectWeatherGlobalEntitiesSeh(weatherList) > 0 &&
                     ReadWeatherSeh(weatherList[0], &weatherSnap.rain, &weatherSnap.snow, &weatherSnap.wetness)) {
                     weatherSnap.valid = true;
-                    AcquireSRWLockExclusive(&g_worldLock);
-                    if (!g_weatherSnap.valid) {
-                        g_weatherSnap = weatherSnap;
+                    {
+                        ru::SrwExclusiveLock lock(g_worldLock);
+                        if (!g_weatherSnap.valid) {
+                            g_weatherSnap = weatherSnap;
+                        }
                     }
-                    ReleaseSRWLockExclusive(&g_worldLock);
                 }
             }
             g_weatherTargetRain.store(cRain, std::memory_order_release);
             g_weatherTargetCarWetness.store(cWet, std::memory_order_release);
             g_weatherOverrideActive.store(true, std::memory_order_release);
             const int updated = WriteAndPumpAllWeatherSeh(cRain, cSnow, cWet, activeTod);
-            AcquireSRWLockExclusive(&g_worldLock);
-            g_weatherWasOverridden = true;
-            ReleaseSRWLockExclusive(&g_worldLock);
+            {
+                ru::SrwExclusiveLock lock(g_worldLock);
+                g_weatherWasOverridden = true;
+            }
             needVemDirty = true;
             if (!g_loggedWeatherApplyOnce.exchange(true, std::memory_order_acq_rel)) {
                 ru::log::Debug("PhotoModeWorld: Weather override applied (entities=%d, rain=%.2f, snow=%.2f, carWet=%.2f; VEM Car Wetness ShaderParams hooked).",
@@ -983,9 +967,10 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                 if (!isSoloSp && dirtyWeatherMask != 0u) {
                     ReplayWeatherPropNotificationsSeh(dirtyWeatherMask, activeTod);
                 }
-                AcquireSRWLockExclusive(&g_worldLock);
-                g_weatherWasOverridden = false;
-                ReleaseSRWLockExclusive(&g_worldLock);
+                {
+                    ru::SrwExclusiveLock lock(g_worldLock);
+                    g_weatherWasOverridden = false;
+                }
                 needVemDirty = true;
             }
         }
@@ -1002,21 +987,28 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     g_showDriverDesired.store(state.showDriver, std::memory_order_release);
     if (!state.showDriver) {
         void* liveDrivers[kMaxHiddenDrivers]{};
+        int hasLocalVehicle = 0;
+        int driverCompCount = 0;
         const int liveDriverCount = CollectLocalPlayerDriversSeh(
-            liveDrivers, nullptr, nullptr);
+            liveDrivers, &hasLocalVehicle, &driverCompCount);
 
-        AcquireSRWLockExclusive(&g_worldLock);
-        g_hiddenDriverCount = PruneStaleHiddenDriversSeh(
-            g_hiddenDrivers, g_hiddenDriverCount, liveDrivers, liveDriverCount);
-        const int remainingCap = kMaxHiddenDrivers - g_hiddenDriverCount;
-        ReleaseSRWLockExclusive(&g_worldLock);
+        int remainingCap = kMaxHiddenDrivers;
+        if (existingHiddenCount > 0) {
+            ru::SrwExclusiveLock lock(g_worldLock);
+            g_hiddenDriverCount = PruneStaleHiddenDriversSeh(
+                g_hiddenDrivers, g_hiddenDriverCount, liveDrivers, liveDriverCount);
+            existingHiddenCount = g_hiddenDriverCount;
+            remainingCap        = kMaxHiddenDrivers - g_hiddenDriverCount;
+        }
 
         HiddenDriverEntry newlyHidden[kMaxHiddenDrivers]{};
         DriverScanStats stats{};
-        const int newlyCount = HideLocalDriversSeh(newlyHidden, &stats, remainingCap);
-        int totalHiddenCount = 0;
+        const int newlyCount = HideCollectedDriversSeh(
+            liveDrivers, liveDriverCount, hasLocalVehicle, driverCompCount,
+            newlyHidden, &stats, remainingCap);
+        int totalHiddenCount = existingHiddenCount;
         if (newlyCount > 0) {
-            AcquireSRWLockExclusive(&g_worldLock);
+            ru::SrwExclusiveLock lock(g_worldLock);
             for (int i = 0; i < newlyCount; ++i) {
                 bool merged = false;
                 for (int j = 0; j < g_hiddenDriverCount; ++j) {
@@ -1033,11 +1025,6 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                 }
             }
             totalHiddenCount = g_hiddenDriverCount;
-            ReleaseSRWLockExclusive(&g_worldLock);
-        } else {
-            AcquireSRWLockShared(&g_worldLock);
-            totalHiddenCount = g_hiddenDriverCount;
-            ReleaseSRWLockShared(&g_worldLock);
         }
         if (driverToggleChanged || (!g_loggedDriverHideOnce.load(std::memory_order_acquire) && newlyCount > 0)) {
             g_loggedDriverHideOnce.store(true, std::memory_order_release);
@@ -1057,13 +1044,14 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     } else {
         HiddenDriverEntry toRestore[kMaxHiddenDrivers]{};
         int restoreCount = 0;
-        AcquireSRWLockExclusive(&g_worldLock);
-        restoreCount = g_hiddenDriverCount;
-        if (restoreCount > 0) {
-            std::memcpy(toRestore, g_hiddenDrivers, static_cast<size_t>(restoreCount) * sizeof(HiddenDriverEntry));
-            g_hiddenDriverCount = 0;
+        if (existingHiddenCount > 0) {
+            ru::SrwExclusiveLock lock(g_worldLock);
+            restoreCount = g_hiddenDriverCount;
+            if (restoreCount > 0) {
+                std::memcpy(toRestore, g_hiddenDrivers, static_cast<size_t>(restoreCount) * sizeof(HiddenDriverEntry));
+                g_hiddenDriverCount = 0;
+            }
         }
-        ReleaseSRWLockExclusive(&g_worldLock);
         if (restoreCount > 0) {
             int liveDriverCount = 0;
             const int restored = RestoreAllDriversSeh(toRestore, restoreCount, &liveDriverCount);
@@ -1107,9 +1095,8 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                 !lightSnap.valid ||
                 lightSnap.lightCompAddr != reinterpret_cast<uintptr_t>(lightComp)) {
                 if (SnapshotLightsSeh(car, &lightSnap)) {
-                    AcquireSRWLockExclusive(&g_worldLock);
+                    ru::SrwExclusiveLock lock(g_worldLock);
                     g_lightSnap = lightSnap;
-                    ReleaseSRWLockExclusive(&g_worldLock);
                 }
             }
             g_stagedLightCompAddr.store(reinterpret_cast<uintptr_t>(lightComp), std::memory_order_release);
@@ -1121,14 +1108,12 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                         &state,
                         hasPrev ? &prev : nullptr,
                         false);
-                    AcquireSRWLockExclusive(&g_worldLock);
+                    ru::SrwExclusiveLock lock(g_worldLock);
                     g_lightsWereOverridden = true;
-                    ReleaseSRWLockExclusive(&g_worldLock);
                 } else if (lightsWereOverridden) {
                     ApplyLightsToCompSeh(static_cast<uint8_t*>(lightComp), &lightSnap, nullptr, nullptr, true);
-                    AcquireSRWLockExclusive(&g_worldLock);
+                    ru::SrwExclusiveLock lock(g_worldLock);
                     g_lightsWereOverridden = false;
-                    ReleaseSRWLockExclusive(&g_worldLock);
                 }
             }
         }
@@ -1142,9 +1127,10 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
         if (state.aeroMode == 0) {
             if (aeroWasOverridden) {
                 const AeroApplyStats stats = RestoreAeroFromSnapshot(car, aeroSnap);
-                AcquireSRWLockExclusive(&g_worldLock);
-                g_aeroWasOverridden = false;
-                ReleaseSRWLockExclusive(&g_worldLock);
+                {
+                    ru::SrwExclusiveLock lock(g_worldLock);
+                    g_aeroWasOverridden = false;
+                }
                 ru::log::Debug(
                     "PhotoModeWorld: Active Aero -> Auto (comps=%d, trackers=%d, seqs=%d, updated=%d).",
                     stats.compsFound,
@@ -1156,16 +1142,14 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
             const uintptr_t carAddr = reinterpret_cast<uintptr_t>(car);
             if (!aeroSnap.valid || aeroSnap.vehicleAddr != carAddr) {
                 if (SnapshotAeroSeh(car, &aeroSnap)) {
-                    AcquireSRWLockExclusive(&g_worldLock);
+                    ru::SrwExclusiveLock lock(g_worldLock);
                     g_aeroSnap = aeroSnap;
-                    ReleaseSRWLockExclusive(&g_worldLock);
                 }
             }
             const AeroApplyStats stats = ApplyAeroModeToCar(car, state.aeroMode);
             if (stats.compsUpdated > 0) {
-                AcquireSRWLockExclusive(&g_worldLock);
+                ru::SrwExclusiveLock lock(g_worldLock);
                 g_aeroWasOverridden = true;
-                ReleaseSRWLockExclusive(&g_worldLock);
             }
             ru::log::Debug(
                 "PhotoModeWorld: Active Aero -> %s (comps=%d, trackers=%d, seqs=%d, updated=%d).",
@@ -1178,14 +1162,15 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     }
 
     const bool worldDirty = todChanged || weatherChanged || driverToggleChanged || lightsChanged || aeroChanged;
-    AcquireSRWLockExclusive(&g_worldLock);
-    g_lastAppliedState            = state;
-    g_lastAppliedState.todHours   = clampedTod;
-    g_lastAppliedState.rain       = cRain;
-    g_lastAppliedState.snow       = cSnow;
-    g_lastAppliedState.carWetness = cWet;
-    g_hasLastAppliedState         = true;
-    ReleaseSRWLockExclusive(&g_worldLock);
+    {
+        ru::SrwExclusiveLock lock(g_worldLock);
+        g_lastAppliedState            = state;
+        g_lastAppliedState.todHours   = clampedTod;
+        g_lastAppliedState.rain       = cRain;
+        g_lastAppliedState.snow       = cSnow;
+        g_lastAppliedState.carWetness = cWet;
+        g_hasLastAppliedState         = true;
+    }
     if (worldDirty) {
         ru::state::NotifyPausedSceneDirty();
     }

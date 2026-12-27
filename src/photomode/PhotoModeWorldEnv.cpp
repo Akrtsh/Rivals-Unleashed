@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "photomode/PhotoModeWorldInternal.h"
 
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/Types.h"
@@ -998,7 +999,6 @@ std::atomic<bool>      g_weatherOverrideActive{false};
 std::atomic<uint32_t>  g_weatherLiveDirtyMask{0u};
 std::atomic<float>     g_weatherTargetRain{0.0f};
 std::atomic<float>     g_weatherTargetCarWetness{0.0f};
-std::atomic<float>     g_lastVanillaVeCarWetness{0.0f};
 std::atomic<bool>  g_loggedWeatherApplyOnce{false};
 std::atomic<bool>  g_loggedWetVeApplyOnce{false};
 std::atomic<bool>  g_loggedTodApplyOnce{false};
@@ -1285,6 +1285,29 @@ bool ApplyCarWetnessToVeStateSeh(
     }
 }
 
+bool ReadVanillaVeCarWetnessSeh(float* outVanillaCarWetness) noexcept {
+    if (outVanillaCarWetness != nullptr) {
+        *outVanillaCarWetness = 0.0f;
+    }
+    __try {
+        const uintptr_t vemAddr = *reinterpret_cast<const uintptr_t*>(kGlobalVemPtr);
+        if (!ru::seh::IsPlausibleUserPtr(vemAddr)) {
+            return false;
+        }
+        const uint8_t* veState = reinterpret_cast<const uint8_t*>(vemAddr) + kOffVemActiveState;
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(veState + kOffVeShaderParamCount);
+        if (count > kMaxVeShaderParams) {
+            return false;
+        }
+        if (outVanillaCarWetness != nullptr) {
+            *outVanillaCarWetness = ReadVanillaVeCarWetnessUnchecked(veState);
+        }
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
 void BeginTodRestore(float targetHours, bool writeGlobalTime) noexcept {
     const float wrapped = WrapTodHours(targetHours);
     uintptr_t entAddrs[kMaxTrackedTodEntities]{};
@@ -1292,17 +1315,18 @@ void BeginTodRestore(float targetHours, bool writeGlobalTime) noexcept {
 
     g_todSyncGlobalTime.store(writeGlobalTime, std::memory_order_release);
     g_todTargetHours.store(wrapped, std::memory_order_release);
-    AcquireSRWLockExclusive(&g_todRestoreLock);
-    for (size_t i = 0; i < kMaxTrackedTodEntities; ++i) {
-        if (static_cast<int>(i) < count) {
-            g_todRestoreSlots[i].entityAddr = entAddrs[i];
-            g_todRestoreSlots[i].framesLeft = kMaxTodRestoreFrames;
-            g_todRestoreSlots[i].active     = true;
-        } else {
-            g_todRestoreSlots[i] = TodRestoreSlot{};
+    {
+        ru::SrwExclusiveLock lock(g_todRestoreLock);
+        for (size_t i = 0; i < kMaxTrackedTodEntities; ++i) {
+            if (static_cast<int>(i) < count) {
+                g_todRestoreSlots[i].entityAddr = entAddrs[i];
+                g_todRestoreSlots[i].framesLeft = kMaxTodRestoreFrames;
+                g_todRestoreSlots[i].active     = true;
+            } else {
+                g_todRestoreSlots[i] = TodRestoreSlot{};
+            }
         }
     }
-    ReleaseSRWLockExclusive(&g_todRestoreLock);
 
     g_todRestoreDeadlineMs.store(GetTickCount64() + kTodRestoreTimeoutMs, std::memory_order_release);
     ResetAllTodRepairMasks();
@@ -1316,40 +1340,31 @@ void BeginTodRestore(float targetHours, bool writeGlobalTime) noexcept {
 void CancelTodRestore() noexcept {
     g_todRestoring.store(false, std::memory_order_release);
     g_todSyncGlobalTime.store(false, std::memory_order_release);
-    AcquireSRWLockExclusive(&g_todRestoreLock);
-    for (auto& sl : g_todRestoreSlots) {
-        sl = TodRestoreSlot{};
+    {
+        ru::SrwExclusiveLock lock(g_todRestoreLock);
+        for (auto& sl : g_todRestoreSlots) {
+            sl = TodRestoreSlot{};
+        }
     }
-    ReleaseSRWLockExclusive(&g_todRestoreLock);
     g_todRestoreDeadlineMs.store(0ULL, std::memory_order_release);
 }
 
 EnvHookInstallResult InstallEnvHooks() noexcept {
     EnvHookInstallResult res{};
-    auto installOne = [](
-        ru::NoDestruct<SafetyHookInline>& slot,
-        uintptr_t addr,
-        uintptr_t minEnd,
-        const uint8_t prologue[16],
-        void* detour,
-        const char* label) -> bool {
-        if (!ru::hooks::VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, 16, label, false)) {
-            return false;
-        }
-        return ru::hooks::InstallInlineHook(slot, addr, detour, label);
-    };
-
-    res.okTodUpd = installOne(
+    res.okTodUpd = ru::hooks::InstallInlineHookVerified(
         g_todEntityUpdateHook, kAddrTodEntityUpdate, kAddrTodEntityUpdateEnd,
-        kPrologueTodEntityUpdate, reinterpret_cast<void*>(&Hooked_TodEntity_Update),
+        kPrologueTodEntityUpdate, sizeof(kPrologueTodEntityUpdate),
+        reinterpret_cast<void*>(&Hooked_TodEntity_Update),
         "ClientTimeOfDayEntity::update");
-    res.okTodBlend = installOne(
+    res.okTodBlend = ru::hooks::InstallInlineHookVerified(
         g_todEntityBlendVeHook, kAddrTodEntityBlendVE, kAddrTodEntityBlendVEEnd,
-        kPrologueTodEntityBlendVE, reinterpret_cast<void*>(&Hooked_TodEntity_BlendVE),
+        kPrologueTodEntityBlendVE, sizeof(kPrologueTodEntityBlendVE),
+        reinterpret_cast<void*>(&Hooked_TodEntity_BlendVE),
         "ClientTimeOfDayEntity::blendVE");
-    res.okWeather = installOne(
+    res.okWeather = ru::hooks::InstallInlineHookVerified(
         g_weatherOnPropChangedHook, kAddrWeatherOnPropChanged, kAddrWeatherOnPropChangedEnd,
-        kPrologueWeatherOnPropChanged, reinterpret_cast<void*>(&Hooked_Weather_OnPropertyChanged),
+        kPrologueWeatherOnPropChanged, sizeof(kPrologueWeatherOnPropChanged),
+        reinterpret_cast<void*>(&Hooked_Weather_OnPropertyChanged),
         "WeatherGlobalEntity::onPropertyChanged");
     return res;
 }
