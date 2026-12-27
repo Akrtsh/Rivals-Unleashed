@@ -3,6 +3,7 @@
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -26,8 +27,6 @@ namespace {
 // ============================================================================
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Bounds, Offsets & Signatures
 // ============================================================================
-
-constexpr uintptr_t kMaxValidUserAddr = 0x00007FFFFFFEFFFFULL;
 
 // 1b. LocalSocket-only PacketSocket + TimeSync handshake fast-path (online UDP untouched)
 constexpr uintptr_t kVtableLocalSocket             = 0x1413F7140ULL;
@@ -284,8 +283,6 @@ struct alignas(8) SubLevelRequestQuery {
 };
 static_assert(sizeof(SubLevelRequestQuery) == 0x30);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookInline> g_packetSocketUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_startTimeSyncHook{};
 ru::NoDestruct<SafetyHookInline> g_updateClockSkewHook{};
@@ -310,11 +307,6 @@ std::atomic<bool>      g_unmountCompAsyncVerified{false};
 std::atomic<bool>      g_clientUnloadingLevel{false};
 std::atomic<bool>      g_uiLoadingHostCached{false};
 std::atomic<uintptr_t> g_uiLoadingHostObj{0};
-
-struct ScopedLoadingHookCall {
-    ScopedLoadingHookCall() noexcept { g_activeHookCalls.fetch_add(1U, std::memory_order_acq_rel); }
-    ~ScopedLoadingHookCall() noexcept { g_activeHookCalls.fetch_sub(1U, std::memory_order_acq_rel); }
-};
 
 struct SavedRoutePlannerTickEntry {
     uintptr_t pktSock           = 0ULL;
@@ -519,7 +511,7 @@ void OnClientUpdateClearMode0Loading(void* client) noexcept {
 // ============================================================================
 
 void OnServerSyncDeadlineMid(SafetyHookContext& ctx) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (!g_fastLoadingEnabled.load(std::memory_order_acquire)) {
         return;
     }
@@ -792,7 +784,7 @@ uint64_t __fastcall Hooked_ServerSubLevelStep(
     void* loadState,
     void* worldCtx,
     void* subLevelMgr) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     uint64_t ret = (*g_serverSubLevelStepHook)
         ? g_serverSubLevelStepHook->call<uint64_t>(loaderCtx, loadState, worldCtx, subLevelMgr)
         : 0ULL;
@@ -927,7 +919,7 @@ void RestoreRoutePlannerTickInterval(uintptr_t pktAddr) noexcept {
 }
 
 void __fastcall Hooked_PacketSocketUpdate(void* self, float seconds) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const uintptr_t pktAddr = reinterpret_cast<uintptr_t>(self);
     const LocalPacketSocketKind kind = ClassifyLocalPacketSocket(pktAddr);
     if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
@@ -954,7 +946,7 @@ void __fastcall Hooked_PacketSocketUpdate(void* self, float seconds) {
 }
 
 void __fastcall Hooked_StartTimeSync(void* self, double param1, double pingInterval) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (g_fastLoadingEnabled.load(std::memory_order_acquire) &&
         IsLocalSocketConnectionPeer(reinterpret_cast<uintptr_t>(self))) {
         pingInterval = 0.0001;
@@ -986,7 +978,7 @@ void MarkLocalPeerConnectionsReadyToSend(uintptr_t peerAddr) noexcept {
 }
 
 void __fastcall Hooked_MainWaitForServerJob(void* self) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (*g_mainWaitForServerJobHook) {
         g_mainWaitForServerJobHook->call<void>(self);
     }
@@ -1085,7 +1077,7 @@ void __fastcall Hooked_MainWaitForServerJob(void* self) {
 }
 
 bool SafeReadF64Local(uintptr_t addr, double& out) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr) || addr > (kMaxValidUserAddr - sizeof(double))) {
+    if (!ru::seh::IsPlausibleUserPtr(addr) || addr > (ru::seh::kMaxUserAddr - sizeof(double))) {
         return false;
     }
     __try {
@@ -1097,7 +1089,7 @@ bool SafeReadF64Local(uintptr_t addr, double& out) noexcept {
 }
 
 void __fastcall Hooked_UpdateClockSkewMedian(void* self, double param2, double param3) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const uintptr_t peerAddr = reinterpret_cast<uintptr_t>(self);
     if (g_fastLoadingEnabled.load(std::memory_order_acquire) &&
         IsLocalSocketConnectionPeer(peerAddr)) {
@@ -1176,7 +1168,7 @@ void ClearUiLoadingHostCache() noexcept {
 }
 
 void OnUiLoadingUnmountMid(SafetyHookContext& ctx) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
         g_clientUnloadingLevel.load(std::memory_order_acquire)) {
         return;
@@ -1193,7 +1185,7 @@ void OnUiLoadingUnmountMid(SafetyHookContext& ctx) {
 }
 
 void __fastcall Hooked_UiLoadingUpdate(void* self, float dt) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const uintptr_t sAddr = reinterpret_cast<uintptr_t>(self);
     if (g_fastLoadingEnabled.load(std::memory_order_acquire) &&
         g_uiLoadingHostCached.load(std::memory_order_acquire) &&
@@ -1230,7 +1222,7 @@ void __fastcall Hooked_UiLoadingUpdate(void* self, float dt) {
 }
 
 void __fastcall Hooked_UiLoadingFlushUnmount(void* self) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     ClearUiLoadingHostCache();
     if (*g_uiLoadingFlushUnmountHook) {
         g_uiLoadingFlushUnmountHook->call<void>(self);
@@ -1238,7 +1230,7 @@ void __fastcall Hooked_UiLoadingFlushUnmount(void* self) {
 }
 
 void __fastcall Hooked_ClientUnloadLevel(void* self, void* a2, void* a3, void* a4) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     struct UnloadGuard {
         UnloadGuard() noexcept { g_clientUnloadingLevel.store(true, std::memory_order_release); }
         ~UnloadGuard() noexcept { g_clientUnloadingLevel.store(false, std::memory_order_release); }
@@ -1269,7 +1261,7 @@ void __fastcall Hooked_ClientUnloadLevel(void* self, void* a2, void* a3, void* a
 }
 
 bool __fastcall Hooked_UiLoadingShow(void* self, bool immediate) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
         // Force ShowImmediate ([self + 0xC8] = 0.0f): getOverlayAlpha (0x1407AE010) renders 100%
         // opaque on frame 1 and OnShown (0x1407B2E71) still waits for Scaleform visual readiness
@@ -1280,7 +1272,7 @@ bool __fastcall Hooked_UiLoadingShow(void* self, bool immediate) {
 }
 
 bool __fastcall Hooked_UiLoadingHide(void* self, bool immediate) {
-    ScopedLoadingHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
         ru::state::SetOpaqueLoadingOverlayActive(false);
         // Force HideImmediate ([self + 0xC8] = 0.0f): removes the 300 ms post-load State 6 hold

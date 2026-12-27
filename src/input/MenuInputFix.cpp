@@ -57,7 +57,6 @@ constexpr uint8_t kSigUiRepeatReset[9] = {
     0x44, 0x89, 0x60, 0x28,       // mov dword ptr [rax + 0x28], r12d
 };
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 std::atomic<bool>             g_installed{false};
 ru::hooks::StripedCallCounter g_activeMenuInputCalls{};
 ru::NoDestruct<SafetyHookMid> g_menuRenderRateInputMidHook{};

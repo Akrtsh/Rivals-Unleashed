@@ -154,7 +154,6 @@ constexpr uint8_t   kSigFftGrow[14] = {
     0x7E, 0x1F, 0x44, 0x8B, 0x83, 0xA0,
 };
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookMid> g_eaLayer3NullHook{};
 ru::NoDestruct<SafetyHookMid> g_pfn0NullHook{};
@@ -169,7 +168,6 @@ ru::NoDestruct<SafetyHookMid> g_fftGrowHook{};
 std::atomic<uint32_t> g_activeAudioCoreCalls{0u};
 
 // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-constexpr uintptr_t kSafetyHookMidRspShift = ru::hooks::kSafetyHookMidRspShift;
 
 inline void ClearPcmXasActiveState(uintptr_t decoder) noexcept {
     (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(decoder + 0x58ULL, 0ULL);
@@ -196,7 +194,7 @@ void OnPFN0NullMid(SafetyHookContext& ctx) {
         return;
     }
     ClearPcmXasActiveState(ctx.rbx);
-    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
     uintptr_t savedRbx = 0u;
     uintptr_t savedRbp = 0u;
     uintptr_t savedRsi = 0u;
@@ -217,7 +215,7 @@ void OnXas1NullMid(SafetyHookContext& ctx) {
         return;
     }
     ClearPcmXasActiveState(ctx.rbx);
-    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
     uintptr_t savedRsi = 0u;
     uintptr_t savedRdi = 0u;
     uintptr_t savedR13 = 0u;
@@ -241,7 +239,7 @@ void OnP6B0NullMid(SafetyHookContext& ctx) {
         return;
     }
     ClearPcmXasActiveState(ctx.rbx);
-    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
     uintptr_t savedRbx = 0u;
     uintptr_t savedRbp = 0u;
     uintptr_t savedRsi = 0u;
@@ -335,7 +333,7 @@ void OnFftGrowAllocMid(SafetyHookContext& ctx) {
     if (ctx.rax != 0ULL) {
         return;
     }
-    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
     uintptr_t savedR14 = 0u;
     if (ru::seh::SafeReadPtr(origRsp + 0x40ULL, savedR14)) {
         ctx.r14 = savedR14;

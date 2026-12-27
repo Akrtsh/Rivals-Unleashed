@@ -125,7 +125,6 @@ using FnLocFormatString       = bool(__fastcall*)(char* outBuf, int32_t outCap, 
 using FnLocLookup             = void(__fastcall*)(const char* sid, char* outBuf, uint32_t outCap);
 using FnLocGetLanguage        = int32_t(__fastcall*)();
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline>         g_onRichPresenceChangedHook{};
 ru::NoDestruct<SafetyHookInline>         g_setRichPresenceStateHook{};
 ru::NoDestruct<SafetyHookInline>         g_setRichPresenceCarMapHook{};

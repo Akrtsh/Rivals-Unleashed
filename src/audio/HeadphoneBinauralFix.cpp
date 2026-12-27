@@ -8,6 +8,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "core/Time.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -296,7 +297,6 @@ alignas(64) float                g_tier2DryL[kDrySlotCount][kBlockFrames]{};
 alignas(64) float                g_tier2DryR[kDrySlotCount][kBlockFrames]{};
 alignas(64) Tier2DryState        g_tier2{};
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_hrtfEncoderHook{};
 ru::NoDestruct<SafetyHookInline> g_sendProcessHook{};
 ru::NoDestruct<SafetyHookInline> g_setSpeakerModeHook{};
@@ -747,57 +747,44 @@ bool TryFingerprintMasterPatchSeh(
             return false;
         }
 
-        // --- V02 [Pre-VO SFX/UI/Cine/LFE 8ch]: P0:Sub0(8), P1:Gai0(8), P2:Sen0(8->8, V01.P0) ---
-        const uintptr_t v02P0 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxPreVoSfx, 3U, 0U, nullptr);
-        const uintptr_t v02P1 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxPreVoSfx, 3U, 1U, nullptr);
-        const uintptr_t v02P2 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxPreVoSfx, 3U, 2U, nullptr);
-        uintptr_t v02MixBuf = 0;
-        if (!v02P0 || !v02P1 || !v02P2 ||
-            !CheckSubMixUnchecked(v02P0, 8U, v02MixBuf) ||
-            !CheckGainUnchecked(v02P1, 8U) ||
-            !CheckSendUnchecked(v02P2, 8U, 8U, v01MixBuf, &outFailDetail)) {
-            outFailStage = 4;
-            return false;
+        // --- V02 [Pre-VO SFX/UI/Cine/LFE 8ch], V33 [Music 8ch], V31 [UI/HUD 2ch], V25 [Cinematics 8ch] ---
+        // Each bus shares the identical P0:Sub0(ch), P1:Gai0(ch), P2:Sen0(ch->8, destMixBuf) layout.
+        struct BusFingerprintSpec {
+            uint16_t  voiceIdx;
+            uint8_t   inCh;
+            uintptr_t destMixBuf;
+            uint16_t  failStage;
+        };
+        const BusFingerprintSpec busSpecs[4] = {
+            { kVoiceIdxPreVoSfx,   8U, v01MixBuf, 4U },
+            { kVoiceIdxMusic,      8U, v01MixBuf, 5U },
+            { kVoiceIdxUiHud,      2U, 0ULL,      6U }, // filled with v02MixBuf after slot 0
+            { kVoiceIdxCinematics, 8U, 0ULL,      7U }, // filled with v02MixBuf after slot 0
+        };
+        uintptr_t busMixBufs[4]{};
+        uintptr_t busGains[4]{};
+        uintptr_t busSends[4]{};
+        for (size_t i = 0; i < 4u; ++i) {
+            const BusFingerprintSpec& spec = busSpecs[i];
+            const uintptr_t destBuf = (i >= 2u) ? busMixBufs[0] : spec.destMixBuf;
+            const uintptr_t p0 = ReadVoicePluginUnchecked(voicesBase, spec.voiceIdx, 3U, 0U, nullptr);
+            const uintptr_t p1 = ReadVoicePluginUnchecked(voicesBase, spec.voiceIdx, 3U, 1U, nullptr);
+            const uintptr_t p2 = ReadVoicePluginUnchecked(voicesBase, spec.voiceIdx, 3U, 2U, nullptr);
+            if (!p0 || !p1 || !p2 ||
+                !CheckSubMixUnchecked(p0, spec.inCh, busMixBufs[i]) ||
+                !CheckGainUnchecked(p1, spec.inCh) ||
+                !CheckSendUnchecked(p2, spec.inCh, 8U, destBuf, &outFailDetail)) {
+                outFailStage = spec.failStage;
+                return false;
+            }
+            busGains[i] = p1;
+            busSends[i] = p2;
         }
-
-        // --- V33 [Music 8ch] (Slot 0): P0:Sub0(8), P1:Gai0(8), P2:Sen0(8->8, V01.P0) ---
-        const uintptr_t v33P0 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxMusic, 3U, 0U, nullptr);
-        const uintptr_t v33P1 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxMusic, 3U, 1U, nullptr);
-        const uintptr_t v33P2 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxMusic, 3U, 2U, nullptr);
-        uintptr_t v33MixBuf = 0;
-        if (!v33P0 || !v33P1 || !v33P2 ||
-            !CheckSubMixUnchecked(v33P0, 8U, v33MixBuf) ||
-            !CheckGainUnchecked(v33P1, 8U) ||
-            !CheckSendUnchecked(v33P2, 8U, 8U, v01MixBuf, &outFailDetail)) {
-            outFailStage = 5;
-            return false;
-        }
-
-        // --- V31 [UI/HUD 2ch] (Slot 1): P0:Sub0(2), P1:Gai0(2), P2:Sen0(2->8, V02.P0) ---
-        const uintptr_t v31P0 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxUiHud, 3U, 0U, nullptr);
-        const uintptr_t v31P1 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxUiHud, 3U, 1U, nullptr);
-        const uintptr_t v31P2 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxUiHud, 3U, 2U, nullptr);
-        uintptr_t v31MixBuf = 0;
-        if (!v31P0 || !v31P1 || !v31P2 ||
-            !CheckSubMixUnchecked(v31P0, 2U, v31MixBuf) ||
-            !CheckGainUnchecked(v31P1, 2U) ||
-            !CheckSendUnchecked(v31P2, 2U, 8U, v02MixBuf, &outFailDetail)) {
-            outFailStage = 6;
-            return false;
-        }
-
-        // --- V25 [Cinematics 8ch] (Slot 2): P0:Sub0(8), P1:Gai0(8), P2:Sen0(8->8, V02.P0) ---
-        const uintptr_t v25P0 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxCinematics, 3U, 0U, nullptr);
-        const uintptr_t v25P1 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxCinematics, 3U, 1U, nullptr);
-        const uintptr_t v25P2 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxCinematics, 3U, 2U, nullptr);
-        uintptr_t v25MixBuf = 0;
-        if (!v25P0 || !v25P1 || !v25P2 ||
-            !CheckSubMixUnchecked(v25P0, 8U, v25MixBuf) ||
-            !CheckGainUnchecked(v25P1, 8U) ||
-            !CheckSendUnchecked(v25P2, 8U, 8U, v02MixBuf, &outFailDetail)) {
-            outFailStage = 7;
-            return false;
-        }
+        const uintptr_t v02MixBuf = busMixBufs[0];
+        const uintptr_t v02P1     = busGains[0];
+        const uintptr_t v33P2     = busSends[1];
+        const uintptr_t v31P2     = busSends[2];
+        const uintptr_t v25P2     = busSends[3];
 
         // --- V34 [VO 1ch] (Slot 3): P0:Sub0(1), P2:Gai0(1), P3:Sen0(1->8 sidechain -> V01.P1+0xA8), P4:Sen0(1->8, V00.P0) ---
         const uintptr_t v34P0 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxVo, 5U, 0U, nullptr);
@@ -1786,6 +1773,31 @@ void __fastcall Hooked_HrtfEncoderProcess(
 }
 
 
+template <typename RecordT>
+bool TryConsumeSeqlockDiag(
+    const RecordT& src,
+    const std::atomic<uint32_t>& seq,
+    std::atomic<uint32_t>& lastLoggedSeq,
+    RecordT& outSnap) noexcept {
+    const uint32_t s1 = seq.load(std::memory_order_acquire);
+    if ((s1 & 1U) != 0U || s1 == lastLoggedSeq.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const RecordT snap = src;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (s1 != seq.load(std::memory_order_acquire)) {
+        return false;
+    }
+    uint32_t expected = lastLoggedSeq.load(std::memory_order_relaxed);
+    if (expected == s1 ||
+        !lastLoggedSeq.compare_exchange_strong(
+            expected, s1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return false;
+    }
+    outSnap = snap;
+    return true;
+}
+
 void PollHeadphoneBinauralDiagnostics() noexcept {
     // Log first active binaural DSP block once at INFO level off the audio thread.
     const uint32_t firstPack = g_hrtfFirstActivePack.load(std::memory_order_acquire);
@@ -1799,47 +1811,25 @@ void PollHeadphoneBinauralDiagnostics() noexcept {
         }
     }
 
-    // Log speaker mode switches off the audio thread at INFO level.
-    const uint32_t sp1 = g_speakerDiagSeq.load(std::memory_order_acquire);
-    if ((sp1 & 1U) == 0U && sp1 != g_lastLoggedSpeakerDiagSeq.load(std::memory_order_relaxed)) {
-        const SpeakerSwitchDiag snap = g_speakerDiag;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const uint32_t sp2 = g_speakerDiagSeq.load(std::memory_order_acquire);
-        if (sp1 == sp2) {
-            uint32_t expected = g_lastLoggedSpeakerDiagSeq.load(std::memory_order_relaxed);
-            if (expected != sp1 &&
-                g_lastLoggedSpeakerDiagSeq.compare_exchange_strong(
-                    expected, sp1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                try {
-                    log::Debug(
-                        "HeadphoneBinauralFix: Dac::SetSpeakerMode req=%u old=%u new=%u ch=%u->%u fastPath=%u hrtfReady=%u.",
-                        static_cast<unsigned>(snap.reqMode),
-                        static_cast<unsigned>(snap.oldMode),
-                        static_cast<unsigned>(snap.newMode),
-                        static_cast<unsigned>(snap.oldChannels),
-                        static_cast<unsigned>(snap.newChannels),
-                        static_cast<unsigned>(snap.fastPath),
-                        static_cast<unsigned>(snap.hrtfReady));
-                } catch (...) {
-                }
-            }
+    // Log speaker mode switches off the audio thread.
+    SpeakerSwitchDiag spSnap{};
+    if (TryConsumeSeqlockDiag(g_speakerDiag, g_speakerDiagSeq, g_lastLoggedSpeakerDiagSeq, spSnap)) {
+        try {
+            log::Debug(
+                "HeadphoneBinauralFix: Dac::SetSpeakerMode req=%u old=%u new=%u ch=%u->%u fastPath=%u hrtfReady=%u.",
+                static_cast<unsigned>(spSnap.reqMode),
+                static_cast<unsigned>(spSnap.oldMode),
+                static_cast<unsigned>(spSnap.newMode),
+                static_cast<unsigned>(spSnap.oldChannels),
+                static_cast<unsigned>(spSnap.newChannels),
+                static_cast<unsigned>(spSnap.fastPath),
+                static_cast<unsigned>(spSnap.hrtfReady));
+        } catch (...) {
         }
     }
 
-    const uint32_t s1 = g_diagSeq.load(std::memory_order_acquire);
-    if ((s1 & 1U) != 0U || s1 == g_lastLoggedDiagSeq.load(std::memory_order_relaxed)) {
-        return;
-    }
-    const DiagRecord snap = g_diagRecord;
-    std::atomic_thread_fence(std::memory_order_acquire);
-    const uint32_t s2 = g_diagSeq.load(std::memory_order_acquire);
-    if (s1 != s2) {
-        return;
-    }
-    uint32_t expected = g_lastLoggedDiagSeq.load(std::memory_order_relaxed);
-    if (expected == s1 ||
-        !g_lastLoggedDiagSeq.compare_exchange_strong(
-            expected, s1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    DiagRecord snap{};
+    if (!TryConsumeSeqlockDiag(g_diagRecord, g_diagSeq, g_lastLoggedDiagSeq, snap)) {
         return;
     }
 
@@ -1904,14 +1894,9 @@ void InstallHeadphoneBinauralFix() {
         return;
     }
 
-    LARGE_INTEGER freq{};
-    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-        g_qpcGapThreshold = (freq.QuadPart * kResetGapMs) / 1000;
-        g_qpcSendPollGap  = (freq.QuadPart * kSendPollGapMs) / 1000;
-    } else {
-        g_qpcGapThreshold = 0;
-        g_qpcSendPollGap  = 0;
-    }
+    const int64_t qpcFreq = ru::time::QpcFreq();
+    g_qpcGapThreshold = (qpcFreq * kResetGapMs) / 1000;
+    g_qpcSendPollGap  = (qpcFreq * kSendPollGapMs) / 1000;
 
     g_binauralDsp.Reset();
     g_lastEncoder            = nullptr;

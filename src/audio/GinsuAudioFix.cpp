@@ -3,11 +3,13 @@
 
 #include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
+#include "core/Time.h"
 #include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
 
@@ -156,7 +158,6 @@ constexpr uint8_t kSigAudioCoreUpdateVoiceBudget[16] = {
 
 // Verified WallTrackerNode::update and Race AudioGraph dt scaling addresses in NFS14.exe v1.4.0.0 x64.
 // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - sizeof(uintptr_t).
-constexpr size_t    kSafetyHookMidRspShift             = ru::hooks::kSafetyHookMidRspShift;
 constexpr uintptr_t kAddrWallTrackerChunk2             = 0x140A05101ULL;
 constexpr uintptr_t kAddrWallTrackerChunk2End          = 0x140A0556DULL;
 constexpr uintptr_t kAddrWallTrackerOrientLerpHook     = 0x140A051F4ULL; // 8B: mov rax, qword ptr [rsp + 0x160]
@@ -397,20 +398,66 @@ SRWLOCK g_vehEffectDedupLock = SRWLOCK_INIT;
 VehEffectDedupEntry g_vehEffectDedupSlots[kVehEffectDedupCapacity]{};
 uint32_t g_vehEffectDedupSeq = 0u;
 
+template <typename EntryT, size_t Sets, size_t Ways>
+struct SetAssociativeLruCache {
+    static_assert((Sets & (Sets - 1u)) == 0u && Sets <= 64u, "Sets must be a power of two <= 64");
+
+    SRWLOCK               lock = SRWLOCK_INIT;
+    EntryT                entries[Sets * Ways]{};
+    uint64_t              seq = 0;
+    std::atomic<uint64_t> activeSetMask{0ULL};
+
+    bool IsSetActive(size_t setIdx) const noexcept {
+        return (activeSetMask.load(std::memory_order_acquire) & (1ULL << setIdx)) != 0ULL;
+    }
+
+    void SetActive(size_t setIdx) noexcept {
+        activeSetMask.fetch_or(1ULL << setIdx, std::memory_order_release);
+    }
+
+    template <typename IsActiveFn>
+    void RecomputeActive(size_t setIdx, IsActiveFn&& isActive) noexcept {
+        const size_t base = setIdx * Ways;
+        for (size_t w = 0; w < Ways; ++w) {
+            if (isActive(entries[base + w])) {
+                return;
+            }
+        }
+        activeSetMask.fetch_and(~(1ULL << setIdx), std::memory_order_release);
+    }
+
+    // Caller holds `lock`. Returns matching entry or nullptr, plus LRU replacement candidate.
+    EntryT* Probe(size_t setIdx, uintptr_t key, EntryT*& outVictim) noexcept {
+        const size_t base = setIdx * Ways;
+        EntryT* empty  = nullptr;
+        EntryT* oldest = &entries[base];
+        for (size_t w = 0; w < Ways; ++w) {
+            EntryT& e = entries[base + w];
+            if (e.key == key) {
+                outVictim = &e;
+                return &e;
+            }
+            if (e.key == 0ULL && empty == nullptr) {
+                empty = &e;
+            }
+            if (e.lastSeq < oldest->lastSeq) {
+                oldest = &e;
+            }
+        }
+        outVictim = (empty != nullptr) ? empty : oldest;
+        return nullptr;
+    }
+};
+
 struct EventDelaySlotEntry {
-    uintptr_t slotAddr;
+    uintptr_t key;
     uint64_t  lastSeq;
     float     fracTicks;
 };
-constexpr size_t kEventDelayCacheSets = 64;
-constexpr size_t kEventDelayCacheWays = 4;
-SRWLOCK g_eventDelayLock = SRWLOCK_INIT;
-EventDelaySlotEntry g_eventDelayCache[kEventDelayCacheSets * kEventDelayCacheWays]{};
-uint64_t g_eventDelaySeq = 0;
-std::atomic<uint64_t> g_eventDelayActiveSetMask{0ULL};
+SetAssociativeLruCache<EventDelaySlotEntry, 64, 4> g_eventDelayCache{};
 
 struct DeltaNodeSlotEntry {
-    uintptr_t slotAddr;
+    uintptr_t key;
     uint64_t  lastSeq;
     float     lastIn;
     float     windowStartIn;
@@ -419,25 +466,16 @@ struct DeltaNodeSlotEntry {
     uint8_t   flatFrames;
     uint8_t   initialized;
 };
-constexpr size_t kDeltaNodeCacheSets = 64;
-constexpr size_t kDeltaNodeCacheWays = 4;
-SRWLOCK g_deltaNodeLock = SRWLOCK_INIT;
-DeltaNodeSlotEntry g_deltaNodeCache[kDeltaNodeCacheSets * kDeltaNodeCacheWays]{};
-uint64_t g_deltaNodeSeq = 0;
+SetAssociativeLruCache<DeltaNodeSlotEntry, 64, 4> g_deltaNodeCache{};
 
 struct SamplerPosCacheEntry {
-    uintptr_t instancePtr;
+    uintptr_t key;
     uint64_t  lastSeq;
     double    lastRawPos;
     double    lastPublished;
     double    subTickAccum;
 };
-constexpr size_t kSamplerCacheSets = 64;
-constexpr size_t kSamplerCacheWays = 4;
-SRWLOCK g_samplerPosLock = SRWLOCK_INIT;
-SamplerPosCacheEntry g_samplerPosCache[kSamplerCacheSets * kSamplerCacheWays]{};
-uint64_t g_samplerPosSeq = 0;
-std::atomic<uint64_t> g_samplerActiveSetMask{0ULL};
+SetAssociativeLruCache<SamplerPosCacheEntry, 64, 4> g_samplerPosCache{};
 
 alignas(16) StagingSoundManager              g_stagedListenerMgr{};
 std::atomic<FnListenerOffsetUpdaterUpdate> g_origListenerOffsetUpdaterUpdate{nullptr};
@@ -872,7 +910,7 @@ float ReadAudioGraphContextDt(uintptr_t agCtxPtr) noexcept {
 float ReadWallTrackerDt(uintptr_t rsp) noexcept {
     constexpr float kFallback30HzDt = 1.0f / 30.0f;
     uintptr_t agCtxPtr = 0;
-    if (!rsp || !ru::seh::SafeReadPtr(rsp + kSafetyHookMidRspShift + kOffWallTrackerStackAgCtx, agCtxPtr)) {
+    if (!rsp || !ru::seh::SafeReadPtr(rsp + ru::hooks::kSafetyHookMidRspShift + kOffWallTrackerStackAgCtx, agCtxPtr)) {
         return kFallback30HzDt;
     }
     return ReadAudioGraphContextDt(agCtxPtr);
@@ -944,7 +982,7 @@ void OnSoundDopplerSmoothFactor(SafetyHookContext& ctx) {
     float dt = kFallback30HzDt;
     if (ctx.rsp != 0ULL) {
         float readDt = 0.0f;
-        if (seh::SafeReadF32(ctx.rsp + kSafetyHookMidRspShift + kOffSoundDopplerStackDt, readDt) &&
+        if (seh::SafeReadF32(ctx.rsp + ru::hooks::kSafetyHookMidRspShift + kOffSoundDopplerStackDt, readDt) &&
             std::isfinite(readDt) && readDt > 0.0f) {
             dt = fb::clamp(readDt, 1.0f / 1000.0f, 1.0f / 15.0f);
         }
@@ -981,25 +1019,17 @@ void OnEventDelayShiftRegister(SafetyHookContext& ctx) {
         return;
     }
 
-    const size_t setIdx = ((slotAddr >> 3) ^ (slotAddr >> 11)) & (kEventDelayCacheSets - 1u);
-    const size_t base   = setIdx * kEventDelayCacheWays;
-    const uint64_t setBit = 1ULL << setIdx;
+    const size_t setIdx = ((slotAddr >> 3) ^ (slotAddr >> 11)) & 63u;
     if (reg == 0ULL) {
-        if ((g_eventDelayActiveSetMask.load(std::memory_order_acquire) & setBit) != 0ULL) {
-            AcquireSRWLockExclusive(&g_eventDelayLock);
-            bool anyNonZeroInSet = false;
-            for (size_t w = 0; w < kEventDelayCacheWays; ++w) {
-                EventDelaySlotEntry& e = g_eventDelayCache[base + w];
-                if (e.slotAddr == slotAddr) {
-                    e.fracTicks = 0.0f;
-                } else if (e.slotAddr != 0ULL && e.fracTicks > 0.0f) {
-                    anyNonZeroInSet = true;
-                }
+        if (g_eventDelayCache.IsSetActive(setIdx)) {
+            ru::SrwExclusiveLock lock(g_eventDelayCache.lock);
+            EventDelaySlotEntry* victim = nullptr;
+            if (EventDelaySlotEntry* found = g_eventDelayCache.Probe(setIdx, slotAddr, victim)) {
+                found->fracTicks = 0.0f;
             }
-            if (!anyNonZeroInSet) {
-                g_eventDelayActiveSetMask.fetch_and(~setBit, std::memory_order_release);
-            }
-            ReleaseSRWLockExclusive(&g_eventDelayLock);
+            g_eventDelayCache.RecomputeActive(setIdx, [](const EventDelaySlotEntry& e) noexcept {
+                return e.key != 0ULL && e.fracTicks > 0.0f;
+            });
         }
         ctx.rip = kAddrEventDelayShiftResume;
         return;
@@ -1007,41 +1037,27 @@ void OnEventDelayShiftRegister(SafetyHookContext& ctx) {
 
     const float dt = ReadAudioGraphContextDt(ctx.rdi);
     int steps = 1;
-    AcquireSRWLockExclusive(&g_eventDelayLock);
-    EventDelaySlotEntry* found  = nullptr;
-    EventDelaySlotEntry* empty  = nullptr;
-    EventDelaySlotEntry* oldest = &g_eventDelayCache[base];
-    for (size_t w = 0; w < kEventDelayCacheWays; ++w) {
-        EventDelaySlotEntry& e = g_eventDelayCache[base + w];
-        if (e.slotAddr == slotAddr) {
-            found = &e;
-            break;
+    {
+        ru::SrwExclusiveLock lock(g_eventDelayCache.lock);
+        EventDelaySlotEntry* victim = nullptr;
+        EventDelaySlotEntry* found  = g_eventDelayCache.Probe(setIdx, slotAddr, victim);
+        if (!found) {
+            victim->key       = slotAddr;
+            victim->fracTicks = 0.0f;
         }
-        if (e.slotAddr == 0 && empty == nullptr) {
-            empty = &e;
+        victim->lastSeq = ++g_eventDelayCache.seq;
+        victim->fracTicks += dt * 30.0f;
+        steps = static_cast<int>(std::floor(victim->fracTicks));
+        if (steps > 0) {
+            victim->fracTicks -= static_cast<float>(steps);
         }
-        if (e.lastSeq < oldest->lastSeq) {
-            oldest = &e;
+        if (victim->fracTicks < 0.0f || !std::isfinite(victim->fracTicks)) {
+            victim->fracTicks = 0.0f;
+        }
+        if (victim->fracTicks > 0.0f) {
+            g_eventDelayCache.SetActive(setIdx);
         }
     }
-    EventDelaySlotEntry* slot = found ? found : (empty ? empty : oldest);
-    if (!found) {
-        slot->slotAddr  = slotAddr;
-        slot->fracTicks = 0.0f;
-    }
-    slot->lastSeq = ++g_eventDelaySeq;
-    slot->fracTicks += dt * 30.0f;
-    steps = static_cast<int>(std::floor(slot->fracTicks));
-    if (steps > 0) {
-        slot->fracTicks -= static_cast<float>(steps);
-    }
-    if (slot->fracTicks < 0.0f || !std::isfinite(slot->fracTicks)) {
-        slot->fracTicks = 0.0f;
-    }
-    if (slot->fracTicks > 0.0f) {
-        g_eventDelayActiveSetMask.fetch_or(setBit, std::memory_order_release);
-    }
-    ReleaseSRWLockExclusive(&g_eventDelayLock);
 
     uint64_t nextReg = reg;
     if (steps <= 0) {
@@ -1087,29 +1103,15 @@ void OnDeltaNodeWriteOutput(SafetyHookContext& ctx) {
     constexpr float kHoldTimeoutSec = kSimPeriodSec * 1.25f;
     constexpr float kChangeEps      = 1e-7f;
 
-    const size_t base = (((slotAddr >> 2) ^ (slotAddr >> 10)) & (kDeltaNodeCacheSets - 1u)) * kDeltaNodeCacheWays;
+    const size_t setIdx = ((slotAddr >> 2) ^ (slotAddr >> 10)) & 63u;
     float outDelta = rawDelta;
 
-    AcquireSRWLockExclusive(&g_deltaNodeLock);
-    DeltaNodeSlotEntry* found  = nullptr;
-    DeltaNodeSlotEntry* empty  = nullptr;
-    DeltaNodeSlotEntry* oldest = &g_deltaNodeCache[base];
-    for (size_t w = 0; w < kDeltaNodeCacheWays; ++w) {
-        DeltaNodeSlotEntry& e = g_deltaNodeCache[base + w];
-        if (e.slotAddr == slotAddr) {
-            found = &e;
-            break;
-        }
-        if (e.slotAddr == 0ULL && empty == nullptr) {
-            empty = &e;
-        }
-        if (e.lastSeq < oldest->lastSeq) {
-            oldest = &e;
-        }
-    }
-    DeltaNodeSlotEntry* slot = found ? found : (empty ? empty : oldest);
-    slot->slotAddr = slotAddr;
-    slot->lastSeq  = ++g_deltaNodeSeq;
+    {
+        ru::SrwExclusiveLock lock(g_deltaNodeCache.lock);
+        DeltaNodeSlotEntry* slot  = nullptr;
+        DeltaNodeSlotEntry* found = g_deltaNodeCache.Probe(setIdx, slotAddr, slot);
+        slot->key     = slotAddr;
+        slot->lastSeq = ++g_deltaNodeCache.seq;
 
     if (isFirst != 0u || !found || slot->initialized == 0u || dt >= kSimPeriodSec) {
         slot->lastIn         = inVal;
@@ -1155,7 +1157,7 @@ void OnDeltaNodeWriteOutput(SafetyHookContext& ctx) {
         }
         outDelta = slot->publishedDelta;
     }
-    ReleaseSRWLockExclusive(&g_deltaNodeLock);
+    }
 
     if (std::isfinite(outDelta)) {
         ctx.xmm2.f32[0] = outDelta;
@@ -1366,7 +1368,7 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
         return;
     }
 
-    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+    const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
     uint8_t isPlayingMain = 0;
     uint8_t isPlayingFade = 0;
     float dt = 0.0f;
@@ -1377,50 +1379,25 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
     }
 
     const double rawPos = ctx.xmm7.f64[0];
-    const size_t setIdx = ((ctx.rdi >> 6) ^ (ctx.rdi >> 14)) & (kSamplerCacheSets - 1u);
-    const size_t base   = setIdx * kSamplerCacheWays;
-    const uint64_t setBit = 1ULL << setIdx;
+    const size_t setIdx = ((ctx.rdi >> 6) ^ (ctx.rdi >> 14)) & 63u;
     const bool isPlaying = (isPlayingMain != 0 || isPlayingFade != 0);
     const bool validStep = (dt > 0.0f && dt < 0.25f) && !ru::state::IsSimulationPaused();
 
-    if ((!isPlaying || !std::isfinite(rawPos)) &&
-        (g_samplerActiveSetMask.load(std::memory_order_acquire) & setBit) == 0ULL) {
+    if ((!isPlaying || !std::isfinite(rawPos)) && !g_samplerPosCache.IsSetActive(setIdx)) {
         return;
     }
 
-    AcquireSRWLockExclusive(&g_samplerPosLock);
-    SamplerPosCacheEntry* found = nullptr;
-    SamplerPosCacheEntry* emptySlot = nullptr;
-    SamplerPosCacheEntry* oldestSlot = &g_samplerPosCache[base];
-    for (size_t w = 0; w < kSamplerCacheWays; ++w) {
-        SamplerPosCacheEntry& e = g_samplerPosCache[base + w];
-        if (e.instancePtr == ctx.rdi) {
-            found = &e;
-            break;
-        }
-        if (e.instancePtr == 0 && emptySlot == nullptr) {
-            emptySlot = &e;
-        }
-        if (e.lastSeq < oldestSlot->lastSeq) {
-            oldestSlot = &e;
-        }
-    }
+    ru::SrwExclusiveLock lock(g_samplerPosCache.lock);
+    SamplerPosCacheEntry* dst   = nullptr;
+    SamplerPosCacheEntry* found = g_samplerPosCache.Probe(setIdx, ctx.rdi, dst);
 
     if (!isPlaying || !std::isfinite(rawPos)) {
         if (found != nullptr) {
-            found->instancePtr = 0;
-            bool anyActiveInSet = false;
-            for (size_t w = 0; w < kSamplerCacheWays; ++w) {
-                if (g_samplerPosCache[base + w].instancePtr != 0ULL) {
-                    anyActiveInSet = true;
-                    break;
-                }
-            }
-            if (!anyActiveInSet) {
-                g_samplerActiveSetMask.fetch_and(~setBit, std::memory_order_release);
-            }
+            found->key = 0ULL;
+            g_samplerPosCache.RecomputeActive(setIdx, [](const SamplerPosCacheEntry& e) noexcept {
+                return e.key != 0ULL;
+            });
         }
-        ReleaseSRWLockExclusive(&g_samplerPosLock);
         return;
     }
 
@@ -1429,7 +1406,7 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
         // preserve continuity state without adding synthetic lead, and hold monotonic
         // published position so resume does not snap backward into PassbyPatch.
         if (found != nullptr) {
-            found->lastSeq = ++g_samplerPosSeq;
+            found->lastSeq = ++g_samplerPosCache.seq;
             if (rawPos < found->lastRawPos - 0.001) {
                 found->lastRawPos    = rawPos;
                 found->lastPublished = rawPos;
@@ -1444,29 +1421,25 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
                 ctx.xmm7.f64[0]        = published;
             }
         }
-        ReleaseSRWLockExclusive(&g_samplerPosLock);
         return;
     }
 
     if (found == nullptr) {
-        SamplerPosCacheEntry* dst = (emptySlot != nullptr) ? emptySlot : oldestSlot;
-        dst->instancePtr   = ctx.rdi;
-        dst->lastSeq       = ++g_samplerPosSeq;
+        dst->key           = ctx.rdi;
+        dst->lastSeq       = ++g_samplerPosCache.seq;
         dst->lastRawPos    = rawPos;
         dst->lastPublished = rawPos;
         dst->subTickAccum  = 0.0;
-        g_samplerActiveSetMask.fetch_or(setBit, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_samplerPosLock);
+        g_samplerPosCache.SetActive(setIdx);
         return;
     }
 
-    found->lastSeq = ++g_samplerPosSeq;
+    found->lastSeq = ++g_samplerPosCache.seq;
     if (rawPos < found->lastRawPos - 0.001) {
         // Loop wrap or sample restart: reset continuity state cleanly.
         found->lastRawPos    = rawPos;
         found->lastPublished = rawPos;
         found->subTickAccum  = 0.0;
-        ReleaseSRWLockExclusive(&g_samplerPosLock);
         return;
     }
 
@@ -1494,7 +1467,6 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
         found->lastPublished = published;
         ctx.xmm7.f64[0] = published;
     }
-    ReleaseSRWLockExclusive(&g_samplerPosLock);
 }
 
 void InstallSamplerNodePositionFix() {
@@ -1683,7 +1655,6 @@ void OnGinsuClampSamplesRcx(SafetyHookContext& ctx) {
 ru::NoDestruct<SafetyHookInline> g_audioCoreVoiceBudgetHook{};
 static_assert(std::is_trivially_destructible_v<decltype(g_audioCoreVoiceBudgetHook)>);
 SRWLOCK g_voiceBudgetLock = SRWLOCK_INIT;
-int64_t g_voiceBudgetQpcFreq = 0;
 int64_t g_voiceBudgetLastQpc = 0;
 double  g_voiceBudgetAccumSec = 0.0;
 void*   g_voiceBudgetLastSelf = nullptr;
@@ -1698,40 +1669,35 @@ void __fastcall Hooked_AudioCoreUpdateVoiceBudget(
     bool runNow = true;
     constexpr double kVanillaIntervalSec = 1.0 / 30.0;
 
-    AcquireSRWLockExclusive(&g_voiceBudgetLock);
-    if (g_voiceBudgetQpcFreq <= 0) {
-        LARGE_INTEGER freq{};
-        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-            g_voiceBudgetQpcFreq = freq.QuadPart;
-        }
-    }
-    if (g_voiceBudgetQpcFreq > 0) {
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        if (g_voiceBudgetLastQpc == 0 || g_voiceBudgetLastSelf != self) {
-            g_voiceBudgetLastQpc  = now.QuadPart;
-            g_voiceBudgetLastSelf = self;
-            g_voiceBudgetAccumSec = 0.0;
-            runNow = true;
-        } else {
-            const int64_t deltaTicks = now.QuadPart - g_voiceBudgetLastQpc;
-            g_voiceBudgetLastQpc = now.QuadPart;
-            if (deltaTicks > 0) {
-                const double dtSec = std::clamp(
-                    static_cast<double>(deltaTicks) / static_cast<double>(g_voiceBudgetQpcFreq),
-                    0.0,
-                    0.25);
-                g_voiceBudgetAccumSec += dtSec;
-            }
-            if (g_voiceBudgetAccumSec >= kVanillaIntervalSec) {
-                g_voiceBudgetAccumSec = std::min(g_voiceBudgetAccumSec - kVanillaIntervalSec, kVanillaIntervalSec);
+    {
+        ru::SrwExclusiveLock lock(g_voiceBudgetLock);
+        const int64_t qpcFreq = ru::time::QpcFreq();
+        const int64_t nowQpc  = ru::time::NowQpc();
+        if (qpcFreq > 0) {
+            if (g_voiceBudgetLastQpc == 0 || g_voiceBudgetLastSelf != self) {
+                g_voiceBudgetLastQpc  = nowQpc;
+                g_voiceBudgetLastSelf = self;
+                g_voiceBudgetAccumSec = 0.0;
                 runNow = true;
             } else {
-                runNow = false;
+                const int64_t deltaTicks = nowQpc - g_voiceBudgetLastQpc;
+                g_voiceBudgetLastQpc = nowQpc;
+                if (deltaTicks > 0) {
+                    const double dtSec = std::clamp(
+                        static_cast<double>(deltaTicks) / static_cast<double>(qpcFreq),
+                        0.0,
+                        0.25);
+                    g_voiceBudgetAccumSec += dtSec;
+                }
+                if (g_voiceBudgetAccumSec >= kVanillaIntervalSec) {
+                    g_voiceBudgetAccumSec = std::min(g_voiceBudgetAccumSec - kVanillaIntervalSec, kVanillaIntervalSec);
+                    runNow = true;
+                } else {
+                    runNow = false;
+                }
             }
         }
     }
-    ReleaseSRWLockExclusive(&g_voiceBudgetLock);
 
     if (runNow && *g_audioCoreVoiceBudgetHook) {
         g_audioCoreVoiceBudgetHook->call<void>(self, activeGraphsVec, totalCpuLoad, culledCount);

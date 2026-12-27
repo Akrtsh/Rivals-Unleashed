@@ -82,8 +82,6 @@ static_assert(sizeof(EmptyXGamepadVector) == 24u);
 using FnXGamepadRelease = void(__fastcall*)(void*);
 
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 std::atomic<bool>                g_installed{false};
 std::atomic<uint32_t>            g_activeInputCalls{0};
 ru::NoDestruct<SafetyHookInline> g_rawKeyboardUpdateHook{};

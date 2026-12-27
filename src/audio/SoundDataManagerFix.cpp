@@ -6,6 +6,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/Singletons.h"
 #include "frostbite/BlueprintPatcher.h"
 
 #include <windows.h>
@@ -431,7 +432,7 @@ void OnPreInstantiateUiAudioBlueprint(void* dataBusPtr, const char* rawAssetName
 //   at exit). When process shutdown ([0x141A7A134] != 0) exceeds 3000 ms, jump to epilogue
 //   0x140FF3C57 (nulling g_audioCoreSystem and leaking internal mixer buffers to OS teardown
 //   rather than freeing them under a stalled mix thread).
-constexpr uintptr_t kGlobalAudioShutdownFlag        = 0x141A7A134ULL;
+constexpr uintptr_t kGlobalAudioShutdownFlag        = ru::frostbite::kGlobalGameShutdownFlag;
 constexpr uintptr_t kAddrMusicManagerDtorStart      = 0x14105C750ULL;
 constexpr uintptr_t kAddrMusicManagerDtorEnd        = 0x14105C969ULL;
 constexpr uintptr_t kAddrMusicManagerWaitSite       = 0x14105C850ULL;

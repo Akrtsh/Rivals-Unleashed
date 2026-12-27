@@ -3,6 +3,7 @@
 
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -11,7 +12,6 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <iphlpapi.h>
 #include <windows.h>
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -375,11 +375,10 @@ void OnXmlCreateAllocMid(SafetyHookContext& ctx) {
     }
     // Alloc() failed before memcpy: free stream object, restore saved r15 ([orig_rsp+0x40]), return NULL.
     // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
-    constexpr uintptr_t kSafetyHookMidRspShift = ru::hooks::kSafetyHookMidRspShift;
     SetXmlReaderErrorIfZero(ctx.rdi, 0x2A7C0003u); // kErrorOutOfMemory
     FreeXmlReaderAlloc(ctx.rdi, ctx.rbx);
     uintptr_t savedR15 = 0;
-    if (ru::seh::SafeReadPtr(ctx.rsp + kSafetyHookMidRspShift + 0x40ULL, savedR15)) {
+    if (ru::seh::SafeReadPtr(ctx.rsp + ru::hooks::kSafetyHookMidRspShift + 0x40ULL, savedR15)) {
         ctx.r15 = savedR15;
     }
     ctx.rax = 0ULL;
@@ -563,12 +562,9 @@ void OnOriginRichPresenceCooldownMid(SafetyHookContext& ctx) {
 // Redirector-Aware Blaze Sign-In Detection (Zero Static Imports, Loader-Lock Safe)
 // ============================================================================
 
-constexpr wchar_t  kBlazeRedirectorHost[]    = L"gosredirector.ea.com";
-constexpr uint16_t kBlazeRedirectorPort      = 42127u;
-constexpr uint32_t kBlazeRedirectorPortNbo   =
-    ((static_cast<uint32_t>(kBlazeRedirectorPort) & 0xFFu) << 8) |
-    ((static_cast<uint32_t>(kBlazeRedirectorPort) >> 8) & 0xFFu);
-static_assert(kBlazeRedirectorPortNbo == 0x8FA4u, "Unexpected NBO port for TCP 42127!");
+constexpr wchar_t  kBlazeRedirectorHost[]  = L"gosredirector.ea.com";
+constexpr uint16_t kBlazeRedirectorPort    = 42127u;
+constexpr uint16_t kBlazeRedirectorPortNbo = 0x8FA4u; // htons(42127)
 
 struct RedirectorProbeContext {
     std::atomic<LONG> refCount{1}; // Held by submitted TP_WORK
@@ -579,234 +575,127 @@ struct RedirectorProbeContext {
 SRWLOCK g_redirectorStateLock = SRWLOCK_INIT;
 char    g_customRedirectorIp[64]{};
 char    g_staleLoopbackIp[64]{};
-std::atomic<bool>                    g_customRedirectorActive{false};
-std::atomic<bool>                    g_staleLoopbackDetected{false};
-std::atomic<bool>                    g_redirectorProbeStarted{false};
-std::atomic<bool>                    g_redirectorProbeCompleted{false};
+std::atomic<bool> g_customRedirectorActive{false};
+std::atomic<bool> g_staleLoopbackDetected{false};
+std::atomic<bool> g_redirectorProbeStarted{false};
+std::atomic<bool> g_redirectorProbeCompleted{false};
 
-struct ScopedModuleHandle {
-    HMODULE mod = nullptr;
-    ~ScopedModuleHandle() noexcept {
+struct Ws2Api {
+    using FnWSAStartup      = int(WSAAPI*)(WORD, LPWSADATA);
+    using FnWSACleanup      = int(WSAAPI*)();
+    using FnGetAddrInfoW    = INT(WSAAPI*)(PCWSTR, PCWSTR, const ADDRINFOW*, PADDRINFOW*);
+    using FnFreeAddrInfoW   = VOID(WSAAPI*)(PADDRINFOW);
+    using FnSocket          = SOCKET(WSAAPI*)(int, int, int);
+    using FnCloseSocket     = int(WSAAPI*)(SOCKET);
+    using FnIoctlSocket     = int(WSAAPI*)(SOCKET, long, u_long*);
+    using FnConnect         = int(WSAAPI*)(SOCKET, const sockaddr*, int);
+    using FnSelect          = int(WSAAPI*)(int, fd_set*, fd_set*, fd_set*, const timeval*);
+    using FnGetSockOpt      = int(WSAAPI*)(SOCKET, int, int, char*, int*);
+    using FnWSAGetLastError = int(WSAAPI*)();
+    using FnInetNtopA       = PCSTR(WSAAPI*)(INT, const VOID*, PSTR, size_t);
+
+    HMODULE           mod           = nullptr;
+    FnWSAStartup      wsaStartup    = nullptr;
+    FnWSACleanup      wsaCleanup    = nullptr;
+    FnGetAddrInfoW    getAddrInfoW  = nullptr;
+    FnFreeAddrInfoW   freeAddrInfoW = nullptr;
+    FnSocket          socketFn      = nullptr;
+    FnCloseSocket     closeSocket   = nullptr;
+    FnIoctlSocket     ioctlSocket   = nullptr;
+    FnConnect         connectFn     = nullptr;
+    FnSelect          selectFn      = nullptr;
+    FnGetSockOpt      getSockOpt    = nullptr;
+    FnWSAGetLastError wsaGetLastErr = nullptr;
+    FnInetNtopA       inetNtopA     = nullptr;
+    bool              wsaActive     = false;
+
+    ~Ws2Api() noexcept {
+        if (wsaActive && wsaCleanup) {
+            wsaCleanup();
+        }
         if (mod) {
             FreeLibrary(mod);
         }
     }
-    ScopedModuleHandle() = default;
-    ScopedModuleHandle(const ScopedModuleHandle&) = delete;
-    ScopedModuleHandle& operator=(const ScopedModuleHandle&) = delete;
-};
 
-struct ScopedWsaSession {
-    using FnWSACleanup = int(WSAAPI*)();
-    FnWSACleanup cleanup = nullptr;
-    bool         active  = false;
-    ~ScopedWsaSession() noexcept {
-        if (active && cleanup) {
-            cleanup();
-        }
+    template <typename T>
+    bool Load(T& out, const char* name) const noexcept {
+        out = reinterpret_cast<T>(GetProcAddress(mod, name));
+        return out != nullptr;
     }
-    ScopedWsaSession() = default;
-    ScopedWsaSession(const ScopedWsaSession&) = delete;
-    ScopedWsaSession& operator=(const ScopedWsaSession&) = delete;
-};
 
-struct ScopedAddrInfo {
-    using FnFreeAddrInfoW = VOID(WSAAPI*)(PADDRINFOW);
-    FnFreeAddrInfoW freeFn = nullptr;
-    PADDRINFOW      head   = nullptr;
-    ~ScopedAddrInfo() noexcept {
-        if (head && freeFn) {
-            freeFn(head);
-        }
-    }
-    ScopedAddrInfo() = default;
-    ScopedAddrInfo(const ScopedAddrInfo&) = delete;
-    ScopedAddrInfo& operator=(const ScopedAddrInfo&) = delete;
-};
-
-struct ScopedHeapBuffer {
-    uint8_t* data = nullptr;
-    size_t   size = 0;
-    ~ScopedHeapBuffer() noexcept {
-        if (data) {
-            HeapFree(GetProcessHeap(), 0, data);
-        }
-    }
-    bool Allocate(size_t bytes) noexcept {
-        if (data) {
-            HeapFree(GetProcessHeap(), 0, data);
-            data = nullptr;
-            size = 0;
-        }
-        data = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, bytes));
-        if (!data) {
+    bool Init() noexcept {
+        mod = LoadLibraryW(L"ws2_32.dll");
+        if (!mod) {
+            log::Debug("OnlineNetworkFix: failed to load ws2_32.dll dynamically (err=%lu).", GetLastError());
             return false;
         }
-        size = bytes;
+        if (!Load(wsaStartup, "WSAStartup") ||
+            !Load(wsaCleanup, "WSACleanup") ||
+            !Load(getAddrInfoW, "GetAddrInfoW") ||
+            !Load(freeAddrInfoW, "FreeAddrInfoW") ||
+            !Load(socketFn, "socket") ||
+            !Load(closeSocket, "closesocket") ||
+            !Load(ioctlSocket, "ioctlsocket") ||
+            !Load(connectFn, "connect") ||
+            !Load(selectFn, "select") ||
+            !Load(getSockOpt, "getsockopt") ||
+            !Load(wsaGetLastErr, "WSAGetLastError")) {
+            log::Debug("OnlineNetworkFix: failed to resolve ws2_32.dll exports.");
+            return false;
+        }
+        (void)Load(inetNtopA, "inet_ntop");
+
+        WSADATA wsaData{};
+        const int wsaErr = wsaStartup(MAKEWORD(2, 2), &wsaData);
+        if (wsaErr != 0) {
+            log::Debug("OnlineNetworkFix: WSAStartup failed during redirector probe (err=%d).", wsaErr);
+            return false;
+        }
+        wsaActive = true;
         return true;
     }
-    ScopedHeapBuffer() = default;
-    ScopedHeapBuffer(const ScopedHeapBuffer&) = delete;
-    ScopedHeapBuffer& operator=(const ScopedHeapBuffer&) = delete;
-};
 
-template <typename TableT, typename FnQuery>
-bool QueryTcpTableBuffer(FnQuery fn, ScopedHeapBuffer& outBuf) noexcept {
-    if (!fn) {
-        return false;
-    }
-    ULONG size   = 0;
-    ULONG status = fn(nullptr, &size, FALSE);
-    if (status != ERROR_INSUFFICIENT_BUFFER) {
-        return false;
-    }
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        if (size == 0 || size > (16u * 1024u * 1024u)) {
+    bool IsLoopbackListening(int family, const sockaddr* addr, int addrLen) const noexcept {
+        const SOCKET sock = socketFn(family, SOCK_STREAM, IPPROTO_TCP);
+        if (sock == INVALID_SOCKET) {
             return false;
         }
-        if (!outBuf.Allocate(static_cast<size_t>(size))) {
-            return false;
-        }
-        status = fn(reinterpret_cast<TableT*>(outBuf.data), &size, FALSE);
-        if (status == NO_ERROR) {
-            return outBuf.size >= offsetof(TableT, table);
-        }
-        if (status != ERROR_INSUFFICIENT_BUFFER) {
-            return false;
-        }
-        size += 4096u;
-    }
-    return false;
-}
-
-class TcpListenerChecker {
-public:
-    using FnGetTcpTable2  = ULONG(WINAPI*)(PMIB_TCPTABLE2, PULONG, BOOL);
-    using FnGetTcp6Table2 = ULONG(WINAPI*)(PMIB_TCP6TABLE2, PULONG, BOOL);
-
-    bool IsIpv4LoopbackListening() noexcept {
-        return HasIpv4Tcp42127Listener(true);
-    }
-
-    bool IsIpv6LoopbackListening() noexcept {
-        if (!EnsureLoaded()) {
-            return false;
-        }
-        if (m_getTcp6Table2) {
-            ScopedHeapBuffer buf;
-            if (QueryTcpTableBuffer<MIB_TCP6TABLE2>(m_getTcp6Table2, buf)) {
-                const auto*  table   = reinterpret_cast<const MIB_TCP6TABLE2*>(buf.data);
-                const size_t maxRows = (buf.size - offsetof(MIB_TCP6TABLE2, table)) / sizeof(MIB_TCP6ROW2);
-                const size_t count   = (std::min)(static_cast<size_t>(table->dwNumEntries), maxRows);
-
-                for (size_t i = 0; i < count; ++i) {
-                    const MIB_TCP6ROW2& row = table->table[i];
-                    if (row.State != MIB_TCP_STATE_LISTEN) {
-                        continue;
-                    }
-                    if ((row.dwLocalPort & 0xFFFFu) != kBlazeRedirectorPortNbo) {
-                        continue;
-                    }
-                    if (IN6_IS_ADDR_UNSPECIFIED(&row.LocalAddr) ||
-                        IN6_IS_ADDR_LOOPBACK(&row.LocalAddr)) {
-                        return true;
-                    }
+        bool listening = false;
+        u_long nonBlocking = 1u;
+        if (ioctlSocket(sock, FIONBIO, &nonBlocking) == 0) {
+            const int rc = connectFn(sock, addr, addrLen);
+            if (rc == 0) {
+                listening = true;
+            } else if (wsaGetLastErr() == WSAEWOULDBLOCK) {
+                fd_set writeSet{};
+                fd_set errSet{};
+                writeSet.fd_count    = 1u;
+                writeSet.fd_array[0] = sock;
+                errSet.fd_count      = 1u;
+                errSet.fd_array[0]   = sock;
+                timeval tv{};
+                tv.tv_usec = 25000; // 25 ms loopback probe timeout
+                if (selectFn(0, nullptr, &writeSet, &errSet, &tv) > 0 &&
+                    writeSet.fd_count > 0u) {
+                    int soErr = -1;
+                    int optLen = sizeof(soErr);
+                    listening = (getSockOpt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &optLen) == 0) &&
+                                (soErr == 0);
                 }
             }
         }
-
-        // Also accept an IPv4 0.0.0.0:42127 wildcard/dual-stack listener when hosts resolves ::1.
-        return HasIpv4Tcp42127Listener(false);
+        closeSocket(sock);
+        return listening;
     }
-
-private:
-    bool HasIpv4Tcp42127Listener(bool allowLoopbackBind) noexcept {
-        if (!EnsureLoaded() || !m_getTcpTable2) {
-            return false;
-        }
-        ScopedHeapBuffer buf;
-        if (!QueryTcpTableBuffer<MIB_TCPTABLE2>(m_getTcpTable2, buf)) {
-            return false;
-        }
-        const auto*  table   = reinterpret_cast<const MIB_TCPTABLE2*>(buf.data);
-        const size_t maxRows = (buf.size - offsetof(MIB_TCPTABLE2, table)) / sizeof(MIB_TCPROW2);
-        const size_t count   = (std::min)(static_cast<size_t>(table->dwNumEntries), maxRows);
-
-        for (size_t i = 0; i < count; ++i) {
-            const MIB_TCPROW2& row = table->table[i];
-            if (row.dwState != MIB_TCP_STATE_LISTEN) {
-                continue;
-            }
-            if ((row.dwLocalPort & 0xFFFFu) != kBlazeRedirectorPortNbo) {
-                continue;
-            }
-            const uint32_t addrNbo = row.dwLocalAddr;
-            if (addrNbo == 0u) {
-                return true;
-            }
-            if (allowLoopbackBind) {
-                const uint32_t addrHost =
-                    ((addrNbo & 0x000000FFu) << 24) |
-                    ((addrNbo & 0x0000FF00u) << 8)  |
-                    ((addrNbo & 0x00FF0000u) >> 8)  |
-                    ((addrNbo & 0xFF000000u) >> 24);
-                if ((addrHost & 0xFF000000u) == 0x7F000000u) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-    bool EnsureLoaded() noexcept {
-        if (m_probed) {
-            return m_iphlpMod.mod != nullptr;
-        }
-        m_probed = true;
-        m_iphlpMod.mod = LoadLibraryW(L"iphlpapi.dll");
-        if (!m_iphlpMod.mod) {
-            return false;
-        }
-        m_getTcpTable2 = reinterpret_cast<FnGetTcpTable2>(
-            GetProcAddress(m_iphlpMod.mod, "GetTcpTable2"));
-        m_getTcp6Table2 = reinterpret_cast<FnGetTcp6Table2>(
-            GetProcAddress(m_iphlpMod.mod, "GetTcp6Table2"));
-        return (m_getTcpTable2 != nullptr || m_getTcp6Table2 != nullptr);
-    }
-
-    ScopedModuleHandle m_iphlpMod{};
-    FnGetTcpTable2     m_getTcpTable2  = nullptr;
-    FnGetTcp6Table2    m_getTcp6Table2 = nullptr;
-    bool               m_probed        = false;
 };
-
-void FormatIpv6Address(const IN6_ADDR& addr, char* outBuf, size_t outCap) noexcept {
-    if (!outBuf || outCap == 0) {
-        return;
-    }
-    if (IN6_IS_ADDR_LOOPBACK(&addr)) {
-        std::snprintf(outBuf, outCap, "::1");
-        return;
-    }
-    uint16_t words[8]{};
-    for (size_t i = 0; i < 8; ++i) {
-        words[i] = static_cast<uint16_t>(
-            (static_cast<uint16_t>(addr.u.Byte[i * 2]) << 8) |
-            static_cast<uint16_t>(addr.u.Byte[i * 2 + 1]));
-    }
-    std::snprintf(
-        outBuf,
-        outCap,
-        "%x:%x:%x:%x:%x:%x:%x:%x",
-        words[0], words[1], words[2], words[3],
-        words[4], words[5], words[6], words[7]);
-}
 
 bool EvaluateIpv4Bytes(
     uint8_t b0,
     uint8_t b1,
     uint8_t b2,
     uint8_t b3,
-    TcpListenerChecker& tcpChecker,
+    const Ws2Api& ws2,
     char* activeIpOut,
     size_t activeIpCap,
     char* staleLoopbackOut,
@@ -826,7 +715,11 @@ bool EvaluateIpv4Bytes(
     std::snprintf(ipStr, sizeof(ipStr), "%u.%u.%u.%u", b0, b1, b2, b3);
 
     if ((ipHost & 0xFF000000u) == 0x7F000000u) {
-        if (tcpChecker.IsIpv4LoopbackListening()) {
+        sockaddr_in sa{};
+        sa.sin_family           = AF_INET;
+        sa.sin_port             = kBlazeRedirectorPortNbo;
+        sa.sin_addr.S_un.S_un_b = { b0, b1, b2, b3 };
+        if (ws2.IsLoopbackListening(AF_INET, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa))) {
             std::snprintf(activeIpOut, activeIpCap, "%s", ipStr);
             return true;
         }
@@ -842,7 +735,7 @@ bool EvaluateIpv4Bytes(
 
 bool EvaluateAddrInfoNode(
     const ADDRINFOW* ai,
-    TcpListenerChecker& tcpChecker,
+    const Ws2Api& ws2,
     char* activeIpOut,
     size_t activeIpCap,
     char* staleLoopbackOut,
@@ -858,7 +751,7 @@ bool EvaluateAddrInfoNode(
             sin->sin_addr.S_un.S_un_b.s_b2,
             sin->sin_addr.S_un.S_un_b.s_b3,
             sin->sin_addr.S_un.S_un_b.s_b4,
-            tcpChecker,
+            ws2,
             activeIpOut,
             activeIpCap,
             staleLoopbackOut,
@@ -885,7 +778,7 @@ bool EvaluateAddrInfoNode(
                 bytes[13],
                 bytes[14],
                 bytes[15],
-                tcpChecker,
+                ws2,
                 activeIpOut,
                 activeIpCap,
                 staleLoopbackOut,
@@ -893,7 +786,9 @@ bool EvaluateAddrInfoNode(
         }
 
         if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
-            if (tcpChecker.IsIpv6LoopbackListening()) {
+            sockaddr_in6 sa6 = *sin6;
+            sa6.sin6_port = kBlazeRedirectorPortNbo;
+            if (ws2.IsLoopbackListening(AF_INET6, reinterpret_cast<const sockaddr*>(&sa6), sizeof(sa6))) {
                 std::snprintf(activeIpOut, activeIpCap, "::1");
                 return true;
             }
@@ -903,7 +798,9 @@ bool EvaluateAddrInfoNode(
             return false;
         }
 
-        FormatIpv6Address(sin6->sin6_addr, activeIpOut, activeIpCap);
+        if (!ws2.inetNtopA || !ws2.inetNtopA(AF_INET6, &sin6->sin6_addr, activeIpOut, activeIpCap)) {
+            std::snprintf(activeIpOut, activeIpCap, "ipv6");
+        }
         return true;
     }
 
@@ -911,42 +808,8 @@ bool EvaluateAddrInfoNode(
 }
 
 void ProbeCustomBlazeRedirector(const RedirectorProbeContext& ctx) noexcept {
-    using FnWSAStartup  = int(WSAAPI*)(WORD, LPWSADATA);
-    using FnGetAddrInfoW = INT(WSAAPI*)(PCWSTR, PCWSTR, const ADDRINFOW*, PADDRINFOW*);
-
-    ScopedModuleHandle ws2Mod;
-    ws2Mod.mod = LoadLibraryW(L"ws2_32.dll");
-    if (!ws2Mod.mod) {
-        log::Debug("OnlineNetworkFix: failed to load ws2_32.dll dynamically (err=%lu).", GetLastError());
-        return;
-    }
-
-    const auto fnWsaStartup = reinterpret_cast<FnWSAStartup>(
-        GetProcAddress(ws2Mod.mod, "WSAStartup"));
-    const auto fnWsaCleanup = reinterpret_cast<ScopedWsaSession::FnWSACleanup>(
-        GetProcAddress(ws2Mod.mod, "WSACleanup"));
-    const auto fnGetAddrInfoW = reinterpret_cast<FnGetAddrInfoW>(
-        GetProcAddress(ws2Mod.mod, "GetAddrInfoW"));
-    const auto fnFreeAddrInfoW = reinterpret_cast<ScopedAddrInfo::FnFreeAddrInfoW>(
-        GetProcAddress(ws2Mod.mod, "FreeAddrInfoW"));
-
-    if (!fnWsaStartup || !fnWsaCleanup || !fnGetAddrInfoW || !fnFreeAddrInfoW) {
-        log::Debug("OnlineNetworkFix: failed to resolve ws2_32.dll exports.");
-        return;
-    }
-
-    WSADATA wsaData{};
-    const int wsaErr = fnWsaStartup(MAKEWORD(2, 2), &wsaData);
-    if (wsaErr != 0) {
-        log::Debug("OnlineNetworkFix: WSAStartup failed during redirector probe (err=%d).", wsaErr);
-        return;
-    }
-
-    ScopedWsaSession wsaSession;
-    wsaSession.cleanup = fnWsaCleanup;
-    wsaSession.active  = true;
-
-    if (ctx.cancelled.load(std::memory_order_acquire)) {
+    Ws2Api ws2;
+    if (!ws2.Init() || ctx.cancelled.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -955,30 +818,24 @@ void ProbeCustomBlazeRedirector(const RedirectorProbeContext& ctx) noexcept {
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
 
-    ScopedAddrInfo addrResult;
-    addrResult.freeFn = fnFreeAddrInfoW;
-    const INT gaiRes = fnGetAddrInfoW(kBlazeRedirectorHost, nullptr, &hints, &addrResult.head);
+    PADDRINFOW head = nullptr;
+    const INT gaiRes = ws2.getAddrInfoW(kBlazeRedirectorHost, nullptr, &hints, &head);
     if (gaiRes != 0) {
         log::Debug("OnlineNetworkFix: GetAddrInfoW(gosredirector.ea.com) returned %d.", gaiRes);
         return;
     }
 
-    if (ctx.cancelled.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    TcpListenerChecker tcpChecker;
     char activeIp[64]{};
     char staleLoopbackIp[64]{};
     bool foundActive = false;
 
-    for (const ADDRINFOW* ai = addrResult.head; ai != nullptr; ai = ai->ai_next) {
+    for (const ADDRINFOW* ai = head; ai != nullptr; ai = ai->ai_next) {
         if (ctx.cancelled.load(std::memory_order_acquire)) {
-            return;
+            break;
         }
         if (EvaluateAddrInfoNode(
                 ai,
-                tcpChecker,
+                ws2,
                 activeIp,
                 sizeof(activeIp),
                 staleLoopbackIp,
@@ -987,22 +844,25 @@ void ProbeCustomBlazeRedirector(const RedirectorProbeContext& ctx) noexcept {
             break;
         }
     }
+    ws2.freeAddrInfoW(head);
 
     if (ctx.cancelled.load(std::memory_order_acquire)) {
         return;
     }
 
     if (foundActive) {
-        AcquireSRWLockExclusive(&g_redirectorStateLock);
-        std::snprintf(g_customRedirectorIp, sizeof(g_customRedirectorIp), "%s", activeIp);
-        ReleaseSRWLockExclusive(&g_redirectorStateLock);
+        {
+            ru::SrwExclusiveLock lock(g_redirectorStateLock);
+            std::snprintf(g_customRedirectorIp, sizeof(g_customRedirectorIp), "%s", activeIp);
+        }
         g_staleLoopbackDetected.store(false, std::memory_order_release);
         g_customRedirectorActive.store(true, std::memory_order_release);
         log::Debug("OnlineNetworkFix: async probe found active custom Blaze redirector (%s).", activeIp);
     } else if (staleLoopbackIp[0] != '\0') {
-        AcquireSRWLockExclusive(&g_redirectorStateLock);
-        std::snprintf(g_staleLoopbackIp, sizeof(g_staleLoopbackIp), "%s", staleLoopbackIp);
-        ReleaseSRWLockExclusive(&g_redirectorStateLock);
+        {
+            ru::SrwExclusiveLock lock(g_redirectorStateLock);
+            std::snprintf(g_staleLoopbackIp, sizeof(g_staleLoopbackIp), "%s", staleLoopbackIp);
+        }
         g_staleLoopbackDetected.store(true, std::memory_order_release);
         log::Debug(
             "OnlineNetworkFix: async probe saw %s for gosredirector.ea.com with no TCP 42127 listener.",
@@ -1046,9 +906,10 @@ void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventVi
         }
         if (g_customRedirectorActive.load(std::memory_order_acquire)) {
             char ipBuf[64]{};
-            AcquireSRWLockShared(&g_redirectorStateLock);
-            std::snprintf(ipBuf, sizeof(ipBuf), "%s", g_customRedirectorIp);
-            ReleaseSRWLockShared(&g_redirectorStateLock);
+            {
+                ru::SrwSharedLock lock(g_redirectorStateLock);
+                std::snprintf(ipBuf, sizeof(ipBuf), "%s", g_customRedirectorIp);
+            }
             log::Info(
                 "OnlineNetworkFix: custom Blaze redirector detected (%s); keeping sign-in active.",
                 ipBuf[0] != '\0' ? ipBuf : "unknown");
@@ -1071,9 +932,10 @@ void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventVi
 
             if (g_staleLoopbackDetected.load(std::memory_order_acquire)) {
                 char staleBuf[64]{};
-                AcquireSRWLockShared(&g_redirectorStateLock);
-                std::snprintf(staleBuf, sizeof(staleBuf), "%s", g_staleLoopbackIp);
-                ReleaseSRWLockShared(&g_redirectorStateLock);
+                {
+                    ru::SrwSharedLock lock(g_redirectorStateLock);
+                    std::snprintf(staleBuf, sizeof(staleBuf), "%s", g_staleLoopbackIp);
+                }
                 log::Info(
                     "OnlineNetworkFix: gosredirector.ea.com resolves to %s with nothing listening on port 42127; bypassing sign-in.",
                     staleBuf[0] != '\0' ? staleBuf : "127.0.0.1");
@@ -1339,10 +1201,11 @@ void InstallOnlineNetworkFix() {
     g_staleLoopbackDetected.store(false, std::memory_order_release);
     g_redirectorProbeStarted.store(false, std::memory_order_release);
     g_redirectorProbeCompleted.store(false, std::memory_order_release);
-    AcquireSRWLockExclusive(&g_redirectorStateLock);
-    g_customRedirectorIp[0] = '\0';
-    g_staleLoopbackIp[0]    = '\0';
-    ReleaseSRWLockExclusive(&g_redirectorStateLock);
+    {
+        ru::SrwExclusiveLock lock(g_redirectorStateLock);
+        g_customRedirectorIp[0] = '\0';
+        g_staleLoopbackIp[0]    = '\0';
+    }
 
     g_origClientPresenceEvent.store(
         *reinterpret_cast<const FnEntityEvent*>(kVtableSlotClientPresenceEvent),

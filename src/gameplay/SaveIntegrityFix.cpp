@@ -2,6 +2,7 @@
 #include "gameplay/SaveIntegrityFix.h"
 
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -181,7 +182,6 @@ using FnStringBuilderDtor         = void(__fastcall*)(void* sb);
 using FnEastlFree                 = void(__fastcall*)(void* alloc, void* ptr, size_t bytes);
 using FnEaThreadGetStatus         = int(__fastcall*)(void* eaThread, intptr_t* outRetVal);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_dtorHook{};
 ru::NoDestruct<SafetyHookInline> g_entryExistsHook{};
 ru::NoDestruct<SafetyHookInline> g_readHeaderAndBodyHook{};
@@ -202,16 +202,6 @@ std::atomic<size_t>   g_pendingSaveCount{0};
 std::atomic<bool>     g_vfsHelpersVerified{false};
 std::atomic<bool>     g_arenaHelpersVerified{false};
 std::atomic<bool>     g_threadHelpersVerified{false};
-
-struct ScopedHookCall {
-    ScopedHookCall() noexcept { g_activeHookCalls.fetch_add(1u, std::memory_order_acq_rel); }
-    ~ScopedHookCall() noexcept { g_activeHookCalls.fetch_sub(1u, std::memory_order_acq_rel); }
-};
-
-struct ScopedIoWriteLock {
-    ScopedIoWriteLock() noexcept { AcquireSRWLockExclusive(&g_ioLock); }
-    ~ScopedIoWriteLock() noexcept { ReleaseSRWLockExclusive(&g_ioLock); }
-};
 
 constexpr std::array<uint32_t, 256> BuildCrc32Table() noexcept {
     std::array<uint32_t, 256> table{};
@@ -958,7 +948,7 @@ bool __fastcall Hooked_WriteHeaderAndBody(
     const char* slotName,
     const SaveBuf* headerBuf,
     const SaveBuf* bodyBuf) {
-    ScopedHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
     const auto orig = g_writeHeaderAndBodyHook->original<FnMemCardWriteHeaderAndBody>();
     if (!IsValidSlotName(slotName) || !headerBuf || !bodyBuf) {
@@ -980,7 +970,7 @@ bool __fastcall Hooked_WriteHeaderAndBody(
         return orig ? orig(self, slotName, headerBuf, bodyBuf) : false;
     }
 
-    ScopedIoWriteLock ioLock;
+    ru::SrwExclusiveLock ioLock(g_ioLock);
 
     const bool writeHeader = (headerBuf->size > 0);
     const bool writeBody   = (bodyBuf->size > 0);
@@ -1025,7 +1015,7 @@ bool __fastcall Hooked_WriteProfileBlob(
     void* self,
     const char* slotName,
     const SaveBuf* profileBuf) {
-    ScopedHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
     const auto orig = g_writeProfileBlobHook->original<FnMemCardWriteProfileBlob>();
     if (!profileBuf || profileBuf->size == 0) {
@@ -1043,7 +1033,7 @@ bool __fastcall Hooked_WriteProfileBlob(
         return orig ? orig(self, slotName, profileBuf) : false;
     }
 
-    ScopedIoWriteLock ioLock;
+    ru::SrwExclusiveLock ioLock(g_ioLock);
     return AtomicWriteSingleFile(profilePath, profileBuf->ptr, profileBuf->size, /*expectCrc32=*/false);
 }
 
@@ -1054,7 +1044,7 @@ bool __fastcall Hooked_ReadHeaderAndBody(
     uint32_t* outHeaderSize,
     void** outBodyPtr,
     uint32_t* outBodySize) {
-    ScopedHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
     const auto orig = g_readHeaderAndBodyHook->original<FnMemCardReadHeaderAndBody>();
     if (!outHeaderPtr || !outHeaderSize || !outBodyPtr || !outBodySize) {
@@ -1087,7 +1077,7 @@ bool __fastcall Hooked_ReadHeaderAndBody(
         return orig ? orig(self, slotName, outHeaderPtr, outHeaderSize, outBodyPtr, outBodySize) : false;
     }
 
-    ScopedIoWriteLock ioLock;
+    ru::SrwExclusiveLock ioLock(g_ioLock);
 
     // Header is optional (SAVEDATA_GAME has no _header file), but if present it MUST be >=4 bytes
     // and pass CRC32 (or recover from .backup).
@@ -1146,7 +1136,7 @@ bool __fastcall Hooked_ReadHeaderAndBody(
 }
 
 bool __fastcall Hooked_EntryExists(void* self, const char* slotName) {
-    ScopedHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
     if (self) {
         DrainActiveAndQueuedSaves(self, /*forDestructor=*/false);
@@ -1163,7 +1153,7 @@ bool __fastcall Hooked_EntryExists(void* self, const char* slotName) {
         std::snprintf(vfsBody, sizeof(vfsBody), "/user/profile/settings/%s", slotName);
         std::wstring bodyPath;
         if (ResolveVfsToNativePath(vfsBody, 5u, bodyPath)) {
-            ScopedIoWriteLock ioLock;
+            ru::SrwExclusiveLock ioLock(g_ioLock);
             if (HasValidCrcFileOrBackup(bodyPath)) {
                 return true;
             }
@@ -1173,7 +1163,7 @@ bool __fastcall Hooked_EntryExists(void* self, const char* slotName) {
 }
 
 void __fastcall Hooked_OnMessage(void* listener, const void* msg) {
-    ScopedHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
     const auto orig = g_onMessageHook->original<FnMemCardOnMessage>();
     if (!listener || !msg) {
@@ -1244,7 +1234,7 @@ void __fastcall Hooked_OnMessage(void* listener, const void* msg) {
 }
 
 void __fastcall Hooked_Update(void* self) {
-    ScopedHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
     const auto orig = g_updateHook->original<FnMemCardUpdate>();
     if (orig) {
@@ -1267,7 +1257,7 @@ void __fastcall Hooked_Update(void* self) {
 }
 
 void __fastcall Hooked_Dtor(void* self) {
-    ScopedHookCall activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
     if (self) {
         DrainActiveAndQueuedSaves(self, /*forDestructor=*/true);

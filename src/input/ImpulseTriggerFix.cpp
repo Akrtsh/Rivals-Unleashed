@@ -4,12 +4,14 @@
 #include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "core/Time.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -176,7 +178,6 @@ PfnRoInitialize                 g_pfnRoInitialize                 = nullptr;
 PfnWindowsCreateStringReference g_pfnWindowsCreateStringReference = nullptr;
 PfnRoGetActivationFactory       g_pfnRoGetActivationFactory       = nullptr;
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 std::atomic<PfnXInputSetState>     g_origXInputSetState{nullptr};
 ru::NoDestruct<SafetyHookInline>   g_xinputPadUpdateRumbleHook{};
 ru::NoDestruct<SafetyHookInline>   g_vehicleContinuousRumbleHook{};
@@ -331,23 +332,14 @@ constexpr ULONGLONG kVibDedupKeepaliveMs       = 250ULL; // Periodic refresh whi
 constexpr ULONGLONG kWgiMinSendIntervalMs      = 16ULL;  // ~62.5 Hz cap for continuous updates (~2x 30 Hz sim; stops/impulses bypass)
 constexpr ULONGLONG kDeadzoneCacheRefreshMs    = 500ULL; // Avoid per-frame GstInput CS lock during stick steering
 
-std::atomic<int64_t> g_qpcFreqCached{0};
-
 // Monotonic 1 ms clock via QPC (avoids GetTickCount64's coarse 15.625 ms quantum jitter on 30 FPS frames).
 ULONGLONG GetMonotonicTimeMs() noexcept {
-    int64_t freq = g_qpcFreqCached.load(std::memory_order_relaxed);
-    if (freq <= 0) {
-        LARGE_INTEGER f{};
-        if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
-            freq = f.QuadPart;
-            g_qpcFreqCached.store(freq, std::memory_order_relaxed);
-        }
-    }
-    LARGE_INTEGER now{};
-    if (freq > 0 && QueryPerformanceCounter(&now) && now.QuadPart >= 0) {
+    const int64_t freq = ru::time::QpcFreq();
+    const int64_t now  = ru::time::NowQpc();
+    if (freq > 0 && now >= 0) {
         return static_cast<ULONGLONG>(
-            (static_cast<uint64_t>(now.QuadPart) / static_cast<uint64_t>(freq)) * 1000ULL +
-            ((static_cast<uint64_t>(now.QuadPart) % static_cast<uint64_t>(freq)) * 1000ULL) /
+            (static_cast<uint64_t>(now) / static_cast<uint64_t>(freq)) * 1000ULL +
+            ((static_cast<uint64_t>(now) % static_cast<uint64_t>(freq)) * 1000ULL) /
                 static_cast<uint64_t>(freq));
     }
     return GetTickCount64();
@@ -701,49 +693,6 @@ private:
     bool m_shouldUninit = false;
 };
 
-static_assert(std::atomic<DWORD>::is_always_lock_free);
-std::atomic<DWORD> g_comInitializedTids[64]{};
-
-bool EnsureThreadComInitialized() noexcept {
-    if (g_pfnRoInitialize == nullptr) {
-        return false;
-    }
-
-    const DWORD tid = GetCurrentThreadId();
-    if (tid != 0) {
-        for (DWORD probe = 0; probe < 4U; ++probe) {
-            const DWORD idx = ((tid * 2654435761U) + probe) & 63U;
-            if (g_comInitializedTids[idx].load(std::memory_order_acquire) == tid) {
-                return true;
-            }
-        }
-    }
-
-    const HRESULT hr = g_pfnRoInitialize(RO_INIT_MULTITHREADED);
-    // S_OK, S_FALSE, and RPC_E_CHANGED_MODE (thread already STA) all allow agile WGI calls.
-    if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) {
-        if (tid != 0) {
-            const DWORD primaryIdx = (tid * 2654435761U) & 63U;
-            bool stored = false;
-            for (DWORD probe = 0; probe < 4U; ++probe) {
-                const DWORD idx = (primaryIdx + probe) & 63U;
-                DWORD expected = 0;
-                if (g_comInitializedTids[idx].compare_exchange_strong(
-                        expected, tid, std::memory_order_acq_rel, std::memory_order_acquire) ||
-                    expected == tid) {
-                    stored = true;
-                    break;
-                }
-            }
-            if (!stored) {
-                g_comInitializedTids[primaryIdx].store(tid, std::memory_order_release);
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
 bool InitializeWinRtGamepadStatics() noexcept {
     HMODULE combase = GetModuleHandleW(L"combase.dll");
     if (combase == nullptr) {
@@ -880,10 +829,7 @@ ABI::Windows::Gaming::Input::IGamepad* AcquireWgiGamepadForSlot(
 
         ABI::Windows::Foundation::Collections::IVectorView<
             ABI::Windows::Gaming::Input::Gamepad*>* view = nullptr;
-        HRESULT hrView = g_gamepadStatics->get_Gamepads(&view);
-        if (hrView == CO_E_NOTINITIALIZED && EnsureThreadComInitialized()) {
-            hrView = g_gamepadStatics->get_Gamepads(&view);
-        }
+        const HRESULT hrView = g_gamepadStatics->get_Gamepads(&view);
         if (SUCCEEDED(hrView) && view != nullptr) {
             unsigned int count = 0;
             if (SUCCEEDED(view->get_Size(&count)) && count > 0) {
@@ -1047,10 +993,7 @@ bool ExecuteWgiVibrationOnWorker(
     vib.LeftTrigger  = lt;
     vib.RightTrigger = rt;
 
-    HRESULT hr = gamepad->put_Vibration(vib);
-    if (hr == CO_E_NOTINITIALIZED && EnsureThreadComInitialized()) {
-        hr = gamepad->put_Vibration(vib);
-    }
+    const HRESULT hr = gamepad->put_Vibration(vib);
     gamepad->Release();
 
     if (FAILED(hr)) {
@@ -1074,53 +1017,45 @@ bool ExecuteWgiVibrationOnWorker(
     return true;
 }
 
+void ProbeWgiSlot0Once(ULONGLONG nowMs, bool logResult) noexcept {
+    if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, nowMs)) {
+        pad->Release();
+        if (logResult) {
+            ru::log::Debug("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
+        }
+    } else if (logResult) {
+        ru::log::Debug("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
+    }
+}
+
 DWORD WINAPI WgiVibrationWorkerProc(LPVOID /*param*/) {
     ScopedComInit comGuard;
     bool initialProbeDone = false;
 
     if (g_enabled.load(std::memory_order_acquire) && !g_wgiReady.load(std::memory_order_acquire)) {
         if (EnsureWinRtGamepadStaticsInitialized()) {
-            (void)EnsureThreadComInitialized();
             initialProbeDone = true;
-            if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, GetMonotonicTimeMs())) {
-                pad->Release();
-                ru::log::Debug("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
-            } else {
-                ru::log::Debug("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
-            }
+            ProbeWgiSlot0Once(GetMonotonicTimeMs(), true);
         }
     } else if (g_wgiReady.load(std::memory_order_acquire)) {
-        (void)EnsureThreadComInitialized();
         initialProbeDone = true;
-        if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, GetMonotonicTimeMs())) {
-            pad->Release();
-        }
+        ProbeWgiSlot0Once(GetMonotonicTimeMs(), false);
     }
 
     while (!g_wgiWorkerStop.load(std::memory_order_acquire)) {
         const ULONGLONG nowMs = GetMonotonicTimeMs();
 
         if (g_enabled.load(std::memory_order_acquire) && !g_wgiReady.load(std::memory_order_acquire)) {
-            if (EnsureWinRtGamepadStaticsInitialized()) {
-                (void)EnsureThreadComInitialized();
-                if (!initialProbeDone) {
-                    initialProbeDone = true;
-                    if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, nowMs)) {
-                        pad->Release();
-                        ru::log::Debug("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
-                    } else {
-                        ru::log::Debug("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
-                    }
-                }
+            if (EnsureWinRtGamepadStaticsInitialized() && !initialProbeDone) {
+                initialProbeDone = true;
+                ProbeWgiSlot0Once(nowMs, true);
             }
         }
 
         if (g_wgiReady.load(std::memory_order_acquire)) {
             if (g_gamepadsDirty.load(std::memory_order_acquire) ||
                 g_cachedGamepadCountAtomic.load(std::memory_order_acquire) == 0U) {
-                if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, nowMs)) {
-                    pad->Release();
-                }
+                ProbeWgiSlot0Once(nowMs, false);
             }
         }
 
@@ -1683,40 +1618,12 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
                         : ERROR_DEVICE_NOT_CONNECTED;
 }
 
-bool VerifyPdataBounds(
-    uintptr_t expectedBegin,
-    uintptr_t expectedEnd,
-    bool expectLeafNoEntry,
-    const char* label) {
+bool VerifyIsLeafNoPdata(uintptr_t addr, const char* label) noexcept {
     DWORD64 imageBase = 0;
-    PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(
-        static_cast<DWORD64>(expectedBegin),
-        &imageBase,
-        nullptr);
-    if (expectLeafNoEntry) {
-        if (fn != nullptr) {
-            ru::log::Warn("ImpulseTriggerFix: %s @ 0x%llX expected x64 leaf (no .pdata), found entry.",
-                          label,
-                          static_cast<unsigned long long>(expectedBegin));
-            return false;
-        }
-        return true;
-    }
-    if (fn == nullptr) {
-        ru::log::Warn("ImpulseTriggerFix: %s @ 0x%llX missing .pdata entry.",
+    if (RtlLookupFunctionEntry(static_cast<DWORD64>(addr), &imageBase, nullptr) != nullptr) {
+        ru::log::Warn("ImpulseTriggerFix: %s @ 0x%llX expected x64 leaf (no .pdata), found entry.",
                       label,
-                      static_cast<unsigned long long>(expectedBegin));
-        return false;
-    }
-    const uintptr_t actualBegin = static_cast<uintptr_t>(imageBase) + fn->BeginAddress;
-    const uintptr_t actualEnd   = static_cast<uintptr_t>(imageBase) + fn->EndAddress;
-    if (actualBegin != expectedBegin || actualEnd != expectedEnd) {
-        ru::log::Warn("ImpulseTriggerFix: %s .pdata mismatch (got 0x%llX..0x%llX, expected 0x%llX..0x%llX).",
-                      label,
-                      static_cast<unsigned long long>(actualBegin),
-                      static_cast<unsigned long long>(actualEnd),
-                      static_cast<unsigned long long>(expectedBegin),
-                      static_cast<unsigned long long>(expectedEnd));
+                      static_cast<unsigned long long>(addr));
         return false;
     }
     return true;
@@ -1790,12 +1697,12 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
         return;
     }
 
-    if (!VerifyPdataBounds(kAddrXInputPadUpdateRumble, 0, true, "XInputPad::updateRumble") ||
-        !VerifyPdataBounds(
+    if (!VerifyIsLeafNoPdata(kAddrXInputPadUpdateRumble, "XInputPad::updateRumble") ||
+        !ru::hooks::VerifyFunctionPdata(
             kAddrVehicleContinuousRumble,
             0x1407C7D9DULL,
-            false,
-            "ClientRaceVehicleEntity::setContinuousRumble") ||
+            "ClientRaceVehicleEntity::setContinuousRumble",
+            false) ||
         !ru::hooks::VerifyPrologueBytes(
             kAddrXInputPadUpdateRumble,
             kSigXInputPadUpdateRumble,
@@ -1816,16 +1723,13 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
     }
 
     const bool profileGetFloatOk =
-        VerifyPdataBounds(
+        ru::hooks::VerifyFunctionPdataAndPrologue(
             kAddrProfileOptionGetFloat,
             kAddrProfileOptionGetFloatEnd,
-            false,
-            "ProfileOptionsCategory::getFloat") &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrProfileOptionGetFloat,
             kSigProfileOptionGetFloat,
             sizeof(kSigProfileOptionGetFloat),
-            "ProfileOptionsCategory::getFloat");
+            "ProfileOptionsCategory::getFloat",
+            false);
     g_profileGetFloatVerified.store(profileGetFloatOk, std::memory_order_release);
 
     ru::hooks::HookTransaction tx;
@@ -1884,7 +1788,7 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
     }
 
     ru::hooks::HookTransaction patchTx;
-    if (VerifyPdataBounds(kAddrPadRumbleAddStart, kAddrPadRumbleAddEnd, false, "PadRumble::addRumble") &&
+    if (ru::hooks::VerifyFunctionPdata(kAddrPadRumbleAddStart, kAddrPadRumbleAddEnd, "PadRumble::addRumble", false) &&
         patchTx.AddBytePatchVerified(
             kAddrPadRumbleFloorLoad,
             kSigPadRumbleFloorLoad,

@@ -6,6 +6,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "core/SehMemory.h"
 #include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
@@ -108,7 +109,6 @@ using FnGetWorldSimTime           = double*(__fastcall*)(uintptr_t worldAddr, do
 // fb::Time (8-byte struct wrapping double) is passed by value in RDX, NOT XMM1.
 using FnSpawnerStartCountdown     = void(__fastcall*)(void* spawner, uint64_t simTimeBits);
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_hpSpawnerEmptyCopHook{};
 std::atomic<FnSpawnerOnAiSpawnFailed>    g_origSpawnerOnAiSpawnFailed{nullptr};
 std::atomic<FnSpawnerOnAiSpawnSucceeded> g_origSpawnerOnAiSpawnSucceeded{nullptr};
@@ -148,7 +148,7 @@ uintptr_t ResolveActiveHotPursuitLauncherFromSpawnerSeh(
         }
         const uintptr_t listBegin = *reinterpret_cast<const uintptr_t*>(spawnerAddr + 0x320ULL);
         const uintptr_t listEnd   = *reinterpret_cast<const uintptr_t*>(spawnerAddr + 0x328ULL);
-        if (listBegin < 0x10000ULL || listEnd < listBegin ||
+        if (listBegin < ru::seh::kMinUserAddr || listEnd < listBegin ||
             ((listEnd - listBegin) % sizeof(uintptr_t)) != 0 ||
             (listEnd - listBegin) > (64ULL * sizeof(uintptr_t))) {
             return 0;
@@ -157,7 +157,7 @@ uintptr_t ResolveActiveHotPursuitLauncherFromSpawnerSeh(
         auto getCurState = reinterpret_cast<FnStateMachineGetCurrent>(kAddrStateMachineGetCurrent);
         for (uintptr_t cur = listBegin; cur < listEnd; cur += sizeof(uintptr_t)) {
             const uintptr_t listener = *reinterpret_cast<const uintptr_t*>(cur);
-            if (listener < (0x10000ULL + 0x770ULL) || listener > 0x00007FFFFFFEFFFFULL) {
+            if (listener < (ru::seh::kMinUserAddr + 0x770ULL) || listener > ru::seh::kMaxUserAddr) {
                 continue;
             }
             if (*reinterpret_cast<const uintptr_t*>(listener) != kVtableHpSpawnerListener) {

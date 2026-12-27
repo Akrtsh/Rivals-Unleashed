@@ -132,8 +132,6 @@ constexpr uint8_t kSigMoviePlayer2Stop[16] = {
     0xEC, 0x20, 0x8B, 0x81, 0x58, 0x04, 0x00, 0x00,
 };
 
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 // Vanilla Frostbite VideoSlot::moviePlayer (+0x08) UAF race fix:
 // VideoSlot::render (0x1403531A0, render thread) calls VideoSlot::stopAndFireDone (0x1403597C0),
