@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.20)
 
-project(RivalsUnleashed VERSION 1.5.1 LANGUAGES C CXX ASM_MASM)
+project(RivalsUnleashed VERSION 1.6.0 LANGUAGES C CXX ASM_MASM)
 
-set(RU_VERSION_PRERELEASE "")
+set(RU_VERSION_PRERELEASE "rc1")
 if(RU_VERSION_PRERELEASE STREQUAL "")
     set(RU_VERSION_STRING "${PROJECT_VERSION}")
     set(RU_VERSION_IS_PRERELEASE 0)
