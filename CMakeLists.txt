@@ -454,6 +454,22 @@ add_custom_target(ru_check_layers
 add_dependencies(rivals_unleashed_asi ru_check_layers)
 add_dependencies(rivals_profiler_asi ru_check_layers)
 
+option(RU_BUNDLE_FIDELITYFX
+    "Stage pinned signed AMD FidelityFX Upscaler DX12 DLL into build/<Config>/Scripts/"
+    ON
+)
+set(RU_FFX_UPSCALER_DLL "" CACHE FILEPATH
+    "Optional local path to amd_fidelityfx_upscaler_dx12.dll (skips download)"
+)
+set(RU_FFX_UPSCALER_URL
+    "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll"
+    CACHE STRING "URL for signed AMD FidelityFX Upscaler DX12 DLL (FidelityFX-SDK v2.4.0)"
+)
+set(RU_FFX_UPSCALER_SHA256
+    "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace"
+    CACHE STRING "Expected SHA-256 of amd_fidelityfx_upscaler_dx12.dll (empty to disable check)"
+)
+
 # Top-level target 1 (default): shipping layout in build/<Config>/
 add_custom_target(rivals_unleashed ALL
     DEPENDS dinput8 rivals_unleashed_asi
@@ -470,6 +486,20 @@ add_custom_target(rivals_unleashed ALL
         "${RU_STAGING_DIR}/Licenses"
     COMMENT "Staging Rivals Unleashed layout in ${RU_STAGING_DIR}"
 )
+
+if(RU_BUNDLE_FIDELITYFX)
+    add_custom_target(ru_stage_fidelityfx
+        COMMAND ${CMAKE_COMMAND}
+            "-DDST_PATH=${RU_STAGING_DIR}/Scripts/amd_fidelityfx_upscaler_dx12.dll"
+            "-DCACHE_PATH=${CMAKE_BINARY_DIR}/_deps/fidelityfx/amd_fidelityfx_upscaler_dx12.dll"
+            "-DLOCAL_PATH=${RU_FFX_UPSCALER_DLL}"
+            "-DURL=${RU_FFX_UPSCALER_URL}"
+            "-DEXPECTED_SHA256=${RU_FFX_UPSCALER_SHA256}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/FetchFidelityFx.cmake"
+        COMMENT "Ensuring AMD FidelityFX Upscaler DX12 DLL in ${RU_STAGING_DIR}/Scripts"
+    )
+    add_dependencies(rivals_unleashed ru_stage_fidelityfx)
+endif()
 
 # Top-level target 2 (opt-in): shipping layout + Scripts/RivalsProfiler.asi + Tracy license
 add_custom_target(profiler
