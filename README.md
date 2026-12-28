@@ -12,13 +12,14 @@
 - **Frosty-Free**: Applies all fixes at runtime without modifying game files, avoiding Frosty Mod Manager altogether while keeping compatibility with Frosty mods.
 - **Native Single-Player Pause**: Finally, the pause menu actually pauses the game while in Single-Player (automatically disabled in AllDrive).
 - **Input & Controller Improvements**: Fixes stale controls after Alt-Tabbing, makes the stick deadzone adjustable (`0%` to `30%`), and restores Xbox **Impulse Triggers** using the rules from *Need for Speed Unbound*.
-- **Faster Boot & Loading**: Makes the intro skippable by pressing any key (plus an optional `Skip Intro` setting that skips it instantly without a key press). Also unlocks bundle decompression during loads and boosts texture/mesh streaming queues; significantly reducing load times.
+- **Faster Boot & Loading**: Makes the intro skippable by pressing any key (plus an optional `Skip Intro` setting that skips it instantly without a key press). Eliminates stalls, accelerates decompression and streaming, and trims menu fade delays.
 - **Rendering Upgrades & Optimizations**: Improves visual presentation in meaningful ways, such as:
-  - **Anti-Aliasing**: Restores the hidden `SMAA` and `SMAA T2x` options. Also significantly optimizes large portions of both methods.
+  - **Anti-Aliasing & Upscaling**: Restores and optimizes the hidden `SMAA` and `SMAA T2x` options. Adds full motion vector support, enabling **AMD FSR** and significantly improving the quality of `SMAA T2x`.
   - **Resolution Scaling**: Fixes and exposes resolution scaling. Enjoy supersampling (or upscaling!) without breaking the AR HUD.
+  - **Post-AA Motion Blur**: Replaces stock motion blur with a modern motion blur pipeline driven by motion vectors, significantly improving visuals.
   - **Shadows & Lighting**: A new `Unleashed` option with bespoke PCSS at 1.5x sun shadow resolution and doubles the resolution of spot shadows.
   - **Reflections, Auto-Exposure & Tonemapping**: Adds a new `Unleashed` reflection tier at twice the resolution, bespoke auto-exposure, plus optional **AgX** and **GT7** tonemappers without extra overhead.
-  - **HBAO Full & GTAO**: Unlocks the hidden `HBAO Full` and adds full-resolution `GTAO` (XeGTAO) as an optional AO method, delivering cleaner contact occlusion than HBAO Full at lower GPU cost.
+  - **HBAO Full & GTAO**: Unlocks the hidden `HBAO Full` and adds full-resolution `GTAO` as an optional AO method, delivering much higher quality visuals than HBAO derivatives.
   - **7-Blade Bokeh Depth of Field**: Replaces vanilla DoF across gameplay, garages, crashes, cutscenes, and Photo Mode with a bespoke DoF shader featuring advanced autofocus and 7-blade aperture bokeh, all without foreground edge bleed.
   - **Reflex & Anti-Lag 2**: Reduces input latency and provides smarter framerate capping with the help of driver-level frame limiter. Only exposed in PC Settings if the hardware supports it.
   - **Display Modes**: Native `Borderless` and `Windowed` modes fixing Alt-Tab freezes and related crashes, with proper background frame throttling. Also adds High-DPI awareness for 4K displays and DXGI Flip Model for smoother presentation and lower latency.
@@ -87,12 +88,13 @@
 
 ## Installation
 
-1. Build or download the release package, which contains:
-   - `dinput8.dll` (minimal DirectInput8 proxy and ASI loader)
-   - `Scripts/RivalsUnleashed.asi` (mod plugin)
-   - `Scripts/RivalsUnleashed.ini` (configuration file)
+1. Download the release package, containing:
+   - `dinput8.dll` (ASI Loader)
+   - `Scripts/RivalsUnleashed.asi`
+   - `Scripts/RivalsUnleashed.ini`
+   - `Scripts/amd_fidelityfx_upscaler_dx12.dll`
    - `ReadMe.txt` and `Licenses/`
-2. Copy those files into your **Need for Speed: Rivals** installation directory (next to `NFS14.exe`). If you already use another ASI loader, copy only the `Scripts/` folder.
+2. Unpack the archive into your **Need for Speed: Rivals** installation directory (next to `NFS14.exe`). If you already use another ASI loader, copy only the `Scripts/` folder.
 3. Customize `Scripts/RivalsUnleashed.ini` if desired (or configure options directly in the in-game Settings menus) and launch the game normally (Steam, EA App, or Frosty).
 
 ## Configuration Sample (`RivalsUnleashed.ini`)
@@ -132,17 +134,21 @@ EnableImpulseTriggers = true
 ...
 
 [Graphics]
-; Post-process anti-aliasing mode:
+; Anti-aliasing mode:
 ;   none       = Disable post-process anti-aliasing
 ;   fxaalow    = Frostbite FXAA Low (INI power-user option)
 ;   fxaamedium = Frostbite FXAA Medium (INI power-user option)
 ;   fxaa       = Frostbite FXAA High
 ;   smaa       = Subpixel Morphological AA 1x (recommended)
-;   smaat2x    = SMAA T2x with depth reprojection & temporal clamping
+;   smaat2x    = SMAA T2x with FSR 1 upscaling below 100% scale
+;   fsr3       = AMD FidelityFX Super Resolution 3.x
+;   fsr4       = AMD FidelityFX Super Resolution 4.x
 AntiAliasing = smaa
 
-; Internal 3D render resolution (50 to 150, default 100) with bilinear-sinc resampling
-; while keeping HUD and menu elements crisp at native size.
+; Internal 3D render resolution (50 to 150 across manual AA modes; default 100).
+; Below 100%, smaat2x uses FSR 1 EASU spatial upscaling and other manual modes use
+; bilinear-sinc resampling; values above 100% use windowed-sinc SSAA downsampling.
+; Hidden and ignored when AntiAliasing is fsr3 or fsr4 (controlled by UpscalerPreset below).
 ResolutionScale = 100
 
 ...
@@ -158,6 +164,11 @@ SkipIntro = false
 ; the Pause Menu while driving in Single-Player mode, keeping the Pause Menu,
 ; Map, Settings, and menu sound effects fully responsive (true / false).
 SinglePlayerPause = true
+
+; Randomizes the starting world time of day once per game boot for Single-Player
+; sessions (00:00 to 23:59). Multiplayer sessions always keep the synced server
+; clock so time stays aligned across players (true / false).
+RandomizeTimeOfDay = true
 
 ...
 ```
@@ -180,7 +191,7 @@ cmake -B build -A x64
 cmake --build build --config Release
 ```
 
-The default `rivals_unleashed` target stages `ReadMe.txt`, `dinput8.dll`, `Scripts/RivalsUnleashed.asi`, `Scripts/RivalsUnleashed.ini`, and `Licenses/` under `build/Release/`. To also build the opt-in Tracy profiler plugin (`Scripts/RivalsProfiler.asi` and `Licenses/Tracy-BSD-3-Clause.txt`), run:
+The default `rivals_unleashed` target stages `ReadMe.txt`, `dinput8.dll`, `Scripts/RivalsUnleashed.asi`, `Scripts/RivalsUnleashed.ini`, `Scripts/amd_fidelityfx_upscaler_dx12.dll` (fetched once from the pinned AMD FidelityFX SDK release and SHA-256 verified), and `Licenses/` under `build/Release/`. For offline builds, pass `-DRU_FFX_UPSCALER_DLL=<path>` to supply a local DLL or `-DRU_BUNDLE_FIDELITYFX=OFF` to skip staging it. To also build the opt-in Tracy profiler plugin (`Scripts/RivalsProfiler.asi` and `Licenses/Tracy-BSD-3-Clause.txt`), run:
 
 ```powershell
 cmake --build build --config Release --target profiler
@@ -188,4 +199,4 @@ cmake --build build --config Release --target profiler
 
 ## License and Disclosures
 
-Licensed under the **MIT License**. See [LICENSE](LICENSE) for full text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party attributions (`SafetyHook`, `Zydis`, `SADIE II / OpenAL Soft`, and `Brawltendo/NFS-Rivals-Framerate-Unlocker`). AI tools were used in this project.
+Licensed under the **MIT License**. See [LICENSE](LICENSE) for full text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party attributions (`SafetyHook`, `Zydis`, `SADIE II / OpenAL Soft`, `AMD FidelityFX SDK`, and `Brawltendo/NFS-Rivals-Framerate-Unlocker`). AI tools were used in this project.

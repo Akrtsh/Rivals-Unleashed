@@ -8,7 +8,7 @@ Rivals Unleashed targets the unmodified retail 64-bit Windows PC executable of *
 
 - **Target binary**: `NFS14.exe` x64 v1.4.0.0 (image base `0x140000000`, PE timestamp `0x52F0EC6F`)
 - **Platform**: Windows 10/11 (x64)
-- **Shipping outputs**: `dinput8.dll` (minimal DirectInput8 proxy and ASI loader), `Scripts/RivalsUnleashed.asi` (mod plugin), `Scripts/RivalsUnleashed.ini`, `ReadMe.txt`, and `Licenses/`
+- **Shipping outputs**: `dinput8.dll` (minimal DirectInput8 proxy and ASI loader), `Scripts/RivalsUnleashed.asi` (mod plugin), `Scripts/RivalsUnleashed.ini`, `Scripts/amd_fidelityfx_upscaler_dx12.dll` (pinned signed AMD FidelityFX SDK binary), `ReadMe.txt`, and `Licenses/`
 
 Helper processes in the game directory (such as `ActivationUI.exe`) must be ignored on attach. At startup, the loader waits for `Core/Activation64.dll` to finish decrypting `NFS14.exe` before installing subsystem hooks rather than modifying or bypassing DRM.
 
@@ -69,7 +69,7 @@ src/
 
 ### Shipping Targets
 
-Configure and build the default `rivals_unleashed` target, which builds `dinput8.dll` and `Scripts/RivalsUnleashed.asi` and stages `ReadMe.txt`, `Scripts/RivalsUnleashed.ini`, and `Licenses/` into `build/Release/` (with `.lib`, `.exp`, and `.pdb` intermediates placed in `build/intermediates/Release/`):
+Configure and build the default `rivals_unleashed` target, which builds `dinput8.dll` and `Scripts/RivalsUnleashed.asi` and stages `ReadMe.txt`, `Scripts/RivalsUnleashed.ini`, `Scripts/amd_fidelityfx_upscaler_dx12.dll` (fetched once from the pinned AMD FidelityFX SDK release and SHA-256 verified), and `Licenses/` into `build/Release/` (with `.lib`, `.exp`, and `.pdb` intermediates placed in `build/intermediates/Release/`). Pass `-DRU_FFX_UPSCALER_DLL=<path>` to stage a local DLL offline or `-DRU_BUNDLE_FIDELITYFX=OFF` to omit it:
 
 ```powershell
 cmake -B build -A x64
@@ -206,7 +206,7 @@ For feature requests, describe the use case clearly and confirm it fits within t
 
 - **Single source of version metadata**: Bump `project(RivalsUnleashed VERSION <major>.<minor>.<patch> ...)` and `RU_VERSION_PRERELEASE` (empty for stable releases, or a suffix such as `"rc1"` for prereleases) in `CMakeLists.txt`. Configuring CMake generates `build/generated/core/Version.h` (under `${CMAKE_CURRENT_BINARY_DIR}`) from `src/core/Version.h.in`, which feeds the PE version resource in `src/loader/Version.rc`, startup logs in `src/loader/DllMain.cpp`, and PNG metadata in `src/photomode/PhotoModeCapture.cpp`.
 - **Release documentation**: Keep [CHANGES.md](CHANGES.md) up to date with every user-visible fix, optimization, or feature before tagging a release (`v<major>.<minor>.<patch>`, or `v<major>.<minor>.<patch>-<prerelease>` for prereleases), and update [README.md](README.md) or `config/RivalsUnleashed.ini` when user-facing options change.
-- **Shipped release artifacts**: Release packages ship the default `rivals_unleashed` Release outputs (`ReadMe.txt`, `dinput8.dll`, `Scripts/RivalsUnleashed.asi`, `Scripts/RivalsUnleashed.ini`, and `Licenses/`). Keep `Scripts/RivalsProfiler.asi` and `Licenses/Tracy-BSD-3-Clause.txt` from the opt-in `profiler` target out of releases.
+- **Shipped release artifacts**: Release packages ship the default `rivals_unleashed` Release outputs (`ReadMe.txt`, `dinput8.dll`, `Scripts/RivalsUnleashed.asi`, `Scripts/RivalsUnleashed.ini`, `Scripts/amd_fidelityfx_upscaler_dx12.dll`, and `Licenses/`). Keep `Scripts/RivalsProfiler.asi` and `Licenses/Tracy-BSD-3-Clause.txt` from the opt-in `profiler` target out of releases.
 
 ## License
 

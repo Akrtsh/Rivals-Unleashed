@@ -51,20 +51,21 @@ Handles safe runtime injection, executable validation, DRM unpack detection, and
 
 ### 1.1. Deployment & Bootstrap
 - Ships a minimal `dinput8.dll` proxy and ASI loader (`AsiLoader`) paired with `Scripts/RivalsUnleashed.asi` (or drop `Scripts/` into an existing ASI loader)
-  - loads `.asi` plugins from `Scripts/` and the game root while forwarding all 6 standard `dinput8.dll` exports to System32 so stock DirectInput behavior stays intact
+  - defers `.asi` `LoadLibraryW` loading out of `dinput8.dll`'s `DllMain` with hardened search flags so plugin startup avoids Loader Lock deadlocks and DLL hijacking, keeps `RivalsUnleashed.ini`, logs, shader caches, and optional FidelityFX DLLs next to `RivalsUnleashed.asi`, and forwards all 6 standard `dinput8.dll` exports to System32 so stock DirectInput behavior stays intact
   - returns `S_FALSE` from `DllCanUnloadNow` when active so COM cannot unload the proxy early
   - compiles Release binaries with `/GL`, `/LTCG`, `/Gy`, `/Gw`, and `/OPT:REF,ICF` for whole-program optimization, COMDAT folding, and dead-code stripping
+  - eliminates all `thread_local` declarations and enforces a zero PE `.tls` directory (`CheckZeroTls.cmake`) so dynamic DLL loading never hits implicit TLS index exhaustion or teardown crashes
   - enforces layered CMake static-library boundaries (`ru_core_base` through `ru_photomode`) with build-time `#include` verification (`ru_check_layers`), a unified `RenderPipeline` stage hub, and hardened fixed-capacity callback registries (`Callbacks`) with overflow logging
 - Restricts activation to `NFS14.exe` x64 v1.4.0.0 so helper executables like `ActivationUI.exe` are left untouched
 - Guards process attach with a per-process mutex so having both `dinput8.dll` and `RivalsUnleashed.asi` present never double-hooks the game
 - Pins the module in memory on attach so external `FreeLibrary` calls cannot unmap active hooks or threads
 - Defers hook installation past `Activation64.dll` decryption without holding Loader Lock so startup never deadlocks
   - detects unpack completion across 6 encrypted code and typeinfo probes via early IAT hooks, `DirectInput8Create`, and a fallback watchdog
-  - restores early IAT hooks and initializes all 67 subsystems in dependency order once decrypted
+  - restores early IAT hooks, initializes all 77 subsystems in dependency order once decrypted, and demotes routine startup logs to `Debug` so `Info` logs stay concise
 - Verifies `.pdata` function bounds and expected instruction bytes before every patch to prevent patching mismatched binaries
   - wraps multi-site inline, mid, byte, and vtable (`AddVtablePatch`) installs in `HookTransaction` so partial verification failures roll back cleanly
   - uses cache-line-aligned striped call counters and atomic empty `SideTable` fast paths to prevent cross-core lock contention on parallel worker hooks
-  - flushes boot diagnostics and runs ordered shutdown cleanup while keeping the module pinned in memory
+  - flushes boot diagnostics and drains active hook calls before shutting down background threads, handles, and D3D11 resources so process exit never races or crashes while keeping the module pinned in memory
 
 ### 1.2. INI Configuration
 - Loads and saves `RivalsUnleashed.ini` next to `RivalsUnleashed.asi` (falling back to the game folder) for persistent human-editable configuration
@@ -102,6 +103,7 @@ Interpolates vehicles, cameras, wheels, FX, drivers, aero, helicopters, projecti
   - routes `RaceVehicleComponentProxyData` `RPM` to `InterpolatedRpm` in `ui/hud/*` so tachometers sweep smoothly without altering vehicle audio
   - routes `VehicleWeaponEntityData` transforms to `InterpolatedTransform` for weapon visuals and audio while keeping targeting on 30 Hz
   - moves `ui/easeoutanimation` client `StopWatchEntityData` from `PreSim` to `PostFrame` so Hideout and Command Post menus scroll at render FPS
+  - reduces `ui/menu/menuhideoutwidget`'s fade-in gate from 2 s (`OnFinished`) to 250 ms via an arena-allocated `SequenceEventData` and moves `Solid_Black` behind menu widgets so Garage menus become interactive quickly without blackout occlusion
   - replaces per-blueprint heap allocations and `Sleep(0)` spin waits with stack buffers, condition variables, and bounded caches to avoid streaming stalls
 
 ### 3.2. Vehicles, Wheels, Lights, FX & Skidmarks
@@ -169,14 +171,14 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
   - gates depth reads to `[0.12, 0.20)` luma contrast so over 95% of pixels skip sampling the depth buffer
 - Centralizes subpixel viewport jitter in `JitterController` (`WorldRenderer::setupViews`) using the incoming update `frameCounter` for SMAA T2x and upscaling
 - Generates per-pixel `R16G16_FLOAT` screen-space motion vectors and an `R8_UNORM` reactive mask (`MotionVectors`, split into modular shaders, GPU, capture, and stage units) for camera motion, rigid/composite/skinned meshes, procedural foliage/cloth, and transparents, feeding `SMAA T2x`, `FSR 3/4`, and post-AA `MotionBlur`
-  - builds the reactive mask in a compute shader (`CS_ReactiveMask`) and shares a zero-copy motion-vector handle with the FSR 3/4 bridge (with Stage 24 reactive prep fused into `CS_FsrPrep`)
+  - builds the reactive mask in a compute shader (`CS_ReactiveMask`), moves lookup tables from `.data` to `.bss` to shrink binary size, and shares a zero-copy motion-vector handle with the FSR 3/4 bridge (with Stage 24 reactive prep fused into `CS_FsrPrep`)
 - Rewrites SMAA T2x Pass 4 (`SMAATemporalReprojection`) to fix temporal ghosting, blur, and foliage strobing
   - consumes `MotionVectors` velocity (`main_mv_stdz`/`main_mv_revz`) with 3x3 closest-depth dilation and reactive-mask blend damping, falling back to CPU FP64 camera-relative depth reprojection (`moving_stdz`, `moving_revz`, `static`, `cut`) when unavailable
   - flushes dirty projection matrices when Motion Blur is Off so camera-relative T2x reprojection never breaks without motion blur
   - uses a 2-frame FIR (`0.50`), 5-tap color-hull clamping, fractional-offset Laplacian unsharp compensation, and dual-gated rejection tapering to keep edges sharp without 1-pixel foliage shimmer
 - Adds AMD FidelityFX Super Resolution (`FSR 3.x` and `FSR 4.x`) temporal upscaling over a DX11-to-DX12 interop bridge (`FsrDx12Bridge`, `TemporalAa`, `Upscaler`)
   - bridges D3D11 render targets and `MotionVectors` buffers to D3D12 via shared textures and `ID3D11Fence`/`ID3D12Fence` synchronization, loading `amd_fidelityfx_loader_dx12.dll` / `amd_fidelityfx_upscaler_dx12.dll` (and driver `amdxcffx64.dll` for FSR 4 when present)
-  - auto-detects live provider versions (`FSR 3.1.x` / `FSR 4.x`) for UI labels, supports 5 quality presets (`NativeAA`, `Quality`, `Balanced`, `Performance`, `UltraPerformance`), configurable sharpening (`UpscalerSharpness`), Halton(2,3) phase-matched jitter, automatic negative texture `MipmapBias`, and graceful fallback when unavailable
+  - auto-detects live provider versions (`FSR 3.1.x` / `FSR 4.x`) for UI labels, supports 5 quality presets (`NativeAA`, `Quality`, `Balanced`, `Performance`, `UltraPerformance`), configurable sharpening (`UpscalerSharpness`), Halton(2,3) phase-matched jitter, automatic negative texture `MipmapBias`, and validates DX12 bridge inputs with DRED device-removed diagnostics so bad frames fall back cleanly and GPU TDRs log fault data
 - Applies FSR 1 EASU spatial upscaling with configurable RCAS sharpening (`Upscaler`) when `SMAA T2x` runs below `100%` `ResolutionScale`, while keeping scaled windowed-sinc resampling for other manual modes and >100% SSAA downsampling
 - Replaces Frostbite's Lanczos resampler with a 1-pass bilinear-paired scaled windowed-sinc resampler for sharper upscaling and cleaner SSAA downscaling
 - Fixes AR overlays and 3D HUD widgets under `ResolutionScale != 100%` and SMAA T2x so overlays align and occlude properly
@@ -293,7 +295,7 @@ Fixes High-DPI scaling, upgrades DXGI presentation, stabilizes Alt-Tab across al
   - serializes Anti-Lag 2 mode and `maxFPS` state transitions onto `Dx11Render` outside `Present` (with immediate-context flush before disengage and 250 ms focus-return debounce) so driver globals are never mutated concurrently
   - drains in-flight waits during swapchain transitions, disengages (`eMode = 2`) on focus loss, occlusion, or device loss to prevent Alt-Tab TDRs, and falls back to Frostbite's limiter on fault
 - Integrates zero-dependency NVIDIA Reflex (DX11) (`Off`, `On`, `On + Boost`) to lower input latency and provide driver-level frame capping on supported NVIDIA GPUs
-  - wires all 7 Reflex latency markers across simulation, input, render-submit, and present via a cross-thread FrameID FIFO
+  - wires all 7 Reflex latency markers across simulation, input, render-submit, and present via a cross-thread FrameID FIFO and chains over existing inline hooks so third-party overlays do not block Reflex
   - registers the official `PCLStatsTraceLoggingProvider` ETW provider and ping thread so NVIDIA Overlay, FrameView, and PresentMon report live PC Latency
 
 ## 6. Input & Controllers
@@ -302,6 +304,7 @@ Fixes dropped fast taps, zero-`dt` gamepad glitches, deadzone rigidity, backgrou
   - promotes `wentDown | wentUp` frames in `Win32RawKeyboard::update` and clears cached keyboard/mouse state on focus loss to prevent stuck inputs
 - Guards `XInputPad::read` against `dt < 1e-4` or non-finite values so `1 / dt` NaNs never slam sticks to `-32768`
 - Gates disconnected `XInputGetCapabilities` polling on `WM_DEVICECHANGE` notifications with a 2 s backoff (and skips redundant checks on connected pads) to eliminate per-frame XInput polling stalls
+- Replaces synchronous WMI `Win32_PNPEntity` enumeration in `isXInputDeviceViaWmi` with an in-process Raw Input HID `IG_` check, and overlaps XInput/DirectInput enumeration with `GameRenderer::init` on a COM-initialized worker thread joined at `InputManager::createDevices` to eliminate cold-boot input stalls
 - Makes controller thumbstick deadzone adjustable (`0%..30%`), updating `ClientSettings` center and axial deadzones plus existing `GstInput` profile overrides
 - Adds 4-motor Xbox One / Series Impulse Triggers via dynamic WinRT `Windows.Gaming.Input` using *Need for Speed Unbound*'s trigger rules
   - drives LT brake lockup and RT wheelspin from 4-wheel ground-contact-gated longitudinal slip past a 20% trigger pull gate
@@ -445,7 +448,7 @@ Adds native Single-Player pause, intro skipping, faster loading, save integrity 
   - accelerates local loopback `PacketSocket`, `TimeSync`, zero-`dt` handshake pumping (`Main::waitForServerJob`), and solo `ServerGameplayEntity` sync countdowns (`5.0 s -> 0.05 s`) while leaving remote AllDrive UDP connections untouched via per-peer route checks
   - separates occluded loading bursts from live driving/Garage (`TextureStreamingSettings` `4 -> 64 [drive=32]`, `MeshStreamingSettings` `4 -> 16`, `TerrainStreamingSettings` `8 -> 64 [drive=16]`, and `OnlyWantedInPool = 0` spare-pool prefill outside loading bursts)
   - replaces 5-10 ms OS-quantum `fb::Thread::sleep` calls across 8 synchronous bundle-load polling loops with alertable `SleepEx(0, TRUE)` and `SwitchToThread()`
-  - removes `UiLoadingScreen::show` and `::hide` 300 ms + 300 ms artificial holds and caches `LoadingScreenHost` in Compartment 2 across transitions
+  - removes `UiLoadingScreen::show` and `::hide` 300 ms + 300 ms artificial holds, caps loading-screen visuals at 30 FPS with async driver probes so GPU and driver work do not starve asset streaming, and caches `LoadingScreenHost` in Compartment 2 across transitions
 
 ### 10.4. Save Hardening & Recovery
 - Hardens save games and adds automatic `.backup` recovery (`SaveIntegrityFix`) to prevent lost progress and save crashes
@@ -464,6 +467,7 @@ Adds native Single-Player pause, intro skipping, faster loading, save integrity 
 - Fixes Hot Pursuit launch aborts under Heat-4 or full ambient AI budgets (`EventSpawnerFix`)
   - overrides SP AI-racer and HP AI-cop spawn vetoes and removes the 3 s dead wait on 0-slot AI spawns
   - bypasses FreeRoam wait timeouts caused by aggroed cops, handles 15 s timeout and 0-participant launch fallbacks, and replaces `-NaN` centroids with the player's start position
+- Randomizes the starting world time of day once per game boot for Single-Player sessions (`RandomizeTimeOfDay`, `TimeOfDayRandomizer`) so each solo launch starts at a fresh hour while keeping Multiplayer sessions on the synced server clock
 
 ## 11. Online, Networking & Discord Rich Presence
 Handles offline sign-in, multiplayer packet pacing, online parser security fixes, and Discord Rich Presence.
@@ -558,11 +562,16 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
 - Adds progressive `_mm_pause` -> `SwitchToThread` backoff to `JobManager::waitForJobImpl` when work-stealing finds no job and replaces immediate `Sleep(1)` stalls in timed intra-process `EA::Thread::Mutex::Lock` calls with `_mm_pause` -> `SwitchToThread` -> `Sleep(1)` backoff
 - Clones validated NavPower `.bfx` resources into 64-byte-aligned persistent shadows on `bfxSpace::AddResource` in a single pass and frees them only after `RemoveResource` unlinks to eliminate high-FPS AI Worker Thread UAF crashes
 - Replaces `GenericEntityRenderer::collectDrawLists`'s unchecked 256-entry stack buffer with a two-pass arena allocation and OOM NULL guard to prevent stack buffer overflows
-- Guards and paces `TextureStreamingManager` and `MeshStreamingManager` (`StreamingPoolFix`) to stop overflow crashes and driving upload hitches
+- Guards `DelayEntity` and `RandomDelayEntity` updater removal and event dispatch (`DelayEntityFix`) to eliminate lifecycle and re-entrant teardown use-after-free crashes
+  - removes the `Delay > 0.0f` gate in `DelayEntity::removeDelayEvent` so `AutoStart=1`/`Delay=0.0f` and dynamically zeroed delay entities unregister cleanly
+  - purges all matching updater records unconditionally on `DelayEntity::onDestroy` and `RandomDelayEntity::onDestroy`, tombstones active dispatch batches, and validates live `EntityBus` / `FullEntityBus` cache state so re-entrant teardown never dispatches into freed entities or buses
+- Guards `ClientUIScreenRenderEntity::onEvent(Enable)` against sublevel teardown (`PhotoModeWorld`) so enabling screens during level unload cannot crash
+- Guards and paces `TextureStreamingManager`, `MeshStreamingManager`, and `MeshVariationManager` (`StreamingPoolFix`) to stop overflow crashes, null-mesh crashes, and driving upload hitches
   - compacts `TextureStreamingManager` dual-ended watermarks on unregister and register overflow, bounds-checks the pending upload queue, and rejects invalid handles on unregister
   - fixes `TextureStreamingManager::processPendingUploads` bypassing its byte budget on sync creates and paces driving uploads to 16 creates, 16 MiB, and 1.5 ms per frame while keeping loading bursts uncapped
   - adds direct-to-wanted multi-mip stepping in `TextureStreamingManager::update_chunk6` with zero-eviction spare-pool prefill protection
-  - bounds-checks `MeshStreamingManager` `m_meshSlots` (2,048) and `m_pendingStreamIn` (2,048)
+  - bounds-checks `MeshStreamingManager` `m_meshSlots` (2,048) and `m_pendingStreamIn` (2,048) to stop slot overflows, and scales `MeshStreaming.PoolSize` by `MeshQuality` tier so higher mesh tiers do not thrash
+  - guards `MeshVariationManager::onDatabaseLoading` and `releaseVariation` against unresolved null `MeshAsset` pointers and missing base variations so broken cross-partition imports do not crash streaming
 - Hardens terrain virtual texturing and streaming for high FPS and high-speed driving
   - scales `TerrainTextureTree` and `TerrainStreamingTree` tile-retirement wait counts by render FPS (`6..20` frames) in Garage and driving (dropping to `2` frames during occluded loading bursts) so the CPU never overwrites tiles the GPU is still sampling
   - enforces high-FPS `VisualTerrainSettings` and `TerrainStreamingSettings` job/buffer floors to eliminate streaming stalls
@@ -587,5 +596,5 @@ Provides crash unwinding, frame-stall detection, deadlock-safe logging, and SEH 
   - resolves loaded module basenames safely via pre-cached bounds and `GetModuleFileNameA` and includes a static-buffer fast path for `EXCEPTION_STACK_OVERFLOW`
 - Runs a configurable 4.0-second frame-stall watchdog (`HangWatchdog`) to diagnose rendering hangs with per-thread CPU deltas, disassembly, and ntdll-safe 24-frame stack unwinds
 - Logs timestamped output to `RivalsUnleashed.log` next to `RivalsUnleashed.asi` (falling back to the game folder if unavailable) with 250 ms batched `Info`/`Debug` flushes, immediate `Warn`/`Error` flushes, deadlock-safe direct Win32 crash appends, and per-`FaultSite` SEH fault summaries on clean detach
-- Provides an opt-in standalone `RivalsProfiler.asi` plugin (`profiler` CMake target, excluded from default shipping builds) that attaches to `RivalsUnleashed.asi` via the C-ABI `ProfilerBridge` or runs standalone on vanilla `NFS14.exe`
-  - includes Tracy profiling, a live HUD overlay with upscaler telemetry, engine and GPU pass timing probes (including dynamic envmap sub-stages `EnvGeom`, `EnvSky`, `EnvCopy`, `EnvReproj`, and `EnvMips`), CSV frame dumps, an `F7` live GPU buffer viewer (MVs, dynamic/cam tags, reactive mask, motion blur tiles, GTAO, depth, G-buffer, upscaled output/diff, FSR debug view), and a `Ctrl+F7` Halton(2,3) jitter toggle
+- Provides an opt-in standalone `RivalsProfiler.asi` plugin (`profiler` CMake target, excluded from default shipping builds) that attaches to `RivalsUnleashed.asi` via the C-ABI v3 `ProfilerBridge` (`RuGetProfilerHostApi`) to forward crash and SEH telemetry or runs standalone on vanilla `NFS14.exe`
+  - includes Tracy profiling, a boot and level-load timing profiler (`BootLoadProfiler`) to pinpoint startup and streaming bottlenecks, a live HUD overlay with upscaler telemetry, engine and GPU pass timing probes (including dynamic envmap sub-stages `EnvGeom`, `EnvSky`, `EnvCopy`, `EnvReproj`, and `EnvMips`), CSV frame dumps, an `F7` live GPU buffer viewer (MVs, dynamic/cam tags, reactive mask, motion blur tiles, GTAO, depth, G-buffer, upscaled output/diff, FSR debug view), and a `Ctrl+F7` Halton(2,3) jitter toggle
