@@ -101,6 +101,7 @@ constexpr size_t kOffTodEntCurrentTime         = 0x070ULL; // float
 constexpr size_t kOffTodEntLastTime            = 0x074ULL; // float
 constexpr size_t kOffTodEntOverrideFlag        = 0x078ULL; // u8
 constexpr size_t kOffTodEntVisibility          = 0x07CULL; // float
+constexpr size_t kOffTodEntPaused              = 0x088ULL; // u8
 constexpr size_t kOffTodEntPrevIdx             = 0x08CULL; // u32
 constexpr size_t kOffTodEntNextIdx             = 0x090ULL; // u32
 constexpr size_t kOffTodEntSunRotationX        = 0x094ULL; // float (stamped to OutdoorLightState +0x44 in blendVE)
@@ -149,10 +150,30 @@ constexpr uint32_t kMaxVeShaderParams               = 16U;
 
 static constexpr int       kMaxTodRestoreFrames   = 240;
 static constexpr ULONGLONG kTodRestoreTimeoutMs   = 5000ULL;
+static constexpr ULONGLONG kTodJumpTimeoutMs      = 4000ULL;
+static constexpr ULONGLONG kTodJumpCooldownMs     = 5000ULL;
 
 struct TodRepairSlot {
     uintptr_t entityAddr = 0;
     uint64_t  triedMask  = 0;
+};
+
+struct TodJumpSlot {
+    uintptr_t entityAddr      = 0;
+    ULONGLONG startTickMs     = 0;
+    ULONGLONG cooldownUntilMs = 0;
+    bool      active          = false;
+};
+
+struct TodJumpCheck {
+    bool        needsGuard  = false;
+    float       lastTime    = 0.0f;
+    float       targetHours = 0.0f;
+    uint32_t    curPrev     = 0;
+    uint32_t    curNext     = 0;
+    uint32_t    wantPrev    = 0;
+    uint32_t    wantNext    = 0;
+    const char* reason      = "";
 };
 
 ru::NoDestruct<SafetyHookInline> g_todEntityUpdateHook{};
@@ -163,6 +184,10 @@ std::atomic<bool> g_floatTrackEvalVerified{false};
 SRWLOCK           g_todRepairLock = SRWLOCK_INIT;
 TodRepairSlot     g_todRepairSlots[kMaxTrackedTodEntities]{};
 size_t            g_todRepairNextEvict = 0;
+SRWLOCK           g_todJumpLock = SRWLOCK_INIT;
+TodJumpSlot       g_todJumpSlots[kMaxTrackedTodEntities]{};
+size_t            g_todJumpNextEvict = 0;
+std::atomic<bool> g_todJumpAnyActive{false};
 
 using FnEntityIteratorFirst    = void*(__fastcall*)(const void* typeInfo, void* entityWorld);
 using FnUpdaterPostQueryUpdate = void(__fastcall*)(void* updater, const fb::UpdateInfo* updateInfo, void* queryResult);
@@ -800,11 +825,136 @@ float ReadVanillaVeCarWetnessUnchecked(const uint8_t* veState) noexcept {
     return (std::clamp)(bestWet, 0.0f, 1.0f);
 }
 
+void ClearAllTodJumpSlots() noexcept {
+    if (!g_todJumpAnyActive.load(std::memory_order_acquire)) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_todJumpLock);
+    for (auto& sl : g_todJumpSlots) {
+        sl.active = false;
+        sl.startTickMs = 0;
+    }
+    g_todJumpAnyActive.store(false, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_todJumpLock);
+}
+
+bool ClearTodJumpSlot(uintptr_t entityAddr) noexcept {
+    if (!g_todJumpAnyActive.load(std::memory_order_acquire)) {
+        return false;
+    }
+    bool wasActive = false;
+    bool anyLeft = false;
+    AcquireSRWLockExclusive(&g_todJumpLock);
+    for (auto& sl : g_todJumpSlots) {
+        if (sl.entityAddr == entityAddr && sl.active) {
+            sl.active = false;
+            sl.startTickMs = 0;
+            wasActive = true;
+        }
+        if (sl.active) {
+            anyLeft = true;
+        }
+    }
+    g_todJumpAnyActive.store(anyLeft, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_todJumpLock);
+    return wasActive;
+}
+
+// Detects incoming global ToD clock discontinuities that would cause vanilla
+// ClientTimeOfDayEntity::update (0x14077DCF0) to crawl keyframe-by-keyframe,
+// overwrite its single-slot pendingLoad/pendingUnload indices, and leak
+// intermediate VisualEnvironment bundles into VisualEnvironmentManager.
+void DetectTodTimeJumpSeh(uint8_t* todEnt, TodJumpCheck& out) noexcept {
+    out = TodJumpCheck{};
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(todEnt))) {
+        return;
+    }
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(todEnt) != kVtClientTodEntity) {
+            return;
+        }
+        if (todEnt[kOffTodEntEnabled] == 0u ||
+            todEnt[kOffTodEntPaused] != 0u ||
+            todEnt[kOffTodEntDirtyIndices] != 0u ||
+            todEnt[kOffTodEntOverrideFlag] != 0u) {
+            return;
+        }
+        auto* begin = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesBegin);
+        auto* end   = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesEnd);
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
+            return;
+        }
+        const size_t entryCount = static_cast<size_t>(end - begin) / kTodEntryStride;
+        if (entryCount < 3u || entryCount > 64u) {
+            return;
+        }
+
+        uint8_t* todGlobal = FindTodGlobalTimeEntitySeh();
+        if (todGlobal == nullptr || todGlobal[kOffTodGlobalOverrideActive] != 0u) {
+            return;
+        }
+        float rawGlobalTime = 0.0f;
+        std::memcpy(&rawGlobalTime, todGlobal + kOffTodGlobalCurrentTime, sizeof(float));
+        if (!std::isfinite(rawGlobalTime)) {
+            return;
+        }
+        const float targetHours = WrapTodHours(rawGlobalTime);
+
+        const uint32_t curPrev = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntPrevIdx);
+        const uint32_t curNext = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntNextIdx);
+        if (curPrev >= entryCount || curNext >= entryCount) {
+            return;
+        }
+
+        float lastTime = 0.0f;
+        std::memcpy(&lastTime, todEnt + kOffTodEntLastTime, sizeof(float));
+        const uint8_t pendingLoad   = todEnt[kOffTodEntPendingLoad];
+        const uint8_t pendingUnload = todEnt[kOffTodEntPendingUnload];
+
+        uint32_t wantPrev = 0u;
+        uint32_t wantNext = 1u;
+        auto findKeyframes = reinterpret_cast<FnTodFindKeyframes>(kAddrTodFindKeyframeIndices);
+        findKeyframes(todEnt, targetHours, &wantPrev, &wantNext);
+        if (wantPrev >= entryCount || wantNext >= entryCount) {
+            return;
+        }
+
+        const bool isSameInterval = (wantPrev == curPrev && wantNext == curNext);
+        const bool isSingleForwardStep =
+            (wantPrev == curNext) &&
+            (wantNext == ((curNext + 1u) % static_cast<uint32_t>(entryCount)));
+
+        const char* reason = nullptr;
+        if (!isSameInterval && !isSingleForwardStep) {
+            reason = "multi-keyframe jump";
+        } else if (isSingleForwardStep && (pendingLoad != 0u || pendingUnload != 0u)) {
+            reason = "overlapping pending transition";
+        } else if (isSameInterval && curPrev <= curNext &&
+                   std::isfinite(lastTime) && targetHours < (lastTime - 1e-4f)) {
+            reason = "backward clock step";
+        }
+
+        if (reason != nullptr) {
+            out.needsGuard  = true;
+            out.lastTime    = lastTime;
+            out.targetHours = targetHours;
+            out.curPrev     = curPrev;
+            out.curNext     = curNext;
+            out.wantPrev    = wantPrev;
+            out.wantNext    = wantNext;
+            out.reason      = reason;
+        }
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
+        out = TodJumpCheck{};
+    }
+}
+
 void __fastcall Hooked_TodEntity_Update(void* self, const fb::UpdateInfo* updateInfo) {
     WorldHookCallGuard guard(g_worldActiveHookCalls);
 
     const bool overrideOn = g_todOverrideActive.load(std::memory_order_acquire);
     if (overrideOn) {
+        ClearAllTodJumpSlots();
         const float target = g_todTargetHours.load(std::memory_order_acquire);
         const int res = RunCleanTodControllerSeh(static_cast<uint8_t*>(self), target);
         if (res >= 0) {
@@ -815,6 +965,7 @@ void __fastcall Hooked_TodEntity_Update(void* self, const fb::UpdateInfo* update
     }
 
     if (g_todRestoring.load(std::memory_order_acquire)) {
+        ClearAllTodJumpSlots();
         const uintptr_t selfAddr   = reinterpret_cast<uintptr_t>(self);
         const ULONGLONG deadlineMs = g_todRestoreDeadlineMs.load(std::memory_order_acquire);
         const bool timedOut        = (deadlineMs != 0ULL && GetTickCount64() >= deadlineMs);
@@ -952,6 +1103,112 @@ void __fastcall Hooked_TodEntity_Update(void* self, const fb::UpdateInfo* update
             g_todRestoreDeadlineMs.store(0ULL, std::memory_order_release);
         }
         return;
+    }
+
+    const uintptr_t selfAddr = reinterpret_cast<uintptr_t>(self);
+    TodJumpCheck jumpCheck{};
+    DetectTodTimeJumpSeh(static_cast<uint8_t*>(self), jumpCheck);
+    if (jumpCheck.needsGuard) {
+        const ULONGLONG nowMs = GetTickCount64();
+        bool inCooldown = false;
+        bool justStarted = false;
+        ULONGLONG startMs = nowMs;
+
+        AcquireSRWLockExclusive(&g_todJumpLock);
+        TodJumpSlot* slot = nullptr;
+        for (auto& sl : g_todJumpSlots) {
+            if (sl.entityAddr == selfAddr) {
+                slot = &sl;
+                break;
+            }
+            if (sl.entityAddr == 0ULL && slot == nullptr) {
+                slot = &sl;
+            }
+        }
+        if (slot == nullptr) {
+            slot = &g_todJumpSlots[g_todJumpNextEvict % kMaxTrackedTodEntities];
+            ++g_todJumpNextEvict;
+        }
+        if (slot->entityAddr != selfAddr) {
+            slot->entityAddr      = selfAddr;
+            slot->startTickMs     = 0ULL;
+            slot->cooldownUntilMs = 0ULL;
+            slot->active          = false;
+        }
+        if (!slot->active && slot->cooldownUntilMs != 0ULL && nowMs < slot->cooldownUntilMs) {
+            inCooldown = true;
+        } else {
+            if (!slot->active) {
+                slot->active      = true;
+                slot->startTickMs = nowMs;
+                justStarted       = true;
+                g_todJumpAnyActive.store(true, std::memory_order_release);
+            }
+            startMs = slot->startTickMs;
+        }
+        ReleaseSRWLockExclusive(&g_todJumpLock);
+
+        if (!inCooldown) {
+            if (justStarted) {
+                ru::log::Info(
+                    "TimeOfDayJumpGuard: %s on ToD entity 0x%llX (%.2fh -> %.2fh, slots [%u,%u] -> [%u,%u]); switching cleanly.",
+                    jumpCheck.reason,
+                    static_cast<unsigned long long>(selfAddr),
+                    static_cast<double>(jumpCheck.lastTime),
+                    static_cast<double>(jumpCheck.targetHours),
+                    jumpCheck.curPrev,
+                    jumpCheck.curNext,
+                    jumpCheck.wantPrev,
+                    jumpCheck.wantNext);
+            }
+            const int res = RunCleanTodControllerSeh(static_cast<uint8_t*>(self), jumpCheck.targetHours);
+            if (res == 1) {
+                ClearTodJumpSlot(selfAddr);
+                ru::log::Debug(
+                    "TimeOfDayJumpGuard: completed clean switch on ToD entity 0x%llX -> [%u,%u] at %.2fh.",
+                    static_cast<unsigned long long>(selfAddr),
+                    jumpCheck.wantPrev,
+                    jumpCheck.wantNext,
+                    static_cast<double>(jumpCheck.targetHours));
+                return;
+            }
+            if (res < 0) {
+                ClearTodJumpSlot(selfAddr);
+                g_todEntityUpdateHook->fastcall<void>(self, updateInfo);
+                return;
+            }
+            // res == 0: target bundles still streaming asynchronously; keep current pair visible until ready.
+            if (nowMs >= startMs && (nowMs - startMs) >= kTodJumpTimeoutMs) {
+                bool anyLeft = false;
+                AcquireSRWLockExclusive(&g_todJumpLock);
+                for (auto& sl : g_todJumpSlots) {
+                    if (sl.entityAddr == selfAddr && sl.active) {
+                        sl.active          = false;
+                        sl.startTickMs     = 0ULL;
+                        sl.cooldownUntilMs = nowMs + kTodJumpCooldownMs;
+                    }
+                    if (sl.active) {
+                        anyLeft = true;
+                    }
+                }
+                g_todJumpAnyActive.store(anyLeft, std::memory_order_release);
+                ReleaseSRWLockExclusive(&g_todJumpLock);
+
+                CleanupStrayLoadingTodBundlesSeh(static_cast<uint8_t*>(self));
+                ru::log::Warn(
+                    "TimeOfDayJumpGuard: timed out streaming ToD entity 0x%llX target [%u,%u] at %.2fh after %llums; falling back to vanilla.",
+                    static_cast<unsigned long long>(selfAddr),
+                    jumpCheck.wantPrev,
+                    jumpCheck.wantNext,
+                    static_cast<double>(jumpCheck.targetHours),
+                    static_cast<unsigned long long>(nowMs - startMs));
+                g_todEntityUpdateHook->fastcall<void>(self, updateInfo);
+                return;
+            }
+            return;
+        }
+    } else if (ClearTodJumpSlot(selfAddr)) {
+        CleanupStrayLoadingTodBundlesSeh(static_cast<uint8_t*>(self));
     }
 
     g_todEntityUpdateHook->fastcall<void>(self, updateInfo);

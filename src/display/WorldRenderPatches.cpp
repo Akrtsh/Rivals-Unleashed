@@ -240,6 +240,26 @@ constexpr size_t kOffRfRadialWheelBegin            = 0x23080ULL;
 constexpr size_t kOffRfRadialWheelEnd              = 0x23088ULL;
 constexpr uint32_t kMaxWorldRendererViews          = 2u;
 
+// Verified NFS14.exe v1.4.0.0 x64 SkyRenderer::drawCubemap (.pdata 0x1406D3F40..0x1406D6092):
+//   Diagnostic-only observer that logs when VisualEnvironment static envmap slots (+0xFF0..+0x1008)
+//   would fall back to Frostbite's 1x1 solid red debug cubemap (preset 5) with active blend weight.
+constexpr uintptr_t kAddrSkyRendererDrawCubemap    = 0x1406D3F40ULL;
+constexpr uintptr_t kAddrSkyRendererDrawCubemapEnd = 0x1406D6092ULL;
+constexpr uint8_t kSigSkyRendererDrawCubemap[20]   = {
+    0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24,
+    0xE0, 0xEA, 0xFF, 0xFF,
+};
+constexpr size_t    kOffVeStaticEnvmapTex0         = 0x0FF0ULL;
+constexpr size_t    kOffVeStaticEnvmapTex1         = 0x0FF8ULL;
+constexpr size_t    kOffVeStaticEnvmapTex2         = 0x1000ULL;
+constexpr size_t    kOffVeStaticEnvmapTex3         = 0x1008ULL;
+constexpr size_t    kOffVeSkyBlendTexCount         = 0x1038ULL;
+constexpr size_t    kOffVeSkyBlendVis0             = 0x103CULL;
+constexpr size_t    kOffVeSkyBlendVis1             = 0x1040ULL;
+constexpr size_t    kOffVeSkyGradBlend             = 0x1074ULL;
+constexpr ULONGLONG kSkyEnvmapDiagIntervalMs       = 5000ULL;
+
 using FnGetPpsRadialBlurTex = void*(__fastcall*)(void* pps);
 using FnDrawRadialMotionBlur = void(__fastcall*)(
     void* racingFeatures,
@@ -259,6 +279,7 @@ ru::NoDestruct<SafetyHookMid>    g_prepareViewVelTargetsHook{};
 ru::NoDestruct<SafetyHookMid>    g_setupViewMbFlagHook{};
 ru::NoDestruct<SafetyHookMid>    g_drawRootViewPreTranspHook{};
 ru::NoDestruct<SafetyHookMid>    g_drawRootViewSmaaVelHook{};
+ru::NoDestruct<SafetyHookInline> g_skyRendererDrawCubemapHook{};
 
 struct RadialBlurViewScratch {
     ID3D11Device*             dev    = nullptr;
@@ -278,10 +299,12 @@ struct RadialBlurScratchPool {
 
 ru::NoDestruct<RadialBlurScratchPool> g_radialBlurScratch{};
 
-std::atomic<bool>     g_ssaoPingPongSkipLogged{false};
-std::atomic<bool>     g_hbaoHalfLinZSkipLogged{false};
-std::atomic<bool>     g_velTargetsSkipLogged{false};
-std::atomic<uint32_t> g_activePatchCalls{0};
+std::atomic<bool>      g_ssaoPingPongSkipLogged{false};
+std::atomic<bool>      g_hbaoHalfLinZSkipLogged{false};
+std::atomic<bool>      g_velTargetsSkipLogged{false};
+std::atomic<uint32_t>  g_activePatchCalls{0};
+std::atomic<ULONGLONG> g_lastSkyEnvmapRedWarnMs{0ULL};
+std::atomic<uint32_t>  g_lastSkyEnvmapRedSig{0u};
 
 uint8_t ReadWorldRendererRoDepthFlagSeh(uintptr_t worldRendererAddr) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(worldRendererAddr)) {
@@ -749,6 +772,134 @@ void OnDrawRootViewPreTransparentMid(SafetyHookContext& ctx) {
         reinterpret_cast<void*>(ctx.r12));
 }
 
+struct SkyCubemapDiagSnapshot {
+    bool     shouldWarn      = false;
+    bool     nonFiniteWeight = false;
+    uint32_t blendCount      = 0u;
+    uint32_t nullMask        = 0u;
+    uint8_t  hasTex[4]{};
+    float    weights[3]{};
+};
+
+void InspectSkyCubemapFallbackSeh(uintptr_t veAddr, SkyCubemapDiagSnapshot& out) noexcept {
+    out = SkyCubemapDiagSnapshot{};
+    if (!ru::seh::IsPlausibleUserPtr(veAddr)) {
+        return;
+    }
+    __try {
+        const auto* ve = reinterpret_cast<const uint8_t*>(veAddr);
+        const void* tex0 = *reinterpret_cast<const void* const*>(ve + kOffVeStaticEnvmapTex0);
+        const void* tex1 = *reinterpret_cast<const void* const*>(ve + kOffVeStaticEnvmapTex1);
+        const void* tex2 = *reinterpret_cast<const void* const*>(ve + kOffVeStaticEnvmapTex2);
+        const void* tex3 = *reinterpret_cast<const void* const*>(ve + kOffVeStaticEnvmapTex3);
+        const uint32_t blendCount = *reinterpret_cast<const uint32_t*>(ve + kOffVeSkyBlendTexCount);
+        float w0 = 1.0f;
+        float w1 = 1.0f;
+        float w2 = 1.0f;
+        std::memcpy(&w0, ve + kOffVeSkyGradBlend, sizeof(float));
+        std::memcpy(&w1, ve + kOffVeSkyBlendVis0, sizeof(float));
+        std::memcpy(&w2, ve + kOffVeSkyBlendVis1, sizeof(float));
+
+        const bool useBlend4 = (blendCount >= 2u);
+        const bool w0Finite  = std::isfinite(w0);
+        const bool w1Finite  = std::isfinite(w1);
+        const bool w2Finite  = std::isfinite(w2);
+        const bool nonFinite = !w0Finite || (useBlend4 && (!w1Finite || !w2Finite));
+
+        uint32_t nullMask = 0u;
+        if (tex0 == nullptr && (!w0Finite || w0 > 1e-4f || blendCount == 0u)) {
+            nullMask |= 1u;
+        }
+        if (tex1 == nullptr && (!w0Finite || w0 < 0.9999f)) {
+            nullMask |= 2u;
+        }
+        if (useBlend4 && tex2 == nullptr &&
+            (!w0Finite || !w1Finite || ((1.0f - w0) * (1.0f - w1) > 1e-4f))) {
+            nullMask |= 4u;
+        }
+        if (useBlend4 && tex3 == nullptr &&
+            (!w0Finite || !w1Finite || !w2Finite || ((1.0f - w0) * (1.0f - w1) * (1.0f - w2) > 1e-4f))) {
+            nullMask |= 8u;
+        }
+
+        if (nullMask != 0u || nonFinite) {
+            out.shouldWarn      = true;
+            out.nonFiniteWeight = nonFinite;
+            out.blendCount      = blendCount;
+            out.nullMask        = nullMask;
+            out.hasTex[0]       = (tex0 != nullptr) ? 1u : 0u;
+            out.hasTex[1]       = (tex1 != nullptr) ? 1u : 0u;
+            out.hasTex[2]       = (tex2 != nullptr) ? 1u : 0u;
+            out.hasTex[3]       = (tex3 != nullptr) ? 1u : 0u;
+            out.weights[0]      = w0;
+            out.weights[1]      = w1;
+            out.weights[2]      = w2;
+        }
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        out = SkyCubemapDiagSnapshot{};
+    }
+}
+
+void __fastcall Hooked_SkyRendererDrawCubemap(
+    void* self,
+    void* renderContext,
+    uint32_t worldRenderType,
+    void* renderView,
+    const void* visualEnvironment,
+    const void* settings,
+    const void* depthBufferTexture,
+    uint8_t mainPass,
+    uint8_t radiosityPass) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
+
+    if (mainPass == 0u && (worldRenderType - 5u) > 1u) {
+        SkyCubemapDiagSnapshot snap{};
+        InspectSkyCubemapFallbackSeh(reinterpret_cast<uintptr_t>(visualEnvironment), snap);
+        if (snap.shouldWarn) {
+            const uint32_t sig =
+                (snap.nullMask & 0xFu) |
+                (snap.nonFiniteWeight ? 0x10u : 0u) |
+                ((snap.blendCount & 0xFFu) << 8) |
+                ((static_cast<uint32_t>(radiosityPass != 0u) & 1u) << 16);
+            const ULONGLONG nowMs = GetTickCount64();
+            ULONGLONG prevMs = g_lastSkyEnvmapRedWarnMs.load(std::memory_order_acquire);
+            const uint32_t prevSig = g_lastSkyEnvmapRedSig.load(std::memory_order_acquire);
+            if (prevMs == 0ULL || sig != prevSig || (nowMs - prevMs) >= kSkyEnvmapDiagIntervalMs) {
+                if (g_lastSkyEnvmapRedWarnMs.compare_exchange_strong(
+                        prevMs, nowMs, std::memory_order_acq_rel)) {
+                    g_lastSkyEnvmapRedSig.store(sig, std::memory_order_release);
+                    log::Warn(
+                        "SkyEnvmapDiag: null static envmap slot in SkyRenderer::drawCubemap (radiosity=%u, blendCount=%u, nullMask=0x%X, nonFinite=%u, tex=[%u,%u,%u,%u], w=[%.3f,%.3f,%.3f]).",
+                        radiosityPass != 0u ? 1u : 0u,
+                        snap.blendCount,
+                        snap.nullMask,
+                        snap.nonFiniteWeight ? 1u : 0u,
+                        snap.hasTex[0],
+                        snap.hasTex[1],
+                        snap.hasTex[2],
+                        snap.hasTex[3],
+                        static_cast<double>(snap.weights[0]),
+                        static_cast<double>(snap.weights[1]),
+                        static_cast<double>(snap.weights[2]));
+                }
+            }
+        }
+    }
+
+    if (*g_skyRendererDrawCubemapHook) {
+        g_skyRendererDrawCubemapHook->fastcall<void>(
+            self,
+            renderContext,
+            worldRenderType,
+            renderView,
+            visualEnvironment,
+            settings,
+            depthBufferTexture,
+            mainPass,
+            radiosityPass);
+    }
+}
+
 } // namespace
 
 void InstallWorldRenderPatches() noexcept {
@@ -1043,6 +1194,28 @@ void InstallWorldRenderPatches() noexcept {
         static_cast<unsigned long long>(kAddrSetupViewMotionBlurFlagStore),
         static_cast<unsigned long long>(kAddrDrawRootViewSmaaVelRead),
         static_cast<unsigned long long>(kAddrDrawRootViewPreTransparent));
+
+    bool okSkyEnvmapDiag = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePatchCalls, 200u);
+        if (tx.AddInlineVerified(
+                g_skyRendererDrawCubemapHook,
+                kAddrSkyRendererDrawCubemap,
+                kAddrSkyRendererDrawCubemapEnd,
+                kSigSkyRendererDrawCubemap,
+                sizeof(kSigSkyRendererDrawCubemap),
+                reinterpret_cast<void*>(&Hooked_SkyRendererDrawCubemap),
+                "SkyRenderer::drawCubemap (static envmap fallback diag)",
+                true)) {
+            tx.Commit();
+            okSkyEnvmapDiag = true;
+        }
+    }
+    log::Debug(
+        "WorldRenderPatches: SkyRenderer::drawCubemap fallback diagnostic=%d @ 0x%llX.",
+        okSkyEnvmapDiag ? 1 : 0,
+        static_cast<unsigned long long>(kAddrSkyRendererDrawCubemap));
 }
 
 } // namespace ru::display

@@ -31,10 +31,17 @@ constexpr uintptr_t kAddrServerToDCtor             = 0x140AD1170ULL;
 constexpr uintptr_t kAddrServerToDCtorEnd          = 0x140AD12B2ULL;
 constexpr uintptr_t kAddrServerToDPostQueryUpdate    = 0x140AD9840ULL;
 constexpr uintptr_t kAddrServerToDPostQueryEnd     = 0x140AD9911ULL;
+constexpr uintptr_t kAddrClientToDCtor             = 0x140773000ULL;
+constexpr uintptr_t kAddrClientToDCtorEnd          = 0x140773137ULL;
 constexpr uintptr_t kAddrSimpleUpdaterFlushEnd     = 0x14024B4F4ULL;
 constexpr uintptr_t kVtableServerToD               = 0x141610580ULL;
+constexpr uintptr_t kVtableClientToD               = 0x1415232B0ULL;
 
 constexpr uint8_t kSigServerToDCtor[16] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x57,
+    0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44, 0x24,
+};
+constexpr uint8_t kSigClientToDCtor[16] = {
     0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x57,
     0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44, 0x24,
 };
@@ -52,6 +59,11 @@ constexpr size_t kOffToDTimeRangeMax    = 0x5CULL; // float (24.0f)
 constexpr size_t kOffToDTime            = 0x64ULL; // float
 constexpr size_t kOffToDIsOverriding    = 0x68ULL; // bool/uint8
 constexpr size_t kOffToDDefaultTime     = 0x70ULL; // float
+
+// fb::ClientTimeOfDayGlobalTimeEntity field offsets.
+constexpr size_t kOffClientToDTime         = 0x58ULL; // float
+constexpr size_t kOffClientToDIsOverriding = 0x5CULL; // bool/uint8
+constexpr size_t kOffClientToDDefaultTime  = 0x64ULL; // float
 
 // fb::EntityUpdaterBase / SimpleUpdaterBase instance vector offsets.
 constexpr size_t kOffUpdaterEntityBegin = 0x18ULL;
@@ -82,6 +94,7 @@ std::atomic<uintptr_t>           g_pendingEntity{0u};
 float                            g_bootRandomHour = 0.0f;
 
 ru::NoDestruct<SafetyHookInline> g_serverToDCtorHook{};
+ru::NoDestruct<SafetyHookInline> g_clientToDCtorHook{};
 ru::NoDestruct<SafetyHookInline> g_serverToDPostQueryUpdateHook{};
 
 uint64_t SplitMix64(uint64_t& state) noexcept {
@@ -260,6 +273,29 @@ bool ApplyRandomTimeToEntitySeh(uintptr_t entityAddr, float hour) noexcept {
     }
 }
 
+bool ApplyRandomTimeToClientEntitySeh(uintptr_t entityAddr, float hour) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(entityAddr)) {
+        return false;
+    }
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(entityAddr) != kVtableClientToD) {
+            return false;
+        }
+        if (*reinterpret_cast<const uint8_t*>(entityAddr + kOffClientToDIsOverriding) != 0u) {
+            return false;
+        }
+        const float currentTime = *reinterpret_cast<const float*>(entityAddr + kOffClientToDTime);
+        if (!std::isfinite(currentTime)) {
+            return false;
+        }
+        *reinterpret_cast<float*>(entityAddr + kOffClientToDTime) = hour;
+        *reinterpret_cast<float*>(entityAddr + kOffClientToDDefaultTime) = hour;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool UpdaterContainsEntitySeh(uintptr_t updaterAddr, uintptr_t entityAddr) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(updaterAddr) || entityAddr == 0ULL) {
         return false;
@@ -321,6 +357,33 @@ void* __fastcall Hooked_ServerToDCtor(void* self, void* creationInfo, void* enti
         log::Debug(
             "TimeOfDayRandomizer: deferred starting time until session state settles (auth=%d, peers=%d).",
             authState, activeConns);
+    }
+    return result;
+}
+
+void* __fastcall Hooked_ClientToDCtor(void* self, void* creationInfo, void* entityData) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    void* result = self;
+    if (*g_clientToDCtorHook) {
+        result = g_clientToDCtorHook->call<void*>(self, creationInfo, entityData);
+    }
+
+    const auto entityAddr = reinterpret_cast<uintptr_t>(result);
+    if (entityAddr == 0ULL) {
+        return result;
+    }
+
+    int32_t authState = -1;
+    int32_t activeConns = 0;
+    const SessionVerdict verdict = EvaluateSessionForToDSeh(authState, activeConns);
+    if (verdict == SessionVerdict::SinglePlayer &&
+        ApplyRandomTimeToClientEntitySeh(entityAddr, g_bootRandomHour)) {
+        int hh = 0;
+        int mm = 0;
+        FormatHourAsHm(g_bootRandomHour, hh, mm);
+        log::Debug(
+            "TimeOfDayRandomizer: synced client starting time %02d:%02d (%.2fh) at construction (auth=%d, peers=%d).",
+            hh, mm, static_cast<double>(g_bootRandomHour), authState, activeConns);
     }
     return result;
 }
@@ -394,6 +457,15 @@ void InstallTimeOfDayRandomizer(bool enabled) {
             sizeof(kSigServerToDCtor),
             reinterpret_cast<void*>(&Hooked_ServerToDCtor),
             "ServerTimeOfDayGlobalTimeEntity::ServerTimeOfDayGlobalTimeEntity",
+            true) ||
+        !tx.AddInlineVerified(
+            g_clientToDCtorHook,
+            kAddrClientToDCtor,
+            kAddrClientToDCtorEnd,
+            kSigClientToDCtor,
+            sizeof(kSigClientToDCtor),
+            reinterpret_cast<void*>(&Hooked_ClientToDCtor),
+            "ClientTimeOfDayGlobalTimeEntity::ClientTimeOfDayGlobalTimeEntity",
             true) ||
         !tx.AddInlineVerified(
             g_serverToDPostQueryUpdateHook,
