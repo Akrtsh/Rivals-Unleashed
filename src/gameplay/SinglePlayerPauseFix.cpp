@@ -6,6 +6,7 @@
 #include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/DelayEntityFix.h"
 #include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
@@ -420,10 +421,7 @@ struct DelayEntry {
 };
 static_assert(sizeof(DelayEntry) == 0x18, "Unexpected DelayEntry size!");
 
-struct FiredDelay {
-    uintptr_t entity;
-    uintptr_t eventPtr;
-};
+using FiredDelay = ru::frostbite::FiredDelayItem;
 
 struct BusInfoScratch {
     uintptr_t q[3]{};
@@ -1835,9 +1833,11 @@ bool StepOrPopDelayEntrySeh(
             return true;
         }
 
-        // Exact mirror of 0x140225AB5..0x140225B1D: decrement pending byte, record fired, swap-pop
+        // Mirror 0x140225AB5..0x140225B1D with underflow guard: decrement pending byte, record fired, swap-pop.
         auto* pendingByte = reinterpret_cast<uint8_t*>(cur.entity + kOffDelayPendingCount);
-        --(*pendingByte);
+        if (*pendingByte > 0u) {
+            --(*pendingByte);
+        }
 
         outFired             = true;
         outFiredEntry.entity = cur.entity;
@@ -1920,17 +1920,27 @@ void PumpDelayEntities(float dt) {
         }
     }
 
-    // Pass 2: dispatch Out events and delete allocated EntityEvent objects
+    // Pass 2: dispatch Out events with tombstoning & live-bus validation, and always free cloned events
+    if (fired.empty()) {
+        return;
+    }
     auto busFireEvent = reinterpret_cast<FnBusFireEvent>(kAddrBusFireEvent);
-    for (const FiredDelay& f : fired) {
+    ru::frostbite::ScopedDelayDispatchBatch activeBatch(fired.data(), fired.size());
+    for (size_t i = 0; i < fired.size(); ++i) {
+        activeBatch.Advance(i + 1u);
+        const FiredDelay& f = fired[i];
         if (ru::seh::IsPlausibleUserPtr(f.eventPtr)) {
-            uintptr_t bus  = 0;
-            uintptr_t data = 0;
-            if (ReadEntityBusAndDataSeh(f.entity, bus, data) && PrepareDelayOutEventSeh(f.eventPtr)) {
-                busFireEvent(
-                    reinterpret_cast<void*>(bus),
-                    reinterpret_cast<void*>(data),
-                    reinterpret_cast<void*>(f.eventPtr));
+            if (f.entity != 0) {
+                uintptr_t   bus        = 0;
+                uintptr_t   data       = 0;
+                const char* skipReason = nullptr;
+                if (ru::frostbite::IsDelayEntityLiveForDispatchSeh(f.entity, false, bus, data, skipReason) &&
+                    PrepareDelayOutEventSeh(f.eventPtr)) {
+                    busFireEvent(
+                        reinterpret_cast<void*>(bus),
+                        reinterpret_cast<void*>(data),
+                        reinterpret_cast<void*>(f.eventPtr));
+                }
             }
             FnEventScalarDtor eventDtor = nullptr;
             if (ReadEventDtorSeh(f.eventPtr, eventDtor)) {

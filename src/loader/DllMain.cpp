@@ -45,6 +45,7 @@
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Bootstrap.h"
 #include "frostbite/CasBundleCacheFix.h"
+#include "frostbite/DelayEntityFix.h"
 #include "frostbite/Lz4FastDecoder.h"
 #include "frostbite/EngineLoadingOpt.h"
 #include "frostbite/EnginePatches.h"
@@ -137,6 +138,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::Engine,            [](const Config&) { frostbite::InstallEngineSettings(); } },
     { InitPhase::Engine,            [](const Config&) { frostbite::InstallEngineLoadingOpt(); } },
     { InitPhase::Engine,            [](const Config&) { frostbite::InstallEnginePatches(); } },
+    { InitPhase::Engine,            [](const Config&) { frostbite::InstallDelayEntityFix(); } },
     { InitPhase::Engine,            [](const Config&) { frostbite::InstallTerrainVtFix(); } },
     { InitPhase::Engine,            [](const Config&) { frostbite::InstallVegetationFix(); } },
     { InitPhase::Engine,            [](const Config&) { frostbite::InstallEnlightenFix(); } },

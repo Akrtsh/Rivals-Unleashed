@@ -158,6 +158,7 @@ add_library(ru_frostbite STATIC
     src/frostbite/BlueprintPatcher.cpp
     src/frostbite/EbxBuilder.cpp
     src/frostbite/CasBundleCacheFix.cpp
+    src/frostbite/DelayEntityFix.cpp
     src/frostbite/Lz4FastDecoder.cpp
     src/frostbite/Lz4FastDecoderAsm.asm
     src/frostbite/EnlightenFix.cpp
