@@ -31,6 +31,7 @@ constexpr uintptr_t kAddrServerToDCtor             = 0x140AD1170ULL;
 constexpr uintptr_t kAddrServerToDCtorEnd          = 0x140AD12B2ULL;
 constexpr uintptr_t kAddrServerToDPostQueryUpdate    = 0x140AD9840ULL;
 constexpr uintptr_t kAddrServerToDPostQueryEnd     = 0x140AD9911ULL;
+constexpr uintptr_t kAddrSimpleUpdaterFlushEnd     = 0x14024B4F4ULL;
 constexpr uintptr_t kVtableServerToD               = 0x141610580ULL;
 
 constexpr uint8_t kSigServerToDCtor[16] = {
@@ -40,6 +41,10 @@ constexpr uint8_t kSigServerToDCtor[16] = {
 constexpr uint8_t kSigServerToDPostQueryUpdate[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
     0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
+};
+constexpr uint8_t kSigSimpleUpdaterFlush[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+    0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48,
 };
 
 // fb::ServerTimeOfDayGlobalTimeEntity field offsets.
@@ -71,6 +76,7 @@ enum class SessionVerdict : uint8_t {
 };
 
 std::atomic<bool>                g_installed{false};
+std::atomic<bool>                g_updaterFlushVerified{false};
 std::atomic<uint32_t>            g_activeHookCalls{0u};
 std::atomic<uintptr_t>           g_pendingEntity{0u};
 float                            g_bootRandomHour = 0.0f;
@@ -322,25 +328,33 @@ void* __fastcall Hooked_ServerToDCtor(void* self, void* creationInfo, void* enti
 void __fastcall Hooked_ServerToDPostQueryUpdate(void* updater, void* updateInfo) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     uintptr_t pending = g_pendingEntity.load(std::memory_order_acquire);
-    if (pending != 0ULL && UpdaterContainsEntitySeh(reinterpret_cast<uintptr_t>(updater), pending)) {
-        int32_t authState = -1;
-        int32_t activeConns = 0;
-        const SessionVerdict verdict = EvaluateSessionForToDSeh(authState, activeConns);
-        if (verdict == SessionVerdict::SinglePlayer) {
-            if (g_pendingEntity.compare_exchange_strong(pending, 0ULL, std::memory_order_acq_rel) &&
-                ApplyRandomTimeToEntitySeh(pending, g_bootRandomHour)) {
-                int hh = 0;
-                int mm = 0;
-                FormatHourAsHm(g_bootRandomHour, hh, mm);
-                log::Info(
-                    "TimeOfDayRandomizer: applied deferred starting time %02d:%02d (%.2fh) for single-player session (auth=%d, peers=%d).",
-                    hh, mm, static_cast<double>(g_bootRandomHour), authState, activeConns);
+    if (pending != 0ULL) {
+        // Flush pending +1/-1 updater commands before inspecting entriesBegin..entriesEnd so
+        // tick 1 sees newly initialized entities and never observes a deferred-removed pointer.
+        if (updater != nullptr && g_updaterFlushVerified.load(std::memory_order_acquire)) {
+            using FnSimpleUpdaterFlush = void(__fastcall*)(void* self);
+            reinterpret_cast<FnSimpleUpdaterFlush>(ru::frostbite::kAddrSimpleUpdaterFlush)(updater);
+        }
+        if (UpdaterContainsEntitySeh(reinterpret_cast<uintptr_t>(updater), pending)) {
+            int32_t authState = -1;
+            int32_t activeConns = 0;
+            const SessionVerdict verdict = EvaluateSessionForToDSeh(authState, activeConns);
+            if (verdict == SessionVerdict::SinglePlayer) {
+                if (g_pendingEntity.compare_exchange_strong(pending, 0ULL, std::memory_order_acq_rel) &&
+                    ApplyRandomTimeToEntitySeh(pending, g_bootRandomHour)) {
+                    int hh = 0;
+                    int mm = 0;
+                    FormatHourAsHm(g_bootRandomHour, hh, mm);
+                    log::Info(
+                        "TimeOfDayRandomizer: applied deferred starting time %02d:%02d (%.2fh) for single-player session (auth=%d, peers=%d).",
+                        hh, mm, static_cast<double>(g_bootRandomHour), authState, activeConns);
+                }
+            } else if (verdict == SessionVerdict::Multiplayer) {
+                g_pendingEntity.compare_exchange_strong(pending, 0ULL, std::memory_order_acq_rel);
+                log::Debug(
+                    "TimeOfDayRandomizer: cleared deferred time for multiplayer session (auth=%d, peers=%d).",
+                    authState, activeConns);
             }
-        } else if (verdict == SessionVerdict::Multiplayer) {
-            g_pendingEntity.compare_exchange_strong(pending, 0ULL, std::memory_order_acq_rel);
-            log::Debug(
-                "TimeOfDayRandomizer: cleared deferred time for multiplayer session (auth=%d, peers=%d).",
-                authState, activeConns);
         }
     }
 
@@ -360,6 +374,15 @@ void InstallTimeOfDayRandomizer(bool enabled) {
     }
 
     g_bootRandomHour = RollBootRandomHour();
+    g_updaterFlushVerified.store(
+        ru::hooks::VerifyFunctionPdataAndPrologue(
+            ru::frostbite::kAddrSimpleUpdaterFlush,
+            kAddrSimpleUpdaterFlushEnd,
+            kSigSimpleUpdaterFlush,
+            sizeof(kSigSimpleUpdaterFlush),
+            "SimpleUpdaterBase::flushCommandBuffer",
+            true),
+        std::memory_order_release);
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
