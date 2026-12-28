@@ -11,6 +11,7 @@
 #include "core/SehMemory.h"
 
 #include <windows.h>
+#include <objbase.h>
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
 #pragma warning(pop)
@@ -398,30 +399,35 @@ int __stdcall AsyncDiEnumCallback(const void* lpddi, void*) {
 }
 
 DWORD WINAPI AsyncInputEnumWorkerProc(LPVOID) {
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
     ProbeXInputSlotsSync();
 
     uintptr_t createAddr = 0u;
-    if (!ru::seh::SafeReadPtr(kIatDirectInput8Create, createAddr) || createAddr == 0u) {
-        return 0u;
-    }
-    const auto fnCreate = reinterpret_cast<FnDirectInput8Create>(createAddr);
-    void* pDI8 = nullptr;
-    const HRESULT hr = fnCreate(
-        GetModuleHandleW(nullptr),
-        kDirectInputVersion,
-        kIidIDirectInput8A,
-        &pDI8,
-        nullptr);
-    if (SUCCEEDED(hr) && pDI8 != nullptr) {
-        g_asyncInput->directInput8 = pDI8;
-        uintptr_t vtable = 0u;
-        uintptr_t enumAddr = 0u;
-        if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(pDI8), vtable) &&
-            ru::seh::SafeReadPtr(vtable + 0x20ULL, enumAddr) &&
-            enumAddr != 0u) {
-            const auto fnEnum = reinterpret_cast<FnDiEnumDevices>(enumAddr);
-            (void)fnEnum(pDI8, kDi8DevClassGameCtrl, &AsyncDiEnumCallback, nullptr, kDiEdflAttachedOnly);
+    if (ru::seh::SafeReadPtr(kIatDirectInput8Create, createAddr) && createAddr != 0u) {
+        const auto fnCreate = reinterpret_cast<FnDirectInput8Create>(createAddr);
+        void* pDI8 = nullptr;
+        const HRESULT hr = fnCreate(
+            GetModuleHandleW(nullptr),
+            kDirectInputVersion,
+            kIidIDirectInput8A,
+            &pDI8,
+            nullptr);
+        if (SUCCEEDED(hr) && pDI8 != nullptr) {
+            g_asyncInput->directInput8 = pDI8;
+            uintptr_t vtable = 0u;
+            uintptr_t enumAddr = 0u;
+            if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(pDI8), vtable) &&
+                ru::seh::SafeReadPtr(vtable + 0x20ULL, enumAddr) &&
+                enumAddr != 0u) {
+                const auto fnEnum = reinterpret_cast<FnDiEnumDevices>(enumAddr);
+                (void)fnEnum(pDI8, kDi8DevClassGameCtrl, &AsyncDiEnumCallback, nullptr, kDiEdflAttachedOnly);
+            }
         }
+    }
+
+    if (SUCCEEDED(coHr)) {
+        CoUninitialize();
     }
     return 0u;
 }
@@ -460,7 +466,9 @@ void __fastcall Hooked_InputManagerCreateDevices(void* self) {
         g_asyncInput->workerThread = nullptr;
         DWORD wr = WAIT_FAILED;
         if (hThread != nullptr) {
-            wr = WaitForSingleObject(hThread, 5000u);
+            // Wait for worker completion (matches vanilla blocking semantics without detaching
+            // a live thread writing g_asyncInput or leaking directInput8 on slow device wake).
+            wr = WaitForSingleObject(hThread, INFINITE);
             CloseHandle(hThread);
         }
         if (wr == WAIT_OBJECT_0) {
