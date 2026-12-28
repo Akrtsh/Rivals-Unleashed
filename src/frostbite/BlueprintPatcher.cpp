@@ -333,6 +333,13 @@ void WriteInt32Safe(fb::s32* target, fb::s32 newValue) {
     mem::PatchBytes(reinterpret_cast<uintptr_t>(target), &newValue, sizeof(newValue));
 }
 
+void WritePtrSafe(uintptr_t* target, uintptr_t newValue) {
+    if (ru::seh::WriteFieldSafeNoProtect<uintptr_t>(reinterpret_cast<uintptr_t>(target), newValue)) {
+        return;
+    }
+    mem::PatchBytes(reinterpret_cast<uintptr_t>(target), &newValue, sizeof(newValue));
+}
+
 // ============================================================================
 // One-Time Reflection Catalog Builder (Uses ReadableRangeCache + SEH)
 // ============================================================================
@@ -769,6 +776,213 @@ bool SafeReadPropConnSeh(uintptr_t addr, fb::PropertyConnection& out) noexcept {
     }
 }
 
+struct EventConnectionView {
+    uintptr_t source;
+    uintptr_t target;
+    fb::s32   sourceEventId;
+    fb::s32   targetEventId;
+    uint32_t  targetType;
+    uint32_t  reserved;
+};
+static_assert(sizeof(EventConnectionView) == 0x20, "Wrong EventConnection stride.");
+
+bool SafeReadEventConnSeh(uintptr_t addr, EventConnectionView& out) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
+        return false;
+    }
+    __try {
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(EventConnectionView));
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
+bool SafeEqualsCStringSeh(uintptr_t ptrFieldAddr, const char* expected) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(ptrFieldAddr) || !expected) {
+        return false;
+    }
+    __try {
+        const uintptr_t strPtr = *reinterpret_cast<const uintptr_t*>(ptrFieldAddr);
+        if (!ru::seh::IsPlausibleUserPtr(strPtr)) {
+            return false;
+        }
+        const auto* chars = reinterpret_cast<const char*>(strPtr);
+        for (size_t i = 0; i < 64; ++i) {
+            const char a = chars[i];
+            const char b = expected[i];
+            if (a != b) {
+                return false;
+            }
+            if (a == '\0') {
+                return true;
+            }
+        }
+        return false;
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
+// Delays ui/menu/menuhideoutwidget's enter-garage EventSplitter by 250 ms using a
+// SequenceEventData on the existing 2 s fade sequence instead of waiting for OnFinished,
+// and moves Solid_Black to element 0 of its layer so it fades behind the menu widgets.
+// SessionStats synchronization on the downstream EventAndGate stays intact.
+void PatchHideoutMenuFadeGate(uintptr_t busAddr, const char* assetName) {
+    constexpr size_t  kOffEntityBusEventConnections = 0x38ULL; // EntityBusData::EventConnections
+    constexpr size_t  kOffSequenceEntityEvents      = 0x18ULL; // SequenceEntityData::Events
+    constexpr size_t  kOffUIWidgetEntityLayers      = 0x20ULL; // UIWidgetEntityData::Layers
+    constexpr size_t  kOffUILayerElements           = 0x20ULL; // UIElementLayerEntityData::Elements
+    constexpr size_t  kOffUIElementInstanceName     = 0x18ULL; // UIElementEntityData::InstanceName
+    constexpr fb::s32 kEvent_ShowMenu               = static_cast<fb::s32>(0x0B64BF75u);
+    constexpr fb::s32 kEvent_Start                  = static_cast<fb::s32>(0x0DC0EFA5u);
+    constexpr fb::s32 kEvent_OnFinished             = static_cast<fb::s32>(0x26C243B6u);
+    constexpr fb::s32 kEvent_Impulse                = static_cast<fb::s32>(0x66B8ED9Eu);
+    constexpr fb::s32 kEvent_HideoutMenuReady       = static_cast<fb::s32>(0x5C7B3A1Du);
+    constexpr fb::s32 kHideoutMenuDelayMs           = 250;
+
+    struct alignas(16) StaticSequenceEventArray {
+        int32_t headerPad[3]{0, 0, 0};
+        fb::s32 count   = 1;
+        fb::s32 eventId = kEvent_HideoutMenuReady;
+        fb::s32 timeMs  = kHideoutMenuDelayMs;
+        int32_t tailPad[2]{0, 0};
+    };
+    static_assert(offsetof(StaticSequenceEventArray, count) == 12, "Wrong Array count offset.");
+    static_assert(offsetof(StaticSequenceEventArray, eventId) == 16, "Wrong Array data offset.");
+    static const StaticSequenceEventArray s_hideoutMenuReadyEvent{};
+    const auto readyEventsPtr = reinterpret_cast<uintptr_t>(&s_hideoutMenuReadyEvent.eventId);
+
+    uintptr_t rootObj = 0;
+    if (!ru::seh::SafeReadPtr(busAddr + g_objectBpObjectOffset, rootObj) || !IsPlausibleInstanceAddr(rootObj)) {
+        return;
+    }
+    const char* rootType = TryGetObjectTypeName(reinterpret_cast<const void*>(rootObj));
+    if (!rootType || std::strcmp(rootType, "UIMenuRootWidgetEntityData") != 0) {
+        return;
+    }
+
+    size_t rewiredEvents = 0;
+    uintptr_t evArrAddr = 0;
+    fb::s32 evCount = 0;
+    if (ru::seh::SafeReadPtr(busAddr + kOffEntityBusEventConnections, evArrAddr) &&
+        ru::seh::IsPlausibleUserPtr(evArrAddr) &&
+        ru::seh::SafeReadI32(evArrAddr - sizeof(fb::s32), evCount) &&
+        evCount > 0 && evCount <= 4096 &&
+        SafeTouchSpanSeh(evArrAddr, static_cast<size_t>(evCount) * sizeof(EventConnectionView))) {
+        uintptr_t fadeSeqPtr = 0;
+        for (fb::s32 i = 0; i < evCount; ++i) {
+            const uintptr_t connAddr = evArrAddr + static_cast<size_t>(i) * sizeof(EventConnectionView);
+            EventConnectionView conn{};
+            if (!SafeReadEventConnSeh(connAddr, conn)) {
+                break;
+            }
+            if (conn.source == rootObj &&
+                conn.sourceEventId == kEvent_ShowMenu &&
+                conn.targetEventId == kEvent_Start) {
+                const char* targetType = TryGetObjectTypeName(reinterpret_cast<const void*>(conn.target));
+                if (targetType && std::strcmp(targetType, "SequenceEntityData") == 0) {
+                    fadeSeqPtr = conn.target;
+                    break;
+                }
+            }
+        }
+
+        if (fadeSeqPtr != 0) {
+            uintptr_t seqEventsAddr = 0;
+            fb::s32 existingSeqEventCount = 0;
+            bool canAttachEvent = ru::seh::SafeReadPtr(fadeSeqPtr + kOffSequenceEntityEvents, seqEventsAddr);
+            if (canAttachEvent && seqEventsAddr != 0 && seqEventsAddr != readyEventsPtr) {
+                canAttachEvent = ru::seh::IsPlausibleUserPtr(seqEventsAddr) &&
+                                 ru::seh::SafeReadI32(seqEventsAddr - sizeof(fb::s32), existingSeqEventCount) &&
+                                 existingSeqEventCount == 0;
+            }
+            if (canAttachEvent) {
+                for (fb::s32 i = 0; i < evCount; ++i) {
+                    const uintptr_t connAddr = evArrAddr + static_cast<size_t>(i) * sizeof(EventConnectionView);
+                    EventConnectionView conn{};
+                    if (!SafeReadEventConnSeh(connAddr, conn)) {
+                        break;
+                    }
+                    if (conn.source == fadeSeqPtr &&
+                        conn.sourceEventId == kEvent_OnFinished &&
+                        conn.targetEventId == kEvent_Impulse) {
+                        const char* targetType = TryGetObjectTypeName(reinterpret_cast<const void*>(conn.target));
+                        if (targetType && std::strcmp(targetType, "EventSplitterEntityData") == 0) {
+                            if (seqEventsAddr != readyEventsPtr) {
+                                WritePtrSafe(reinterpret_cast<uintptr_t*>(fadeSeqPtr + kOffSequenceEntityEvents), readyEventsPtr);
+                                seqEventsAddr = readyEventsPtr;
+                            }
+                            WriteInt32Safe(reinterpret_cast<fb::s32*>(connAddr + offsetof(EventConnectionView, sourceEventId)), kEvent_HideoutMenuReady);
+                            ++rewiredEvents;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bool movedSolidBlack = false;
+    fb::s32 origSolidIdx = -1;
+    uintptr_t layersAddr = 0;
+    fb::s32 layerCount = 0;
+    if (ru::seh::SafeReadPtr(rootObj + kOffUIWidgetEntityLayers, layersAddr) &&
+        ru::seh::IsPlausibleUserPtr(layersAddr) &&
+        ru::seh::SafeReadI32(layersAddr - sizeof(fb::s32), layerCount) &&
+        layerCount > 0 && layerCount <= 64 &&
+        SafeTouchSpanSeh(layersAddr, static_cast<size_t>(layerCount) * sizeof(uintptr_t))) {
+        bool foundSolidBlack = false;
+        for (fb::s32 li = 0; li < layerCount && !foundSolidBlack; ++li) {
+            uintptr_t layerPtr = 0;
+            if (!ru::seh::SafeReadPtr(layersAddr + static_cast<size_t>(li) * sizeof(uintptr_t), layerPtr) ||
+                !IsPlausibleInstanceAddr(layerPtr)) {
+                continue;
+            }
+            uintptr_t elemsAddr = 0;
+            fb::s32 elemCount = 0;
+            if (!ru::seh::SafeReadPtr(layerPtr + kOffUILayerElements, elemsAddr) ||
+                !ru::seh::IsPlausibleUserPtr(elemsAddr) ||
+                !ru::seh::SafeReadI32(elemsAddr - sizeof(fb::s32), elemCount) ||
+                elemCount <= 1 || elemCount > 256 ||
+                !SafeTouchSpanSeh(elemsAddr, static_cast<size_t>(elemCount) * sizeof(uintptr_t))) {
+                continue;
+            }
+            for (fb::s32 ei = 0; ei < elemCount; ++ei) {
+                uintptr_t elemPtr = 0;
+                if (!ru::seh::SafeReadPtr(elemsAddr + static_cast<size_t>(ei) * sizeof(uintptr_t), elemPtr) ||
+                    !IsPlausibleInstanceAddr(elemPtr)) {
+                    continue;
+                }
+                const char* elemType = TryGetObjectTypeName(reinterpret_cast<const void*>(elemPtr));
+                if (!elemType || std::strcmp(elemType, "RaceUIElementFillEntityData") != 0) {
+                    continue;
+                }
+                if (!SafeEqualsCStringSeh(elemPtr + kOffUIElementInstanceName, "Solid_Black")) {
+                    continue;
+                }
+                foundSolidBlack = true;
+                origSolidIdx = ei;
+                if (ei > 0) {
+                    for (fb::s32 k = ei; k > 0; --k) {
+                        uintptr_t prevElem = 0;
+                        if (ru::seh::SafeReadPtr(elemsAddr + static_cast<size_t>(k - 1) * sizeof(uintptr_t), prevElem)) {
+                            WritePtrSafe(reinterpret_cast<uintptr_t*>(elemsAddr + static_cast<size_t>(k) * sizeof(uintptr_t)), prevElem);
+                        }
+                    }
+                    WritePtrSafe(reinterpret_cast<uintptr_t*>(elemsAddr), elemPtr);
+                    movedSolidBlack = true;
+                }
+                break;
+            }
+        }
+    }
+
+    if (rewiredEvents > 0 || movedSolidBlack) {
+        log::Info("BlueprintPatcher: set Hideout menu fade gate to %dms in '%s' (rewired=%zu, Solid_Black z=%d->0).",
+                  kHideoutMenuDelayMs, assetName, rewiredEvents, origSolidIdx);
+    }
+}
+
 struct InFlightBusGuard {
     uintptr_t busAddr = 0;
     bool active = false;
@@ -821,6 +1035,7 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
     if (!isTargetDomain) {
         return;
     }
+    const bool isHideoutMenuWidget = hasName && (std::strcmp(normPath, "ui/menu/menuhideoutwidget") == 0);
 
     const bool isGameplayLevel =
         (!hasName ||
@@ -877,7 +1092,7 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
             }
         }
 
-        if (hasCached && isCachedMatch(cachedSig, vft, namePtr, connsAddr, connCount)) {
+        if (!isHideoutMenuWidget && hasCached && isCachedMatch(cachedSig, vft, namePtr, connsAddr, connCount)) {
             return;
         }
     }
@@ -895,7 +1110,7 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
                 otherInFlight = true;
                 SleepConditionVariableSRW(&g_inFlightCv, &g_stateLock, 2U, 0);
             } else {
-                if (const auto visIt = g_visitedBuses->find(busAddr); visIt != g_visitedBuses->end() &&
+                if (const auto visIt = g_visitedBuses->find(busAddr); !isHideoutMenuWidget && visIt != g_visitedBuses->end() &&
                     isCachedMatch(visIt->second, vft, namePtr, connsAddr, connCount)) {
                     alreadyDone = true;
                 } else {
@@ -1106,6 +1321,10 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
                 }
             }
         }
+    }
+
+    if (isHideoutMenuWidget && g_objectBpVtables->contains(vft)) {
+        PatchHideoutMenuFadeGate(busAddr, assetName);
     }
 
     // Record signature AFTER PropertyConnections rewiring finishes so concurrent callers never
