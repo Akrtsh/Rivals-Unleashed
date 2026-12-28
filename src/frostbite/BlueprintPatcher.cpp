@@ -126,6 +126,14 @@ size_t g_refObjBlueprintOffset = 0x18;
 size_t g_prefabObjectsOffset   = 0x40;
 size_t g_objectBpObjectOffset  = 0x40;
 
+constexpr uintptr_t kAddrGlobalMemoryArena = 0x141C833B0ULL;
+constexpr uintptr_t kAddrMemoryArenaAlloc  = 0x140146020ULL;
+
+constexpr uint8_t kSigMemoryArenaAlloc[16] = {
+    0x8B, 0x41, 0x08, 0x4C, 0x8B, 0xD2, 0xFF, 0xC8,
+    0x83, 0xF8, 0x0A, 0x77, 0x6A, 0x48, 0x8D, 0x15,
+};
+
 struct BusSignature {
     uintptr_t vft = 0;
     uintptr_t namePtr = 0;
@@ -133,6 +141,8 @@ struct BusSignature {
     fb::s32 connCount = 0;
     fb::s32 probeConnIdx = -1;
     fb::s32 expectedFieldId = 0;
+    uintptr_t extraProbeAddr = 0;
+    fb::s32 extraExpectedI32 = 0;
 
     bool matchesHeader(uintptr_t inVft, uintptr_t inNamePtr, uintptr_t inConnsAddr, fb::s32 inConnCount) const noexcept {
         return vft == inVft &&
@@ -147,9 +157,13 @@ struct BusSignature {
                connsAddr == other.connsAddr &&
                connCount == other.connCount &&
                probeConnIdx == other.probeConnIdx &&
-               expectedFieldId == other.expectedFieldId;
+               expectedFieldId == other.expectedFieldId &&
+               extraProbeAddr == other.extraProbeAddr &&
+               extraExpectedI32 == other.extraExpectedI32;
     }
 };
+
+std::atomic<bool> g_memoryArenaAllocVerified{false};
 
 // Runtime maps protected by slim reader/writer lock (held ONLY for O(1) hash insert/lookup,
 // NEVER held across blueprint traversal, SEH probes, or logging).
@@ -824,11 +838,35 @@ bool SafeEqualsCStringSeh(uintptr_t ptrFieldAddr, const char* expected) noexcept
     }
 }
 
+// Allocates a Frostbite Array<SequenceEventData> header+element from g_allDriveMemoryArena:
+// [0] count = 1, [1] EventSpec eventId, [2] int32_t timeMs. SequenceEntityData::~SequenceEntityData
+// (0x1412AA5E0) frees (m_events - 4) via MemoryArena::freeTrackedPtr -> freeByPageLookup.
+uintptr_t AllocHideoutReadyEventArray(fb::s32 eventId, fb::s32 timeMs) noexcept {
+    if (!g_memoryArenaAllocVerified.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    using FnMemoryArenaAlloc = void*(__fastcall*)(void* arena, size_t size, size_t align);
+    const auto allocFn = reinterpret_cast<FnMemoryArenaAlloc>(kAddrMemoryArenaAlloc);
+    void* raw = allocFn(reinterpret_cast<void*>(kAddrGlobalMemoryArena), 3u * sizeof(fb::s32), 8u);
+    if (!raw) {
+        return 0;
+    }
+    auto* words = reinterpret_cast<fb::s32*>(raw);
+    words[0] = 1;
+    words[1] = eventId;
+    words[2] = timeMs;
+    return reinterpret_cast<uintptr_t>(&words[1]);
+}
+
 // Delays ui/menu/menuhideoutwidget's enter-garage EventSplitter by 250 ms using a
 // SequenceEventData on the existing 2 s fade sequence instead of waiting for OnFinished,
 // and moves Solid_Black to element 0 of its layer so it fades behind the menu widgets.
 // SessionStats synchronization on the downstream EventAndGate stays intact.
-void PatchHideoutMenuFadeGate(uintptr_t busAddr, const char* assetName) {
+void PatchHideoutMenuFadeGate(
+    uintptr_t busAddr,
+    const char* assetName,
+    uintptr_t& outProbeAddr,
+    fb::s32& outExpectedI32) {
     constexpr size_t  kOffEntityBusEventConnections = 0x38ULL; // EntityBusData::EventConnections
     constexpr size_t  kOffSequenceEntityEvents      = 0x18ULL; // SequenceEntityData::Events
     constexpr size_t  kOffUIWidgetEntityLayers      = 0x20ULL; // UIWidgetEntityData::Layers
@@ -841,17 +879,8 @@ void PatchHideoutMenuFadeGate(uintptr_t busAddr, const char* assetName) {
     constexpr fb::s32 kEvent_HideoutMenuReady       = static_cast<fb::s32>(0x5C7B3A1Du);
     constexpr fb::s32 kHideoutMenuDelayMs           = 250;
 
-    struct alignas(16) StaticSequenceEventArray {
-        int32_t headerPad[3]{0, 0, 0};
-        fb::s32 count   = 1;
-        fb::s32 eventId = kEvent_HideoutMenuReady;
-        fb::s32 timeMs  = kHideoutMenuDelayMs;
-        int32_t tailPad[2]{0, 0};
-    };
-    static_assert(offsetof(StaticSequenceEventArray, count) == 12, "Wrong Array count offset.");
-    static_assert(offsetof(StaticSequenceEventArray, eventId) == 16, "Wrong Array data offset.");
-    static const StaticSequenceEventArray s_hideoutMenuReadyEvent{};
-    const auto readyEventsPtr = reinterpret_cast<uintptr_t>(&s_hideoutMenuReadyEvent.eventId);
+    outProbeAddr   = 0;
+    outExpectedI32 = 0;
 
     uintptr_t rootObj = 0;
     if (!ru::seh::SafeReadPtr(busAddr + g_objectBpObjectOffset, rootObj) || !IsPlausibleInstanceAddr(rootObj)) {
@@ -891,11 +920,19 @@ void PatchHideoutMenuFadeGate(uintptr_t busAddr, const char* assetName) {
         if (fadeSeqPtr != 0) {
             uintptr_t seqEventsAddr = 0;
             fb::s32 existingSeqEventCount = 0;
+            bool hasReadyEvent = false;
             bool canAttachEvent = ru::seh::SafeReadPtr(fadeSeqPtr + kOffSequenceEntityEvents, seqEventsAddr);
-            if (canAttachEvent && seqEventsAddr != 0 && seqEventsAddr != readyEventsPtr) {
+            if (canAttachEvent && seqEventsAddr != 0) {
                 canAttachEvent = ru::seh::IsPlausibleUserPtr(seqEventsAddr) &&
-                                 ru::seh::SafeReadI32(seqEventsAddr - sizeof(fb::s32), existingSeqEventCount) &&
-                                 existingSeqEventCount == 0;
+                                 ru::seh::SafeReadI32(seqEventsAddr - sizeof(fb::s32), existingSeqEventCount);
+                if (canAttachEvent && existingSeqEventCount == 1) {
+                    fb::s32 existingEventId = 0;
+                    hasReadyEvent = ru::seh::SafeReadI32(seqEventsAddr, existingEventId) &&
+                                    existingEventId == kEvent_HideoutMenuReady;
+                    canAttachEvent = hasReadyEvent;
+                } else if (canAttachEvent) {
+                    canAttachEvent = (existingSeqEventCount == 0);
+                }
             }
             if (canAttachEvent) {
                 for (fb::s32 i = 0; i < evCount; ++i) {
@@ -905,16 +942,28 @@ void PatchHideoutMenuFadeGate(uintptr_t busAddr, const char* assetName) {
                         break;
                     }
                     if (conn.source == fadeSeqPtr &&
-                        conn.sourceEventId == kEvent_OnFinished &&
-                        conn.targetEventId == kEvent_Impulse) {
+                        conn.targetEventId == kEvent_Impulse &&
+                        (conn.sourceEventId == kEvent_OnFinished || conn.sourceEventId == kEvent_HideoutMenuReady)) {
                         const char* targetType = TryGetObjectTypeName(reinterpret_cast<const void*>(conn.target));
                         if (targetType && std::strcmp(targetType, "EventSplitterEntityData") == 0) {
-                            if (seqEventsAddr != readyEventsPtr) {
-                                WritePtrSafe(reinterpret_cast<uintptr_t*>(fadeSeqPtr + kOffSequenceEntityEvents), readyEventsPtr);
-                                seqEventsAddr = readyEventsPtr;
+                            const uintptr_t fieldAddr = connAddr + offsetof(EventConnectionView, sourceEventId);
+                            if (conn.sourceEventId == kEvent_OnFinished) {
+                                if (!hasReadyEvent) {
+                                    const uintptr_t allocatedEventsPtr =
+                                        AllocHideoutReadyEventArray(kEvent_HideoutMenuReady, kHideoutMenuDelayMs);
+                                    if (allocatedEventsPtr == 0) {
+                                        break;
+                                    }
+                                    WritePtrSafe(reinterpret_cast<uintptr_t*>(fadeSeqPtr + kOffSequenceEntityEvents), allocatedEventsPtr);
+                                    hasReadyEvent = true;
+                                }
+                                WriteInt32Safe(reinterpret_cast<fb::s32*>(fieldAddr), kEvent_HideoutMenuReady);
+                                ++rewiredEvents;
                             }
-                            WriteInt32Safe(reinterpret_cast<fb::s32*>(connAddr + offsetof(EventConnectionView, sourceEventId)), kEvent_HideoutMenuReady);
-                            ++rewiredEvents;
+                            if (outProbeAddr == 0) {
+                                outProbeAddr   = fieldAddr;
+                                outExpectedI32 = kEvent_HideoutMenuReady;
+                            }
                         }
                     }
                 }
@@ -1065,6 +1114,12 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
         if (!sig.matchesHeader(inVft, inNamePtr, inConnsAddr, inConnCount)) {
             return false;
         }
+        if (sig.extraProbeAddr != 0) {
+            fb::s32 liveExtra = 0;
+            if (!ru::seh::SafeReadI32(sig.extraProbeAddr, liveExtra) || liveExtra != sig.extraExpectedI32) {
+                return false;
+            }
+        }
         if (sig.probeConnIdx < 0 || sig.probeConnIdx >= inConnCount) {
             return true;
         }
@@ -1092,7 +1147,7 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
             }
         }
 
-        if (!isHideoutMenuWidget && hasCached && isCachedMatch(cachedSig, vft, namePtr, connsAddr, connCount)) {
+        if (hasCached && isCachedMatch(cachedSig, vft, namePtr, connsAddr, connCount)) {
             return;
         }
     }
@@ -1110,7 +1165,7 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
                 otherInFlight = true;
                 SleepConditionVariableSRW(&g_inFlightCv, &g_stateLock, 2U, 0);
             } else {
-                if (const auto visIt = g_visitedBuses->find(busAddr); !isHideoutMenuWidget && visIt != g_visitedBuses->end() &&
+                if (const auto visIt = g_visitedBuses->find(busAddr); visIt != g_visitedBuses->end() &&
                     isCachedMatch(visIt->second, vft, namePtr, connsAddr, connCount)) {
                     alreadyDone = true;
                 } else {
@@ -1323,13 +1378,15 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
         }
     }
 
+    uintptr_t extraProbeAddr = 0;
+    fb::s32 extraExpectedI32 = 0;
     if (isHideoutMenuWidget && g_objectBpVtables->contains(vft)) {
-        PatchHideoutMenuFadeGate(busAddr, assetName);
+        PatchHideoutMenuFadeGate(busAddr, assetName, extraProbeAddr, extraExpectedI32);
     }
 
     // Record signature AFTER PropertyConnections rewiring finishes so concurrent callers never
     // observe a cached signature before m_propertyConnections is updated in memory.
-    const BusSignature finalSig{vft, namePtr, connsAddr, connCount, probeConnIdx, expectedFieldId};
+    const BusSignature finalSig{vft, namePtr, connsAddr, connCount, probeConnIdx, expectedFieldId, extraProbeAddr, extraExpectedI32};
     bool shouldTraverseChildren = true;
     bool firstTimeLogged = false;
     {
@@ -1673,6 +1730,14 @@ void EnsurePreEntityBusHooksInstalled() {
             "WorldPartReferenceObjectData::createStreamed",
             kExpectedStreamedRefObjCreateProlog,
             sizeof(kExpectedStreamedRefObjCreateProlog));
+
+        g_memoryArenaAllocVerified.store(
+            ru::hooks::VerifyPrologueBytes(
+                kAddrMemoryArenaAlloc,
+                kSigMemoryArenaAlloc,
+                sizeof(kSigMemoryArenaAlloc),
+                "MemoryArena::alloc"),
+            std::memory_order_release);
 
         g_hooksInstalled.store(anyHookInstalled, std::memory_order_release);
     }
