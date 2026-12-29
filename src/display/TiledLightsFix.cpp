@@ -58,7 +58,7 @@ constexpr uint8_t kSigDrawTiledCsDispatch[8] = {
 
 constexpr uint32_t  kShaderIdDeferredPointLightCs = 0x89u;
 constexpr uintptr_t kOffDx11CtxD3dContext         = ru::frostbite::render::kOffDx11CtxD3dContext;
-constexpr uintptr_t kOffDx11CtxCachedCs           = 0x1D18ULL;
+constexpr uintptr_t kOffDx11CtxCachedCs           = ru::frostbite::render::kOffDx11CtxCachedCS;
 constexpr uintptr_t kOffDx11CtxShaderId           = 0x1F4CULL;
 constexpr uintptr_t kOffPassParamsTwoUav          = 0x00D1ULL;
 constexpr uintptr_t kOffLightRendererWrs          = 0x0218ULL;

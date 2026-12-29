@@ -15,7 +15,6 @@
 #include "core/Time.h"
 #include "frostbite/MainStateObserver.h"
 #include "frostbite/Types.h"
-#include "gameplay/IntroSkipFix.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -36,7 +35,7 @@ namespace {
 // ============================================================================
 
 // Core Main loop & pause API
-constexpr uintptr_t kGlobalMainPtr            = 0x141A4A868ULL; // fb::Main*
+constexpr uintptr_t kGlobalMainPtr            = ru::frostbite::kGlobalMainPtr; // fb::Main*
 constexpr uintptr_t kAddrMainSetPaused        = 0x14000E840ULL; // Main::vt[5] (+0x28)
 constexpr uintptr_t kAddrMainIsPaused         = 0x14000CB30ULL; // Main::vt[6] (+0x30)
 constexpr uintptr_t kAddrMainWaitForServerJob = 0x14000CB70ULL; // Main::vt[7] (+0x38): joins prior frame's Job5 serverJob
@@ -49,7 +48,7 @@ constexpr uintptr_t kAddrGetSessionClockTimeEnd = 0x1404D30D2ULL;
 
 constexpr size_t    kOffMainServer            = 0x50ULL;        // Main::m_server (Server*)
 constexpr size_t    kOffMainClient            = 0x58ULL;        // Main::m_client (Client*)
-constexpr uintptr_t kGlobalGameTimeSettings   = 0x141A4A8C8ULL; // GameTimeSettings*
+constexpr uintptr_t kGlobalGameTimeSettings   = ru::frostbite::kGlobalGameTimeSettings; // GameTimeSettings*
 constexpr size_t    kOffGtsTimeScale          = 0x48ULL;        // GameTimeSettings::TimeScale (float)
 constexpr size_t    kOffClientState           = 0x338ULL;       // Client::m_clientState (int32)
 constexpr int32_t   kClientStateIngame        = 11;             // ClientState_Ingame (TI=0x141F495C0)
@@ -67,7 +66,7 @@ constexpr size_t    kOffEntityData            = 0x28ULL;        // Entity::m_dat
 constexpr size_t    kOffMenuRootIsInGarage    = 0xC0ULL;        // UIMenuRootWidgetEntityData::IsInGarage (bool)
 
 // MixManager & AudioCore voice pause subsystem
-constexpr uintptr_t kGlobalSoundSystemPtr          = 0x141DF2BA8ULL; // SoundSystem*
+constexpr uintptr_t kGlobalSoundSystemPtr          = ru::frostbite::kGlobalSoundSystem; // SoundSystem*
 constexpr uintptr_t kGlobalMixManagerPtr           = 0x141DF2C28ULL; // MixManager*
 constexpr uintptr_t kVtablePau0Plugin              = 0x14171DD50ULL; // 'Pau0' plugin vtable
 constexpr uintptr_t kAddrMixManagerSetPaused       = 0x141080C70ULL; // void __fastcall MixManager::setPaused(MixManager*, MixGroup*, bool)
@@ -120,9 +119,9 @@ constexpr uint32_t  kFourCCSub0                    = 0x53756230u;    // 'Sub0' s
 constexpr uint32_t  kFourCCDac0                    = 0x44616330u;    // 'Dac0' DAC output bus
 
 // Selective UI-Menu schematic entity pumping
-constexpr uintptr_t kGlobalClientSeqUpdaters  = 0x141CF5370ULL; // void*[9] (UpdatePass 0..8)
+constexpr uintptr_t kGlobalClientSeqUpdaters  = ru::frostbite::kGlobalClientSeqUpdaters; // void*[9] (UpdatePass 0..8)
 constexpr uintptr_t kGlobalClientStopWatchUpds = 0x141CF1750ULL; // void*[9] (StopWatchEntity Client updaters, UpdatePass 0..8)
-constexpr uintptr_t kGlobalClientDelayUpdater = 0x141CF1810ULL; // DelayEntity Client updater*
+constexpr uintptr_t kGlobalClientDelayUpdater = ru::frostbite::kGlobalClientDelayUpdater; // DelayEntity Client updater*
 constexpr uintptr_t kGlobalClientIntDeltaUpd  = 0x141DAB1C0ULL; // IntegerDeltaEntity Client updater*
 constexpr uintptr_t kGlobalClientDeltaUpd     = 0x141DAB1B0ULL; // DeltaEntity Client updater*
 constexpr uintptr_t kGlobalDestManagerUpd     = 0x141D86860ULL; // ClientDestinationManagerEntity updater* (Pass 1)
@@ -137,25 +136,25 @@ constexpr uintptr_t kAddrFlushPending         = ru::frostbite::kAddrSimpleUpdate
 constexpr uintptr_t kAddrFlushPendingEnd      = 0x14024B4F4ULL;
 constexpr uintptr_t kAddrFlushDeferredSeq     = 0x14023D170ULL; // SequenceEntityUpdater::flushDeferredCmds(updater*)
 constexpr uintptr_t kAddrFlushDeferredSeqEnd  = 0x14023D1A3ULL;
-constexpr uintptr_t kAddrSeqUpdateSingle      = 0x140241120ULL; // SequenceEntity::updateSingle(seq*, float targetTime, float curTime, bool flag)
+constexpr uintptr_t kAddrSeqUpdateSingle      = ru::frostbite::kAddrSequenceEntityUpdateSingle; // SequenceEntity::updateSingle(seq*, float targetTime, float curTime, bool flag)
 constexpr uintptr_t kAddrSeqUpdateSingleEnd   = 0x140241421ULL;
 constexpr uintptr_t kAddrStopWatchGetMultProp = 0x1412A8A30ULL; // StopWatchEntityData Multiplier prop resolver
 constexpr uintptr_t kAddrStopWatchGetMultEnd  = 0x1412A8A77ULL;
 constexpr uintptr_t kAddrStopWatchGetTrigProp = 0x1412A8FE0ULL; // StopWatchEntityData TriggerTime prop resolver
 constexpr uintptr_t kAddrStopWatchGetTrigEnd  = 0x1412A9027ULL;
-constexpr uintptr_t kAddrBusFireEvent         = 0x14023CEE0ULL; // EntityBus::fireEvent(bus*, data*, event*)
+constexpr uintptr_t kAddrBusFireEvent         = ru::frostbite::kAddrEntityBusFireEvent; // EntityBus::fireEvent(bus*, data*, event*)
 constexpr uintptr_t kAddrBusFireEventEnd      = 0x14023CF31ULL;
 constexpr uintptr_t kAddrBusFireEventByHash   = 0x14023CE00ULL; // EntityBus::fireEventByHash(bus*, data*, uint32 hash)
 constexpr uintptr_t kAddrBusFireEventByHashEnd = 0x14023CEADULL;
 constexpr uintptr_t kAddrEntityFireEvent      = ru::frostbite::kAddrEntityFireEvent; // Entity::fireEvent(entity*, bus*, data*, uint32 hash)
 constexpr uintptr_t kAddrEntityFireEventEnd   = 0x140240603ULL;
-constexpr uintptr_t kAddrGetBusInfo           = 0x14023B600ULL; // EntityBus::getBusInfo(bus*, BusInfo* out)
+constexpr uintptr_t kAddrGetBusInfo           = ru::frostbite::kAddrEntityBusGetBusInfo; // EntityBus::getBusInfo(bus*, BusInfo* out)
 constexpr uintptr_t kAddrGetBusInfoEnd        = 0x14023B64AULL;
 constexpr uintptr_t kAddrIntDeltaGetProp      = 0x14137CC60ULL; // IntegerDeltaEntityData prop resolver
 constexpr uintptr_t kAddrIntDeltaGetPropEnd   = 0x14137CCA7ULL;
 constexpr uintptr_t kAddrFloatDeltaGetProp    = 0x1412956B0ULL; // DeltaEntityData prop resolver
 constexpr uintptr_t kAddrFloatDeltaGetPropEnd = 0x1412956F7ULL;
-constexpr uintptr_t kAddrPropGetPtr           = 0x140156620ULL; // void* PropGetPtr(PropRef*, TypeInfo*)
+constexpr uintptr_t kAddrPropGetPtr           = ru::frostbite::kAddrPropGetPtr; // void* PropGetPtr(PropRef*, TypeInfo*)
 constexpr uintptr_t kAddrPropNotify           = ru::frostbite::kAddrCacheDataCallListeners; // void PropNotify(void* outProp, bool notifyFlag)
 constexpr uintptr_t kAddrPropNotifyEnd        = 0x140150E4CULL;
 constexpr uintptr_t kAddrDestManagerUpdate    = 0x14075A060ULL; // ClientDestinationManagerEntity::update (split .pdata chunk 1; chunks 2..3 span 0x14075A088..0x14075A247)
@@ -174,7 +173,7 @@ constexpr uintptr_t kAddrUiEntityManagerUpdate = 0x14092BDB0ULL; // ClientUIEnti
 constexpr uintptr_t kAddrUiEntityManagerEnd   = 0x14092BDD9ULL;
 
 constexpr uintptr_t kTypeInfoInt32            = 0x141F2F328ULL;
-constexpr uintptr_t kTypeInfoFloat32          = 0x141F2F2A8ULL;
+constexpr uintptr_t kTypeInfoFloat32          = ru::frostbite::kAddrTypeInfoFloat32;
 
 constexpr size_t    kOffUpdaterVecBegin       = 0x18ULL;        // vector.mpBegin
 constexpr size_t    kOffUpdaterVecEnd         = 0x20ULL;        // vector.mpEnd
@@ -2244,7 +2243,7 @@ void PumpSingletonUpdater(uintptr_t globalPtrAddr, uintptr_t expectedFnAddr, fb:
         nullptr);
 }
 
-void OnPostUISystemUpdate(float realDeltaTime) {
+void OnPostUISystemUpdate(void* /*uiSystem*/, float realDeltaTime) {
     ru::hooks::ScopedActiveCall<uint32_t> hookGuard(g_activeHookCalls);
     if (!g_pausedByUs.load(std::memory_order_acquire) || !ru::state::IsSimulationPaused()) {
         return;
@@ -2680,17 +2679,17 @@ void InstallSinglePlayerPauseFix() {
         return;
     }
 
-    // Require MainStateObserver's Main::update hook and IntroSkipFix's UISystem/RaceUISystem
-    // vtable hooks so we share those callbacks without duplicate inline hooks on Main::update.
+    // Require MainStateObserver's Main::update and UISystem/RaceUISystem vtable hooks
+    // so we share those callbacks without duplicate hooks.
     if (!ru::frostbite::IsMainStateObserverInstalled()) {
         g_installed.store(false, std::memory_order_release);
         log::Warn("SinglePlayerPauseFix: MainStateObserver hook not active; aborting install.");
         return;
     }
 
-    if (!AreUISystemUpdateHooksInstalled()) {
+    if (!ru::frostbite::AreUiSystemUpdateHooksInstalled()) {
         g_installed.store(false, std::memory_order_release);
-        log::Warn("SinglePlayerPauseFix: IntroSkipFix UISystem update hooks not active; aborting install.");
+        log::Warn("SinglePlayerPauseFix: MainStateObserver UISystem update hooks not active; aborting install.");
         return;
     }
 
@@ -2776,7 +2775,7 @@ void InstallSinglePlayerPauseFix() {
     tx.Commit();
 
     ru::frostbite::RegisterMainUpdatePreCallback(&OnMainUpdateForPause);
-    SetPostUISystemUpdateCallback(&OnPostUISystemUpdate);
+    ru::frostbite::RegisterUiSystemPostUpdateCallback(&OnPostUISystemUpdate);
 
     log::Debug("SinglePlayerPauseFix: installed (enabled=%d).",
               Config::IsSinglePlayerPauseEnabled() ? 1 : 0);

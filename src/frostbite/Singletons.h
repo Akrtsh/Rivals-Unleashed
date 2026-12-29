@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Memory.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <intrin.h>
 #include <atomic>
@@ -11,22 +12,6 @@
 #include <cstring>
 
 namespace ru::frostbite {
-
-// Canonical NFS14.exe v1.4.0.0 x64 image bounds and core singleton globals.
-constexpr uintptr_t kExeBase                     = 0x140000000ULL;
-constexpr uintptr_t kRdataStart                  = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd                    = 0x1419F1000ULL;
-
-constexpr uintptr_t kGlobalSettingsManager       = 0x141CACD28ULL;
-constexpr uintptr_t kAddrSettingsGetContainer    = 0x14016FAC0ULL;
-constexpr uintptr_t kGlobalProfileOptionsManager = 0x141D043A8ULL;
-constexpr uintptr_t kCachedClientSettingsAddr    = 0x141A4A8D0ULL;
-constexpr uintptr_t kGlobalDx11DisplayManager    = 0x141D37490ULL; // Dx11Renderer / screen table (+0x30 count, +0x38 Dx11Screen[stride 0xF0])
-constexpr uintptr_t kGlobalDx11RenderDevice      = 0x141D37498ULL; // Dx11RenderDevice*
-constexpr uintptr_t kGlobalDxShaderSystem        = 0x141D35818ULL; // DxShaderSystem*
-constexpr uintptr_t kGlobalLocalPlayerVehicle    = 0x141D89B58ULL; // ClientRaceVehicleEntity*
-constexpr uintptr_t kGlobalPrimaryWindowHwnd     = 0x1419F6108ULL; // Primary game HWND*
-constexpr uintptr_t kGlobalGameShutdownFlag      = 0x141A7A134ULL;
 
 constexpr size_t kOffProfileOptionsGstRender     = 0x70ULL; // Category 1 = GstRender (0x10 + 1*0x60)
 constexpr size_t kOffProfileOptionsGstInput      = 0xD0ULL; // Category 2 = GstInput  (0x10 + 2*0x60)
@@ -84,8 +69,8 @@ inline bool QueryProfileOptionFloatSeh(
     if (key == nullptr || !ru::mem::IsMainExecutableRivalsX64()) {
         return false;
     }
-    constexpr uintptr_t kAddrGetFloat    = 0x1402A15B0ULL;
-    constexpr uintptr_t kAddrGetFloatEnd = 0x1402A166CULL;
+    constexpr uintptr_t kAddrGetFloat    = kAddrProfileCategoryGetFloat;
+    constexpr uintptr_t kAddrGetFloatEnd = kAddrProfileCategoryGetFloatEnd;
     static constexpr uint8_t kSigGetFloat[16] = {
         0x40, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0xC7,
         0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
@@ -124,8 +109,8 @@ inline bool QueryProfileOptionIntSeh(
     if (key == nullptr || !ru::mem::IsMainExecutableRivalsX64()) {
         return false;
     }
-    constexpr uintptr_t kAddrGetInt    = 0x1402A1760ULL;
-    constexpr uintptr_t kAddrGetIntEnd = 0x1402A1813ULL;
+    constexpr uintptr_t kAddrGetInt    = kAddrProfileCategoryGetInt;
+    constexpr uintptr_t kAddrGetIntEnd = kAddrProfileCategoryGetIntEnd;
     static constexpr uint8_t kSigGetInt[16] = {
         0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7,
         0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
@@ -164,9 +149,9 @@ inline bool ResolveEntityBusLinkTargetInner(
     const void* linkSpec,
     const void* busTypeInfo,
     InspectFn&& inspectTarget) noexcept {
-    constexpr uintptr_t kAddrCtor = 0x14020FCF0ULL;
-    constexpr uintptr_t kAddrGet  = 0x140214830ULL;
-    constexpr uintptr_t kAddrDtor = 0x140210E50ULL;
+    constexpr uintptr_t kAddrCtor = kAddrEntityBusLinkHandleCtor;
+    constexpr uintptr_t kAddrGet  = kAddrEntityBusLinkHandleGet;
+    constexpr uintptr_t kAddrDtor = kAddrEntityBusLinkHandleDtor;
     using FnCtor = void*(__fastcall*)(void*, const void*, const void*, const void*, void*);
     using FnGet  = void*(__fastcall*)(void*, uint8_t);
     using FnDtor = void(__fastcall*)(void*);

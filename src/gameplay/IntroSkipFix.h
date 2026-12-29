@@ -10,10 +10,4 @@ namespace ru::gameplay {
 //   keyboard, mouse, or controller input.
 void InstallIntroSkipFix(bool skipIntro, bool skippableWithAnyKey);
 
-// Callback invoked right after UISystem::update / RaceUISystem::update runs on realDeltaTime.
-// Used by SinglePlayerPauseFix to selectively pump UI/Menu schematic entities while paused.
-using PostUiSystemUpdateCallback = void (*)(float realDeltaTime);
-void SetPostUISystemUpdateCallback(PostUiSystemUpdateCallback callback) noexcept;
-bool AreUISystemUpdateHooksInstalled() noexcept;
-
 } // namespace ru::gameplay

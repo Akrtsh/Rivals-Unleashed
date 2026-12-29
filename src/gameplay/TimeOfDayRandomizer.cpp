@@ -70,7 +70,7 @@ constexpr size_t kOffUpdaterEntityBegin = 0x18ULL;
 constexpr size_t kOffUpdaterEntityEnd   = 0x20ULL;
 
 // Session safety chain offsets (matches SinglePlayerPauseFix).
-constexpr uintptr_t kGlobalMainPtr          = 0x141A4A868ULL;
+constexpr uintptr_t kGlobalMainPtr          = ru::frostbite::kGlobalMainPtr;
 constexpr size_t    kOffMainServer          = 0x50ULL;
 constexpr size_t    kOffServerPeer          = 0x90ULL;
 constexpr size_t    kOffServerPeerConnBegin = 0x3A90ULL;

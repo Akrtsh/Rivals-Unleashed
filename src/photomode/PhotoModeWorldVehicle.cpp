@@ -24,11 +24,11 @@ namespace {
 // Verified Vehicle Staging Addresses, Vtables, TypeInfos & Prologues
 // ============================================================================
 
-constexpr uintptr_t kGlobalClientSeqUpdaters      = 0x141CF5370ULL; // SequenceEntityUpdater*[9] (UpdatePass 0..8; cars use Pass 2 PostFrame)
+constexpr uintptr_t kGlobalClientSeqUpdaters      = ru::frostbite::kGlobalClientSeqUpdaters; // SequenceEntityUpdater*[9] (UpdatePass 0..8; cars use Pass 2 PostFrame)
 constexpr uintptr_t kGlobalClientValTrackUpdater  = 0x141DB1430ULL; // ValueTrackingEntityUpdater* (Realm_Client, Pass 1 PostSim; Pagani Huayra)
 
 // TypeInfos:
-constexpr uintptr_t kTiFloat32                    = 0x141F2F2A8ULL;
+constexpr uintptr_t kTiFloat32                    = ru::frostbite::kAddrTypeInfoFloat32;
 
 // Verified component/entity vtables:
 constexpr uintptr_t kVtClientAnimatedDriverComp   = 0x14154E3C0ULL;
@@ -46,13 +46,13 @@ constexpr uintptr_t kAddrProxyWriterVec4Assign    = 0x1407B7340ULL; // (writer*,
 constexpr uintptr_t kAddrCompFireEventOn          = 0x14081E4B0ULL; // (comp*, uint32 eventHash)
 constexpr uintptr_t kAddrCompFireEventOff         = 0x1402554A0ULL; // (comp*, uint32 eventHash)
 constexpr uintptr_t kAddrSubCompFireEventOff      = 0x1408E2370ULL; // (subComp*, uint32 eventHash)
-constexpr uintptr_t kAddrSeqUpdateSingle          = 0x140241120ULL; // void (SequenceEntity*, float targetTime, float curTime, bool fireEvents)
+constexpr uintptr_t kAddrSeqUpdateSingle          = ru::frostbite::kAddrSequenceEntityUpdateSingle; // void (SequenceEntity*, float targetTime, float curTime, bool fireEvents)
 constexpr uintptr_t kAddrSeqUpdateSingleEnd       = 0x140241421ULL;
-constexpr uintptr_t kAddrGetBusInfo               = 0x14023B600ULL; // void (EntityBus*, void* outBusInfo24)
+constexpr uintptr_t kAddrGetBusInfo               = ru::frostbite::kAddrEntityBusGetBusInfo; // void (EntityBus*, void* outBusInfo24)
 constexpr uintptr_t kAddrGetBusInfoEnd            = 0x14023B64AULL;
 constexpr uintptr_t kAddrValTrackGetTargetProp    = 0x141384620ULL; // void* (ValueTrackingEntityData*, void* outPropRef16, const void* busInfo)
 constexpr uintptr_t kAddrValTrackGetTargetPropEnd = 0x141384667ULL;
-constexpr uintptr_t kAddrPropGetPtr               = 0x140156620ULL; // const void* (void* propRef, const void* typeInfo) (leaf)
+constexpr uintptr_t kAddrPropGetPtr               = ru::frostbite::kAddrPropGetPtr; // const void* (void* propRef, const void* typeInfo) (leaf)
 
 constexpr uint8_t kPrologueSeqUpdateSingle[16] = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41,

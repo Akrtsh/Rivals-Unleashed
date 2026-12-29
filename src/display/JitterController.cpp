@@ -9,6 +9,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "display/TemporalState.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/EngineSettings.h"
 #include "frostbite/RendererLayout.h"
 
@@ -46,7 +47,7 @@ constexpr uintptr_t kAddrSetupViewsChunkEnd        = 0x1406F6DF8ULL;
 constexpr uintptr_t kAddrSetupViewsJitterHook      = 0x1406F6AC1ULL;
 constexpr uintptr_t kAddrSetupViewsJitterDone      = 0x1406F6B94ULL;
 constexpr uintptr_t kAddrRenderViewSetViewportOff  = ru::frostbite::render::kAddrRenderViewSetViewportOffset;
-constexpr uintptr_t kAddrGlobalDxShaderSystem      = 0x141D35818ULL;
+constexpr uintptr_t kAddrGlobalDxShaderSystem      = ru::frostbite::kGlobalDxShaderSystem;
 
 constexpr size_t kOffWorldRendererFrameCount       = ru::frostbite::render::kOffWorldRendererFrameCount;
 constexpr size_t kOffWrsAaMode                     = 0x244ULL;
@@ -58,7 +59,7 @@ constexpr size_t kOffViewInternalHeight            = ru::frostbite::render::kOff
 constexpr size_t kOffRenderViewViewportOffset      = ru::frostbite::render::kOffRenderViewViewportOff;
 
 constexpr size_t kOffShaderSystemSettings          = 0xA8ULL;
-constexpr size_t kOffSettingsMipmapBias            = 0x34ULL;
+constexpr size_t kOffSettingsMipmapBias            = ru::frostbite::render::kOffShaderSysMipmapBias;
 
 constexpr uint32_t kAaModeSmaaT2x                  = 5u;
 constexpr uint32_t kMinHaltonPeriod                = 8u;

@@ -8,6 +8,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "core/Time.h"
 
@@ -43,7 +44,6 @@ std::atomic<bool>     g_watchdogActive{false};
 std::atomic<bool>     g_modulesRefreshed{false};
 std::atomic<uint64_t> g_presentCount{0};
 std::atomic<int64_t>  g_lastPresentQpc{0};
-std::atomic<uintptr_t> g_gameHwnd{0};
 
 SRWLOCK                                g_watchdogLock               = SRWLOCK_INIT;
 bool                                    g_watchdogShutdownStarted    = false;
@@ -846,7 +846,7 @@ DWORD WINAPI HangWatchdogThreadProc(LPVOID) {
             }
         }
 
-        const HWND hwnd = reinterpret_cast<HWND>(g_gameHwnd.load(std::memory_order_relaxed));
+        const HWND hwnd = reinterpret_cast<HWND>(ru::state::GetGameWindowHwnd());
         if (hwnd && (!IsWindow(hwnd) || IsIconic(hwnd))) {
             // Minimized / occluded swapchain legitimately pauses Present; reset heartbeat baseline.
             g_lastPresentQpc.store(ru::time::NowQpc(), std::memory_order_relaxed);
@@ -973,8 +973,8 @@ void NotifyPresentFrame(void* hwnd) noexcept {
     if (!g_watchdogActive.load(std::memory_order_relaxed)) {
         return;
     }
-    if (hwnd != nullptr) {
-        g_gameHwnd.store(reinterpret_cast<uintptr_t>(hwnd), std::memory_order_relaxed);
+    if (hwnd != nullptr && ru::state::GetGameWindowHwnd() == nullptr) {
+        ru::state::SetGameWindowHwnd(hwnd);
     }
     g_lastPresentQpc.store(ru::time::NowQpc(), std::memory_order_release);
     g_presentCount.fetch_add(1, std::memory_order_release);

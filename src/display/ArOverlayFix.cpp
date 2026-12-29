@@ -29,7 +29,7 @@
 namespace ru::display {
 namespace {
 
-constexpr uintptr_t kExeScanStart = 0x140000000ULL;
+constexpr uintptr_t kExeScanStart = ru::frostbite::kExeBase;
 constexpr uintptr_t kRdataStart   = ru::frostbite::kRdataStart;
 constexpr uintptr_t kRdataEnd     = ru::frostbite::kRdataEnd;
 
@@ -59,7 +59,7 @@ constexpr uintptr_t kAddrRenderViewSetJitterOffset       = ru::frostbite::render
 constexpr uintptr_t kAddrRenderViewUpdateMatrices        = ru::frostbite::render::kAddrRenderViewUpdateMatrices;
 constexpr uintptr_t kAddrRenderViewUpdateMatricesEnd     = 0x1405B278EULL;
 constexpr size_t    kOffRenderViewJitterOffset           = ru::frostbite::render::kOffRenderViewViewportOff;
-constexpr size_t    kOffRenderViewDirtyFlags             = 0x90ULL;
+constexpr size_t    kOffRenderViewDirtyFlags             = ru::frostbite::render::kOffRenderViewDirtyFlags;
 
 // Verified RacingFeatures / Dx11RenderContext / Dx11RenderTarget / Dx11Texture offsets for
 // on-demand de-jittered SV_Depth resampling when ResolutionScale != 100% detaches scene depth
@@ -70,7 +70,7 @@ constexpr uintptr_t kOffRfJunctionSignsBegin             = 0x4520ULL;  // +0x00 
 constexpr uintptr_t kOffRfJunctionFloorsBegin            = 0x4AC0ULL;  // +0x00 begin, +0x08 end (0x1406A4C89)
 constexpr uintptr_t kOffRfStartRegionsBegin              = 0x370A0ULL; // +0x00 begin, +0x08 end (0x1406A5DF2)
 constexpr uintptr_t kOffRenderCtxD3dContext              = ru::frostbite::render::kOffDx11CtxD3dContext;    // ID3D11DeviceContext* (0x1405F66D4)
-constexpr uintptr_t kOffRenderCtxActiveRt                = 0x28ULL;    // Dx11RenderTarget* (0x1405F668F)
+constexpr uintptr_t kOffRenderCtxActiveRt                = ru::frostbite::render::kOffDx11CtxCurrentRt;     // Dx11RenderTarget* (0x1405F668F)
 constexpr uintptr_t kOffRenderTargetDsv                  = ru::frostbite::render::kOffDx11RtDsv;    // ID3D11DepthStencilView* (0x14001FBF0)
 constexpr uintptr_t kOffDx11TextureSrv                   = ru::frostbite::render::kOffDx11TextureSrv;    // ID3D11ShaderResourceView* (0x1405F649D)
 

@@ -6,6 +6,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
 
@@ -50,8 +51,8 @@ constexpr uintptr_t kAddrMemCardUpdate             = 0x140669380ULL;
 constexpr uintptr_t kEndMemCardUpdate              = 0x140669497ULL;
 
 constexpr uintptr_t kAddrGlobalMemoryArena         = 0x141C833B0ULL;
-constexpr uintptr_t kAddrMemoryArenaAlloc          = 0x140146020ULL;
-constexpr uintptr_t kAddrMemoryArenaFree           = 0x140146AD0ULL;
+constexpr uintptr_t kAddrMemoryArenaAlloc          = ru::frostbite::kAddrMemoryArenaAlloc;
+constexpr uintptr_t kAddrMemoryArenaFree           = ru::frostbite::kAddrMemoryArenaFree;
 constexpr uintptr_t kAddrGetVfs                    = 0x14016BB30ULL;
 constexpr uintptr_t kAddrVfsResolve                = 0x140184160ULL;
 constexpr uintptr_t kAddrStringBuilderDtor         = 0x14013B500ULL;

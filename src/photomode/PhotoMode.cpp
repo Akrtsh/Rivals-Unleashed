@@ -49,7 +49,7 @@ enum class State : uint8_t {
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Bounds & Prologues
 // ============================================================================
 
-constexpr uintptr_t kGlobalMainPtr              = 0x141A4A868ULL; // fb::Main*
+constexpr uintptr_t kGlobalMainPtr              = ru::frostbite::kGlobalMainPtr; // fb::Main*
 constexpr uintptr_t kAddrMainIsServerReady      = 0x14000CB40ULL; // Main::vt[12] (+0x60)
 constexpr size_t    kOffMainServer              = 0x50ULL;
 constexpr size_t    kOffMainClient              = 0x58ULL;

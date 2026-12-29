@@ -6,6 +6,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/ThreadSlotTable.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <intrin.h>
 #include <windows.h>
@@ -68,7 +69,7 @@ constexpr uintptr_t kAddrWaitForJobImplBegin     = 0x140134540ULL;
 constexpr uintptr_t kAddrWaitForJobImplEnd       = 0x1401345B7ULL;
 constexpr uintptr_t kGlobalJobManagerPtr         = 0x141A7A138ULL;
 constexpr uintptr_t kAddrJobAcquireContext       = 0x14070F790ULL;
-constexpr uintptr_t kAddrJobIsFinished           = 0x1407112E0ULL;
+constexpr uintptr_t kAddrJobIsFinished           = kAddrJobHandleIsDone;
 constexpr uintptr_t kAddrJobTryRunOneJob         = 0x140711880ULL;
 constexpr uintptr_t kAddrJobReleaseContext       = 0x1407113C0ULL;
 constexpr uint8_t   kSigWaitForJobImplProlog[16] = {

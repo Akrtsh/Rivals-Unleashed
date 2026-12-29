@@ -10,6 +10,8 @@
 #include "core/SehMemory.h"
 #include "core/ThreadSlotTable.h"
 #include "core/Time.h"
+#include "frostbite/EngineAddresses.h"
+#include "frostbite/EngineSettings.h"
 #include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 
@@ -165,7 +167,6 @@ constexpr SyncPollCallSite kSyncPollSites[11] = {
 // 2b. Decoupled loading: uncap GameTime::tick in Mode 0 (no level installed) and Mode 4 (opaque
 //     loading overlay), and gate GameRenderer::createUpdateJob via its native streaming-only skip
 //     path so visuals/Present stay phase-locked at 30 FPS while loading ticks run unlocked.
-constexpr uintptr_t kGlobalMainPtr            = 0x141A4A868ULL;
 constexpr size_t    kOffMainServer            = 0x50ULL;
 constexpr size_t    kOffMainClient            = 0x58ULL;
 constexpr size_t    kOffMainGameTime          = 0x68ULL;
@@ -419,7 +420,6 @@ static_assert(std::is_trivially_destructible_v<ThreadPollSlot>);
 ru::ThreadSlotTable<ThreadPollSlot, 8u> g_pollSlots{};
 std::atomic<uint32_t>                   g_pollSlotVictimCursor{0u};
 
-SRWLOCK              g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<int64_t> g_nextSettingsSyncQpc{0};
 std::atomic<bool>    g_loggedSettingsBoost{false};
 std::atomic<bool>    g_loggedTerrainBoost{false};
@@ -1711,7 +1711,7 @@ void SyncLoadingStreamingSettings(bool burstMode, bool allowSparePoolFill) noexc
         }
     }
 
-    if (!TryAcquireSRWLockExclusive(&g_settingsSyncLock)) {
+    if (!TryAcquireSettingsSyncLock()) {
         return;
     }
     SyncApplyResult res{};
@@ -1722,7 +1722,7 @@ void SyncLoadingStreamingSettings(bool burstMode, bool allowSparePoolFill) noexc
             g_appliedBurstMode.store(desiredMode, std::memory_order_release);
         }
     }
-    ReleaseSRWLockExclusive(&g_settingsSyncLock);
+    ReleaseSettingsSyncLock();
 
     if (ok && burstMode && res.updatedAny && (res.newTexLoad != 0u || res.newMeshLoad != 0u) &&
         !g_loggedSettingsBoost.exchange(true, std::memory_order_relaxed)) {

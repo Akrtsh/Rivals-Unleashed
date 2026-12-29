@@ -18,7 +18,7 @@ namespace ru::photomode::world_detail {
 
 // Shared NFS14.exe v1.4.0.0 x64 addresses, vtables, and entity offsets.
 constexpr uintptr_t kGlobalLocalPlayerVehiclePtr  = ru::frostbite::kGlobalLocalPlayerVehicle;
-constexpr uintptr_t kGlobalVemPtr                 = 0x141D3BA10ULL; // VisualEnvironmentManager*
+constexpr uintptr_t kGlobalVemPtr                 = ru::frostbite::kGlobalVisualEnvironmentManager; // VisualEnvironmentManager*
 constexpr uintptr_t kVtClientRaceLightComp        = 0x141541170ULL;
 
 constexpr size_t   kOffCompCollectionPtr          = 0x008ULL; // Component::m_collection ([col + 0x00] = owner Entity*)

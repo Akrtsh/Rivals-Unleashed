@@ -9,6 +9,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/Time.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -45,8 +46,8 @@ constexpr uintptr_t kAddrDacReleaseDsBuffersEnd = 0x14101B2C6ULL; // .pdata sing
 constexpr uintptr_t kAddrDacSetupHrtf          = 0x14101A1E0ULL; // .pdata Root Chunk 1 (0x14101A1E0..0x14101A21A)
 
 constexpr uintptr_t kAddrDacHardwareState      = 0x141DF2314ULL; // uint32_t (0=stopped, 1=DS active, 2=null)
-constexpr uintptr_t kAddrSupportedDacModes     = 0x141DF2330ULL; // uint32_t[6]
-constexpr uintptr_t kAddrSupportedDacModeCount = 0x141DF2348ULL; // uint8_t
+constexpr uintptr_t kAddrSupportedDacModes     = ru::frostbite::kGlobalSupportedDacModes; // uint32_t[6]
+constexpr uintptr_t kAddrSupportedDacModeCount = ru::frostbite::kGlobalSupportedDacModeCount; // uint8_t
 constexpr uintptr_t kAddrAudioOutputChannels   = 0x141DF2349ULL; // uint8_t
 constexpr uintptr_t kAddrDacFadeInFlag         = 0x141DF234AULL; // uint8_t
 constexpr uintptr_t kAddrModeToChannels        = 0x1417226A8ULL; // uint8_t[7]: {1,2,4,6,8,2,2}
@@ -111,7 +112,7 @@ constexpr size_t kOffMixContextInBuf  = 0xC490ULL;
 constexpr size_t kOffMixContextOutBuf = 0xC498ULL;
 
 // Live SoundSystem -> EA::Audio::Core::System -> Dac chain (Tier 1 sample-rate check):
-constexpr uintptr_t kGlobalSoundSystemPtr = 0x141DF2BA8ULL;
+constexpr uintptr_t kGlobalSoundSystemPtr = ru::frostbite::kGlobalSoundSystem;
 constexpr uintptr_t kVtableEaDac          = 0x14172CD60ULL;
 constexpr size_t    kOffSoundSysChild1    = 0x98ULL;
 constexpr size_t    kOffSoundSysChild2    = 0x98ULL;

@@ -72,15 +72,15 @@ constexpr uint8_t kSigStage29ResampleEntry[9] = {
 // Verified Frostbite struct offsets (matched in SmaaT2xFix, DiaphragmDof, and ArOverlayFix):
 constexpr uintptr_t kOffPpDrawCtxRenderContext     = ru::frostbite::render::kOffPpDrawCtxRenderContext; // Dx11RenderContext*
 constexpr uintptr_t kOffDx11CtxD3dContext          = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
-constexpr uintptr_t kOffDx11CtxCurrentRt           = 0x0028ULL; // Dx11RenderTarget*
+constexpr uintptr_t kOffDx11CtxCurrentRt           = ru::frostbite::render::kOffDx11CtxCurrentRt; // Dx11RenderTarget*
 constexpr uintptr_t kOffDx11RtRtv0                 = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView* rtv[0]
 constexpr uintptr_t kOffDx11TextureSrv             = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView* m_srv
 constexpr uintptr_t kOffViewIndex                  = ru::frostbite::render::kOffViewIndex; // uint32_t viewIndex
-constexpr uintptr_t kOffViewWorldViewMode          = 0x0588ULL; // uint32_t worldViewMode
+constexpr uintptr_t kOffViewWorldViewMode          = ru::frostbite::render::kOffViewWorldViewMode; // uint32_t worldViewMode
 constexpr uintptr_t kOffViewInternalWidth          = ru::frostbite::render::kOffViewInternalWidth; // uint32_t W_int
 constexpr uintptr_t kOffViewInternalHeight         = ru::frostbite::render::kOffViewInternalHeight; // uint32_t H_int
-constexpr uintptr_t kOffViewOutputRenderTarget     = 0x329C0ULL; // Dx11RenderTarget*
-constexpr uintptr_t kOffViewOutputViewport         = 0x329D0ULL; // uint16_t[4] viewport
+constexpr uintptr_t kOffViewOutputRenderTarget     = ru::frostbite::render::kOffViewOutputRenderTarget; // Dx11RenderTarget*
+constexpr uintptr_t kOffViewOutputViewport         = ru::frostbite::render::kOffViewOutputViewport; // uint16_t[4] viewport
 
 constexpr uint32_t kMinTextureDim = 16U;
 constexpr uint32_t kMaxTextureDim = 16384U;

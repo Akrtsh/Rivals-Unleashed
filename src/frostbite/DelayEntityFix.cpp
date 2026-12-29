@@ -7,6 +7,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/ThreadSlotTable.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
 
@@ -65,10 +66,9 @@ constexpr uintptr_t kAddrDelayRemoveEvent              = 0x140227F10ULL;
 constexpr uintptr_t kAddrDelayRemoveEventEnd           = 0x140227F8BULL;
 constexpr uintptr_t kAddrDelayUpdaterRemove            = 0x140227E70ULL;
 constexpr uintptr_t kAddrDelayUpdaterRemoveEnd         = 0x140227F08ULL;
-constexpr uintptr_t kAddrEntityBusFireEvent            = 0x14023CEE0ULL;
 constexpr uintptr_t kAddrEntityBusFireEventEnd         = 0x14023CF31ULL;
 
-constexpr uintptr_t kGlobalDelayUpdaters               = 0x141CF1810ULL; // [0]=Client, [1]=Server
+constexpr uintptr_t kGlobalDelayUpdaters               = kGlobalClientDelayUpdater; // [0]=Client, [1]=Server
 constexpr uintptr_t kGlobalRandomDelayUpdaters         = 0x141CF1820ULL; // [0]=Client, [1]=Server
 
 constexpr size_t    kOffEntityFlags                    = 0x18ULL;

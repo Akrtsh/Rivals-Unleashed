@@ -25,10 +25,10 @@ constexpr uintptr_t kAddrMasterPatchSpeakerChunkEnd   = 0x14075C65FULL;
 constexpr uintptr_t kAddrMasterPatchSpeakerHook       = 0x14075C654ULL; // mov rcx, rbx; call [rax+0x18]; movaps xmm6, [rsp+0x30]
 constexpr uintptr_t kAddrSpeakerCountToDacMode        = 0x141A464B8ULL; // uint32_t[9]: SpeakerCount -> Dac mode
 constexpr uintptr_t kAddrSoundMasterPatchReady        = 0x141D85E89ULL; // uint8_t
-constexpr uintptr_t kAddrSupportedDacModes            = 0x141DF2330ULL; // uint32_t[6]
-constexpr uintptr_t kAddrSupportedDacModeCount        = 0x141DF2348ULL; // uint8_t
-constexpr uintptr_t kAddrSoundSystemGlobal            = 0x141DF2BA8ULL; // SoundSystem*
-constexpr uintptr_t kAddrAudioSettingsGlobal          = 0x141DF2BD0ULL; // fb::AudioSettings* (+0x6C = DacAmplitude)
+constexpr uintptr_t kAddrSupportedDacModes            = ru::frostbite::kGlobalSupportedDacModes; // uint32_t[6]
+constexpr uintptr_t kAddrSupportedDacModeCount        = ru::frostbite::kGlobalSupportedDacModeCount; // uint8_t
+constexpr uintptr_t kAddrSoundSystemGlobal            = ru::frostbite::kGlobalSoundSystem; // SoundSystem*
+constexpr uintptr_t kAddrAudioSettingsGlobal          = ru::frostbite::kGlobalAudioSettings; // fb::AudioSettings* (+0x6C = DacAmplitude)
 constexpr uint32_t  kParam_MasterPatchSpeakerCount    = 0xDD343F5DU;    // MasterPatch "SpeakerCount"
 
 constexpr uint8_t kPrologUpdateMasterPatchParams[16] = {

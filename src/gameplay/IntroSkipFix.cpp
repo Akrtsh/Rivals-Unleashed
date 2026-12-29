@@ -14,6 +14,7 @@
 
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/EngineAddresses.h"
+#include "frostbite/MainStateObserver.h"
 #include "frostbite/Types.h"
 
 #include <algorithm>
@@ -79,21 +80,6 @@ struct SplashEventConnectionView {
     uint32_t  reserved;
 };
 static_assert(sizeof(SplashEventConnectionView) == 0x20, "Wrong EventConnection stride!");
-
-// UISystem base vtable (0x141454A00) & RaceUISystem derived vtable (0x14152BB70, live *0x141D09F10)
-constexpr uintptr_t kVtableUISystem                 = 0x141454A00ULL;
-constexpr uintptr_t kExpectedUISystemSlot0          = 0x140236500ULL;
-constexpr uintptr_t kExpectedUISystemAllocSlot      = 0x140353AA0ULL; // vt[+0x1B8]
-constexpr uintptr_t kVtableSlotUISystemAlloc        = 0x141454BB8ULL;
-constexpr uintptr_t kVtableSlotUISystemUpdate       = 0x141454BF8ULL; // vt[+0x1F8]
-constexpr uintptr_t kAddrUISystemUpdate             = 0x140359FD0ULL;
-constexpr uintptr_t kAddrUISystemUpdateEnd          = 0x14035A731ULL;
-
-constexpr uintptr_t kVtableRaceUISystem             = 0x14152BB70ULL;
-constexpr uintptr_t kVtableSlotRaceUISystemAlloc    = 0x14152BD28ULL; // vt[+0x1B8]
-constexpr uintptr_t kVtableSlotRaceUISystemUpdate   = 0x14152BD68ULL; // vt[+0x1F8]
-constexpr uintptr_t kAddrRaceUISystemUpdate         = 0x1407B2540ULL; // calls 0x140359FD0 @ 0x1407B256D
-constexpr uintptr_t kAddrRaceUISystemUpdateEnd      = 0x1407B2820ULL;
 
 // ClientPlayVideoEntity primary vtable (0x141454D10)
 constexpr uintptr_t kVtableClientPlayVideo        = 0x141454D10ULL;
@@ -189,14 +175,6 @@ constexpr uint8_t kSigPlayVideoPlay[16] = {
     0x8D, 0x68, 0xC8, 0x48, 0x81, 0xEC, 0x20, 0x01,
 };
 
-constexpr uint8_t kSigUISystemUpdate[16] = {
-    0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54,
-    0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83,
-};
-constexpr uint8_t kSigRaceUISystemUpdate[16] = {
-    0x48, 0x8B, 0xC4, 0x55, 0x41, 0x56, 0x41, 0x57,
-    0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x70, 0x48,
-};
 constexpr uint8_t kSigEntityFireEvent[16] = {
     0x48, 0x83, 0xEC, 0x48, 0x48, 0xC7, 0x44, 0x24,
     0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x4D, 0x8B, 0xD8,
@@ -215,8 +193,7 @@ using FnPlayVideoOnMessage = void(__fastcall*)(void* listener, const void* messa
 using FnPlayVideoPlay      = void(__fastcall*)(void* self);
 using FnEntityFireEvent    = void(__fastcall*)(void* self, void* entityBus, const void* data, uint32_t eventId);
 using FnVideoSlotStopDone  = void(__fastcall*)(void* videoSlot, bool clearQueued);
-using FnUISystemUpdate           = void(__fastcall*)(void* uiSystem, float deltaTime);
-using FnInputCacheGetLevel       = float(__fastcall*)(void* borderInputNode, uint32_t conceptId, bool checkIgnore);
+using FnInputCacheGetLevel = float(__fastcall*)(void* borderInputNode, uint32_t conceptId, bool checkIgnore);
 
 
 
@@ -225,14 +202,11 @@ std::atomic<FnPlayVideoEvent>     g_origPlayVideoEvent{nullptr};
 std::atomic<FnPlayVideoOnDeinit>  g_origPlayVideoOnDeinit{nullptr};
 std::atomic<FnPlayVideoDtor>      g_origPlayVideoDtor{nullptr};
 std::atomic<FnPlayVideoOnMessage> g_origPlayVideoOnMessage{nullptr};
-std::atomic<FnUISystemUpdate>     g_origUISystemUpdate{nullptr};
-std::atomic<FnUISystemUpdate>     g_origRaceUISystemUpdate{nullptr};
 std::atomic<uint32_t>             g_activeIntroSkipCalls{0};
 
 constexpr uintptr_t kGlobalBorderInputNodePtr     = 0x141D037E0ULL; // read @ 0x14028B660
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_skipIntroEnabled{false};
-std::atomic<PostUiSystemUpdateCallback> g_postUiUpdateCallback{nullptr};
 
 // ============================================================================
 // Tracked FrontEnd Splash Flow State (Protected by SRWLOCK, never held across calls)
@@ -1310,29 +1284,14 @@ void PreUpdateUISystemVideoSkip(void* uiSystem, float deltaTime) {
     }
 }
 
-void RunUISystemUpdateImpl(
-    void* uiSystem,
-    float deltaTime,
-    const std::atomic<FnUISystemUpdate>& origAtom) {
+void OnPreUpdateUISystemVideoSkip(void* uiSystem, float deltaTime) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeIntroSkipCalls);
     PreUpdateUISystemVideoSkip(uiSystem, deltaTime);
-    if (const FnUISystemUpdate orig = origAtom.load(std::memory_order_acquire)) {
-        orig(uiSystem, deltaTime);
-    }
+}
+
+void OnPostUpdateUISystemVideoSkip(void* uiSystem, float /*deltaTime*/) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeIntroSkipCalls);
     StopRequestedLogoLoopIfPlaying(reinterpret_cast<uintptr_t>(uiSystem));
-    if (PostUiSystemUpdateCallback cb = g_postUiUpdateCallback.load(std::memory_order_acquire)) {
-        cb(deltaTime);
-    }
-}
-
-void __fastcall Hooked_UISystemUpdate(void* uiSystem, float deltaTime) {
-    RunUISystemUpdateImpl(uiSystem, deltaTime, g_origUISystemUpdate);
-}
-
-void __fastcall Hooked_RaceUISystemUpdate(void* uiSystem, float deltaTime) {
-    // RaceUISystem::update (0x1407B2540) invokes base UISystem::update (0x140359FD0)
-    // via a direct relative call, not via vtable 0x141454BF8, so this runs once per frame.
-    RunUISystemUpdateImpl(uiSystem, deltaTime, g_origRaceUISystemUpdate);
 }
 
 void SetSkipIntroEnabled(bool enabled) {
@@ -1366,6 +1325,12 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
         return;
     }
 
+    if (!ru::frostbite::AreUiSystemUpdateHooksInstalled()) {
+        g_hooksInstalled.store(false, std::memory_order_release);
+        log::Warn("IntroSkipFix: MainStateObserver UISystem update hooks not active; aborting hooks.");
+        return;
+    }
+
     // 1. Verify .pdata RUNTIME_FUNCTION bounds for every hooked and directly invoked function
     if (!ru::hooks::VerifyFunctionPdata(kAddrPlayVideoCreate, kAddrPlayVideoCreateEnd, "ClientPlayVideoEntity::create", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoEvent, kAddrPlayVideoEventEnd, "ClientPlayVideoEntity::event", true) ||
@@ -1374,8 +1339,6 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
         !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoDtor, kAddrPlayVideoDtorEnd, "ClientPlayVideoEntity::dtor", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoPlay, kAddrPlayVideoPlayEnd, "ClientPlayVideo::play", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrVideoSlotStopAndDone, kAddrVideoSlotStopAndDoneEnd, "VideoSlot::stopAndDone", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrUISystemUpdate, kAddrUISystemUpdateEnd, "UISystem::update", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrRaceUISystemUpdate, kAddrRaceUISystemUpdateEnd, "RaceUISystem::update", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrEntityFireEvent, kAddrEntityFireEventEnd, "Entity::fireEvent", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrInputCacheGetLevel, kAddrInputCacheGetLevelEnd, "InputCache::getLevel", true)) {
         g_hooksInstalled.store(false, std::memory_order_release);
@@ -1384,9 +1347,7 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
     }
 
     // 2. Verify memory readability for all target vtables and code prologues
-    if (!mem::IsMemoryReadable(kVtableUISystem, 0x208) ||
-        !mem::IsMemoryReadable(kVtableRaceUISystem, 0x208) ||
-        !mem::IsMemoryReadable(kVtableClientPlayVideo, 0x98) ||
+    if (!mem::IsMemoryReadable(kVtableClientPlayVideo, 0x98) ||
         !mem::IsMemoryReadable(kVtablePlayVideoListener, 0x20) ||
         !mem::IsMemoryReadable(kVtablePlayVideoCreator, 0x20) ||
         !mem::IsMemoryReadable(kAddrPlayVideoCreate, sizeof(kSigPlayVideoCreate)) ||
@@ -1396,8 +1357,6 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
         !mem::IsMemoryReadable(kAddrPlayVideoDtor, sizeof(kSigPlayVideoDtor)) ||
         !mem::IsMemoryReadable(kAddrPlayVideoPlay, sizeof(kSigPlayVideoPlay)) ||
         !mem::IsMemoryReadable(kAddrVideoSlotStopAndDone, sizeof(kSigVideoSlotStopAndDone)) ||
-        !mem::IsMemoryReadable(kAddrUISystemUpdate, sizeof(kSigUISystemUpdate)) ||
-        !mem::IsMemoryReadable(kAddrRaceUISystemUpdate, sizeof(kSigRaceUISystemUpdate)) ||
         !mem::IsMemoryReadable(kAddrEntityFireEvent, sizeof(kSigEntityFireEvent)) ||
         !mem::IsMemoryReadable(kAddrInputCacheGetLevel, sizeof(kSigInputCacheGetLevel))) {
         g_hooksInstalled.store(false, std::memory_order_release);
@@ -1405,14 +1364,8 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
         return;
     }
 
-    // 3. Verify expected vtable entries across UISystem, RaceUISystem, and ClientPlayVideoEntity
-    if (*reinterpret_cast<const uintptr_t*>(kVtableUISystem) != kExpectedUISystemSlot0 ||
-        *reinterpret_cast<const uintptr_t*>(kVtableSlotUISystemAlloc) != kExpectedUISystemAllocSlot ||
-        *reinterpret_cast<const uintptr_t*>(kVtableSlotUISystemUpdate) != kAddrUISystemUpdate ||
-        *reinterpret_cast<const uintptr_t*>(kVtableRaceUISystem) != kExpectedUISystemSlot0 ||
-        *reinterpret_cast<const uintptr_t*>(kVtableSlotRaceUISystemAlloc) != kExpectedUISystemAllocSlot ||
-        *reinterpret_cast<const uintptr_t*>(kVtableSlotRaceUISystemUpdate) != kAddrRaceUISystemUpdate ||
-        *reinterpret_cast<const uintptr_t*>(kVtableClientPlayVideo) != kExpectedPlayVideoGetType ||
+    // 3. Verify expected vtable entries across ClientPlayVideoEntity
+    if (*reinterpret_cast<const uintptr_t*>(kVtableClientPlayVideo) != kExpectedPlayVideoGetType ||
         *reinterpret_cast<const uintptr_t*>(kVtableSlotPlayVideoDtor) != kAddrPlayVideoDtor ||
         *reinterpret_cast<const uintptr_t*>(kVtableSlotPlayVideoEvent) != kAddrPlayVideoEvent ||
         *reinterpret_cast<const uintptr_t*>(kVtableSlotPlayVideoOnDeinit) != kAddrPlayVideoOnDeinit ||
@@ -1432,8 +1385,6 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
         !ru::mem::VerifyBytesEqual(kAddrPlayVideoDtor, kSigPlayVideoDtor, sizeof(kSigPlayVideoDtor)) ||
         !ru::mem::VerifyBytesEqual(kAddrPlayVideoPlay, kSigPlayVideoPlay, sizeof(kSigPlayVideoPlay)) ||
         !ru::hooks::VerifyPrologueOrChainedJmp(kAddrVideoSlotStopAndDone, kSigVideoSlotStopAndDone, sizeof(kSigVideoSlotStopAndDone), "VideoSlot::stopAndFireDone") ||
-        !ru::mem::VerifyBytesEqual(kAddrUISystemUpdate, kSigUISystemUpdate, sizeof(kSigUISystemUpdate)) ||
-        !ru::mem::VerifyBytesEqual(kAddrRaceUISystemUpdate, kSigRaceUISystemUpdate, sizeof(kSigRaceUISystemUpdate)) ||
         !ru::mem::VerifyBytesEqual(kAddrEntityFireEvent, kSigEntityFireEvent, sizeof(kSigEntityFireEvent)) ||
         !ru::hooks::VerifyPrologueOrChainedJmp(kAddrInputCacheGetLevel, kSigInputCacheGetLevel, sizeof(kSigInputCacheGetLevel), "InputCache::getLevel")) {
         g_hooksInstalled.store(false, std::memory_order_release);
@@ -1447,17 +1398,13 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
     void* origOnDeinit     = nullptr;
     void* origDtor         = nullptr;
     void* origOnMsg        = nullptr;
-    void* origUiUpdate     = nullptr;
-    void* origRaceUiUpdate = nullptr;
 
-    const ru::hooks::VtablePatchSpec specs[7] = {
+    const ru::hooks::VtablePatchSpec specs[5] = {
         {kVtableSlotPlayVideoCreate,    kAddrPlayVideoCreate,    reinterpret_cast<void*>(&Hooked_PlayVideoCreate),    &origCreate,       "ClientPlayVideoEntity::create"},
         {kVtableSlotPlayVideoEvent,     kAddrPlayVideoEvent,     reinterpret_cast<void*>(&Hooked_PlayVideoEvent),     &origEvent,        "ClientPlayVideoEntity::event"},
         {kVtableSlotPlayVideoOnDeinit,  kAddrPlayVideoOnDeinit,  reinterpret_cast<void*>(&Hooked_PlayVideoOnDeinit),  &origOnDeinit,     "ClientPlayVideoEntity::onDeinit"},
         {kVtableSlotPlayVideoDtor,      kAddrPlayVideoDtor,      reinterpret_cast<void*>(&Hooked_PlayVideoDtor),      &origDtor,         "ClientPlayVideoEntity::dtor"},
         {kVtableSlotPlayVideoOnMessage, kAddrPlayVideoOnMessage, reinterpret_cast<void*>(&Hooked_PlayVideoOnMessage), &origOnMsg,        "ClientPlayVideoEntity::onMessage"},
-        {kVtableSlotUISystemUpdate,     kAddrUISystemUpdate,     reinterpret_cast<void*>(&Hooked_UISystemUpdate),     &origUiUpdate,     "UISystem::update"},
-        {kVtableSlotRaceUISystemUpdate, kAddrRaceUISystemUpdate, reinterpret_cast<void*>(&Hooked_RaceUISystemUpdate), &origRaceUiUpdate, "RaceUISystem::update"},
     };
 
     // Pre-populate original pointers before publishing vtable entries so concurrent calls never see nullptr
@@ -1466,8 +1413,6 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
     g_origPlayVideoOnDeinit.store(reinterpret_cast<FnPlayVideoOnDeinit>(kAddrPlayVideoOnDeinit), std::memory_order_release);
     g_origPlayVideoDtor.store(reinterpret_cast<FnPlayVideoDtor>(kAddrPlayVideoDtor), std::memory_order_release);
     g_origPlayVideoOnMessage.store(reinterpret_cast<FnPlayVideoOnMessage>(kAddrPlayVideoOnMessage), std::memory_order_release);
-    g_origUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(kAddrUISystemUpdate), std::memory_order_release);
-    g_origRaceUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(kAddrRaceUISystemUpdate), std::memory_order_release);
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeIntroSkipCalls, 200);
@@ -1479,8 +1424,6 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
         g_origPlayVideoOnDeinit.store(nullptr, std::memory_order_release);
         g_origPlayVideoDtor.store(nullptr, std::memory_order_release);
         g_origPlayVideoOnMessage.store(nullptr, std::memory_order_release);
-        g_origUISystemUpdate.store(nullptr, std::memory_order_release);
-        g_origRaceUISystemUpdate.store(nullptr, std::memory_order_release);
         g_hooksInstalled.store(false, std::memory_order_release);
         return;
     }
@@ -1491,22 +1434,13 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
     if (origOnDeinit)     g_origPlayVideoOnDeinit.store(reinterpret_cast<FnPlayVideoOnDeinit>(origOnDeinit), std::memory_order_release);
     if (origDtor)         g_origPlayVideoDtor.store(reinterpret_cast<FnPlayVideoDtor>(origDtor), std::memory_order_release);
     if (origOnMsg)        g_origPlayVideoOnMessage.store(reinterpret_cast<FnPlayVideoOnMessage>(origOnMsg), std::memory_order_release);
-    if (origUiUpdate)     g_origUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(origUiUpdate), std::memory_order_release);
-    if (origRaceUiUpdate) g_origRaceUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(origRaceUiUpdate), std::memory_order_release);
 
+    ru::frostbite::RegisterUiSystemPreUpdateCallback(&OnPreUpdateUISystemVideoSkip);
+    ru::frostbite::RegisterUiSystemPostUpdateCallback(&OnPostUpdateUISystemVideoSkip);
     frostbite::RegisterPreInstantiateCallback(&OnPreInstantiateBootflowBlueprint);
     frostbite::InstallBlueprintPatcher();
 
     log::Debug("IntroSkipFix: Installed startup intro hooks (SkipIntro=%d).", skipIntro ? 1 : 0);
 }
-
-void SetPostUISystemUpdateCallback(PostUiSystemUpdateCallback callback) noexcept {
-    g_postUiUpdateCallback.store(callback, std::memory_order_release);
-}
-
-bool AreUISystemUpdateHooksInstalled() noexcept {
-    return g_hooksInstalled.load(std::memory_order_acquire);
-}
-
 
 } // namespace ru::gameplay

@@ -47,4 +47,9 @@ uint32_t GetTerrainVtSlotWaitFrames() noexcept;
 void SetTerrainVtSlotWaitFrames(uint32_t waitFrames) noexcept;
 void ClampVisualTerrainSettings(uint8_t* bytes, uint32_t waitFrames, const char* sourceTag);
 
+// Shared settings-sync lock helpers so EngineLoadingOpt serializes streaming-container mutations
+// against EngineSettings without maintaining a separate lock.
+bool TryAcquireSettingsSyncLock() noexcept;
+void ReleaseSettingsSyncLock() noexcept;
+
 } // namespace ru::frostbite

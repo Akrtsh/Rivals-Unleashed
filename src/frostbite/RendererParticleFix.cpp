@@ -9,6 +9,7 @@
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "core/Time.h"
+#include "frostbite/EngineAddresses.h"
 
 #include <windows.h>
 
@@ -345,7 +346,7 @@ constexpr uintptr_t kAddrDecalUnlockExcl          = 0x140131460ULL;
 constexpr uintptr_t kAddrDecalUnlockExclEnd       = 0x140131482ULL;
 constexpr uintptr_t kAddrDecalBucketDtor          = 0x14059A870ULL;
 constexpr uintptr_t kAddrDecalBucketDtorEnd       = 0x14059A97FULL;
-constexpr uintptr_t kAddrDecalArenaFree           = 0x140146AD0ULL;
+constexpr uintptr_t kAddrDecalArenaFree           = kAddrMemoryArenaFree;
 std::atomic<bool> g_installed{false};
 constexpr uint8_t   kSigDecalFlushProlog[16]      = {
     0x41, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7,

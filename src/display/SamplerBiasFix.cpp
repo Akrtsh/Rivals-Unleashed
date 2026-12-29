@@ -9,6 +9,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "frostbite/EngineAddresses.h"
+#include "frostbite/RendererLayout.h"
 
 #include <windows.h>
 
@@ -63,7 +64,7 @@ constexpr size_t kOffDxShaderContextView           = 0x9F8ULL;
 constexpr size_t kOffDispatchViewMipBias           = 0x38ULL;
 constexpr size_t kOffReflectionSamplerTier         = 0x18ULL;
 
-constexpr size_t kOffSettingsMipmapBias            = 0x34ULL;
+constexpr size_t kOffSettingsMipmapBias            = ru::frostbite::render::kOffShaderSysMipmapBias;
 constexpr size_t kOffSettingsForceMaxAnisotropy    = 0x38ULL;
 constexpr size_t kOffSettingsMaxAnisotropyLow      = 0x3CULL;
 constexpr size_t kOffSettingsMaxAnisotropyMedium   = 0x40ULL;

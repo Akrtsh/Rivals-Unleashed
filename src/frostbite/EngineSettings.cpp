@@ -260,7 +260,23 @@ float g_lastPushedJitterRatio    = 1.0f;
 bool  g_lastPushedFidelityFxBias = false;
 bool  g_hasPushedBiasMode        = false;
 
-constexpr size_t kCachedContainerSlotCount = 12u;
+enum class SettingsSlot : size_t {
+    GameTime = 0u,
+    Client,
+    Ant,
+    Window,
+    DxDisplay,
+    GameRender,
+    WorldRender,
+    GlobalPostProcess,
+    VisualTerrain,
+    TerrainStreaming,
+    Audio,
+    MeshStreaming,
+    Count,
+};
+
+constexpr size_t kCachedContainerSlotCount = static_cast<size_t>(SettingsSlot::Count);
 std::atomic<uintptr_t> g_cachedSettingsMgr{0};
 std::atomic<uintptr_t> g_cachedContainerPtrs[kCachedContainerSlotCount]{};
 std::atomic<uintptr_t> g_cachedContainerVfts[kCachedContainerSlotCount]{};
@@ -2043,8 +2059,8 @@ void SyncResolutionScaleContainersOnly() {
         const fb::ClassInfo* ci;
     };
     const ResTarget targets[] = {
-        {5u, g_settingsMeta.ciGameRenderSettings},
-        {6u, g_settingsMeta.ciWorldRenderSettings},
+        {static_cast<size_t>(SettingsSlot::GameRender),  g_settingsMeta.ciGameRenderSettings},
+        {static_cast<size_t>(SettingsSlot::WorldRender), g_settingsMeta.ciWorldRenderSettings},
     };
     for (const ResTarget& t : targets) {
         if (!t.ci) {
@@ -2267,6 +2283,14 @@ void ClampVisualTerrainSettings(uint8_t* bytes, uint32_t waitFrames, const char*
     EnsureSettingsMetadataResolved();
     ru::SrwExclusiveLock lock(g_settingsSyncLock);
     ClampVisualTerrainSettingsLocked(bytes, waitFrames, sourceTag);
+}
+
+bool TryAcquireSettingsSyncLock() noexcept {
+    return TryAcquireSRWLockExclusive(&g_settingsSyncLock) != 0;
+}
+
+void ReleaseSettingsSyncLock() noexcept {
+    ReleaseSRWLockExclusive(&g_settingsSyncLock);
 }
 
 } // namespace ru::frostbite
