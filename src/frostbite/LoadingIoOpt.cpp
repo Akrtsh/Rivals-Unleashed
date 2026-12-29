@@ -92,7 +92,6 @@ static_assert(std::atomic<DWORD>::is_always_lock_free);
 static_assert(std::is_trivially_destructible_v<ThreadPollSlot>);
 
 ru::ThreadSlotTable<ThreadPollSlot, 8u> g_pollSlots{};
-std::atomic<uint32_t>                   g_pollSlotVictimCursor{0u};
 
 bool IsVerifiedSyncBundlePollCaller(uintptr_t retAddr) noexcept {
     const uint16_t mask = g_verifiedPollSiteMask.load(std::memory_order_relaxed);
@@ -108,13 +107,8 @@ bool IsVerifiedSyncBundlePollCaller(uintptr_t retAddr) noexcept {
 }
 
 uint32_t NextSyncPollCountForCurrentThread() noexcept {
-    const DWORD tid = GetCurrentThreadId();
-    if (ThreadPollSlot* slot = g_pollSlots.Acquire(tid)) {
-        return slot->count.fetch_add(1U, std::memory_order_relaxed) + 1U;
-    }
-    const size_t victimIdx = static_cast<size_t>(g_pollSlotVictimCursor.fetch_add(1U, std::memory_order_relaxed)) & 7ULL;
-    g_pollSlots[victimIdx].tid.store(tid, std::memory_order_release);
-    return g_pollSlots[victimIdx].count.fetch_add(1U, std::memory_order_relaxed) + 1U;
+    ThreadPollSlot* slot = g_pollSlots.AcquireCurrentOrVictim();
+    return slot ? (slot->count.fetch_add(1U, std::memory_order_relaxed) + 1U) : 1U;
 }
 
 void __fastcall Hooked_ThreadSleep(uint32_t milliseconds) {

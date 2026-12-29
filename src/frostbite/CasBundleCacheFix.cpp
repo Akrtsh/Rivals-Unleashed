@@ -210,17 +210,22 @@ ru::NoDestruct<SafetyHookInline> g_subStreamCtor1Hook{};
 ru::NoDestruct<SafetyHookInline> g_subStreamCtor2Hook{};
 ru::NoDestruct<SafetyHookInline> g_subStreamDtorHook{};
 
-std::atomic<FnSubStreamRead>    g_origSubStreamRead{nullptr};
-std::atomic<FnSubStreamGetRem>  g_origSubStreamGetRem{nullptr};
-std::atomic<FnSubStreamSkip>    g_origSubStreamSkip{nullptr};
-std::atomic<FnSubStreamSetPos>  g_origSubStreamSetPos{nullptr};
-std::atomic<FnSubStreamGetPos>  g_origSubStreamGetPos{nullptr};
-std::atomic<FnNativeFileDtor>   g_origNativeFileDtor{nullptr};
-std::atomic<FnNativeFileRead>   g_origNativeFileRead{nullptr};
-std::atomic<FnNativeFileSkip>   g_origNativeFileSkip{nullptr};
-std::atomic<FnNativeFileSetPos> g_origNativeFileSetPos{nullptr};
-std::atomic<FnNativeFileGetPos> g_origNativeFileGetPos{nullptr};
+std::atomic<void*> g_origSubStreamRead{nullptr};
+std::atomic<void*> g_origSubStreamGetRem{nullptr};
+std::atomic<void*> g_origSubStreamSkip{nullptr};
+std::atomic<void*> g_origSubStreamSetPos{nullptr};
+std::atomic<void*> g_origSubStreamGetPos{nullptr};
+std::atomic<void*> g_origNativeFileDtor{nullptr};
+std::atomic<void*> g_origNativeFileRead{nullptr};
+std::atomic<void*> g_origNativeFileSkip{nullptr};
+std::atomic<void*> g_origNativeFileSetPos{nullptr};
+std::atomic<void*> g_origNativeFileGetPos{nullptr};
 std::atomic<FnPrefetchVirtualMemory> g_prefetchVirtualMemory{nullptr};
+
+template <typename Fn>
+Fn LoadOrig(const std::atomic<void*>& atom) noexcept {
+    return reinterpret_cast<Fn>(atom.load(std::memory_order_acquire));
+}
 
 std::atomic<uint32_t> g_activeCasCalls{0u};
 std::atomic<uint32_t> g_deferredEvictCount{0u};
@@ -264,20 +269,14 @@ static_assert(std::is_trivially_destructible_v<SubStreamTlsSlot>);
 ru::ThreadSlotTable<SubStreamTlsSlot, kMaxSubStreamTlsSlots> g_subStreamTlsSlots{};
 
 SubStreamTlsSlot* FindSubStreamTlsSlot() noexcept {
-    return g_subStreamTlsSlots.Find(GetCurrentThreadId());
+    return g_subStreamTlsSlots.FindCurrent();
 }
 
 SubStreamTlsSlot* AcquireSubStreamTlsSlot() noexcept {
-    const DWORD tid = GetCurrentThreadId();
-    if (tid == 0u) {
-        return nullptr;
+    if (SubStreamTlsSlot* existing = g_subStreamTlsSlots.FindCurrent()) {
+        return existing;
     }
-    if (g_subStreamTlsSlots.HasActiveSlots()) {
-        if (SubStreamTlsSlot* existing = g_subStreamTlsSlots.Find(tid)) {
-            return existing;
-        }
-    }
-    SubStreamTlsSlot* slot = g_subStreamTlsSlots.Acquire(tid);
+    SubStreamTlsSlot* slot = g_subStreamTlsSlots.AcquireCurrent();
     if (slot != nullptr) {
         slot->inSubStreamCtorDepth = 0u;
         slot->suppressedNativeObj  = nullptr;
@@ -1143,7 +1142,7 @@ int32_t __fastcall hkSubStreamRead(void* subSelf, void* dst, uint64_t count) {
         return static_cast<int32_t>(err);
     }
 
-    if (const FnSubStreamRead orig = g_origSubStreamRead.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrig<FnSubStreamRead>(g_origSubStreamRead)) {
         return orig(subSelf, dst, count);
     }
     return -1;
@@ -1173,7 +1172,7 @@ int64_t __fastcall hkSubStreamGetRem(void* subSelf) {
         return static_cast<int64_t>((subSize > pos) ? (subSize - pos) : 0ULL);
     }
 
-    if (const FnSubStreamGetRem orig = g_origSubStreamGetRem.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrig<FnSubStreamGetRem>(g_origSubStreamGetRem)) {
         return orig(subSelf);
     }
     return 0;
@@ -1227,7 +1226,7 @@ void __fastcall hkSubStreamSkip(void* subSelf, int64_t delta) {
         }
     }
 
-    if (const FnSubStreamSkip orig = g_origSubStreamSkip.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrig<FnSubStreamSkip>(g_origSubStreamSkip)) {
         orig(subSelf, delta);
     }
 }
@@ -1266,7 +1265,7 @@ void __fastcall hkSubStreamSetPos(void* subSelf, uint64_t newPos) {
         }
     }
 
-    if (const FnSubStreamSetPos orig = g_origSubStreamSetPos.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrig<FnSubStreamSetPos>(g_origSubStreamSetPos)) {
         orig(subSelf, newPos);
     }
 }
@@ -1291,7 +1290,7 @@ int64_t __fastcall hkSubStreamGetPos(void* subSelf) {
         return static_cast<int64_t>(pos);
     }
 
-    if (const FnSubStreamGetPos orig = g_origSubStreamGetPos.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrig<FnSubStreamGetPos>(g_origSubStreamGetPos)) {
         return orig(subSelf);
     }
     return 0;
@@ -1310,7 +1309,7 @@ void* __fastcall hkNativeFileDtor(void* self, uint32_t deleteFlags) {
         }
     }
 
-    if (const FnNativeFileDtor orig = g_origNativeFileDtor.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrig<FnNativeFileDtor>(g_origNativeFileDtor)) {
         return orig(self, deleteFlags);
     }
     return self;
@@ -1335,7 +1334,7 @@ uint32_t __fastcall hkNativeFileRead(void* self, void* dst, uint64_t count) {
         return err;
     }
 
-    if (const FnNativeFileRead orig = g_origNativeFileRead.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrig<FnNativeFileRead>(g_origNativeFileRead)) {
         return orig(self, dst, count);
     }
     return ERROR_READ_FAULT;
@@ -1353,7 +1352,7 @@ void __fastcall hkNativeFileSkip(void* self, int64_t delta) {
         return;
     }
 
-    if (const FnNativeFileSkip orig = g_origNativeFileSkip.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrig<FnNativeFileSkip>(g_origNativeFileSkip)) {
         orig(self, delta);
     }
 }
@@ -1373,7 +1372,7 @@ int64_t __fastcall hkNativeFileSetPos(void* self, int64_t pos) {
         return size - pos;
     }
 
-    if (const FnNativeFileSetPos orig = g_origNativeFileSetPos.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrig<FnNativeFileSetPos>(g_origNativeFileSetPos)) {
         return orig(self, pos);
     }
     return 0;
@@ -1388,7 +1387,7 @@ int64_t __fastcall hkNativeFileGetPos(void* self) {
         return size - rem;
     }
 
-    if (const FnNativeFileGetPos orig = g_origNativeFileGetPos.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrig<FnNativeFileGetPos>(g_origNativeFileGetPos)) {
         return orig(self);
     }
     return 0;
@@ -1421,44 +1420,6 @@ void InstallCasBundleCacheFix() {
         0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x12, 0x49, 0x8B, 0xD8,
     };
 
-    uintptr_t vtSubRead   = 0;
-    uintptr_t vtSubGetRem = 0;
-    uintptr_t vtSubSkip   = 0;
-    uintptr_t vtSubSetPos = 0;
-    uintptr_t vtSubGetPos = 0;
-    if (!ru::seh::SafeReadPtr(kAddrSubStreamVtReadSlot, vtSubRead) || vtSubRead != kExpectedSubStreamRead ||
-        !ru::seh::SafeReadPtr(kAddrSubStreamVtGetRemSlot, vtSubGetRem) || vtSubGetRem != kExpectedSubStreamGetRem ||
-        !ru::seh::SafeReadPtr(kAddrSubStreamVtSkipSlot, vtSubSkip) || vtSubSkip != kExpectedSubStreamSkip ||
-        !ru::seh::SafeReadPtr(kAddrSubStreamVtSetPosSlot, vtSubSetPos) || vtSubSetPos != kExpectedSubStreamSetPos ||
-        !ru::seh::SafeReadPtr(kAddrSubStreamVtGetPosSlot, vtSubGetPos) || vtSubGetPos != kExpectedSubStreamGetPos) {
-        log::Warn("CasBundleCacheFix: SubStream vtable mismatch (read=0x%llX, rem=0x%llX, skip=0x%llX, set=0x%llX, get=0x%llX); hooks not installed.",
-                  static_cast<unsigned long long>(vtSubRead),
-                  static_cast<unsigned long long>(vtSubGetRem),
-                  static_cast<unsigned long long>(vtSubSkip),
-                  static_cast<unsigned long long>(vtSubSetPos),
-                  static_cast<unsigned long long>(vtSubGetPos));
-        return;
-    }
-
-    uintptr_t vtNatDtor   = 0;
-    uintptr_t vtNatRead   = 0;
-    uintptr_t vtNatSkip   = 0;
-    uintptr_t vtNatSetPos = 0;
-    uintptr_t vtNatGetPos = 0;
-    if (!ru::seh::SafeReadPtr(kAddrNativeFileVtDtorSlot, vtNatDtor) || vtNatDtor != kExpectedNativeFileDtor ||
-        !ru::seh::SafeReadPtr(kAddrNativeFileVtReadSlot, vtNatRead) || vtNatRead != kExpectedNativeFileRead ||
-        !ru::seh::SafeReadPtr(kAddrNativeFileVtSkipSlot, vtNatSkip) || vtNatSkip != kExpectedNativeFileSkip ||
-        !ru::seh::SafeReadPtr(kAddrNativeFileVtSetPosSlot, vtNatSetPos) || vtNatSetPos != kExpectedNativeFileSetPos ||
-        !ru::seh::SafeReadPtr(kAddrNativeFileVtGetPosSlot, vtNatGetPos) || vtNatGetPos != kExpectedNativeFileGetPos) {
-        log::Warn("CasBundleCacheFix: NativeFile vtable mismatch (dtor=0x%llX, read=0x%llX, skip=0x%llX, set=0x%llX, get=0x%llX); hooks not installed.",
-                  static_cast<unsigned long long>(vtNatDtor),
-                  static_cast<unsigned long long>(vtNatRead),
-                  static_cast<unsigned long long>(vtNatSkip),
-                  static_cast<unsigned long long>(vtNatSetPos),
-                  static_cast<unsigned long long>(vtNatGetPos));
-        return;
-    }
-
     if (!ru::hooks::VerifyFunctionPdata(kAddrGetOrSynthesize, kAddrGetOrSynthesizeEnd, "CasBundleCache::getOrSynthesizeBundle", true)) {
         return;
     }
@@ -1476,44 +1437,20 @@ void InstallCasBundleCacheFix() {
             std::memory_order_release);
     }
 
-    // Pre-populate original function pointers before publishing vtable detours so concurrent
-    // streaming threads never observe nullptr in the window between InterlockedExchangePointer and store.
-    void* origSubRead   = reinterpret_cast<void*>(kExpectedSubStreamRead);
-    void* origSubGetRem = reinterpret_cast<void*>(kExpectedSubStreamGetRem);
-    void* origSubSkip   = reinterpret_cast<void*>(kExpectedSubStreamSkip);
-    void* origSubSetPos = reinterpret_cast<void*>(kExpectedSubStreamSetPos);
-    void* origSubGetPos = reinterpret_cast<void*>(kExpectedSubStreamGetPos);
-    void* origNatDtor   = reinterpret_cast<void*>(kExpectedNativeFileDtor);
-    void* origNatRead   = reinterpret_cast<void*>(kExpectedNativeFileRead);
-    void* origNatSkip   = reinterpret_cast<void*>(kExpectedNativeFileSkip);
-    void* origNatSetPos = reinterpret_cast<void*>(kExpectedNativeFileSetPos);
-    void* origNatGetPos = reinterpret_cast<void*>(kExpectedNativeFileGetPos);
-
-    g_origSubStreamRead.store(reinterpret_cast<FnSubStreamRead>(origSubRead), std::memory_order_release);
-    g_origSubStreamGetRem.store(reinterpret_cast<FnSubStreamGetRem>(origSubGetRem), std::memory_order_release);
-    g_origSubStreamSkip.store(reinterpret_cast<FnSubStreamSkip>(origSubSkip), std::memory_order_release);
-    g_origSubStreamSetPos.store(reinterpret_cast<FnSubStreamSetPos>(origSubSetPos), std::memory_order_release);
-    g_origSubStreamGetPos.store(reinterpret_cast<FnSubStreamGetPos>(origSubGetPos), std::memory_order_release);
-    g_origNativeFileDtor.store(reinterpret_cast<FnNativeFileDtor>(origNatDtor), std::memory_order_release);
-    g_origNativeFileRead.store(reinterpret_cast<FnNativeFileRead>(origNatRead), std::memory_order_release);
-    g_origNativeFileSkip.store(reinterpret_cast<FnNativeFileSkip>(origNatSkip), std::memory_order_release);
-    g_origNativeFileSetPos.store(reinterpret_cast<FnNativeFileSetPos>(origNatSetPos), std::memory_order_release);
-    g_origNativeFileGetPos.store(reinterpret_cast<FnNativeFileGetPos>(origNatGetPos), std::memory_order_release);
-
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeCasCalls, 200);
 
     const ru::hooks::VtablePatchSpec kVtablePatches[] = {
-        { kAddrSubStreamVtReadSlot,    0, reinterpret_cast<void*>(&hkSubStreamRead),     &origSubRead,   "SubStream::read" },
-        { kAddrSubStreamVtGetRemSlot,  0, reinterpret_cast<void*>(&hkSubStreamGetRem),   &origSubGetRem, "SubStream::getRemaining" },
-        { kAddrSubStreamVtSkipSlot,    0, reinterpret_cast<void*>(&hkSubStreamSkip),     &origSubSkip,   "SubStream::skip" },
-        { kAddrSubStreamVtSetPosSlot,  0, reinterpret_cast<void*>(&hkSubStreamSetPos),   &origSubSetPos, "SubStream::setPosition" },
-        { kAddrSubStreamVtGetPosSlot,  0, reinterpret_cast<void*>(&hkSubStreamGetPos),   &origSubGetPos, "SubStream::getPosition" },
-        { kAddrNativeFileVtDtorSlot,   0, reinterpret_cast<void*>(&hkNativeFileDtor),    &origNatDtor,   "NativeFile::dtor" },
-        { kAddrNativeFileVtReadSlot,   0, reinterpret_cast<void*>(&hkNativeFileRead),    &origNatRead,   "NativeFile::read" },
-        { kAddrNativeFileVtSkipSlot,   0, reinterpret_cast<void*>(&hkNativeFileSkip),    &origNatSkip,   "NativeFile::skip" },
-        { kAddrNativeFileVtSetPosSlot, 0, reinterpret_cast<void*>(&hkNativeFileSetPos),  &origNatSetPos, "NativeFile::setPosition" },
-        { kAddrNativeFileVtGetPosSlot, 0, reinterpret_cast<void*>(&hkNativeFileGetPos),  &origNatGetPos, "NativeFile::getPosition" },
+        { kAddrSubStreamVtReadSlot,    kExpectedSubStreamRead,    reinterpret_cast<void*>(&hkSubStreamRead),    nullptr, "SubStream::read",         &g_origSubStreamRead },
+        { kAddrSubStreamVtGetRemSlot,  kExpectedSubStreamGetRem,  reinterpret_cast<void*>(&hkSubStreamGetRem),  nullptr, "SubStream::getRemaining", &g_origSubStreamGetRem },
+        { kAddrSubStreamVtSkipSlot,    kExpectedSubStreamSkip,    reinterpret_cast<void*>(&hkSubStreamSkip),    nullptr, "SubStream::skip",         &g_origSubStreamSkip },
+        { kAddrSubStreamVtSetPosSlot,  kExpectedSubStreamSetPos,  reinterpret_cast<void*>(&hkSubStreamSetPos),  nullptr, "SubStream::setPosition",  &g_origSubStreamSetPos },
+        { kAddrSubStreamVtGetPosSlot,  kExpectedSubStreamGetPos,  reinterpret_cast<void*>(&hkSubStreamGetPos),  nullptr, "SubStream::getPosition",  &g_origSubStreamGetPos },
+        { kAddrNativeFileVtDtorSlot,   kExpectedNativeFileDtor,   reinterpret_cast<void*>(&hkNativeFileDtor),   nullptr, "NativeFile::dtor",        &g_origNativeFileDtor },
+        { kAddrNativeFileVtReadSlot,   kExpectedNativeFileRead,   reinterpret_cast<void*>(&hkNativeFileRead),   nullptr, "NativeFile::read",        &g_origNativeFileRead },
+        { kAddrNativeFileVtSkipSlot,   kExpectedNativeFileSkip,   reinterpret_cast<void*>(&hkNativeFileSkip),   nullptr, "NativeFile::skip",        &g_origNativeFileSkip },
+        { kAddrNativeFileVtSetPosSlot, kExpectedNativeFileSetPos, reinterpret_cast<void*>(&hkNativeFileSetPos), nullptr, "NativeFile::setPosition", &g_origNativeFileSetPos },
+        { kAddrNativeFileVtGetPosSlot, kExpectedNativeFileGetPos, reinterpret_cast<void*>(&hkNativeFileGetPos), nullptr, "NativeFile::getPosition", &g_origNativeFileGetPos },
     };
     const ru::hooks::InlineHookSpec kInlineHooks[] = {
         { &g_subStreamCtor1Hook, kAddrSubStreamCtor1,      kAddrSubStreamCtor1End,      kSigSubStreamCtor, sizeof(kSigSubStreamCtor), reinterpret_cast<void*>(&hkSubStreamCtor1),         "SubStream::ctor1",             true },
@@ -1532,52 +1469,10 @@ void InstallCasBundleCacheFix() {
 
     if (ok) {
         tx.Commit();
-        if (origSubRead != nullptr) {
-            g_origSubStreamRead.store(reinterpret_cast<FnSubStreamRead>(origSubRead), std::memory_order_release);
-        }
-        if (origSubGetRem != nullptr) {
-            g_origSubStreamGetRem.store(reinterpret_cast<FnSubStreamGetRem>(origSubGetRem), std::memory_order_release);
-        }
-        if (origSubSkip != nullptr) {
-            g_origSubStreamSkip.store(reinterpret_cast<FnSubStreamSkip>(origSubSkip), std::memory_order_release);
-        }
-        if (origSubSetPos != nullptr) {
-            g_origSubStreamSetPos.store(reinterpret_cast<FnSubStreamSetPos>(origSubSetPos), std::memory_order_release);
-        }
-        if (origSubGetPos != nullptr) {
-            g_origSubStreamGetPos.store(reinterpret_cast<FnSubStreamGetPos>(origSubGetPos), std::memory_order_release);
-        }
-        if (origNatDtor != nullptr) {
-            g_origNativeFileDtor.store(reinterpret_cast<FnNativeFileDtor>(origNatDtor), std::memory_order_release);
-        }
-        if (origNatRead != nullptr) {
-            g_origNativeFileRead.store(reinterpret_cast<FnNativeFileRead>(origNatRead), std::memory_order_release);
-        }
-        if (origNatSkip != nullptr) {
-            g_origNativeFileSkip.store(reinterpret_cast<FnNativeFileSkip>(origNatSkip), std::memory_order_release);
-        }
-        if (origNatSetPos != nullptr) {
-            g_origNativeFileSetPos.store(reinterpret_cast<FnNativeFileSetPos>(origNatSetPos), std::memory_order_release);
-        }
-        if (origNatGetPos != nullptr) {
-            g_origNativeFileGetPos.store(reinterpret_cast<FnNativeFileGetPos>(origNatGetPos), std::memory_order_release);
-        }
         log::Debug("CasBundleCacheFix: armed (refcounted CAS eviction deferral + isolated SubStream/NativeFile offset I/O + mapped read-only archive views%s).",
                   g_prefetchVirtualMemory.load(std::memory_order_acquire) != nullptr ? " + PrefetchVirtualMemory" : "");
     } else {
         tx.Rollback();
-        if (g_activeCasCalls.load(std::memory_order_acquire) == 0u) {
-            g_origSubStreamRead.store(nullptr, std::memory_order_release);
-            g_origSubStreamGetRem.store(nullptr, std::memory_order_release);
-            g_origSubStreamSkip.store(nullptr, std::memory_order_release);
-            g_origSubStreamSetPos.store(nullptr, std::memory_order_release);
-            g_origSubStreamGetPos.store(nullptr, std::memory_order_release);
-            g_origNativeFileDtor.store(nullptr, std::memory_order_release);
-            g_origNativeFileRead.store(nullptr, std::memory_order_release);
-            g_origNativeFileSkip.store(nullptr, std::memory_order_release);
-            g_origNativeFileSetPos.store(nullptr, std::memory_order_release);
-            g_origNativeFileGetPos.store(nullptr, std::memory_order_release);
-        }
         log::Warn("CasBundleCacheFix: verification or hook install failed; rolled back.");
     }
 }

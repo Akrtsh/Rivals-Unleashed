@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/BlueprintPatcher.h"
 
+#include "core/CallbackList.h"
 #include "core/HookTransaction.h"
 #include "core/Locks.h"
 #include "core/Logger.h"
@@ -208,21 +209,10 @@ static_assert(std::atomic<DWORD>::is_always_lock_free);
 static_assert(std::is_trivially_destructible_v<ThreadEntityBusCacheBank>);
 ru::ThreadSlotTable<ThreadEntityBusCacheBank, 64> g_entityBusCacheBanks{};
 std::atomic<uint64_t>    g_entityBusCacheEpoch{1};
-std::atomic<uint32_t>    g_entityBusVictimCursor{0};
 
 ThreadEntityBusCacheBank* AcquireThreadEntityBusCacheBank() noexcept {
-    const DWORD tid = GetCurrentThreadId();
-    if (tid == 0) {
-        return nullptr;
-    }
-    if (ThreadEntityBusCacheBank* bank = g_entityBusCacheBanks.Acquire(tid)) {
-        return bank;
-    }
     // Reuse banks round-robin past 64 threads; TryAcquireSRWLockExclusive protects bank.entries.
-    const uint32_t victimIdx = g_entityBusVictimCursor.fetch_add(1U, std::memory_order_relaxed) & 63U;
-    ThreadEntityBusCacheBank& victim = g_entityBusCacheBanks[victimIdx];
-    victim.tid.store(tid, std::memory_order_release);
-    return &victim;
+    return g_entityBusCacheBanks.AcquireCurrentOrVictim();
 }
 
 // Persistent mid-hooks kept alive for process lifetime (NoDestruct skips ExitProcess CRT teardown).
@@ -238,10 +228,7 @@ std::atomic<bool> g_installed{false};
 std::atomic<bool> g_hooksInstalled{false};
 SRWLOCK g_installHooksLock = SRWLOCK_INIT;
 
-constexpr size_t kMaxPreInstantiateCallbacks = 8;
-SRWLOCK g_callbackRegLock = SRWLOCK_INIT;
-std::atomic<PreInstantiateBlueprintCallback> g_preInstantiateCallbacks[kMaxPreInstantiateCallbacks]{};
-std::atomic<size_t> g_preInstantiateCallbackCount{0};
+ru::CallbackList<PreInstantiateBlueprintCallback, 8> g_preInstantiateCallbacks{"BlueprintPatcher::PreInstantiate"};
 
 // ============================================================================
 // Zero-Syscall User-Mode SEH Memory Readers (Replaces hot-path VirtualQuery)
@@ -266,20 +253,7 @@ __forceinline bool IsPlausibleInstanceAddr(uintptr_t addr) noexcept {
 }
 
 bool SafeTouchSpanSeh(uintptr_t addr, size_t byteLen) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr) || byteLen == 0 || addr > ru::seh::kMaxUserAddr - byteLen) {
-        return false;
-    }
-    __try {
-        const auto* p = reinterpret_cast<const volatile uint8_t*>(addr);
-        (void)p[0];
-        for (size_t off = 4096; off < byteLen; off += 4096) {
-            (void)p[off];
-        }
-        (void)p[byteLen - 1];
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
-        return false;
-    }
+    return ru::seh::SafeTouchSpan(addr, byteLen, &g_memFault);
 }
 
 bool SafeReadEntityBusSlotsSeh(uintptr_t busAddr, uintptr_t (&outSlots)[10]) noexcept {
@@ -344,18 +318,20 @@ bool SafeReadAssetNameSeh(uintptr_t busAddr, char (&outRaw)[192]) noexcept {
     }
 }
 
-void WriteInt32Safe(fb::s32* target, fb::s32 newValue) {
-    if (ru::seh::WriteFieldSafeNoProtect<fb::s32>(reinterpret_cast<uintptr_t>(target), newValue)) {
+template <typename T>
+void WriteFieldSafe(T* target, T newValue) {
+    if (ru::seh::SafeWrite<T>(reinterpret_cast<uintptr_t>(target), newValue, &g_memFault)) {
         return;
     }
     mem::PatchBytes(reinterpret_cast<uintptr_t>(target), &newValue, sizeof(newValue));
 }
 
+void WriteInt32Safe(fb::s32* target, fb::s32 newValue) {
+    WriteFieldSafe(target, newValue);
+}
+
 void WritePtrSafe(uintptr_t* target, uintptr_t newValue) {
-    if (ru::seh::WriteFieldSafeNoProtect<uintptr_t>(reinterpret_cast<uintptr_t>(target), newValue)) {
-        return;
-    }
-    mem::PatchBytes(reinterpret_cast<uintptr_t>(target), &newValue, sizeof(newValue));
+    WriteFieldSafe(target, newValue);
 }
 
 // ============================================================================
@@ -774,12 +750,9 @@ void InvokeSingleCallbackSeh(PreInstantiateBlueprintCallback cb, void* busPtr, c
 }
 
 void InvokePreInstantiateCallbacks(uintptr_t busAddr, const char* rawName) noexcept {
-    const size_t count = g_preInstantiateCallbackCount.load(std::memory_order_acquire);
-    for (size_t i = 0; i < count && i < kMaxPreInstantiateCallbacks; ++i) {
-        if (const auto cb = g_preInstantiateCallbacks[i].load(std::memory_order_acquire); cb != nullptr) {
-            InvokeSingleCallbackSeh(cb, reinterpret_cast<void*>(busAddr), rawName);
-        }
-    }
+    g_preInstantiateCallbacks.ForEach([busAddr, rawName](PreInstantiateBlueprintCallback cb) noexcept {
+        InvokeSingleCallbackSeh(cb, reinterpret_cast<void*>(busAddr), rawName);
+    });
 }
 
 bool SafeReadPropConnSeh(uintptr_t addr, fb::PropertyConnection& out) noexcept {
@@ -1194,22 +1167,11 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
     }
     InFlightBusGuard inFlightGuard(busAddr);
 
-    const bool allowPreInstantiateCallbacks =
-        isFrontEndLevel ||
-        StartsWithPrefix(normPath, "ui/") ||
-        StartsWithPrefix(normPath, "audio/");
-    if (allowPreInstantiateCallbacks &&
-        g_preInstantiateCallbackCount.load(std::memory_order_acquire) > 0) {
+    const bool allowPreInstantiateCallbacks = isFrontEndLevel || isUiAsset || isAudioAsset;
+    if (allowPreInstantiateCallbacks && g_preInstantiateCallbacks.Count() > 0u) {
         InvokePreInstantiateCallbacks(busAddr, hasName ? rawAssetName : nullptr);
         // Refresh PropertyConnections header in case a pre-instantiation callback replaced it.
-        if (ru::seh::SafeReadPtr(busAddr + g_propConnOffset, connsAddr) && ru::seh::IsPlausibleUserPtr(connsAddr)) {
-            if (!ru::seh::SafeReadI32(connsAddr - sizeof(fb::s32), connCount) || connCount < 0 || connCount > 4096) {
-                connCount = 0;
-            }
-        } else {
-            connsAddr = 0;
-            connCount = 0;
-        }
+        readBusHeader(namePtr, connsAddr, connCount);
     }
 
     // Strictly protect level / SubWorldData / WorldPartData schematics (e.g. 'Levels/HP2/Freedrive')
@@ -1230,17 +1192,11 @@ void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
         StartsWithPrefix(normPath, "levels/");
 
     const bool allowRuleATransform =
-        !isLevelAsset &&
-        (StartsWithPrefix(normPath, "ui/") ||
-         StartsWithPrefix(normPath, "audio/") ||
-         StartsWithPrefix(normPath, "gameplay/collectibles/") ||
-         (std::strcmp(normPath, "vehicles/traffic/standardtrafficvehiclelogic") == 0));
+        !isLevelAsset && (isUiAsset || isAudioAsset || isCollectible || isTrafficLogic);
     const bool allowRuleARpm =
-        !isLevelAsset &&
-        StartsWithPrefix(normPath, "ui/hud/");
+        !isLevelAsset && StartsWithPrefix(normPath, "ui/hud/");
     const bool allowRuleB =
-        !isLevelAsset &&
-        (StartsWithPrefix(normPath, "weapons/") || StartsWithPrefix(normPath, "ui/"));
+        !isLevelAsset && (isWeaponAsset || isUiAsset);
 
     size_t patchedCount = 0;
     fb::s32 probeConnIdx = -1;
@@ -1639,30 +1595,6 @@ void OnReferenceObjectCreate(SafetyHookContext& ctx) {
     TryInspectEntityFactoryParams(ctx.rdx);
 }
 
-bool TryInstallMidHook(
-    uintptr_t targetAddr,
-    uintptr_t expectedEnd,
-    safetyhook::MidHookFn callback,
-    ru::NoDestruct<SafetyHookMid>& outHook,
-    const char* label,
-    const uint8_t* expectedProlog,
-    size_t expectedPrologLen) {
-    if (expectedProlog == nullptr || expectedPrologLen == 0) {
-        log::Warn("BlueprintPatcher: %s (0x%llX) missing expected prologue bytes; skipping hook.",
-                  label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    if (!ru::hooks::VerifyFunctionPdata(targetAddr, expectedEnd, label, true)) {
-        return false;
-    }
-    ru::hooks::HookTransaction tx;
-    if (!tx.AddMidVerified(outHook, targetAddr, expectedProlog, expectedPrologLen, callback, label)) {
-        return false;
-    }
-    tx.Commit();
-    return true;
-}
-
 void EnsurePreEntityBusHooksInstalled() {
     if (g_hooksInstalled.load(std::memory_order_acquire)) {
         return;
@@ -1678,70 +1610,17 @@ void EnsurePreEntityBusHooksInstalled() {
         EnsureCatalogReady();
 
         // Primary pre-EntityBus / ReferenceObject hooks (rewire DataBusData::m_propertyConnections BEFORE FullEntityBus/SubEntityBus sorts/copies it):
-        anyHookInstalled |= TryInstallMidHook(
-            kAddrEntityBusCreate,
-            kAddrEntityBusCreateEnd,
-            &OnEntityBusCreate,
-            g_entityBusCreateHook,
-            "EntityBus::create",
-            kExpectedEntityBusCreateProlog,
-            sizeof(kExpectedEntityBusCreateProlog));
-        anyHookInstalled |= TryInstallMidHook(
-            kAddrFullEntityBusCreateHelper,
-            kAddrFullEntityBusCreateHelperEnd,
-            &OnFullEntityBusCreateHelper,
-            g_fullEntityBusHelperHook,
-            "EntityBus::createFullEntityBusHelper",
-            kExpectedFullEntityBusHelperProlog,
-            sizeof(kExpectedFullEntityBusHelperProlog));
-        anyHookInstalled |= TryInstallMidHook(
-            kAddrFullEntityBusCtor,
-            kAddrFullEntityBusCtorEnd,
-            &OnFullEntityBusCtor,
-            g_fullEntityBusCtorHook,
-            "FullEntityBus::FullEntityBus",
-            kExpectedFullEntityBusProlog,
-            sizeof(kExpectedFullEntityBusProlog));
-        anyHookInstalled |= TryInstallMidHook(
-            kAddrBaseRefObjectCreate,
-            kAddrBaseRefObjectCreateEnd,
-            &OnReferenceObjectCreate,
-            g_baseRefObjCreateHook,
-            "ReferenceObjectData::create",
-            kExpectedBaseRefObjCreateProlog,
-            sizeof(kExpectedBaseRefObjCreateProlog));
-        anyHookInstalled |= TryInstallMidHook(
-            kAddrLogicRefObjectCreate,
-            kAddrLogicRefObjectCreateEnd,
-            &OnReferenceObjectCreate,
-            g_logicRefObjCreateHook,
-            "LogicReferenceObjectData::create",
-            kExpectedLogicRefObjCreateProlog,
-            sizeof(kExpectedLogicRefObjCreateProlog));
-        anyHookInstalled |= TryInstallMidHook(
-            kAddrWorldPartRefObjectCreate,
-            kAddrWorldPartRefObjectCreateEnd,
-            &OnReferenceObjectCreate,
-            g_worldPartRefObjCreateHook,
-            "WorldPartReferenceObjectData::create",
-            kExpectedWorldPartRefObjCreateProlog,
-            sizeof(kExpectedWorldPartRefObjCreateProlog));
-        anyHookInstalled |= TryInstallMidHook(
-            kAddrStreamedLogicRefObjectCreate,
-            kAddrStreamedLogicRefObjectCreateEnd,
-            &OnReferenceObjectCreate,
-            g_streamedLogicRefObjCreateHook,
-            "LogicReferenceObjectData::createStreamed",
-            kExpectedStreamedRefObjCreateProlog,
-            sizeof(kExpectedStreamedRefObjCreateProlog));
-        anyHookInstalled |= TryInstallMidHook(
-            kAddrStreamedWorldPartRefObjectCreate,
-            kAddrStreamedWorldPartRefObjectCreateEnd,
-            &OnReferenceObjectCreate,
-            g_streamedWorldPartRefObjCreateHook,
-            "WorldPartReferenceObjectData::createStreamed",
-            kExpectedStreamedRefObjCreateProlog,
-            sizeof(kExpectedStreamedRefObjCreateProlog));
+        const ru::hooks::MidHookSpec kMidHooks[] = {
+            { &g_entityBusCreateHook,              kAddrEntityBusCreate,                  0, kAddrEntityBusCreateEnd,                  kExpectedEntityBusCreateProlog,       sizeof(kExpectedEntityBusCreateProlog),       &OnEntityBusCreate,          "EntityBus::create",                         true, false },
+            { &g_fullEntityBusHelperHook,          kAddrFullEntityBusCreateHelper,        0, kAddrFullEntityBusCreateHelperEnd,        kExpectedFullEntityBusHelperProlog,   sizeof(kExpectedFullEntityBusHelperProlog),   &OnFullEntityBusCreateHelper,"EntityBus::createFullEntityBusHelper",       true, false },
+            { &g_fullEntityBusCtorHook,            kAddrFullEntityBusCtor,                0, kAddrFullEntityBusCtorEnd,                kExpectedFullEntityBusProlog,         sizeof(kExpectedFullEntityBusProlog),         &OnFullEntityBusCtor,        "FullEntityBus::FullEntityBus",              true, false },
+            { &g_baseRefObjCreateHook,             kAddrBaseRefObjectCreate,              0, kAddrBaseRefObjectCreateEnd,              kExpectedBaseRefObjCreateProlog,      sizeof(kExpectedBaseRefObjCreateProlog),      &OnReferenceObjectCreate,    "ReferenceObjectData::create",               true, false },
+            { &g_logicRefObjCreateHook,            kAddrLogicRefObjectCreate,             0, kAddrLogicRefObjectCreateEnd,             kExpectedLogicRefObjCreateProlog,     sizeof(kExpectedLogicRefObjCreateProlog),     &OnReferenceObjectCreate,    "LogicReferenceObjectData::create",          true, false },
+            { &g_worldPartRefObjCreateHook,        kAddrWorldPartRefObjectCreate,         0, kAddrWorldPartRefObjectCreateEnd,         kExpectedWorldPartRefObjCreateProlog, sizeof(kExpectedWorldPartRefObjCreateProlog), &OnReferenceObjectCreate,    "WorldPartReferenceObjectData::create",      true, false },
+            { &g_streamedLogicRefObjCreateHook,    kAddrStreamedLogicRefObjectCreate,     0, kAddrStreamedLogicRefObjectCreateEnd,     kExpectedStreamedRefObjCreateProlog,  sizeof(kExpectedStreamedRefObjCreateProlog),  &OnReferenceObjectCreate,    "LogicReferenceObjectData::createStreamed",  true, false },
+            { &g_streamedWorldPartRefObjCreateHook,kAddrStreamedWorldPartRefObjectCreate, 0, kAddrStreamedWorldPartRefObjectCreateEnd, kExpectedStreamedRefObjCreateProlog,  sizeof(kExpectedStreamedRefObjCreateProlog),  &OnReferenceObjectCreate,    "WorldPartReferenceObjectData::createStreamed", true, false },
+        };
+        anyHookInstalled = ru::hooks::InstallMidHookTable(kMidHooks, std::size(kMidHooks)) > 0u;
 
         g_memoryArenaAllocVerified.store(
             ru::hooks::VerifyPrologueBytes(
@@ -1764,27 +1643,8 @@ void EnsurePreEntityBusHooksInstalled() {
 } // namespace
 
 void RegisterPreInstantiateCallback(PreInstantiateBlueprintCallback callback) {
-    if (!callback) {
+    if (!g_preInstantiateCallbacks.Register(callback)) {
         return;
-    }
-
-    {
-        ru::SrwExclusiveLock lock(g_callbackRegLock);
-        const size_t count = g_preInstantiateCallbackCount.load(std::memory_order_relaxed);
-        for (size_t i = 0; i < count && i < kMaxPreInstantiateCallbacks; ++i) {
-            if (g_preInstantiateCallbacks[i].load(std::memory_order_relaxed) == callback) {
-                return;
-            }
-        }
-        if (count >= kMaxPreInstantiateCallbacks) {
-            log::Warn(
-                "BlueprintPatcher: pre-instantiate callback registry full (%zu/%zu); dropping callback.",
-                count,
-                kMaxPreInstantiateCallbacks);
-            return;
-        }
-        g_preInstantiateCallbacks[count].store(callback, std::memory_order_release);
-        g_preInstantiateCallbackCount.store(count + 1, std::memory_order_release);
     }
 
     {

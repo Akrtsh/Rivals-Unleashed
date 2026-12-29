@@ -164,18 +164,7 @@ bool SafeValidateBfxImageSeh(const void* rawPtr, size_t& outTotalBytes) noexcept
 }
 
 bool SafeIsReadableRangeSeh(uintptr_t addr, size_t len) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr) || len == 0 || addr > ru::seh::kMaxUserAddr - len) {
-        return false;
-    }
-    __try {
-        for (size_t off = 0; off < len; off += 0x1000ULL) {
-            (void)*reinterpret_cast<const volatile uint8_t*>(addr + off);
-        }
-        (void)*reinterpret_cast<const volatile uint8_t*>(addr + len - 1ULL);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return len > 0u && ru::seh::SafeTouchSpan(addr, len);
 }
 
 bool InvokeOrigSpaceAddResourceSeh(void* spaceHandle, const void* imagePtr, const void* offsetParams, void** outNode) noexcept {

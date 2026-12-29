@@ -777,63 +777,23 @@ void EnsureSettingsMetadataResolved() {
             return;
         }
 
+        const auto& m = g_settingsMeta;
         log::Debug(
-            "EngineSettings: reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxInactive=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX,DoubleNoTick=+0x%zX), "
-            "Client=%p(VFI=+0x%zX,Vsync=+0x%zX), Ant=%p(Interp=+0x%zX,Force=+0x%zX), "
-            "Window=%p(Borders=+0x%zX,FsAuto=+0x%zX), DxDisplay=%p(W=+0x%zX,H=+0x%zX,FsMode=+0x%zX,Fs=+0x%zX,VSync=+0x%zX), "
-            "GameRender=%p(ResScale=+0x%zX,Fs=+0x%zX,ForceVSync=+0x%zX), WorldRender=%p(AA=+0x%zX,ResampleMode=+0x%zX,ResampleEn=+0x%zX), "
-            "GlobalPostProcess=%p(AOEn=+0x%zX,AOMethod=+0x%zX,HbaoHalf=+0x%zX), "
-            "VisualTerrain=%p(SkipMip=+0x%zX,Atlas=+0x%zX/+0x%zX,Clod=+0x%zX,StreamInstBuf=+0x%zX,Wait=+0x%zX,PatchSlots=+0x%zX), "
-            "TerrainStreaming=%p(FreeJobs=+0x%zX), "
-            "Audio=%p(MaxIssue=+0x%zX,MaxActive=+0x%zX)",
-            reinterpret_cast<const void*>(g_settingsMeta.ciGameTimeSettings),
-            g_settingsMeta.offMaxVariableFps,
-            g_settingsMeta.offMaxInactiveVariableFps,
-            g_settingsMeta.offMaxSimFps,
-            g_settingsMeta.offForceSimRate,
-            g_settingsMeta.offDoubleNoTickWait,
-            reinterpret_cast<const void*>(g_settingsMeta.ciClientSettings),
-            g_settingsMeta.offVisualFrameInterp,
-            g_settingsMeta.offClientVsyncEnable,
-            reinterpret_cast<const void*>(g_settingsMeta.ciAntSettings),
-            g_settingsMeta.offInterpolatePoses,
-            g_settingsMeta.offForcePoseUpdate,
-            reinterpret_cast<const void*>(g_settingsMeta.ciWindowSettings),
-            g_settingsMeta.offBordersEnable,
-            g_settingsMeta.offFullscreenAutoSize,
-            reinterpret_cast<const void*>(g_settingsMeta.ciDxDisplaySettings),
-            g_settingsMeta.offDxFullscreenWidth,
-            g_settingsMeta.offDxFullscreenHeight,
-            g_settingsMeta.offDxFullscreenModeEnable,
-            g_settingsMeta.offDxFullscreen,
-            g_settingsMeta.offDxVsyncEnable,
-            reinterpret_cast<const void*>(g_settingsMeta.ciGameRenderSettings),
-            g_settingsMeta.offResolutionScale,
-            g_settingsMeta.offRenderFullscreen,
-            g_settingsMeta.offForceVsyncEnable,
-            reinterpret_cast<const void*>(g_settingsMeta.ciWorldRenderSettings),
-            g_settingsMeta.offPostProcessAaMode,
-            g_settingsMeta.offRenderScaleResampleMode,
-            g_settingsMeta.offRenderScaleResampleEnable,
-            reinterpret_cast<const void*>(g_settingsMeta.ciGlobalPostProcessSettings),
-            g_settingsMeta.offGppsDynamicAoEnable,
-            g_settingsMeta.offGppsDynamicAoMethod,
-            g_settingsMeta.offGppsHbaoHalfResEnable,
-            reinterpret_cast<const void*>(g_settingsMeta.ciVisualTerrainSettings),
-            g_settingsMeta.offVtTextureSkipMipSpeed,
-            g_settingsMeta.offVtAtlasSampleXFactor,
-            g_settingsMeta.offVtAtlasSampleYFactor,
-            g_settingsMeta.offVtTextureClodFrameCount,
-            g_settingsMeta.offVtStreamableTexInstBufSize,
-            g_settingsMeta.offVtSlotReuseWaitCount,
-            g_settingsMeta.offVtPatchSlotCount,
-            reinterpret_cast<const void*>(g_settingsMeta.ciTerrainStreamingSettings),
-            g_settingsMeta.offTsActiveFreeDataLoadJobCount,
-            reinterpret_cast<const void*>(g_settingsMeta.ciAudioSettings),
-            g_settingsMeta.offAudioDataMgrMaxReadIssue,
-            g_settingsMeta.offAudioDataMgrMaxReadActive);
+            "EngineSettings: reflection verified (GameTime=%p, Client=%p, Ant=%p, Window=%p, DxDisplay=%p, "
+            "GameRender=%p, WorldRender=%p, GlobalPostProcess=%p, VisualTerrain=%p, TerrainStreaming=%p, Audio=%p).",
+            reinterpret_cast<const void*>(m.ciGameTimeSettings),
+            reinterpret_cast<const void*>(m.ciClientSettings),
+            reinterpret_cast<const void*>(m.ciAntSettings),
+            reinterpret_cast<const void*>(m.ciWindowSettings),
+            reinterpret_cast<const void*>(m.ciDxDisplaySettings),
+            reinterpret_cast<const void*>(m.ciGameRenderSettings),
+            reinterpret_cast<const void*>(m.ciWorldRenderSettings),
+            reinterpret_cast<const void*>(m.ciGlobalPostProcessSettings),
+            reinterpret_cast<const void*>(m.ciVisualTerrainSettings),
+            reinterpret_cast<const void*>(m.ciTerrainStreamingSettings),
+            reinterpret_cast<const void*>(m.ciAudioSettings));
 
-        g_metadataValid.store(g_settingsMeta.ciGameTimeSettings != nullptr, std::memory_order_release);
+        g_metadataValid.store(m.ciGameTimeSettings != nullptr, std::memory_order_release);
     });
 }
 
@@ -888,19 +848,20 @@ bool SetFloatIfChanged(uint8_t* bytes, size_t off, float value, float eps = 0.00
     return false;
 }
 
+bool ClampMinSignedU32(uint8_t* bytes, size_t off, uint32_t minVal) noexcept {
+    if (off == 0) {
+        return false;
+    }
+    auto* p = reinterpret_cast<uint32_t*>(bytes + off);
+    if (static_cast<int32_t>(*p) < static_cast<int32_t>(minVal)) {
+        *p = minVal;
+        return true;
+    }
+    return false;
+}
+
 void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const char* sourceTag) {
     bool changed = false;
-
-    auto clampMinSignedU32 = [&](size_t off, uint32_t minVal) {
-        if (off == 0) {
-            return;
-        }
-        auto* p = reinterpret_cast<uint32_t*>(bytes + off);
-        if (static_cast<int32_t>(*p) < static_cast<int32_t>(minVal)) {
-            *p = minVal;
-            changed = true;
-        }
-    };
 
     if (g_settingsMeta.offVtTextureSkipMipSpeed != 0) {
         auto* p = reinterpret_cast<float*>(bytes + g_settingsMeta.offVtTextureSkipMipSpeed);
@@ -910,8 +871,8 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
         }
     }
 
-    clampMinSignedU32(g_settingsMeta.offVtAtlasSampleXFactor, 2u);
-    clampMinSignedU32(g_settingsMeta.offVtAtlasSampleYFactor, 2u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offVtAtlasSampleXFactor, 2u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offVtAtlasSampleYFactor, 2u);
 
     // TerrainTextureTree::initAtlases (0x140647930) hard-caps virtual texture atlases at 8192x8192 (0x2000),
     // so effective sample factor never exceeds 4x even on 2048px base atlases (2x on standard 4096px atlases).
@@ -923,25 +884,20 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
         : 2u;
     const uint64_t scaledBuf = static_cast<uint64_t>(curX) * static_cast<uint64_t>(curY) * 262144ULL;
     const uint32_t minStreamInstBuf = static_cast<uint32_t>(std::clamp<uint64_t>(scaledBuf, 1048576ULL, 4194304ULL));
-    clampMinSignedU32(g_settingsMeta.offVtStreamableTexInstBufSize, minStreamInstBuf);
-
-    clampMinSignedU32(g_settingsMeta.offVtTextureRenderJobCount, 8u);
-    clampMinSignedU32(g_settingsMeta.offVtTextureRenderJobsPerFrameMax, 8u);
-    clampMinSignedU32(g_settingsMeta.offVtTextureCompressJobCount, 8u);
-    clampMinSignedU32(g_settingsMeta.offVtSlotReuseWaitCount, waitFrames);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offVtStreamableTexInstBufSize, minStreamInstBuf);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offVtTextureRenderJobCount, 8u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offVtTextureRenderJobsPerFrameMax, 8u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offVtTextureCompressJobCount, 8u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offVtSlotReuseWaitCount, waitFrames);
 
     // Strictly enforce kSafeVtPatchSlotCount (736): TerrainVTexTileCache::evictUnusedTiles
     // (0x14063D6B0) has an unchecked stack fixed_vector<uint16_t, 736> ([rbp-0x60..rbp+0x560))
     // immediately followed by its fixed_rbtree header at [rbp+0x560].
-    if (SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offVtPatchSlotCount, kSafeVtPatchSlotCount)) {
-        changed = true;
-    }
+    changed |= SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offVtPatchSlotCount, kSafeVtPatchSlotCount);
 
     // CRITICAL: TextureClodFrameCount is packed into a 4-bit nibble (bits 12..15 of uint16_t [node+2]
     // via `shl cx, 0xC` @ 0x140641A06): strictly enforce 15u (<= 15) so it never truncates.
-    if (SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offVtTextureClodFrameCount, 15u)) {
-        changed = true;
-    }
+    changed |= SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offVtTextureClodFrameCount, 15u);
 
     if (changed || !g_loggedVisualTerrainClamp) {
         g_loggedVisualTerrainClamp = true;
@@ -963,25 +919,13 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
 
 void ClampTerrainStreamingSettingsLocked(uint8_t* bytes) {
     bool changed = false;
-
-    auto clampMinU32 = [&](size_t off, uint32_t minVal) {
-        if (off == 0) {
-            return;
-        }
-        auto* p = reinterpret_cast<uint32_t*>(bytes + off);
-        if (static_cast<int32_t>(*p) < static_cast<int32_t>(minVal)) {
-            *p = minVal;
-            changed = true;
-        }
-    };
-
-    clampMinU32(g_settingsMeta.offTsActiveFreeDataLoadJobCount, 8u);
-    clampMinU32(g_settingsMeta.offTsHeightfieldAtlasXFactor, 2u);
-    clampMinU32(g_settingsMeta.offTsHeightfieldAtlasYFactor, 2u);
-    clampMinU32(g_settingsMeta.offTsMaskAtlasXFactor, 2u);
-    clampMinU32(g_settingsMeta.offTsMaskAtlasYFactor, 2u);
-    clampMinU32(g_settingsMeta.offTsColorAtlasXFactor, 2u);
-    clampMinU32(g_settingsMeta.offTsColorAtlasYFactor, 2u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offTsActiveFreeDataLoadJobCount, 8u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offTsHeightfieldAtlasXFactor, 2u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offTsHeightfieldAtlasYFactor, 2u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offTsMaskAtlasXFactor, 2u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offTsMaskAtlasYFactor, 2u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offTsColorAtlasXFactor, 2u);
+    changed |= ClampMinSignedU32(bytes, g_settingsMeta.offTsColorAtlasYFactor, 2u);
 
     if (changed || !g_loggedTerrainStreamingClamp) {
         g_loggedTerrainStreamingClamp = true;
@@ -1834,7 +1778,10 @@ uintptr_t ResolveCachedSettingsContainer(
     return 0;
 }
 
-void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscreenFlags = false) {
+void SyncFrostbiteSettings(
+    bool forceDisplayRequery = false,
+    bool enforceFullscreenFlags = false,
+    bool resolutionScaleOnly = false) {
     // Zero-syscall SEH validation (eliminates VirtualQuery syscalls on Dx11Render Present thread).
     uintptr_t settingsMgr = 0;
     if (!ReadSettingsManagerPtrSeh(settingsMgr)) {
@@ -1847,9 +1794,9 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
     }
 
     const Config cfg = Config::Get();
-    const bool forceRequery = forceDisplayRequery || enforceFullscreenFlags;
+    const bool forceRequery = !resolutionScaleOnly && (forceDisplayRequery || enforceFullscreenFlags);
 
-    const fb::ClassInfo* const targets[kCachedContainerSlotCount] = {
+    const fb::ClassInfo* const allTargets[kCachedContainerSlotCount] = {
         g_settingsMeta.ciGameTimeSettings,
         g_settingsMeta.ciClientSettings,
         g_settingsMeta.ciAntSettings,
@@ -1868,11 +1815,14 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
     uintptr_t syncedWorldRenderAddr   = 0;
     uintptr_t syncedAudioAddr         = 0;
     uintptr_t syncedMeshStreamingAddr = 0;
-    bool restoredResample           = false;
-    bool restoredShadow             = false;
-    bool restoredReflection         = false;
-    for (size_t i = 0; i < kCachedContainerSlotCount; ++i) {
-        const fb::ClassInfo* ci = targets[i];
+    bool restoredResample             = false;
+    bool restoredShadow               = false;
+    bool restoredReflection           = false;
+
+    const size_t firstSlot = resolutionScaleOnly ? static_cast<size_t>(SettingsSlot::GameRender) : 0u;
+    const size_t endSlot   = resolutionScaleOnly ? (static_cast<size_t>(SettingsSlot::WorldRender) + 1u) : kCachedContainerSlotCount;
+    for (size_t i = firstSlot; i < endSlot; ++i) {
+        const fb::ClassInfo* ci = allTargets[i];
         if (!ci) {
             continue;
         }
@@ -1882,8 +1832,8 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
                 cfg,
                 ci,
                 reinterpret_cast<void*>(contAddr),
-                forceDisplayRequery,
-                enforceFullscreenFlags,
+                !resolutionScaleOnly && forceDisplayRequery,
+                !resolutionScaleOnly && enforceFullscreenFlags,
                 &restoredResample,
                 &restoredShadow,
                 &restoredReflection);
@@ -1900,65 +1850,19 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
     }
 
     // Synchronize cached global container pointers if distinct from SettingsManager's entries.
-    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciGameRenderSettings, kGameRenderSettingsGlobalPtr, syncedGameRenderAddr, forceDisplayRequery, enforceFullscreenFlags);
-    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciWorldRenderSettings, kWorldRenderSettingsGlobalPtr, syncedWorldRenderAddr, forceDisplayRequery, enforceFullscreenFlags, &restoredResample, &restoredShadow, &restoredReflection);
-    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciAudioSettings, kAudioSettingsGlobalPtr, syncedAudioAddr, forceDisplayRequery, enforceFullscreenFlags);
-    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciMeshStreamingSettings, kMeshStreamingSettingsGlobalPtr, syncedMeshStreamingAddr, forceDisplayRequery, enforceFullscreenFlags);
+    const bool fd = !resolutionScaleOnly && forceDisplayRequery;
+    const bool ef = !resolutionScaleOnly && enforceFullscreenFlags;
+    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciGameRenderSettings, kGameRenderSettingsGlobalPtr, syncedGameRenderAddr, fd, ef);
+    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciWorldRenderSettings, kWorldRenderSettingsGlobalPtr, syncedWorldRenderAddr, fd, ef, &restoredResample, &restoredShadow, &restoredReflection);
+    if (!resolutionScaleOnly) {
+        SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciAudioSettings, kAudioSettingsGlobalPtr, syncedAudioAddr, fd, ef);
+        SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciMeshStreamingSettings, kMeshStreamingSettingsGlobalPtr, syncedMeshStreamingAddr, fd, ef);
+    }
     CommitRestoreFlagsIfAny(restoredResample, restoredShadow, restoredReflection);
 }
 
 void SyncResolutionScaleContainersOnly() {
-    uintptr_t settingsMgr = 0;
-    if (!ReadSettingsManagerPtrSeh(settingsMgr)) {
-        return;
-    }
-
-    EnsureSettingsMetadataResolved();
-    if (!g_metadataValid.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    const Config cfg = Config::Get();
-
-    uintptr_t syncedGameRenderAddr  = 0;
-    uintptr_t syncedWorldRenderAddr = 0;
-    bool restoredResample           = false;
-    bool restoredShadow             = false;
-    bool restoredReflection         = false;
-    struct ResTarget {
-        size_t               slotIdx;
-        const fb::ClassInfo* ci;
-    };
-    const ResTarget targets[] = {
-        {static_cast<size_t>(SettingsSlot::GameRender),  g_settingsMeta.ciGameRenderSettings},
-        {static_cast<size_t>(SettingsSlot::WorldRender), g_settingsMeta.ciWorldRenderSettings},
-    };
-    for (const ResTarget& t : targets) {
-        if (!t.ci) {
-            continue;
-        }
-        const uintptr_t contAddr = ResolveCachedSettingsContainer(settingsMgr, t.slotIdx, t.ci, false);
-        if (contAddr != 0) {
-            ApplySettingsToContainer(
-                cfg,
-                t.ci,
-                reinterpret_cast<void*>(contAddr),
-                false,
-                false,
-                &restoredResample,
-                &restoredShadow,
-                &restoredReflection);
-            if (t.ci == g_settingsMeta.ciGameRenderSettings) {
-                syncedGameRenderAddr = contAddr;
-            } else if (t.ci == g_settingsMeta.ciWorldRenderSettings) {
-                syncedWorldRenderAddr = contAddr;
-            }
-        }
-    }
-
-    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciGameRenderSettings, kGameRenderSettingsGlobalPtr, syncedGameRenderAddr, false, false);
-    SyncGlobalContainerIfDistinct(cfg, g_settingsMeta.ciWorldRenderSettings, kWorldRenderSettingsGlobalPtr, syncedWorldRenderAddr, false, false, &restoredResample, &restoredShadow, &restoredReflection);
-    CommitRestoreFlagsIfAny(restoredResample, restoredShadow, restoredReflection);
+    SyncFrostbiteSettings(false, false, true);
 }
 
 bool __fastcall Hooked_LuaOptionSetFlush(void* self) {

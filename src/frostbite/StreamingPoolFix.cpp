@@ -257,15 +257,46 @@ std::atomic<int64_t>  g_uploadBudgetTicks{0};
 std::atomic<int64_t>  g_uploadDeadlineQpc{0};
 std::atomic<int64_t>  g_uploadLastTickQpc{0};
 std::atomic<int64_t>  g_dmaTokenBytes{kDrivingDmaBurstBytes};
+struct MsmPaceState {
+    std::atomic<int64_t>  deadlineQpc{0};
+    std::atomic<uint32_t> committedCount{0u};
+    std::atomic<uint32_t> committedBytes{0u};
+    std::atomic<bool>     budgetExceeded{false};
+
+    void ResetForFrame(int64_t budgetTicks, bool paceActive) noexcept {
+        committedCount.store(0u, std::memory_order_relaxed);
+        committedBytes.store(0u, std::memory_order_relaxed);
+        budgetExceeded.store(false, std::memory_order_relaxed);
+        if (paceActive) {
+            const int64_t now = ru::time::NowQpc();
+            deadlineQpc.store((budgetTicks > 0 && now > 0) ? (now + budgetTicks) : 0, std::memory_order_relaxed);
+        } else {
+            deadlineQpc.store(0, std::memory_order_relaxed);
+        }
+    }
+
+    bool ShouldDefer(uint32_t maxSlots, uint32_t& outCount) noexcept {
+        if (budgetExceeded.load(std::memory_order_relaxed)) {
+            return true;
+        }
+        outCount = committedCount.load(std::memory_order_relaxed);
+        if (outCount >= 1u) {
+            const uint32_t bytes = committedBytes.load(std::memory_order_relaxed);
+            const int64_t deadline = deadlineQpc.load(std::memory_order_relaxed);
+            if ((deadline > 0 && ru::time::NowQpc() >= deadline) ||
+                bytes >= kDrivingMsmMaxBytesPerFrame ||
+                (maxSlots > 0u && outCount >= maxSlots)) {
+                budgetExceeded.store(true, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 std::atomic<int64_t>  g_msmBudgetTicks{0};
-std::atomic<int64_t>  g_msmPollDeadlineQpc{0};
-std::atomic<uint32_t> g_msmPollCommittedCount{0u};
-std::atomic<uint32_t> g_msmPollCommittedBytes{0u};
-std::atomic<bool>     g_msmPollBudgetExceeded{false};
-std::atomic<int64_t>  g_msmFlushDeadlineQpc{0};
-std::atomic<uint32_t> g_msmFlushCommittedCount{0u};
-std::atomic<uint32_t> g_msmFlushCommittedBytes{0u};
-std::atomic<bool>     g_msmFlushBudgetExceeded{false};
+MsmPaceState          g_msmPollPace{};
+MsmPaceState          g_msmFlushPace{};
 std::atomic<uint32_t> g_lastLoggedPoolMiB{0u};
 std::atomic<uint32_t> g_lastLoggedHeadroomMiB{0u};
 std::atomic<uint32_t> g_lastLoggedMsmPoolMiB{0u};
@@ -786,18 +817,23 @@ void CheckTsmUploadsTimeBudget(SafetyHookContext& ctx, bool debitTokens) noexcep
     }
 }
 
+uint32_t ReadMsmLodByteSize(uintptr_t slotPtr, uint32_t lodIdx) noexcept {
+    uint32_t sizeA = 0u;
+    uint32_t sizeB = 0u;
+    uint32_t total = 0u;
+    const size_t off = kOffMsmSlotLodByteSizeBase + static_cast<size_t>(lodIdx) * 8ULL;
+    if (ru::seh::SafeReadU32(slotPtr + off, sizeA)) {
+        total += sizeA;
+    }
+    if (ru::seh::SafeReadU32(slotPtr + off + 4ULL, sizeB)) {
+        total += sizeB;
+    }
+    return total;
+}
+
 void OnMsmPollEntryMid(SafetyHookContext&) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
-    g_msmPollCommittedCount.store(0u, std::memory_order_relaxed);
-    g_msmPollCommittedBytes.store(0u, std::memory_order_relaxed);
-    g_msmPollBudgetExceeded.store(false, std::memory_order_relaxed);
-    if (ShouldPaceDrivingStreaming()) {
-        const int64_t budgetTicks = g_msmBudgetTicks.load(std::memory_order_relaxed);
-        const int64_t now = NowQpc();
-        g_msmPollDeadlineQpc.store((budgetTicks > 0 && now > 0) ? (now + budgetTicks) : 0, std::memory_order_relaxed);
-    } else {
-        g_msmPollDeadlineQpc.store(0, std::memory_order_relaxed);
-    }
+    g_msmPollPace.ResetForFrame(g_msmBudgetTicks.load(std::memory_order_relaxed), ShouldPaceDrivingStreaming());
 }
 
 void OnMsmPollCommitGateMid(SafetyHookContext& ctx) noexcept {
@@ -806,60 +842,31 @@ void OnMsmPollCommitGateMid(SafetyHookContext& ctx) noexcept {
     if (!ShouldPaceDrivingStreaming() || (ctx.r14 & 0xFFULL) != 0ULL) {
         return;
     }
-
-    if (g_msmPollBudgetExceeded.load(std::memory_order_relaxed)) {
+    uint32_t committedCount = 0u;
+    if (g_msmPollPace.ShouldDefer(0u, committedCount)) {
         ctx.rip = kAddrMsmPollDeferTarget;
         return;
     }
-
-    const uint32_t committedCount = g_msmPollCommittedCount.load(std::memory_order_relaxed);
-    if (committedCount >= 1u) {
-        const uint32_t committedBytes = g_msmPollCommittedBytes.load(std::memory_order_relaxed);
-        const int64_t deadline = g_msmPollDeadlineQpc.load(std::memory_order_relaxed);
-        if ((deadline > 0 && NowQpc() >= deadline) || committedBytes >= kDrivingMsmMaxBytesPerFrame) {
-            g_msmPollBudgetExceeded.store(true, std::memory_order_relaxed);
-            ctx.rip = kAddrMsmPollDeferTarget;
-            return;
-        }
-    }
-
-    g_msmPollCommittedCount.store(committedCount + 1u, std::memory_order_relaxed);
+    g_msmPollPace.committedCount.store(committedCount + 1u, std::memory_order_relaxed);
     const uint32_t lodIdx = static_cast<uint32_t>(ctx.rbp & 0xFFFFFFFFULL);
     if (lodIdx < 6u && ru::seh::IsPlausibleUserPtr(ctx.rdi)) {
-        uint32_t sizeA = 0u;
-        uint32_t sizeB = 0u;
-        uint32_t lodBytes = 0u;
-        if (ru::seh::SafeReadU32(ctx.rdi + kOffMsmSlotLodByteSizeBase + static_cast<size_t>(lodIdx) * 8ULL, sizeA)) {
-            lodBytes += sizeA;
-        }
-        if (ru::seh::SafeReadU32(ctx.rdi + kOffMsmSlotLodByteSizeBase + 4ULL + static_cast<size_t>(lodIdx) * 8ULL, sizeB)) {
-            lodBytes += sizeB;
-        }
+        const uint32_t lodBytes = ReadMsmLodByteSize(ctx.rdi, lodIdx);
         if (lodBytes > 0u) {
-            g_msmPollCommittedBytes.fetch_add(lodBytes, std::memory_order_relaxed);
+            g_msmPollPace.committedBytes.fetch_add(lodBytes, std::memory_order_relaxed);
         }
     }
 }
 
 uint8_t __fastcall hkMsmFlushPendingMeshReads(void* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
-    g_msmFlushCommittedCount.store(0u, std::memory_order_relaxed);
-    g_msmFlushCommittedBytes.store(0u, std::memory_order_relaxed);
-    g_msmFlushBudgetExceeded.store(false, std::memory_order_relaxed);
-    if (ShouldPaceDrivingStreaming()) {
-        const int64_t budgetTicks = g_msmBudgetTicks.load(std::memory_order_relaxed);
-        const int64_t now = NowQpc();
-        g_msmFlushDeadlineQpc.store((budgetTicks > 0 && now > 0) ? (now + budgetTicks) : 0, std::memory_order_relaxed);
-    } else {
-        g_msmFlushDeadlineQpc.store(0, std::memory_order_relaxed);
-    }
+    g_msmFlushPace.ResetForFrame(g_msmBudgetTicks.load(std::memory_order_relaxed), ShouldPaceDrivingStreaming());
     return g_msmFlushHook->call<uint8_t>(self);
 }
 
 void OnMsmFlushPollShortCircuitMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
     if (ShouldPaceDrivingStreaming() &&
-        g_msmFlushBudgetExceeded.load(std::memory_order_relaxed)) {
+        g_msmFlushPace.budgetExceeded.load(std::memory_order_relaxed)) {
         ctx.rip = kAddrMsmFlushDeferTarget;
     }
 }
@@ -869,25 +876,11 @@ void OnMsmFlushCommitGateMid(SafetyHookContext& ctx) noexcept {
     if (!ShouldPaceDrivingStreaming()) {
         return;
     }
-
-    if (g_msmFlushBudgetExceeded.load(std::memory_order_relaxed)) {
+    uint32_t committedCount = 0u;
+    if (g_msmFlushPace.ShouldDefer(kDrivingMsmMaxSlotsPerFrame, committedCount)) {
         ctx.rip = kAddrMsmFlushDeferTarget;
         return;
     }
-
-    const uint32_t committedCount = g_msmFlushCommittedCount.load(std::memory_order_relaxed);
-    if (committedCount >= 1u) {
-        const uint32_t committedBytes = g_msmFlushCommittedBytes.load(std::memory_order_relaxed);
-        const int64_t deadline = g_msmFlushDeadlineQpc.load(std::memory_order_relaxed);
-        if ((deadline > 0 && NowQpc() >= deadline) ||
-            committedBytes >= kDrivingMsmMaxBytesPerFrame ||
-            committedCount >= kDrivingMsmMaxSlotsPerFrame) {
-            g_msmFlushBudgetExceeded.store(true, std::memory_order_relaxed);
-            ctx.rip = kAddrMsmFlushDeferTarget;
-            return;
-        }
-    }
-
     const uintptr_t slotPtr = ctx.r14;
     uint8_t lodCount = 0u;
     uint32_t pendingLods = 0u;
@@ -900,21 +893,14 @@ void OnMsmFlushCommitGateMid(SafetyHookContext& ctx) noexcept {
             if (ru::seh::SafeReadPtr(slotPtr + kOffMsmSlotPendingLodBase + static_cast<size_t>(i) * 8ULL, pendingPtr) &&
                 pendingPtr != 0ULL) {
                 ++pendingLods;
-                uint32_t sizeA = 0u;
-                uint32_t sizeB = 0u;
-                if (ru::seh::SafeReadU32(slotPtr + kOffMsmSlotLodByteSizeBase + static_cast<size_t>(i) * 8ULL, sizeA)) {
-                    slotBytes += sizeA;
-                }
-                if (ru::seh::SafeReadU32(slotPtr + kOffMsmSlotLodByteSizeBase + 4ULL + static_cast<size_t>(i) * 8ULL, sizeB)) {
-                    slotBytes += sizeB;
-                }
+                slotBytes += ReadMsmLodByteSize(slotPtr, i);
             }
         }
     }
     if (pendingLods > 0u) {
-        g_msmFlushCommittedCount.store(committedCount + 1u, std::memory_order_relaxed);
+        g_msmFlushPace.committedCount.store(committedCount + 1u, std::memory_order_relaxed);
         if (slotBytes > 0u) {
-            g_msmFlushCommittedBytes.fetch_add(slotBytes, std::memory_order_relaxed);
+            g_msmFlushPace.committedBytes.fetch_add(slotBytes, std::memory_order_relaxed);
         }
     }
 }
@@ -951,14 +937,6 @@ void OnTsmUploadsPostItem(SafetyHookContext& ctx) noexcept {
         ctx.r14 &= ~0xFFULL;
     }
     CheckTsmUploadsTimeBudget(ctx, !wasCancelled);
-}
-
-void OnTsmUploadsPostCreateMid(SafetyHookContext& ctx) noexcept {
-    OnTsmUploadsPostItem(ctx);
-}
-
-void OnTsmUploadsPostUpdateMid(SafetyHookContext& ctx) noexcept {
-    OnTsmUploadsPostItem(ctx);
 }
 
 void OnTsmMipStepMid(SafetyHookContext& ctx) noexcept {
@@ -1173,6 +1151,14 @@ void OnUiTexCacheEvictMid(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void RecordMvmSkip(std::atomic<uint32_t>& counter, const char* reason, uintptr_t mesh, uint32_t varHash) noexcept {
+    const uint32_t count = counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (count <= 4u || (count & 63u) == 0u) {
+        log::Warn("MeshVariationGuard: %s (mesh=0x%llX, variationHash=0x%08X, count=%u).",
+                  reason, static_cast<unsigned long long>(mesh), varHash, count);
+    }
+}
+
 void OnMvmEntryMeshMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
     if (ru::seh::IsPlausibleUserPtr(ctx.rax)) {
@@ -1180,11 +1166,7 @@ void OnMvmEntryMeshMid(SafetyHookContext& ctx) noexcept {
     }
     uint32_t varHash = 0u;
     (void)ru::seh::SafeReadU32(ctx.r13 - 8ULL, varHash);
-    const uint32_t count = g_mvmNullEntrySkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    if (count <= 4u || (count & 63u) == 0u) {
-        log::Warn("MeshVariationGuard: skipped invalid MeshAsset entry in onDatabaseLoading (mesh=0x%llX, variationHash=0x%08X, count=%u).",
-                  static_cast<unsigned long long>(ctx.rax), varHash, count);
-    }
+    RecordMvmSkip(g_mvmNullEntrySkipCount, "skipped invalid MeshAsset entry in onDatabaseLoading", ctx.rax, varHash);
     ctx.rip = kAddrMvmEntrySkip;
 }
 
@@ -1195,11 +1177,7 @@ void OnMvmRedirectMeshMid(SafetyHookContext& ctx) noexcept {
     }
     uint32_t varHash = 0u;
     (void)ru::seh::SafeReadU32(ctx.rbx + 8ULL, varHash);
-    const uint32_t count = g_mvmNullRedirectSkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    if (count <= 4u || (count & 63u) == 0u) {
-        log::Warn("MeshVariationGuard: skipped invalid MeshAsset redirect in onDatabaseLoading (mesh=0x%llX, variationHash=0x%08X, count=%u).",
-                  static_cast<unsigned long long>(ctx.r10), varHash, count);
-    }
+    RecordMvmSkip(g_mvmNullRedirectSkipCount, "skipped invalid MeshAsset redirect in onDatabaseLoading", ctx.r10, varHash);
     ctx.rip = kAddrMvmRedirectSkip;
 }
 
@@ -1207,22 +1185,15 @@ void OnMvmRedirectMissMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
     uint32_t varHash = 0u;
     (void)ru::seh::SafeReadU32(ctx.rbx + 8ULL, varHash);
-    const uint32_t count = g_mvmMissingBaseSkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    if (count <= 4u || (count & 63u) == 0u) {
-        log::Warn("MeshVariationGuard: skipped redirect without base variation in onDatabaseLoading (mesh=0x%llX, variationHash=0x%08X, count=%u).",
-                  static_cast<unsigned long long>(ctx.r10), varHash, count);
-    }
+    RecordMvmSkip(g_mvmMissingBaseSkipCount, "skipped redirect without base variation in onDatabaseLoading", ctx.r10, varHash);
     ctx.rip = kAddrMvmRedirectSkip;
 }
 
 void __fastcall hkMvmReleaseVariation(void* self, void* meshAsset, uint32_t variationHash) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
-    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(meshAsset))) {
-        const uint32_t count = g_mvmNullReleaseSkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        if (count <= 4u || (count & 63u) == 0u) {
-            log::Warn("MeshVariationGuard: skipped invalid MeshAsset in releaseVariation (mesh=0x%p, variationHash=0x%08X, count=%u).",
-                      meshAsset, variationHash, count);
-        }
+    const auto meshAddr = reinterpret_cast<uintptr_t>(meshAsset);
+    if (!ru::seh::IsPlausibleUserPtr(meshAddr)) {
+        RecordMvmSkip(g_mvmNullReleaseSkipCount, "skipped invalid MeshAsset in releaseVariation", meshAddr, variationHash);
         return;
     }
     if (*g_mvmReleaseVariationHook) {
@@ -1341,8 +1312,8 @@ void InstallStreamingPoolFix() {
         const ru::hooks::MidHookSpec kUploadMids[] = {
             {&g_tsmUploadsBudgetHook,     kAddrTsmUploadsBudgetMid,     0, 0, kSigTsmUploadsBudget, sizeof(kSigTsmUploadsBudget), &OnTsmUploadsBudgetMid,     "TSM::uploadBudgetEntry"},
             {&g_tsmUploadsGateHook,       kAddrTsmUploadsGateMid,       0, 0, kSigTsmUploadsGate,   sizeof(kSigTsmUploadsGate),   &OnTsmUploadsGateMid,       "TSM::uploadEvictGate"},
-            {&g_tsmUploadsPostCreateHook, kAddrTsmUploadsPostCreateMid, 0, 0, kSigTsmUploadsPost,   sizeof(kSigTsmUploadsPost),   &OnTsmUploadsPostCreateMid, "TSM::uploadBudgetPostCreate"},
-            {&g_tsmUploadsPostUpdateHook, kAddrTsmUploadsPostUpdateMid, 0, 0, kSigTsmUploadsPost,   sizeof(kSigTsmUploadsPost),   &OnTsmUploadsPostUpdateMid, "TSM::uploadBudgetPostUpdate"},
+            {&g_tsmUploadsPostCreateHook, kAddrTsmUploadsPostCreateMid, 0, 0, kSigTsmUploadsPost,   sizeof(kSigTsmUploadsPost),   &OnTsmUploadsPostItem,      "TSM::uploadBudgetPostCreate"},
+            {&g_tsmUploadsPostUpdateHook, kAddrTsmUploadsPostUpdateMid, 0, 0, kSigTsmUploadsPost,   sizeof(kSigTsmUploadsPost),   &OnTsmUploadsPostItem,      "TSM::uploadBudgetPostUpdate"},
         };
         if (runPoolTx("processPendingUploads pacing verification failed", [&](ru::hooks::HookTransaction& tx) {
                 return tx.AddBytePatchTable(kUploadPatches, std::size(kUploadPatches)) &&

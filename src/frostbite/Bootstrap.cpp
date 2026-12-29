@@ -62,24 +62,59 @@ std::string ToLower(std::string_view sv) {
     return out;
 }
 
-bool IsManagedTerrainCliArg(std::string_view low) noexcept {
-    return low == "-visualterrain.textureskipmipspeed" ||
-           low == "-visualterrain.textureatlassamplecountxfactor" ||
-           low == "-visualterrain.textureatlassamplecountyfactor" ||
-           low == "-visualterrain.texturerenderjobcount" ||
-           low == "-visualterrain.texturerenderjobslaunchedperframecountmax" ||
-           low == "-visualterrain.textureclodframecount" ||
-           low == "-visualterrain.texturestreamabletextureinstancebuffersize" ||
-           low == "-visualterrain.texturecompressjobcount" ||
-           low == "-visualterrain.slotreusewaitcount" ||
-           low == "-visualterrain.patchslotcount" ||
-           low == "-terrainstreaming.activefreestreamingdataloadjobcount" ||
-           low == "-terrainstreaming.heightfieldatlassamplecountxfactor" ||
-           low == "-terrainstreaming.heightfieldatlassamplecountyfactor" ||
-           low == "-terrainstreaming.maskatlassamplecountxfactor" ||
-           low == "-terrainstreaming.maskatlassamplecountyfactor" ||
-           low == "-terrainstreaming.coloratlassamplecountxfactor" ||
-           low == "-terrainstreaming.coloratlassamplecountyfactor";
+constexpr std::string_view kManagedCliFlags[] = {
+    "-gametime.maxvariablefps",
+    "-gametime.maxinactivevariablefps",
+    "-gametime.doublenotickwait",
+    "-client.visualframeinterpolation",
+    "-disable-client-correction",
+    "-gamerender.resolutionscale",
+    "-render.resolutionscale",
+    "-worldrender.postprocessantialiasingmode",
+    "-renderdevice.vsyncenable",
+    "-dxdisplay.vsyncenable",
+    "-client.vsyncenable",
+    "-gamerender.forcevsyncenable",
+    "-window.posx",
+    "-window.posy",
+    "-window.width",
+    "-window.height",
+    "-window.bordersenable",
+    "-window.autosize",
+    "-window.fullscreenautosize",
+    "-renderdevice.fullscreenmodeenable",
+    "-renderdevice.fullscreen",
+    "-dxdisplay.fullscreenmodeenable",
+    "-dxdisplay.fullscreen",
+    "-gamerender.fullscreen",
+    "-ant.interpolateposes",
+    "-ant.forceposeupdate",
+    "-visualterrain.textureskipmipspeed",
+    "-visualterrain.textureatlassamplecountxfactor",
+    "-visualterrain.textureatlassamplecountyfactor",
+    "-visualterrain.texturerenderjobcount",
+    "-visualterrain.texturerenderjobslaunchedperframecountmax",
+    "-visualterrain.textureclodframecount",
+    "-visualterrain.texturestreamabletextureinstancebuffersize",
+    "-visualterrain.texturecompressjobcount",
+    "-visualterrain.slotreusewaitcount",
+    "-visualterrain.patchslotcount",
+    "-terrainstreaming.activefreestreamingdataloadjobcount",
+    "-terrainstreaming.heightfieldatlassamplecountxfactor",
+    "-terrainstreaming.heightfieldatlassamplecountyfactor",
+    "-terrainstreaming.maskatlassamplecountxfactor",
+    "-terrainstreaming.maskatlassamplecountyfactor",
+    "-terrainstreaming.coloratlassamplecountxfactor",
+    "-terrainstreaming.coloratlassamplecountyfactor",
+};
+
+bool IsManagedCliArg(std::string_view low) noexcept {
+    for (std::string_view f : kManagedCliFlags) {
+        if (low == f) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void OnExecutionContextCtor(SafetyHookContext& ctx) {
@@ -130,36 +165,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         }
 
         // Deduplicate settings managed by RivalsUnleashed.ini so INI settings take clean precedence.
-        const bool managedFlag =
-            low == "-gametime.maxvariablefps" ||
-            low == "-gametime.maxinactivevariablefps" ||
-            low == "-gametime.doublenotickwait" ||
-            low == "-client.visualframeinterpolation" ||
-            low == "-disable-client-correction" ||
-            low == "-gamerender.resolutionscale" ||
-            low == "-render.resolutionscale" ||
-            low == "-worldrender.postprocessantialiasingmode" ||
-            IsManagedTerrainCliArg(low) ||
-            low == "-renderdevice.vsyncenable" ||
-            low == "-dxdisplay.vsyncenable" ||
-            low == "-client.vsyncenable" ||
-            low == "-gamerender.forcevsyncenable" ||
-            (low == "-window.posx" ||
-             low == "-window.posy" ||
-             low == "-window.width" ||
-             low == "-window.height" ||
-             low == "-window.bordersenable" ||
-             low == "-window.autosize" ||
-             low == "-window.fullscreenautosize" ||
-             low == "-renderdevice.fullscreenmodeenable" ||
-             low == "-renderdevice.fullscreen" ||
-             low == "-dxdisplay.fullscreenmodeenable" ||
-             low == "-dxdisplay.fullscreen" ||
-             low == "-gamerender.fullscreen" ||
-             low == "-ant.interpolateposes" ||
-             low == "-ant.forceposeupdate");
-
-        if (managedFlag) {
+        if (IsManagedCliArg(low)) {
             if (i + 1 < argcOld && isOptionValueToken(argvOld[i + 1])) {
                 ++i;
             }
@@ -184,22 +190,18 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         log::Debug("Bootstrap: Framerate MaxFps=0 -> unlimited framerate active.");
     }
 
-    args.emplace_back("-disable-client-correction");
-    args.emplace_back("false");
+    auto pushArg = [&](const char* key, std::string val) {
+        args.emplace_back(key);
+        args.emplace_back(std::move(val));
+    };
 
-    args.emplace_back("-Client.VisualFrameInterpolation");
-    args.emplace_back("1");
-
-    args.emplace_back("-GameTime.MaxVariableFps");
-    args.emplace_back(std::to_string(effectiveCliMaxFps));
-
-    args.emplace_back("-GameTime.MaxInactiveVariableFps");
-    args.emplace_back("30");
-
+    pushArg("-disable-client-correction", "false");
+    pushArg("-Client.VisualFrameInterpolation", "1");
+    pushArg("-GameTime.MaxVariableFps", std::to_string(effectiveCliMaxFps));
+    pushArg("-GameTime.MaxInactiveVariableFps", "30");
     // Prevent GameTime::tick Mode 4 (0x1403B73E6) from sleeping a second time on non-sim frames
     // whenever a 30 Hz simulation tick runs slower than non-sim frames.
-    args.emplace_back("-GameTime.DoubleNoTickWait");
-    args.emplace_back("0");
+    pushArg("-GameTime.DoubleNoTickWait", "0");
 
     if (cfg.windowMode == WindowMode::Borderless) {
         RECT monRect{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
@@ -211,124 +213,69 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         }
         const int monW = monRect.right - monRect.left;
         const int monH = monRect.bottom - monRect.top;
-
-        args.emplace_back("-Window.PosX");
-        args.emplace_back(std::to_string(monRect.left));
-        args.emplace_back("-Window.PosY");
-        args.emplace_back(std::to_string(monRect.top));
+        pushArg("-Window.PosX", std::to_string(monRect.left));
+        pushArg("-Window.PosY", std::to_string(monRect.top));
         if (monW > 0 && monH > 0) {
-            args.emplace_back("-Window.Width");
-            args.emplace_back(std::to_string(monW));
-            args.emplace_back("-Window.Height");
-            args.emplace_back(std::to_string(monH));
+            pushArg("-Window.Width", std::to_string(monW));
+            pushArg("-Window.Height", std::to_string(monH));
         }
-        args.emplace_back("-Window.BordersEnable");
-        args.emplace_back("0");
-        args.emplace_back("-Window.FullscreenAutoSize");
-        args.emplace_back("1");
-        args.emplace_back("-RenderDevice.FullscreenModeEnable");
-        args.emplace_back("0");
-        args.emplace_back("-RenderDevice.Fullscreen");
-        args.emplace_back("0");
-        args.emplace_back("-GameRender.Fullscreen");
-        args.emplace_back("0");
-    } else if (cfg.windowMode == WindowMode::Windowed) {
-        args.emplace_back("-Window.BordersEnable");
-        args.emplace_back("1");
-        args.emplace_back("-Window.FullscreenAutoSize");
-        args.emplace_back("0");
-        args.emplace_back("-RenderDevice.FullscreenModeEnable");
-        args.emplace_back("0");
-        args.emplace_back("-RenderDevice.Fullscreen");
-        args.emplace_back("0");
-        args.emplace_back("-GameRender.Fullscreen");
-        args.emplace_back("0");
-    } else if (cfg.windowMode == WindowMode::Fullscreen) {
-        args.emplace_back("-Window.BordersEnable");
-        args.emplace_back("0");
-        args.emplace_back("-Window.FullscreenAutoSize");
-        args.emplace_back("0");
-        args.emplace_back("-RenderDevice.FullscreenModeEnable");
-        args.emplace_back("1");
-        args.emplace_back("-RenderDevice.Fullscreen");
-        args.emplace_back("1");
-        args.emplace_back("-GameRender.Fullscreen");
-        args.emplace_back("1");
     }
+    const bool isFs = (cfg.windowMode == WindowMode::Fullscreen);
+    pushArg("-Window.BordersEnable",             cfg.windowMode == WindowMode::Windowed ? "1" : "0");
+    pushArg("-Window.FullscreenAutoSize",        cfg.windowMode == WindowMode::Borderless ? "1" : "0");
+    pushArg("-RenderDevice.FullscreenModeEnable", isFs ? "1" : "0");
+    pushArg("-RenderDevice.Fullscreen",           isFs ? "1" : "0");
+    pushArg("-GameRender.Fullscreen",             isFs ? "1" : "0");
 
+    pushArg("-WorldRender.PostProcessAntialiasingMode",
+            std::to_string(std::clamp(static_cast<int>(cfg.antiAliasing), 0, 5)));
     {
-        const int aaMode = std::clamp(static_cast<int>(cfg.antiAliasing), 0, 5);
-        args.emplace_back("-WorldRender.PostProcessAntialiasingMode");
-        args.emplace_back(std::to_string(aaMode));
-
         const float effectiveScale = std::clamp(GetEffectiveRenderScale(cfg), 0.33f, 1.50f);
         char scaleBuf[32]{};
         std::snprintf(scaleBuf, sizeof(scaleBuf), "%.4f", static_cast<double>(effectiveScale));
-        args.emplace_back("-GameRender.ResolutionScale");
-        args.emplace_back(scaleBuf);
+        pushArg("-GameRender.ResolutionScale", scaleBuf);
     }
 
     // GameRenderer::ctor (0x14029420D) registers DxDisplaySettings under "RenderDevice"
     // (Scripts/Game.cfg:615 sets RenderDevice.VsyncEnable 1; ClientSettings.VsyncEnable +0xC9 is dead).
-    args.emplace_back("-RenderDevice.VSyncEnable");
-    args.emplace_back(cfg.vsync ? "1" : "0");
+    pushArg("-RenderDevice.VSyncEnable", cfg.vsync ? "1" : "0");
     if (!cfg.vsync) {
-        args.emplace_back("-GameRender.ForceVSyncEnable");
-        args.emplace_back("0");
+        pushArg("-GameRender.ForceVSyncEnable", "0");
     }
 
-    args.emplace_back("-Ant.InterpolatePoses");
-    args.emplace_back("0");
-    args.emplace_back("-Ant.ForcePoseUpdate");
-    args.emplace_back("1");
-
-    // High-FPS / high-speed VisualTerrain & TerrainStreaming settings (preventing distant mountain VT
-    // atlas tile thrashing, mip-skip square artifacts, 4-bit CLOD nibble overflow, fixed node pool
-    // exhaustion, and CAS job starvation):
-    args.emplace_back("-VisualTerrain.TextureSkipMipSpeed");
-    args.emplace_back("120");
-    args.emplace_back("-VisualTerrain.TextureAtlasSampleCountXFactor");
-    args.emplace_back("2");
-    args.emplace_back("-VisualTerrain.TextureAtlasSampleCountYFactor");
-    args.emplace_back("2");
-    args.emplace_back("-VisualTerrain.TextureRenderJobCount");
-    args.emplace_back("8");
-    args.emplace_back("-VisualTerrain.TextureRenderJobsLaunchedPerFrameCountMax");
-    args.emplace_back("8");
-    args.emplace_back("-VisualTerrain.TextureClodFrameCount");
-    args.emplace_back("15");
-    args.emplace_back("-VisualTerrain.TextureStreamableTextureInstanceBufferSize");
-    args.emplace_back("1048576");
-    args.emplace_back("-VisualTerrain.TextureCompressJobCount");
-    args.emplace_back("8");
-    args.emplace_back("-VisualTerrain.SlotReuseWaitCount");
-    args.emplace_back(std::to_string(waitFrames));
-    args.emplace_back("-VisualTerrain.PatchSlotCount");
-    args.emplace_back(std::to_string(kSafeVtPatchSlotCount));
-
-    args.emplace_back("-TerrainStreaming.ActiveFreeStreamingDataLoadJobCount");
-    args.emplace_back("8");
-    args.emplace_back("-TerrainStreaming.HeightfieldAtlasSampleCountXFactor");
-    args.emplace_back("2");
-    args.emplace_back("-TerrainStreaming.HeightfieldAtlasSampleCountYFactor");
-    args.emplace_back("2");
-    args.emplace_back("-TerrainStreaming.MaskAtlasSampleCountXFactor");
-    args.emplace_back("2");
-    args.emplace_back("-TerrainStreaming.MaskAtlasSampleCountYFactor");
-    args.emplace_back("2");
-    args.emplace_back("-TerrainStreaming.ColorAtlasSampleCountXFactor");
-    args.emplace_back("2");
-    args.emplace_back("-TerrainStreaming.ColorAtlasSampleCountYFactor");
-    args.emplace_back("2");
+    // Static high-FPS ANT / VisualTerrain / TerrainStreaming defaults:
+    struct KvArg { const char* key; const char* val; };
+    static constexpr KvArg kStaticOverrides[] = {
+        {"-Ant.InterpolatePoses",                                   "0"},
+        {"-Ant.ForcePoseUpdate",                                    "1"},
+        {"-VisualTerrain.TextureSkipMipSpeed",                      "120"},
+        {"-VisualTerrain.TextureAtlasSampleCountXFactor",           "2"},
+        {"-VisualTerrain.TextureAtlasSampleCountYFactor",           "2"},
+        {"-VisualTerrain.TextureRenderJobCount",                    "8"},
+        {"-VisualTerrain.TextureRenderJobsLaunchedPerFrameCountMax","8"},
+        {"-VisualTerrain.TextureClodFrameCount",                    "15"},
+        {"-VisualTerrain.TextureStreamableTextureInstanceBufferSize","1048576"},
+        {"-VisualTerrain.TextureCompressJobCount",                  "8"},
+        {"-TerrainStreaming.ActiveFreeStreamingDataLoadJobCount",   "8"},
+        {"-TerrainStreaming.HeightfieldAtlasSampleCountXFactor",    "2"},
+        {"-TerrainStreaming.HeightfieldAtlasSampleCountYFactor",    "2"},
+        {"-TerrainStreaming.MaskAtlasSampleCountXFactor",           "2"},
+        {"-TerrainStreaming.MaskAtlasSampleCountYFactor",           "2"},
+        {"-TerrainStreaming.ColorAtlasSampleCountXFactor",          "2"},
+        {"-TerrainStreaming.ColorAtlasSampleCountYFactor",          "2"},
+    };
+    for (const auto& kv : kStaticOverrides) {
+        pushArg(kv.key, kv.val);
+    }
+    pushArg("-VisualTerrain.SlotReuseWaitCount", std::to_string(waitFrames));
+    pushArg("-VisualTerrain.PatchSlotCount", std::to_string(kSafeVtPatchSlotCount));
 
     // Un-choke SoundDataManager chunk I/O issue/active caps (stock 1 issue/frame, 2 active reads)
     // so first-load UI waves in Hideout are not starved behind world/texture/mesh CAS streaming.
     // Note: vanilla Win32 initfs_Win32 already overrides Audio.DataManagerCacheSize to 104857600 (100 MiB);
     // do not override DataManagerCacheSize downward because HP2 mounts >32 MiB of bundle audio.
-    args.emplace_back("-Audio.DataManagerMaxReadIssueCount");
-    args.emplace_back(std::to_string(kTargetAudioDataMgrMaxReadIssueCount));
-    args.emplace_back("-Audio.DataManagerMaxReadActiveCount");
-    args.emplace_back(std::to_string(kTargetAudioDataMgrMaxReadActiveCount));
+    pushArg("-Audio.DataManagerMaxReadIssueCount", std::to_string(kTargetAudioDataMgrMaxReadIssueCount));
+    pushArg("-Audio.DataManagerMaxReadActiveCount", std::to_string(kTargetAudioDataMgrMaxReadActiveCount));
 
     *g_persistedArgStrings = std::move(args);
     g_persistedArgv->clear();

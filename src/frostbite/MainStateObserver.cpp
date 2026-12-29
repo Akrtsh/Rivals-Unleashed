@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/MainStateObserver.h"
 
+#include "core/CallbackList.h"
 #include "core/HookTransaction.h"
 #include "core/Locks.h"
 #include "core/Logger.h"
@@ -79,27 +80,16 @@ constexpr uint8_t kSigRaceUISystemUpdate[16] = {
 
 using FnUISystemUpdate = void(__fastcall*)(void* uiSystem, float deltaTime);
 
-constexpr size_t kMaxPreCallbacks = 8u;
-constexpr size_t kMaxUiCallbacks  = 8u;
-
-SRWLOCK                             g_callbackRegLock = SRWLOCK_INIT;
 ru::NoDestruct<SafetyHookInline>    g_mainUpdateHook{};
 std::atomic<bool>                   g_installed{false};
 std::atomic<bool>                   g_uiSystemHooksInstalled{false};
 std::atomic<uint32_t>               g_activeHookCalls{0u};
 std::atomic<uint32_t>               g_activeUiHookCalls{0u};
-std::atomic<FnUISystemUpdate>       g_origUISystemUpdate{nullptr};
-std::atomic<FnUISystemUpdate>       g_origRaceUISystemUpdate{nullptr};
-std::atomic<MainUpdatePreCallback>  g_preCallbacks[kMaxPreCallbacks]{};
-std::atomic<size_t>                 g_preCallbackCount{0u};
-std::atomic<UiSystemUpdateCallback> g_uiPreCallbacks[kMaxUiCallbacks]{};
-std::atomic<size_t>                 g_uiPreCallbackCount{0u};
-std::atomic<UiSystemUpdateCallback> g_uiPostCallbacks[kMaxUiCallbacks]{};
-std::atomic<size_t>                 g_uiPostCallbackCount{0u};
-
-static_assert(std::is_trivially_destructible_v<std::atomic<MainUpdatePreCallback>>);
-static_assert(std::is_trivially_destructible_v<std::atomic<UiSystemUpdateCallback>>);
-static_assert(std::is_trivially_destructible_v<std::atomic<size_t>>);
+std::atomic<void*>                  g_origUISystemUpdate{nullptr};
+std::atomic<void*>                  g_origRaceUISystemUpdate{nullptr};
+ru::CallbackList<MainUpdatePreCallback, 8u>  g_preCallbacks{"MainStateObserver::PreUpdate"};
+ru::CallbackList<UiSystemUpdateCallback, 8u> g_uiPreCallbacks{"MainStateObserver::UiPreUpdate"};
+ru::CallbackList<UiSystemUpdateCallback, 8u> g_uiPostCallbacks{"MainStateObserver::UiPostUpdate"};
 
 ru::seh::FaultSite g_stateFault{"MainStateObserver::Snapshot"};
 
@@ -205,46 +195,16 @@ void UpdateWeatherSnapshotSeh() noexcept {
     ru::state::SetWeatherStateValid(valid);
 }
 
-void DispatchPreCallbacks(uintptr_t mainPtr) noexcept {
-    size_t n = g_preCallbackCount.load(std::memory_order_acquire);
-    if (n > kMaxPreCallbacks) {
-        n = kMaxPreCallbacks;
-    }
-    for (size_t i = 0u; i < n; ++i) {
-        const MainUpdatePreCallback fn = g_preCallbacks[i].load(std::memory_order_acquire);
-        if (fn != nullptr) {
-            fn(mainPtr);
-        }
-    }
-}
-
-void DispatchUiCallbacks(
-    const std::atomic<UiSystemUpdateCallback>* callbacks,
-    const std::atomic<size_t>& countAtom,
-    void* uiSystem,
-    float deltaTime) noexcept {
-    size_t n = countAtom.load(std::memory_order_acquire);
-    if (n > kMaxUiCallbacks) {
-        n = kMaxUiCallbacks;
-    }
-    for (size_t i = 0u; i < n; ++i) {
-        const UiSystemUpdateCallback fn = callbacks[i].load(std::memory_order_acquire);
-        if (fn != nullptr) {
-            fn(uiSystem, deltaTime);
-        }
-    }
-}
-
 void RunUiSystemUpdateImpl(
     void* uiSystem,
     float deltaTime,
-    const std::atomic<FnUISystemUpdate>& origAtom) {
+    const std::atomic<void*>& origAtom) {
     ru::hooks::ScopedActiveCall<uint32_t> hookGuard(g_activeUiHookCalls);
-    DispatchUiCallbacks(g_uiPreCallbacks, g_uiPreCallbackCount, uiSystem, deltaTime);
-    if (const FnUISystemUpdate orig = origAtom.load(std::memory_order_acquire)) {
+    g_uiPreCallbacks.ForEach([&](UiSystemUpdateCallback fn) { fn(uiSystem, deltaTime); });
+    if (const auto orig = reinterpret_cast<FnUISystemUpdate>(origAtom.load(std::memory_order_acquire))) {
         orig(uiSystem, deltaTime);
     }
-    DispatchUiCallbacks(g_uiPostCallbacks, g_uiPostCallbackCount, uiSystem, deltaTime);
+    g_uiPostCallbacks.ForEach([&](UiSystemUpdateCallback fn) { fn(uiSystem, deltaTime); });
 }
 
 void __fastcall Hooked_UISystemUpdate(void* uiSystem, float deltaTime) {
@@ -288,60 +248,20 @@ void InstallUiSystemUpdateHooks() noexcept {
         return;
     }
 
-    void* origUiUpdate     = nullptr;
-    void* origRaceUiUpdate = nullptr;
     const ru::hooks::VtablePatchSpec specs[2] = {
-        {kVtableSlotUISystemUpdate,     kAddrUISystemUpdate,     reinterpret_cast<void*>(&Hooked_UISystemUpdate),     &origUiUpdate,     "UISystem::update"},
-        {kVtableSlotRaceUISystemUpdate, kAddrRaceUISystemUpdate, reinterpret_cast<void*>(&Hooked_RaceUISystemUpdate), &origRaceUiUpdate, "RaceUISystem::update"},
+        {kVtableSlotUISystemUpdate,     kAddrUISystemUpdate,     reinterpret_cast<void*>(&Hooked_UISystemUpdate),     nullptr, "UISystem::update",     &g_origUISystemUpdate},
+        {kVtableSlotRaceUISystemUpdate, kAddrRaceUISystemUpdate, reinterpret_cast<void*>(&Hooked_RaceUISystemUpdate), nullptr, "RaceUISystem::update", &g_origRaceUISystemUpdate},
     };
-
-    g_origUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(kAddrUISystemUpdate), std::memory_order_release);
-    g_origRaceUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(kAddrRaceUISystemUpdate), std::memory_order_release);
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeUiHookCalls, 200);
     if (!tx.AddVtablePatchTable(specs, std::size(specs))) {
         tx.Rollback();
-        g_origUISystemUpdate.store(nullptr, std::memory_order_release);
-        g_origRaceUISystemUpdate.store(nullptr, std::memory_order_release);
         ru::log::Error("MainStateObserver: failed to patch UISystem::update vtable slots; rolled back.");
         return;
     }
     tx.Commit();
-
-    if (origUiUpdate) {
-        g_origUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(origUiUpdate), std::memory_order_release);
-    }
-    if (origRaceUiUpdate) {
-        g_origRaceUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(origRaceUiUpdate), std::memory_order_release);
-    }
     g_uiSystemHooksInstalled.store(true, std::memory_order_release);
-}
-
-void RegisterUiCallbackImpl(
-    std::atomic<UiSystemUpdateCallback>* callbacks,
-    std::atomic<size_t>& countAtom,
-    UiSystemUpdateCallback fn,
-    const char* label) noexcept {
-    if (fn == nullptr) {
-        return;
-    }
-    ru::SrwExclusiveLock lock(g_callbackRegLock);
-    const size_t current = countAtom.load(std::memory_order_relaxed);
-    for (size_t i = 0u; i < current && i < kMaxUiCallbacks; ++i) {
-        if (callbacks[i].load(std::memory_order_relaxed) == fn) {
-            return;
-        }
-    }
-    if (current >= kMaxUiCallbacks) {
-        ru::log::Error(
-            "MainStateObserver: %s registry capacity (%zu) exceeded; callback dropped.",
-            label,
-            kMaxUiCallbacks);
-        return;
-    }
-    callbacks[current].store(fn, std::memory_order_release);
-    countAtom.store(current + 1u, std::memory_order_release);
 }
 
 bool __fastcall Hooked_MainUpdate(void* mainPtr) {
@@ -361,7 +281,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     (void)ru::state::IncrementMainFrameSequence();
     ru::state::SetUiContextStateReady(true);
 
-    DispatchPreCallbacks(reinterpret_cast<uintptr_t>(mainPtr));
+    g_preCallbacks.ForEach([&](MainUpdatePreCallback fn) { fn(reinterpret_cast<uintptr_t>(mainPtr)); });
 
     return (*g_mainUpdateHook) ? g_mainUpdateHook->call<bool>(mainPtr) : false;
 }
@@ -409,32 +329,15 @@ bool AreUiSystemUpdateHooksInstalled() noexcept {
 }
 
 void RegisterMainUpdatePreCallback(MainUpdatePreCallback fn) noexcept {
-    if (fn == nullptr) {
-        return;
-    }
-    ru::SrwExclusiveLock lock(g_callbackRegLock);
-    const size_t current = g_preCallbackCount.load(std::memory_order_relaxed);
-    for (size_t i = 0u; i < current && i < kMaxPreCallbacks; ++i) {
-        if (g_preCallbacks[i].load(std::memory_order_relaxed) == fn) {
-            return;
-        }
-    }
-    if (current >= kMaxPreCallbacks) {
-        ru::log::Error(
-            "MainStateObserver: pre-callback registry capacity (%zu) exceeded; callback dropped.",
-            kMaxPreCallbacks);
-        return;
-    }
-    g_preCallbacks[current].store(fn, std::memory_order_release);
-    g_preCallbackCount.store(current + 1u, std::memory_order_release);
+    g_preCallbacks.Register(fn);
 }
 
 void RegisterUiSystemPreUpdateCallback(UiSystemUpdateCallback fn) noexcept {
-    RegisterUiCallbackImpl(g_uiPreCallbacks, g_uiPreCallbackCount, fn, "ui-pre-callback");
+    g_uiPreCallbacks.Register(fn);
 }
 
 void RegisterUiSystemPostUpdateCallback(UiSystemUpdateCallback fn) noexcept {
-    RegisterUiCallbackImpl(g_uiPostCallbacks, g_uiPostCallbackCount, fn, "ui-post-callback");
+    g_uiPostCallbacks.Register(fn);
 }
 
 bool IsScreenFadeActive() noexcept {

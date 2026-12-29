@@ -18,26 +18,27 @@ struct CallbackList {
     std::atomic<Fn>     slots[Capacity]{};
     std::atomic<size_t> count{0u};
 
-    void Register(Fn fn) noexcept {
+    bool Register(Fn fn) noexcept {
         if (fn == nullptr) {
-            return;
+            return false;
         }
         ru::SrwExclusiveLock lock(registerLock);
         const size_t current = count.load(std::memory_order_relaxed);
         for (size_t i = 0u; i < current; ++i) {
             if (slots[i].load(std::memory_order_relaxed) == fn) {
-                return;
+                return false;
             }
         }
         if (current < Capacity) {
             slots[current].store(fn, std::memory_order_release);
             count.store(current + 1u, std::memory_order_release);
-        } else {
-            ru::log::Error(
-                "Callbacks: %s registry capacity (%zu) exceeded; callback dropped.",
-                name,
-                Capacity);
+            return true;
         }
+        ru::log::Error(
+            "Callbacks: %s registry capacity (%zu) exceeded; callback dropped.",
+            name,
+            Capacity);
+        return false;
     }
 
     size_t Count() const noexcept {
