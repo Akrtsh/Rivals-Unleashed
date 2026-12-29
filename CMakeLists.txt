@@ -155,6 +155,7 @@ add_library(ru_frostbite STATIC
     src/frostbite/LoadingIoOpt.cpp
     src/frostbite/EnginePatches.cpp
     src/frostbite/EngineSettings.cpp
+    src/frostbite/FrostbiteLayer.cpp
     src/frostbite/Math.cpp
     src/frostbite/BlueprintPatcher.cpp
     src/frostbite/EbxBuilder.cpp
@@ -185,6 +186,7 @@ add_library(ru_gameplay STATIC
     src/gameplay/DiscordRichPresence.cpp
     src/gameplay/EmpTargetingFix.cpp
     src/gameplay/EventSpawnerFix.cpp
+    src/gameplay/GameplayLayer.cpp
     src/gameplay/IntroSkipFix.cpp
     src/gameplay/OnlineNetworkFix.cpp
     src/gameplay/VideoSlotFix.cpp
@@ -199,6 +201,7 @@ target_link_libraries(ru_gameplay PUBLIC ru_core ru_frostbite)
 
 add_library(ru_input STATIC
     src/input/ImpulseTriggerFix.cpp
+    src/input/InputLayer.cpp
     src/input/MenuInputFix.cpp
     src/input/RawInputFix.cpp
 )
@@ -206,6 +209,7 @@ ru_configure_static_lib(ru_input)
 target_link_libraries(ru_input PUBLIC ru_core ru_frostbite)
 
 add_library(ru_audio STATIC
+    src/audio/AudioLayer.cpp
     src/audio/EaAudioCoreFix.cpp
     src/audio/GinsuAudioFix.cpp
     src/audio/HeadphoneBinauralDsp.cpp
@@ -216,6 +220,7 @@ ru_configure_static_lib(ru_audio)
 target_link_libraries(ru_audio PUBLIC ru_core ru_frostbite)
 
 add_library(ru_interpolation STATIC
+    src/interpolation/InterpolationLayer.cpp
     src/interpolation/VehicleInterpolation.cpp
     src/interpolation/HelicopterInterpolation.cpp
     src/interpolation/WheelAndFxInterpolation.cpp
@@ -234,6 +239,7 @@ add_library(ru_window STATIC
     src/display/window/AntiLag2.cpp
     src/display/window/NvidiaReflex.cpp
     src/display/window/DisplayHub.cpp
+    src/display/window/WindowLayer.cpp
     src/display/window/WindowModeController.cpp
 )
 ru_configure_static_lib(ru_window)
@@ -268,6 +274,7 @@ add_library(ru_render_passes STATIC
     src/display/lighting/DynamicEnvmapOpt.cpp
     src/display/passes/HbaoTemporalFix.cpp
     src/display/passes/MotionBlur.cpp
+    src/display/passes/RenderLayer.cpp
     src/display/world/OcclusionScaleFix.cpp
     src/display/lighting/PlanarReflectionOpt.cpp
     src/display/temporal/ResampleFix.cpp
@@ -303,6 +310,7 @@ add_library(ru_ui STATIC
     src/ui/SettingsMenuExtras.cpp
     src/ui/SettingsMenuLoc.cpp
     src/ui/SettingsMenuMod.cpp
+    src/ui/UiLayer.cpp
 )
 ru_configure_static_lib(ru_ui)
 target_link_libraries(ru_ui PUBLIC
@@ -315,6 +323,7 @@ add_library(ru_photomode STATIC
     src/photomode/PhotoModeCamera.cpp
     src/photomode/PhotoModeCapture.cpp
     src/photomode/PhotoModeEffects.cpp
+    src/photomode/PhotoModeLayer.cpp
     src/photomode/PhotoModeLutLoader.cpp
     src/photomode/PhotoModeUi.cpp
     src/photomode/PhotoModeUiBuilder.cpp
