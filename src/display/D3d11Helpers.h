@@ -230,6 +230,31 @@ struct SavedConstantBuffers {
     }
 };
 
+// Compiles an HLSL shader using the persistent DXBC disk/memory cache.
+bool CompileHlslShader(
+    const char* logTag,
+    const char* source,
+    size_t sourceLen,
+    const char* sourceName,
+    const char* entryPoint,
+    const char* target,
+    ID3DBlob*& outBlob,
+    const D3D_SHADER_MACRO* defines = nullptr,
+    uint32_t flags = kD3dCompileOptLevel3) noexcept;
+
+bool CompileHlslShaderWithPrefix(
+    const char* logTag,
+    const char* prefix,
+    size_t prefixLen,
+    const char* body,
+    size_t bodyLen,
+    const char* sourceName,
+    const char* entryPoint,
+    const char* target,
+    ID3DBlob*& outBlob,
+    const D3D_SHADER_MACRO* defines = nullptr,
+    uint32_t flags = kD3dCompileOptLevel3) noexcept;
+
 // Enqueues an HLSL shader for background precompilation into the in-memory DXBC cache.
 void PrecompileHlslShaderAsync(
     const char* logTag,

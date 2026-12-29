@@ -125,6 +125,7 @@ target_link_libraries(ru_core PUBLIC ru_core_base)
 # Shared D3D11/HLSL helper library (zero Frostbite/feature dependencies; linked by profiler too)
 add_library(ru_d3d11_util STATIC
     src/display/D3d11Helpers.cpp
+    src/display/D3d11ShaderCache.cpp
 )
 ru_configure_static_lib(ru_d3d11_util)
 target_link_libraries(ru_d3d11_util PUBLIC
@@ -188,6 +189,7 @@ add_library(ru_gameplay STATIC
     src/gameplay/VideoSlotFix.cpp
     src/gameplay/LoadingFix.cpp
     src/gameplay/SaveIntegrityFix.cpp
+    src/gameplay/SinglePlayerPauseAudio.cpp
     src/gameplay/SinglePlayerPauseFix.cpp
     src/gameplay/TimeOfDayRandomizer.cpp
 )
@@ -218,6 +220,7 @@ add_library(ru_interpolation STATIC
     src/interpolation/WheelAndFxInterpolation.cpp
     src/interpolation/DriverAndAeroInterpolation.cpp
     src/interpolation/CameraInterpolation.cpp
+    src/interpolation/DebrisInterpolation.cpp
     src/interpolation/UiAndWorldInterpolation.cpp
     src/interpolation/WeaponInterpolation.cpp
 )
@@ -230,6 +233,7 @@ add_library(ru_window STATIC
     src/display/AntiLag2.cpp
     src/display/NvidiaReflex.cpp
     src/display/DisplayHub.cpp
+    src/display/WindowModeController.cpp
 )
 ru_configure_static_lib(ru_window)
 target_link_libraries(ru_window PUBLIC ru_core ru_frostbite ru_rhi)
