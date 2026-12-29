@@ -95,6 +95,34 @@ public:
         return nullptr;
     }
 
+    SlotT* FindCurrent() noexcept {
+        return Find(GetCurrentThreadId());
+    }
+
+    SlotT* AcquireCurrent() noexcept {
+        return Acquire(GetCurrentThreadId());
+    }
+
+    SlotT* AcquireOrVictim(DWORD tid) noexcept {
+        if (SlotT* slot = Acquire(tid)) {
+            return slot;
+        }
+        if (tid == 0u) {
+            return nullptr;
+        }
+        const size_t victimIdx =
+            static_cast<size_t>(m_victimCursor.fetch_add(1u, std::memory_order_relaxed)) & kMask;
+        SlotT& victim = m_slots[victimIdx];
+        if (victim.tid.exchange(tid, std::memory_order_acq_rel) == 0u) {
+            m_activeCount.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        return &victim;
+    }
+
+    SlotT* AcquireCurrentOrVictim() noexcept {
+        return AcquireOrVictim(GetCurrentThreadId());
+    }
+
     void Release(SlotT* slot, DWORD expectedTid) noexcept {
         if (slot != nullptr && expectedTid != 0u) {
             DWORD cur = expectedTid;
@@ -117,6 +145,7 @@ public:
 private:
     SlotT m_slots[Capacity]{};
     std::atomic<uint32_t> m_activeCount{0u};
+    std::atomic<uint32_t> m_victimCursor{0u};
 };
 
 } // namespace ru

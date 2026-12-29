@@ -128,11 +128,12 @@ struct MidHookSpec {
 };
 
 struct VtablePatchSpec {
-    uintptr_t   slotAddr = 0;
-    uintptr_t   expectedFunc = 0;
-    void*       newFunc = nullptr;
-    void**      outOrig = nullptr;
-    const char* label = nullptr;
+    uintptr_t            slotAddr = 0;
+    uintptr_t            expectedFunc = 0;
+    void*                newFunc = nullptr;
+    void**               outOrig = nullptr;
+    const char*          label = nullptr;
+    std::atomic<void*>*  outOrigAtomic = nullptr;
 };
 
 size_t InstallInlineHookTable(const InlineHookSpec* specs, size_t count) noexcept;
@@ -298,7 +299,8 @@ public:
         uintptr_t expectedFunc,
         void* newFunc,
         void** outOrig,
-        const char* label) noexcept;
+        const char* label,
+        std::atomic<void*>* outOrigAtomic = nullptr) noexcept;
 
     bool AddBytePatchVerified(
         uintptr_t addr,
@@ -322,9 +324,10 @@ private:
         Kind        kind = Kind::Inline;
         void*       slotPtr = nullptr;
         uintptr_t   target = 0;
-        void*       origPtr = nullptr;
-        void**      outOrigPtr = nullptr;
-        const char* label = nullptr;
+        void*               origPtr = nullptr;
+        void**              outOrigPtr = nullptr;
+        std::atomic<void*>* outOrigAtomic = nullptr;
+        const char*         label = nullptr;
         uint8_t     origBytes[32]{};
         size_t      byteLen = 0;
         bool        revertOnRollback = true;
@@ -342,6 +345,8 @@ private:
         void*     ptr  = nullptr;
         int       ms   = 200;
     };
+
+    bool CheckCapacity(const char* label) const noexcept;
 
     Entry     m_entries[kMaxEntries]{};
     size_t    m_count = 0;

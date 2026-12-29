@@ -13,36 +13,19 @@
 namespace ru::state {
 namespace {
 
-std::atomic<bool>     g_photoModeActive{false};
-std::atomic<bool>     g_photoModeCaptureBusy{false};
-std::atomic<bool>     g_simulationPaused{false};
-std::atomic<uint64_t> g_pausedSceneRevision{1ULL};
-std::atomic<int64_t>  g_lastGameplaySimQpc{0};
-std::atomic<float>    g_smoothedFrameDelta{1.0f / 30.0f};
-std::atomic<bool>     g_loadingBurstWindowActive{true};
-std::atomic<bool>     g_mode0LoadingActive{false};
-std::atomic<bool>     g_opaqueLoadingOverlayActive{false};
-std::atomic<bool>     g_frontEndLevelActive{false};
-std::atomic<bool>     g_uiContextStateReady{false};
-std::atomic<bool>     g_inGarageOrHideout{false};
-std::atomic<bool>     g_drivingMenuOpen{false};
-std::atomic<bool>     g_menuRootActive{false};
-std::atomic<bool>     g_screenFadeActiveCached{false};
-std::atomic<bool>     g_weatherStateValid{false};
-std::atomic<bool>     g_weatherWet{false};
-std::atomic<uint64_t> g_mainFrameSequence{0ULL};
-std::atomic<bool>     g_antiLag2Available{false};
-std::atomic<bool>     g_nvidiaReflexAvailable{false};
-std::atomic<bool>     g_fsr3Supported{false};
-std::atomic<bool>     g_fsr4Supported{false};
-SRWLOCK               g_fsrNameLock = SRWLOCK_INIT;
-char                  g_fsr3DisplayName[32] = "FSR 3.1";
-char                  g_fsr4DisplayName[32] = "FSR 4";
-std::atomic<uint32_t> g_dxAsyncInFlightCount{0u};
-std::atomic<bool>     g_keyboardActiveInputDevice{false};
+std::atomic<uint64_t>  g_pausedSceneRevision{1ULL};
+std::atomic<int64_t>   g_lastGameplaySimQpc{0};
+std::atomic<float>     g_smoothedFrameDelta{1.0f / 30.0f};
+std::atomic<bool>      g_mode0LoadingActive{false};
+std::atomic<uint64_t>  g_mainFrameSequence{0ULL};
+SRWLOCK                g_fsrNameLock = SRWLOCK_INIT;
+char                   g_fsr3DisplayName[32] = "FSR 3.1";
+char                   g_fsr4DisplayName[32] = "FSR 4";
+std::atomic<uint32_t>  g_dxAsyncInFlightCount{0u};
+std::atomic<bool>      g_keyboardActiveInputDevice{false};
 std::atomic<uintptr_t> g_gameWindowHwnd{0};
-std::atomic<bool>     g_gameWindowForegroundKnown{false};
-std::atomic<bool>     g_gameWindowForeground{false};
+std::atomic<bool>      g_gameWindowForegroundKnown{false};
+std::atomic<bool>      g_gameWindowForeground{false};
 
 void CopyFixedName(char* out, size_t cap, const char* src) noexcept {
     if (out == nullptr || cap == 0u) {
@@ -56,31 +39,43 @@ void CopyFixedName(char* out, size_t cap, const char* src) noexcept {
     out[copyLen] = '\0';
 }
 
+void SetLockedDisplayName(char (&dst)[32], const char* name, const char* fallback) noexcept {
+    const char* effective = (name != nullptr && name[0] != '\0') ? name : fallback;
+    ru::SrwExclusiveLock lock(g_fsrNameLock);
+    CopyFixedName(dst, sizeof(dst), effective);
+}
+
+void CopyLockedDisplayName(char* out, size_t cap, const char (&src)[32]) noexcept {
+    ru::SrwSharedLock lock(g_fsrNameLock);
+    CopyFixedName(out, cap, src);
+}
+
 } // namespace
 
-bool IsPhotoModeActive() noexcept {
-    return g_photoModeActive.load(std::memory_order_acquire);
-}
+#define RU_DEFINE_BOOL_STATE(GetName, SetName, VarName, InitVal)                                  \
+    namespace { std::atomic<bool> VarName{InitVal}; }                                             \
+    bool GetName() noexcept { return VarName.load(std::memory_order_acquire); }                   \
+    void SetName(bool value) noexcept { VarName.store(value, std::memory_order_release); }
 
-void SetPhotoModeActive(bool active) noexcept {
-    g_photoModeActive.store(active, std::memory_order_release);
-}
+RU_DEFINE_BOOL_STATE(IsPhotoModeActive,          SetPhotoModeActive,          g_photoModeActive,          false)
+RU_DEFINE_BOOL_STATE(IsPhotoModeCaptureBusy,     SetPhotoModeCaptureBusy,     g_photoModeCaptureBusy,     false)
+RU_DEFINE_BOOL_STATE(IsSimulationPaused,         SetSimulationPaused,         g_simulationPaused,         false)
+RU_DEFINE_BOOL_STATE(IsLoadingBurstWindowActive, SetLoadingBurstWindowActive, g_loadingBurstWindowActive, true)
+RU_DEFINE_BOOL_STATE(IsOpaqueLoadingOverlayActive, SetOpaqueLoadingOverlayActive, g_opaqueLoadingOverlayActive, false)
+RU_DEFINE_BOOL_STATE(IsFrontEndLevelActive,      SetFrontEndLevelActive,      g_frontEndLevelActive,      false)
+RU_DEFINE_BOOL_STATE(IsUiContextStateReady,      SetUiContextStateReady,      g_uiContextStateReady,      false)
+RU_DEFINE_BOOL_STATE(IsInGarageOrHideout,        SetInGarageOrHideout,        g_inGarageOrHideout,        false)
+RU_DEFINE_BOOL_STATE(IsDrivingMenuOpen,          SetDrivingMenuOpen,          g_drivingMenuOpen,          false)
+RU_DEFINE_BOOL_STATE(IsMenuRootActive,           SetMenuRootActive,           g_menuRootActive,           false)
+RU_DEFINE_BOOL_STATE(IsScreenFadeActiveCached,   SetScreenFadeActiveCached,   g_screenFadeActiveCached,   false)
+RU_DEFINE_BOOL_STATE(IsWeatherStateValid,        SetWeatherStateValid,        g_weatherStateValid,        false)
+RU_DEFINE_BOOL_STATE(IsWeatherWet,               SetWeatherWet,               g_weatherWet,               false)
+RU_DEFINE_BOOL_STATE(IsAntiLag2Available,        SetAntiLag2Available,        g_antiLag2Available,        false)
+RU_DEFINE_BOOL_STATE(IsNvidiaReflexAvailable,    SetNvidiaReflexAvailable,    g_nvidiaReflexAvailable,    false)
+RU_DEFINE_BOOL_STATE(IsFsr3Supported,            SetFsr3Supported,            g_fsr3Supported,            false)
+RU_DEFINE_BOOL_STATE(IsFsr4Supported,            SetFsr4Supported,            g_fsr4Supported,            false)
 
-bool IsPhotoModeCaptureBusy() noexcept {
-    return g_photoModeCaptureBusy.load(std::memory_order_acquire);
-}
-
-void SetPhotoModeCaptureBusy(bool busy) noexcept {
-    g_photoModeCaptureBusy.store(busy, std::memory_order_release);
-}
-
-bool IsSimulationPaused() noexcept {
-    return g_simulationPaused.load(std::memory_order_acquire);
-}
-
-void SetSimulationPaused(bool paused) noexcept {
-    g_simulationPaused.store(paused, std::memory_order_release);
-}
+#undef RU_DEFINE_BOOL_STATE
 
 void NotifyPausedSceneDirty() noexcept {
     g_pausedSceneRevision.fetch_add(1ULL, std::memory_order_acq_rel);
@@ -96,11 +91,8 @@ void NotifyGameplaySimTick() noexcept {
 
 bool IsGameplaySimActive() noexcept {
     const int64_t qpcFreq = ru::time::QpcFreq();
-    if (qpcFreq <= 0) {
-        return false;
-    }
     const int64_t lastSim = g_lastGameplaySimQpc.load(std::memory_order_relaxed);
-    if (lastSim <= 0) {
+    if (qpcFreq <= 0 || lastSim <= 0) {
         return false;
     }
     const int64_t now = ru::time::NowQpc();
@@ -116,102 +108,19 @@ void UpdateFrameDelta(float dtSeconds) noexcept {
     constexpr float kMaxDt = 1.0f / 30.0f;
     const float clamped = std::clamp(dtSeconds, kMinDt, kMaxDt);
     const float prev = g_smoothedFrameDelta.load(std::memory_order_relaxed);
-    const float smoothed = std::clamp(prev + 0.15f * (clamped - prev), kMinDt, kMaxDt);
-    g_smoothedFrameDelta.store(smoothed, std::memory_order_relaxed);
+    g_smoothedFrameDelta.store(std::clamp(prev + 0.15f * (clamped - prev), kMinDt, kMaxDt), std::memory_order_relaxed);
 }
 
 float GetSmoothedFrameDelta() noexcept {
-    constexpr float kMinDt = 1.0f / 240.0f;
-    constexpr float kMaxDt = 1.0f / 30.0f;
-    return std::clamp(g_smoothedFrameDelta.load(std::memory_order_relaxed), kMinDt, kMaxDt);
-}
-
-bool IsLoadingBurstWindowActive() noexcept {
-    return g_loadingBurstWindowActive.load(std::memory_order_acquire);
-}
-
-void SetLoadingBurstWindowActive(bool active) noexcept {
-    g_loadingBurstWindowActive.store(active, std::memory_order_release);
+    return std::clamp(g_smoothedFrameDelta.load(std::memory_order_relaxed), 1.0f / 240.0f, 1.0f / 30.0f);
 }
 
 void SetMode0LoadingActive(bool active) noexcept {
     g_mode0LoadingActive.store(active, std::memory_order_release);
 }
 
-bool IsOpaqueLoadingOverlayActive() noexcept {
-    return g_opaqueLoadingOverlayActive.load(std::memory_order_acquire);
-}
-
-void SetOpaqueLoadingOverlayActive(bool active) noexcept {
-    g_opaqueLoadingOverlayActive.store(active, std::memory_order_release);
-}
-
 bool IsLoadingVisualCapActive() noexcept {
     return g_mode0LoadingActive.load(std::memory_order_acquire) || IsOpaqueLoadingOverlayActive();
-}
-
-bool IsFrontEndLevelActive() noexcept {
-    return g_frontEndLevelActive.load(std::memory_order_acquire);
-}
-
-void SetFrontEndLevelActive(bool active) noexcept {
-    g_frontEndLevelActive.store(active, std::memory_order_release);
-}
-
-bool IsUiContextStateReady() noexcept {
-    return g_uiContextStateReady.load(std::memory_order_acquire);
-}
-
-void SetUiContextStateReady(bool ready) noexcept {
-    g_uiContextStateReady.store(ready, std::memory_order_release);
-}
-
-bool IsInGarageOrHideout() noexcept {
-    return g_inGarageOrHideout.load(std::memory_order_acquire);
-}
-
-void SetInGarageOrHideout(bool inGarage) noexcept {
-    g_inGarageOrHideout.store(inGarage, std::memory_order_release);
-}
-
-bool IsDrivingMenuOpen() noexcept {
-    return g_drivingMenuOpen.load(std::memory_order_acquire);
-}
-
-void SetDrivingMenuOpen(bool open) noexcept {
-    g_drivingMenuOpen.store(open, std::memory_order_release);
-}
-
-bool IsMenuRootActive() noexcept {
-    return g_menuRootActive.load(std::memory_order_acquire);
-}
-
-void SetMenuRootActive(bool active) noexcept {
-    g_menuRootActive.store(active, std::memory_order_release);
-}
-
-bool IsScreenFadeActiveCached() noexcept {
-    return g_screenFadeActiveCached.load(std::memory_order_acquire);
-}
-
-void SetScreenFadeActiveCached(bool active) noexcept {
-    g_screenFadeActiveCached.store(active, std::memory_order_release);
-}
-
-bool IsWeatherStateValid() noexcept {
-    return g_weatherStateValid.load(std::memory_order_acquire);
-}
-
-void SetWeatherStateValid(bool valid) noexcept {
-    g_weatherStateValid.store(valid, std::memory_order_release);
-}
-
-bool IsWeatherWet() noexcept {
-    return g_weatherWet.load(std::memory_order_acquire);
-}
-
-void SetWeatherWet(bool wet) noexcept {
-    g_weatherWet.store(wet, std::memory_order_release);
 }
 
 uint64_t GetMainFrameSequence() noexcept {
@@ -222,59 +131,10 @@ uint64_t IncrementMainFrameSequence() noexcept {
     return g_mainFrameSequence.fetch_add(1ULL, std::memory_order_release) + 1ULL;
 }
 
-bool IsAntiLag2Available() noexcept {
-    return g_antiLag2Available.load(std::memory_order_acquire);
-}
-
-void SetAntiLag2Available(bool available) noexcept {
-    g_antiLag2Available.store(available, std::memory_order_release);
-}
-
-bool IsNvidiaReflexAvailable() noexcept {
-    return g_nvidiaReflexAvailable.load(std::memory_order_acquire);
-}
-
-void SetNvidiaReflexAvailable(bool available) noexcept {
-    g_nvidiaReflexAvailable.store(available, std::memory_order_release);
-}
-
-bool IsFsr3Supported() noexcept {
-    return g_fsr3Supported.load(std::memory_order_acquire);
-}
-
-void SetFsr3Supported(bool supported) noexcept {
-    g_fsr3Supported.store(supported, std::memory_order_release);
-}
-
-bool IsFsr4Supported() noexcept {
-    return g_fsr4Supported.load(std::memory_order_acquire);
-}
-
-void SetFsr4Supported(bool supported) noexcept {
-    g_fsr4Supported.store(supported, std::memory_order_release);
-}
-
-void SetFsr3DisplayName(const char* name) noexcept {
-    const char* effective = (name != nullptr && name[0] != '\0') ? name : "FSR 3.1";
-    ru::SrwExclusiveLock lock(g_fsrNameLock);
-    CopyFixedName(g_fsr3DisplayName, sizeof(g_fsr3DisplayName), effective);
-}
-
-void CopyFsr3DisplayName(char* out, size_t cap) noexcept {
-    ru::SrwSharedLock lock(g_fsrNameLock);
-    CopyFixedName(out, cap, g_fsr3DisplayName);
-}
-
-void SetFsr4DisplayName(const char* name) noexcept {
-    const char* effective = (name != nullptr && name[0] != '\0') ? name : "FSR 4";
-    ru::SrwExclusiveLock lock(g_fsrNameLock);
-    CopyFixedName(g_fsr4DisplayName, sizeof(g_fsr4DisplayName), effective);
-}
-
-void CopyFsr4DisplayName(char* out, size_t cap) noexcept {
-    ru::SrwSharedLock lock(g_fsrNameLock);
-    CopyFixedName(out, cap, g_fsr4DisplayName);
-}
+void SetFsr3DisplayName(const char* name) noexcept { SetLockedDisplayName(g_fsr3DisplayName, name, "FSR 3.1"); }
+void CopyFsr3DisplayName(char* out, size_t cap) noexcept { CopyLockedDisplayName(out, cap, g_fsr3DisplayName); }
+void SetFsr4DisplayName(const char* name) noexcept { SetLockedDisplayName(g_fsr4DisplayName, name, "FSR 4"); }
+void CopyFsr4DisplayName(char* out, size_t cap) noexcept { CopyLockedDisplayName(out, cap, g_fsr4DisplayName); }
 
 uint32_t GetDxAsyncInFlightCount() noexcept {
     return g_dxAsyncInFlightCount.load(std::memory_order_relaxed);
@@ -286,25 +146,14 @@ void IncrementDxAsyncInFlightCount() noexcept {
 
 void DecrementDxAsyncInFlightCount() noexcept {
     uint32_t cur = g_dxAsyncInFlightCount.load(std::memory_order_relaxed);
-    while (cur > 0u) {
-        if (g_dxAsyncInFlightCount.compare_exchange_weak(
-                cur, cur - 1u, std::memory_order_relaxed, std::memory_order_relaxed)) {
-            break;
-        }
-    }
+    while (cur > 0u &&
+           !g_dxAsyncInFlightCount.compare_exchange_weak(
+               cur, cur - 1u, std::memory_order_relaxed, std::memory_order_relaxed)) {}
 }
 
-void NotifyKeyboardActivity() noexcept {
-    g_keyboardActiveInputDevice.store(true, std::memory_order_release);
-}
-
-void NotifyGamepadActivity() noexcept {
-    g_keyboardActiveInputDevice.store(false, std::memory_order_release);
-}
-
-bool IsKeyboardActiveInputDevice() noexcept {
-    return g_keyboardActiveInputDevice.load(std::memory_order_acquire);
-}
+void NotifyKeyboardActivity() noexcept { g_keyboardActiveInputDevice.store(true, std::memory_order_release); }
+void NotifyGamepadActivity() noexcept { g_keyboardActiveInputDevice.store(false, std::memory_order_release); }
+bool IsKeyboardActiveInputDevice() noexcept { return g_keyboardActiveInputDevice.load(std::memory_order_acquire); }
 
 void SetGameWindowHwnd(void* hwnd) noexcept {
     g_gameWindowHwnd.store(reinterpret_cast<uintptr_t>(hwnd), std::memory_order_release);
@@ -324,28 +173,20 @@ bool IsGameWindowForeground() noexcept {
         return g_gameWindowForeground.load(std::memory_order_acquire);
     }
     const auto hwnd = reinterpret_cast<HWND>(g_gameWindowHwnd.load(std::memory_order_acquire));
-    if (hwnd && IsWindow(hwnd)) {
-        if (IsIconic(hwnd)) {
-            return false;
-        }
-        const HWND fg = GetForegroundWindow();
-        if (!fg) {
-            return false;
-        }
-        if (fg == hwnd) {
-            return true;
-        }
-        DWORD fgPid = 0u;
-        GetWindowThreadProcessId(fg, &fgPid);
-        return (fgPid == GetCurrentProcessId());
+    const bool haveGameHwnd = (hwnd != nullptr && IsWindow(hwnd));
+    if (haveGameHwnd && IsIconic(hwnd)) {
+        return false;
     }
     const HWND fg = GetForegroundWindow();
-    if (!fg || IsIconic(fg)) {
+    if (!fg || (!haveGameHwnd && IsIconic(fg))) {
         return false;
+    }
+    if (haveGameHwnd && fg == hwnd) {
+        return true;
     }
     DWORD fgPid = 0u;
     GetWindowThreadProcessId(fg, &fgPid);
-    return (fgPid == GetCurrentProcessId());
+    return fgPid == GetCurrentProcessId();
 }
 
 } // namespace ru::state

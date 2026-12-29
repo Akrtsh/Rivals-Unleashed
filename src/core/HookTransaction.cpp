@@ -82,25 +82,24 @@ bool VerifyFunctionPdataAndPrologue(
            VerifyPrologueBytes(fnStart, expectedPrologue, prologueLen, label);
 }
 
-bool DrainActiveCalls(std::atomic<uint32_t>& counter, int maxWaitMs) noexcept {
-    for (int i = 0; i < maxWaitMs && counter.load(std::memory_order_acquire) != 0u; ++i) {
+template <typename Pred>
+bool DrainUntil(Pred&& isZero, int maxWaitMs) noexcept {
+    for (int i = 0; i < maxWaitMs && !isZero(); ++i) {
         Sleep(1);
     }
-    return counter.load(std::memory_order_acquire) == 0u;
+    return isZero();
+}
+
+bool DrainActiveCalls(std::atomic<uint32_t>& counter, int maxWaitMs) noexcept {
+    return DrainUntil([&] { return counter.load(std::memory_order_acquire) == 0u; }, maxWaitMs);
 }
 
 bool DrainActiveCalls(std::atomic<int>& counter, int maxWaitMs) noexcept {
-    for (int i = 0; i < maxWaitMs && counter.load(std::memory_order_acquire) > 0; ++i) {
-        Sleep(1);
-    }
-    return counter.load(std::memory_order_acquire) <= 0;
+    return DrainUntil([&] { return counter.load(std::memory_order_acquire) <= 0; }, maxWaitMs);
 }
 
 bool DrainActiveCalls(StripedCallCounter& counter, int maxWaitMs) noexcept {
-    for (int i = 0; i < maxWaitMs && !counter.IsZero(); ++i) {
-        Sleep(1);
-    }
-    return counter.IsZero();
+    return DrainUntil([&] { return counter.IsZero(); }, maxWaitMs);
 }
 
 bool VerifyPrologueOrChainedJmp(
@@ -227,17 +226,24 @@ bool CreateAndEnableMidHook(
 
 } // namespace
 
+bool HookTransaction::CheckCapacity(const char* label) const noexcept {
+    if (m_count < kMaxEntries) {
+        return true;
+    }
+    ru::log::Error(
+        "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
+        m_count,
+        kMaxEntries,
+        label ? label : "<unnamed>");
+    return false;
+}
+
 bool HookTransaction::AddInline(
     ru::NoDestruct<SafetyHookInline>& slot,
     uintptr_t target,
     void* detour,
     const char* label) noexcept {
-    if (m_count >= kMaxEntries) {
-        ru::log::Error(
-            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
-            m_count,
-            kMaxEntries,
-            label ? label : "<unnamed>");
+    if (!CheckCapacity(label)) {
         return false;
     }
     if (!CreateDisabledInlineHook(slot, target, detour, label)) {
@@ -274,12 +280,7 @@ bool HookTransaction::AddMid(
     safetyhook::MidHookFn detour,
     const char* label,
     bool hotWorker) noexcept {
-    if (m_count >= kMaxEntries) {
-        ru::log::Error(
-            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
-            m_count,
-            kMaxEntries,
-            label ? label : "<unnamed>");
+    if (!CheckCapacity(label)) {
         return false;
     }
     if (!CreateAndEnableMidHook(slot, target, detour, label, hotWorker)) {
@@ -418,14 +419,8 @@ bool HookTransaction::AddVtablePatchTable(const VtablePatchSpec* specs, size_t c
     }
     for (size_t i = 0u; i < count; ++i) {
         const VtablePatchSpec& s = specs[i];
-        if (s.expectedFunc != 0u) {
-            if (!AddVtablePatchVerified(s.slotAddr, s.expectedFunc, s.newFunc, s.outOrig, s.label)) {
-                return false;
-            }
-        } else {
-            if (!AddVtablePatch(s.slotAddr, s.newFunc, s.outOrig, s.label)) {
-                return false;
-            }
+        if (!AddVtablePatchVerified(s.slotAddr, s.expectedFunc, s.newFunc, s.outOrig, s.label, s.outOrigAtomic)) {
+            return false;
         }
     }
     return true;
@@ -436,7 +431,7 @@ bool HookTransaction::AddVtablePatch(
     void* newFunc,
     void** outOrig,
     const char* label) noexcept {
-    return AddVtablePatchVerified(slotAddr, 0u, newFunc, outOrig, label);
+    return AddVtablePatchVerified(slotAddr, 0u, newFunc, outOrig, label, nullptr);
 }
 
 bool HookTransaction::AddVtablePatchVerified(
@@ -444,23 +439,29 @@ bool HookTransaction::AddVtablePatchVerified(
     uintptr_t expectedFunc,
     void* newFunc,
     void** outOrig,
-    const char* label) noexcept {
-    if (m_count >= kMaxEntries) {
-        ru::log::Error(
-            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
-            m_count,
-            kMaxEntries,
-            label ? label : "<unnamed>");
+    const char* label,
+    std::atomic<void*>* outOrigAtomic) noexcept {
+    if (!CheckCapacity(label) || slotAddr == 0 || newFunc == nullptr) {
         return false;
     }
-    if (slotAddr == 0 || newFunc == nullptr) {
-        return false;
+    // Pre-publish expected original pointer before the atomic vtable swap so concurrent
+    // threads entering the detour immediately observe a valid chain target.
+    void* prevAtomicVal = nullptr;
+    const bool preStoredAtomic = (outOrigAtomic != nullptr && expectedFunc != 0u);
+    if (preStoredAtomic) {
+        prevAtomicVal = outOrigAtomic->load(std::memory_order_acquire);
+        if (prevAtomicVal == nullptr) {
+            outOrigAtomic->store(reinterpret_cast<void*>(expectedFunc), std::memory_order_release);
+        }
     }
     void* prev = nullptr;
     const bool ok = (expectedFunc != 0u)
         ? ru::mem::PatchVtableSlotVerified(slotAddr, expectedFunc, newFunc, &prev, label)
         : ru::mem::PatchVtableSlot(slotAddr, newFunc, &prev);
     if (!ok) {
+        if (preStoredAtomic && prevAtomicVal == nullptr) {
+            outOrigAtomic->store(nullptr, std::memory_order_release);
+        }
         if (expectedFunc == 0u) {
             ru::log::Error(
                 "HookTransaction: PatchVtableSlot failed for %s @ 0x%llX.",
@@ -469,17 +470,24 @@ bool HookTransaction::AddVtablePatchVerified(
         }
         return false;
     }
-    if (outOrig != nullptr && prev != nullptr && prev != newFunc) {
-        *outOrig = prev;
+    const bool swapped = (prev != nullptr && prev != newFunc);
+    if (swapped) {
+        if (outOrig != nullptr) {
+            *outOrig = prev;
+        }
+        if (outOrigAtomic != nullptr) {
+            outOrigAtomic->store(prev, std::memory_order_release);
+        }
     }
     Entry& e = m_entries[m_count++];
     e.kind             = Kind::Vtable;
     e.target           = slotAddr;
     e.origPtr          = prev;
-    e.outOrigPtr       = (prev != nullptr && prev != newFunc) ? outOrig : nullptr;
+    e.outOrigPtr       = swapped ? outOrig : nullptr;
+    e.outOrigAtomic    = swapped ? outOrigAtomic : nullptr;
     e.label            = label;
-    e.revertOnRollback = (prev != nullptr && prev != newFunc);
-    e.liveEnabled      = e.revertOnRollback;
+    e.revertOnRollback = swapped;
+    e.liveEnabled      = swapped;
     return true;
 }
 
@@ -489,12 +497,7 @@ bool HookTransaction::AddBytePatchVerified(
     const void* replacement,
     size_t size,
     const char* label) noexcept {
-    if (m_count >= kMaxEntries) {
-        ru::log::Error(
-            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
-            m_count,
-            kMaxEntries,
-            label ? label : "<unnamed>");
+    if (!CheckCapacity(label)) {
         return false;
     }
     if (addr == 0 || expected == nullptr || replacement == nullptr ||
@@ -651,6 +654,8 @@ void HookTransaction::Rollback() noexcept {
             if (slot != nullptr && **slot) {
                 (*slot)->reset();
             }
+        } else if (e.kind == Kind::Vtable && e.outOrigAtomic != nullptr) {
+            e.outOrigAtomic->store(nullptr, std::memory_order_release);
         }
     }
 }

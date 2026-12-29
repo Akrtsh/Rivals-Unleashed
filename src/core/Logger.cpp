@@ -58,6 +58,23 @@ const char* LevelTag(LogLevel level) noexcept {
     }
 }
 
+int FormatLogLine(char* dst, size_t dstCap, const SYSTEMTIME& st, DWORD tid, const char* level, const char* text, const char* eol) noexcept {
+    return std::snprintf(
+        dst, dstCap,
+        "%04u-%02u-%02u %02u:%02u:%02u.%03u [T:%05lu] [%s] %s%s",
+        static_cast<unsigned>(st.wYear),
+        static_cast<unsigned>(st.wMonth),
+        static_cast<unsigned>(st.wDay),
+        static_cast<unsigned>(st.wHour),
+        static_cast<unsigned>(st.wMinute),
+        static_cast<unsigned>(st.wSecond),
+        static_cast<unsigned>(st.wMilliseconds),
+        static_cast<unsigned long>(tid),
+        level,
+        text,
+        eol);
+}
+
 void WriteFormattedMessage(const char* level, bool flushImmediate, const char* messageBuf) noexcept {
     if (!messageBuf) {
         return;
@@ -68,24 +85,17 @@ void WriteFormattedMessage(const char* level, bool flushImmediate, const char* m
     const DWORD tid = GetCurrentThreadId();
     const ULONGLONG nowMs = flushImmediate ? 0ULL : GetTickCount64();
 
+    char lineBuf[2200];
+    const int n = FormatLogLine(lineBuf, sizeof(lineBuf), st, tid, level, messageBuf, "\n");
+    if (n <= 0) {
+        return;
+    }
+
     ScopedLogLock lock;
     if (!g_logFile) {
         return;
     }
-
-    std::fprintf(
-        g_logFile,
-        "%04u-%02u-%02u %02u:%02u:%02u.%03u [T:%05lu] [%s] %s\n",
-        static_cast<unsigned>(st.wYear),
-        static_cast<unsigned>(st.wMonth),
-        static_cast<unsigned>(st.wDay),
-        static_cast<unsigned>(st.wHour),
-        static_cast<unsigned>(st.wMinute),
-        static_cast<unsigned>(st.wSecond),
-        static_cast<unsigned>(st.wMilliseconds),
-        static_cast<unsigned long>(tid),
-        level,
-        messageBuf);
+    std::fputs(lineBuf, g_logFile);
 
     if (flushImmediate || g_lastFlushTickMs == 0ULL || nowMs < g_lastFlushTickMs ||
         (nowMs - g_lastFlushTickMs) >= kBufferedFlushIntervalMs) {
@@ -198,49 +208,23 @@ void Flush() noexcept {
     }
 }
 
-void Error(const char* fmt, ...) {
-    if (g_externalSink.load(std::memory_order_acquire) == nullptr &&
-        g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Error)) {
-        return;
+#define RU_DEFINE_LOG_FN(FnName, LevelEnum, FlushNow)                                 \
+    void FnName(const char* fmt, ...) {                                               \
+        if (g_externalSink.load(std::memory_order_acquire) == nullptr &&              \
+            g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LevelEnum)) \
+            return;                                                                   \
+        va_list args;                                                                 \
+        va_start(args, fmt);                                                          \
+        WriteLogV(LevelEnum, FlushNow, fmt, args);                                    \
+        va_end(args);                                                                 \
     }
-    va_list args;
-    va_start(args, fmt);
-    WriteLogV(LogLevel::Error, /*flushImmediate=*/true, fmt, args);
-    va_end(args);
-}
 
-void Warn(const char* fmt, ...) {
-    if (g_externalSink.load(std::memory_order_acquire) == nullptr &&
-        g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Warn)) {
-        return;
-    }
-    va_list args;
-    va_start(args, fmt);
-    WriteLogV(LogLevel::Warn, /*flushImmediate=*/true, fmt, args);
-    va_end(args);
-}
+RU_DEFINE_LOG_FN(Error, LogLevel::Error, true)
+RU_DEFINE_LOG_FN(Warn,  LogLevel::Warn,  true)
+RU_DEFINE_LOG_FN(Info,  LogLevel::Info,  false)
+RU_DEFINE_LOG_FN(Debug, LogLevel::Debug, false)
 
-void Info(const char* fmt, ...) {
-    if (g_externalSink.load(std::memory_order_acquire) == nullptr &&
-        g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Info)) {
-        return;
-    }
-    va_list args;
-    va_start(args, fmt);
-    WriteLogV(LogLevel::Info, /*flushImmediate=*/false, fmt, args);
-    va_end(args);
-}
-
-void Debug(const char* fmt, ...) {
-    if (g_externalSink.load(std::memory_order_acquire) == nullptr &&
-        g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Debug)) {
-        return;
-    }
-    va_list args;
-    va_start(args, fmt);
-    WriteLogV(LogLevel::Debug, /*flushImmediate=*/false, fmt, args);
-    va_end(args);
-}
+#undef RU_DEFINE_LOG_FN
 
 void WriteCrashLine(const char* text) noexcept {
     if (!text) {
@@ -262,24 +246,16 @@ void WriteCrashLine(const char* text) noexcept {
         g_logOwnerTid.store(tid, std::memory_order_release);
     }
     if (!reentrantSameThread && locked && g_logFile != nullptr) {
-        std::fprintf(
-            g_logFile,
-            "%04u-%02u-%02u %02u:%02u:%02u.%03u [T:%05lu] [CRASH] %s\n",
-            static_cast<unsigned>(st.wYear),
-            static_cast<unsigned>(st.wMonth),
-            static_cast<unsigned>(st.wDay),
-            static_cast<unsigned>(st.wHour),
-            static_cast<unsigned>(st.wMinute),
-            static_cast<unsigned>(st.wSecond),
-            static_cast<unsigned>(st.wMilliseconds),
-            static_cast<unsigned long>(tid),
-            text);
-        std::fflush(g_logFile);
-        const int fd = _fileno(g_logFile);
-        if (fd >= 0) {
-            const intptr_t osHandle = _get_osfhandle(fd);
-            if (osHandle != -1 && osHandle != 0) {
-                FlushFileBuffers(reinterpret_cast<HANDLE>(osHandle));
+        char lineBuf[2400]{};
+        if (FormatLogLine(lineBuf, sizeof(lineBuf), st, tid, "CRASH", text, "\n") > 0) {
+            std::fputs(lineBuf, g_logFile);
+            std::fflush(g_logFile);
+            const int fd = _fileno(g_logFile);
+            if (fd >= 0) {
+                const intptr_t osHandle = _get_osfhandle(fd);
+                if (osHandle != -1 && osHandle != 0) {
+                    FlushFileBuffers(reinterpret_cast<HANDLE>(osHandle));
+                }
             }
         }
         g_logOwnerTid.store(0, std::memory_order_release);
@@ -297,19 +273,7 @@ void WriteCrashLine(const char* text) noexcept {
     }
 
     char rawBuf[2400]{};
-    const int n = std::snprintf(
-        rawBuf,
-        sizeof(rawBuf),
-        "%04u-%02u-%02u %02u:%02u:%02u.%03u [T:%05lu] [CRASH] %s\r\n",
-        static_cast<unsigned>(st.wYear),
-        static_cast<unsigned>(st.wMonth),
-        static_cast<unsigned>(st.wDay),
-        static_cast<unsigned>(st.wHour),
-        static_cast<unsigned>(st.wMinute),
-        static_cast<unsigned>(st.wSecond),
-        static_cast<unsigned>(st.wMilliseconds),
-        static_cast<unsigned long>(tid),
-        text);
+    const int n = FormatLogLine(rawBuf, sizeof(rawBuf), st, tid, "CRASH", text, "\r\n");
     if (n <= 0) {
         return;
     }

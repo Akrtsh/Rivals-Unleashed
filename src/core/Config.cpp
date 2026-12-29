@@ -542,6 +542,40 @@ std::string FormatIntField(const Config& cfg) {
     return std::to_string(cfg.*Member);
 }
 
+template <auto Member, const auto& Aliases>
+bool ParseEnumField(std::string_view raw, LoadContext& ctx) {
+    return TryParseEnum(raw, ctx.cfg.*Member, Aliases);
+}
+
+template <auto Member, const auto& Aliases>
+std::string FormatEnumField(const Config& cfg) {
+    return std::string(FormatEnum(cfg.*Member, Aliases, FormatEnum(Config{}.*Member, Aliases, Aliases[0].canonical)));
+}
+
+bool WriteAllBytes(const std::filesystem::path& path, const std::string& data, DWORD& outErr) {
+    outErr = 0u;
+    std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        outErr = GetLastError();
+        return false;
+    }
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    out.flush();
+    if (!out.good()) {
+        outErr = GetLastError();
+        return false;
+    }
+    return true;
+}
+
+void PublishLoadedConfig(const LoadContext& loadCtx) noexcept {
+    SrwExclusiveLock lock(g_configLock);
+    g_config     = loadCtx.cfg;
+    g_loadReport = loadCtx.report;
+    PublishConfigSnapshotLocked(loadCtx.cfg);
+    g_singlePlayerPauseEnabled.store(loadCtx.cfg.singlePlayerPause, std::memory_order_release);
+}
+
 struct ConfigFieldDesc {
     const char*  canonicalKey;
     const char*  keyLower;
@@ -596,24 +630,24 @@ constexpr ConfigFieldDesc kConfigFields[] = {
      "expected true|false", nullptr, &ParseBoolField<&Config::antiLag2>, &FormatBoolField<&Config::antiLag2>},
     {"Reflex", "reflex", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::Framerate,
      "expected Off|On|Boost", nullptr,
-     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.nvidiaReflex, kReflexModeAliases); },
-     [](const Config& c) { return std::string(FormatEnum(c.nvidiaReflex, kReflexModeAliases, "On")); }},
+     &ParseEnumField<&Config::nvidiaReflex, kReflexModeAliases>,
+     &FormatEnumField<&Config::nvidiaReflex, kReflexModeAliases>},
     {"WindowMode", "windowmode", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::DisplayAndInput,
      "expected windowed|borderless|fullscreen", nullptr,
-     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.windowMode, kWindowModeAliases); },
-     [](const Config& c) { return std::string(FormatEnum(c.windowMode, kWindowModeAliases, "borderless")); }},
+     &ParseEnumField<&Config::windowMode, kWindowModeAliases>,
+     &FormatEnumField<&Config::windowMode, kWindowModeAliases>},
     {"AntiAliasing", "antialiasing", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
      "expected none|fxaalow|fxaamedium|fxaa|smaa|smaat2x|fsr3|fsr4", nullptr,
-     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.antiAliasing, kAntiAliasingAliases); },
-     [](const Config& c) { return std::string(FormatEnum(c.antiAliasing, kAntiAliasingAliases, "smaa")); }},
+     &ParseEnumField<&Config::antiAliasing, kAntiAliasingAliases>,
+     &FormatEnumField<&Config::antiAliasing, kAntiAliasingAliases>},
     {"ResolutionScale", "resolutionscale", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
      "expected 50..150 or 0.50..1.50", nullptr,
      [](std::string_view r, LoadContext& c) { return TryParsePercentInt(r, c.cfg.resolutionScale, 50, 150, 5.0, 2); },
      &FormatIntField<&Config::resolutionScale>},
     {"UpscalerPreset", "upscalerpreset", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
      "expected NativeAA|Quality|Balanced|Performance|UltraPerformance", nullptr,
-     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.upscalerPreset, kUpscalerPresetAliases); },
-     [](const Config& c) { return std::string(FormatEnum(c.upscalerPreset, kUpscalerPresetAliases, "Quality")); }},
+     &ParseEnumField<&Config::upscalerPreset, kUpscalerPresetAliases>,
+     &FormatEnumField<&Config::upscalerPreset, kUpscalerPresetAliases>},
     {"UpscalerSharpness", "upscalersharpness", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
      "expected 0.0..1.0", nullptr,
      [](std::string_view r, LoadContext& c) { return TryParseScaledFloat(r, c.cfg.upscalerSharpness, 0.0f, 1.0f, true); },
@@ -625,27 +659,27 @@ constexpr ConfigFieldDesc kConfigFields[] = {
          c.hasAmbientOcclusionKey = true;
          return true;
      },
-     [](const Config& c) { return std::string(FormatEnum(c.ambientOcclusion, kAmbientOcclusionAliases, "Default")); }},
+     &FormatEnumField<&Config::ambientOcclusion, kAmbientOcclusionAliases>},
     {"LightingQuality", "lightingquality", "shadowquality", SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
      "expected Default|Unleashed", nullptr,
-     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.lightingQuality, kLightingQualityAliases); },
-     [](const Config& c) { return std::string(FormatEnum(c.lightingQuality, kLightingQualityAliases, "Default")); }},
+     &ParseEnumField<&Config::lightingQuality, kLightingQualityAliases>,
+     &FormatEnumField<&Config::lightingQuality, kLightingQualityAliases>},
     {"ReflectionQuality", "reflectionquality", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
      "expected Default|Unleashed", nullptr,
-     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.reflectionQuality, kReflectionQualityAliases); },
-     [](const Config& c) { return std::string(FormatEnum(c.reflectionQuality, kReflectionQualityAliases, "Default")); }},
+     &ParseEnumField<&Config::reflectionQuality, kReflectionQualityAliases>,
+     &FormatEnumField<&Config::reflectionQuality, kReflectionQualityAliases>},
     {"Tonemapper", "tonemapper", nullptr, SectionScope::DisplayGraphicsOrFramerate, InsertTarget::GraphicsOrDisplayAndInput,
      "expected Default|AgX|GT7", nullptr,
-     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.tonemapper, kTonemapperAliases); },
-     [](const Config& c) { return std::string(FormatEnum(c.tonemapper, kTonemapperAliases, "Default")); }},
+     &ParseEnumField<&Config::tonemapper, kTonemapperAliases>,
+     &FormatEnumField<&Config::tonemapper, kTonemapperAliases>},
     {"MasterVolume", "mastervolume", nullptr, SectionScope::Audio, InsertTarget::Audio,
      "expected 0..100", nullptr,
      [](std::string_view r, LoadContext& c) { return TryParsePercentInt(r, c.cfg.masterVolume, 0, 100, -1.0, 0); },
      &FormatIntField<&Config::masterVolume>},
     {"Speakers", "speakers", nullptr, SectionScope::Audio, InsertTarget::Audio,
      "expected Stereo|Headphones|5.1|7.1", nullptr,
-     [](std::string_view r, LoadContext& c) { return TryParseEnum(r, c.cfg.speakers, kAudioSpeakersAliases); },
-     [](const Config& c) { return std::string(FormatEnum(c.speakers, kAudioSpeakersAliases, "Stereo")); }},
+     &ParseEnumField<&Config::speakers, kAudioSpeakersAliases>,
+     &FormatEnumField<&Config::speakers, kAudioSpeakersAliases>},
     {"EnableImpulseTriggers", "enableimpulsetriggers", nullptr, SectionScope::DisplayAndInput, InsertTarget::DisplayAndInput,
      "expected true|false", nullptr, &ParseBoolField<&Config::enableImpulseTriggers>, &FormatBoolField<&Config::enableImpulseTriggers>},
     {"StickDeadzone", "stickdeadzone", nullptr, SectionScope::DisplayAndInput, InsertTarget::DisplayAndInput,
@@ -879,11 +913,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
 
     if (!fileExists) {
         loadCtx.report.outcome = IniLoadOutcome::NotFound;
-        SrwExclusiveLock lock(g_configLock);
-        g_config     = loadCtx.cfg;
-        g_loadReport = loadCtx.report;
-        PublishConfigSnapshotLocked(loadCtx.cfg);
-        g_singlePlayerPauseEnabled.store(loadCtx.cfg.singlePlayerPause, std::memory_order_release);
+        PublishLoadedConfig(loadCtx);
         return false;
     }
 
@@ -891,11 +921,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
     if (!file.is_open()) {
         loadCtx.report.outcome   = IniLoadOutcome::OpenFailed;
         loadCtx.report.openError = GetLastError();
-        SrwExclusiveLock lock(g_configLock);
-        g_config     = loadCtx.cfg;
-        g_loadReport = loadCtx.report;
-        PublishConfigSnapshotLocked(loadCtx.cfg);
-        g_singlePlayerPauseEnabled.store(loadCtx.cfg.singlePlayerPause, std::memory_order_release);
+        PublishLoadedConfig(loadCtx);
         return false;
     }
 
@@ -989,12 +1015,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
     }
 
     loadCtx.cfg = SanitizeConfig(loadCtx.cfg);
-
-    SrwExclusiveLock lock(g_configLock);
-    g_config     = loadCtx.cfg;
-    g_loadReport = loadCtx.report;
-    PublishConfigSnapshotLocked(loadCtx.cfg);
-    g_singlePlayerPauseEnabled.store(loadCtx.cfg.singlePlayerPause, std::memory_order_release);
+    PublishLoadedConfig(loadCtx);
     return true;
 }
 
@@ -1186,6 +1207,15 @@ bool Config::Save() {
         lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(*it));
     }
 
+    struct SectionNames { InsertTarget target; const char* title; const char* lower; };
+    static constexpr SectionNames kInsertSections[] = {
+        {InsertTarget::Framerate,       "Framerate",       "framerate"},
+        {InsertTarget::DisplayAndInput, "DisplayAndInput", "displayandinput"},
+        {InsertTarget::Audio,           "Audio",           "audio"},
+        {InsertTarget::Gameplay,        "Gameplay",        "gameplay"},
+        {InsertTarget::Discord,         "Discord",         "discord"},
+        {InsertTarget::PhotoMode,       "PhotoMode",       "photomode"},
+    };
     for (size_t i = 0; i < std::size(kConfigFields); ++i) {
         const auto& desc = kConfigFields[i];
         if (desc.insertTarget == InsertTarget::None || updated[i]) {
@@ -1193,37 +1223,20 @@ bool Config::Save() {
         }
         std::string_view sectionTitle;
         std::string_view sectionLower;
-        switch (desc.insertTarget) {
-            case InsertTarget::Framerate:
-                sectionTitle = "Framerate";
-                sectionLower = "framerate";
-                break;
-            case InsertTarget::DisplayAndInput:
-                sectionTitle = "DisplayAndInput";
-                sectionLower = "displayandinput";
-                break;
-            case InsertTarget::GraphicsOrDisplayAndInput:
-                sectionTitle = hasGraphicsSection ? "Graphics" : "DisplayAndInput";
-                sectionLower = hasGraphicsSection ? "graphics" : "displayandinput";
-                break;
-            case InsertTarget::Audio:
-                sectionTitle = "Audio";
-                sectionLower = "audio";
-                break;
-            case InsertTarget::Gameplay:
-                sectionTitle = "Gameplay";
-                sectionLower = "gameplay";
-                break;
-            case InsertTarget::Discord:
-                sectionTitle = "Discord";
-                sectionLower = "discord";
-                break;
-            case InsertTarget::PhotoMode:
-                sectionTitle = "PhotoMode";
-                sectionLower = "photomode";
-                break;
-            default:
+        if (desc.insertTarget == InsertTarget::GraphicsOrDisplayAndInput) {
+            sectionTitle = hasGraphicsSection ? "Graphics" : "DisplayAndInput";
+            sectionLower = hasGraphicsSection ? "graphics" : "displayandinput";
+        } else {
+            for (const auto& s : kInsertSections) {
+                if (s.target == desc.insertTarget) {
+                    sectionTitle = s.title;
+                    sectionLower = s.lower;
+                    break;
+                }
+            }
+            if (sectionTitle.empty()) {
                 continue;
+            }
         }
         std::string kvLine = std::string(desc.canonicalKey) + " = " + desc.format(snap);
         if (desc.insertComment != nullptr) {
@@ -1252,30 +1265,20 @@ bool Config::Save() {
     std::filesystem::path tmpPath = targetPath;
     tmpPath += L".tmp";
     DWORD atomicSaveErr = 0u;
-    {
-        std::ofstream tmpOut(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
-        if (tmpOut.is_open()) {
-            tmpOut.write(outBytes.data(), static_cast<std::streamsize>(outBytes.size()));
-            tmpOut.flush();
-            if (tmpOut.good()) {
-                tmpOut.close();
-                if (MoveFileExW(
-                        tmpPath.c_str(),
-                        targetPath.c_str(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
-                    log::Debug("Config: saved settings to %s.", ru::mem::WideToUtf8(targetPath.native()).c_str());
-                    return true;
-                }
-                atomicSaveErr = GetLastError();
-            } else {
-                atomicSaveErr = GetLastError();
-                tmpOut.close();
-            }
-            std::error_code rmEc;
-            std::filesystem::remove(tmpPath, rmEc);
-        } else {
-            atomicSaveErr = GetLastError();
+    if (WriteAllBytes(tmpPath, outBytes, atomicSaveErr)) {
+        if (MoveFileExW(
+                tmpPath.c_str(),
+                targetPath.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
+            log::Debug("Config: saved settings to %s.", ru::mem::WideToUtf8(targetPath.native()).c_str());
+            return true;
         }
+        atomicSaveErr = GetLastError();
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+    } else {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
     }
 
     log::Warn(
@@ -1283,21 +1286,12 @@ bool Config::Save() {
         ru::mem::WideToUtf8(targetPath.native()).c_str(),
         static_cast<unsigned long>(atomicSaveErr));
 
-    std::ofstream directOut(targetPath, std::ios::out | std::ios::binary | std::ios::trunc);
-    if (!directOut.is_open()) {
+    DWORD directErr = 0u;
+    if (!WriteAllBytes(targetPath, outBytes, directErr)) {
         log::Error(
             "Config: failed to write '%s' (err=%lu).",
             ru::mem::WideToUtf8(targetPath.native()).c_str(),
-            static_cast<unsigned long>(GetLastError()));
-        return false;
-    }
-    directOut.write(outBytes.data(), static_cast<std::streamsize>(outBytes.size()));
-    directOut.flush();
-    if (!directOut.good()) {
-        log::Error(
-            "Config: write error while flushing '%s' (err=%lu).",
-            ru::mem::WideToUtf8(targetPath.native()).c_str(),
-            static_cast<unsigned long>(GetLastError()));
+            static_cast<unsigned long>(directErr));
         return false;
     }
     log::Debug("Config: saved settings directly to %s.", ru::mem::WideToUtf8(targetPath.native()).c_str());
