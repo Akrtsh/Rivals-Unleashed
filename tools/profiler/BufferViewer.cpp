@@ -7,7 +7,7 @@
 #include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
-#include "display/D3d11Helpers.h"
+#include "display/rhi/D3d11Helpers.h"
 #include "shaders/CommonShaders.h"
 #include "shaders/ProfilerShaders.h"
 

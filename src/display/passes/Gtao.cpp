@@ -1,0 +1,1270 @@
+// SPDX-License-Identifier: MIT
+#include "display/passes/Gtao.h"
+#include "display/rhi/D3d11Helpers.h"
+#include "display/temporal/MotionVectors.h"
+#include "display/temporal/TemporalState.h"
+#include "shaders/CommonShaders.h"
+#include "shaders/PassShaders.h"
+
+#include "core/Callbacks.h"
+#include "core/Config.h"
+#include "core/HookTransaction.h"
+#include "core/Locks.h"
+#include "core/Logger.h"
+#include "core/Memory.h"
+#include "core/NoDestruct.h"
+#include "core/SehMemory.h"
+#include "frostbite/RendererLayout.h"
+#include "frostbite/Types.h"
+
+#include <d3d11.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+
+namespace ru::display {
+namespace {
+
+// ============================================================================
+// Verified NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000) Addresses & Offsets
+// ============================================================================
+
+// WorldRenderer::drawView right before HbaoSystem::drawHbaoThunk call (0x1406E0A50):
+//   0x1406E0A40: 4C 8D 85 E0 01 00 00   lea r8, [rbp + 0x1e0]            ; &HbaoDrawParams
+//   0x1406E0A47: 8B 96 60 05 00 00      mov edx, dword ptr [rsi + 0x560] ; viewIndex (rsi = WorldRendererView*)
+//   0x1406E0A4D: 49 8B CE               mov rcx, r14                     ; Dx11RenderContext*
+//   0x1406E0A50: E8 EB 8B ED FF         call 0x1405b9640                 ; HbaoSystem::drawHbaoThunk
+constexpr uintptr_t kAddrDrawViewRoot       = ru::frostbite::render::kAddrDrawRootViewBegin;
+constexpr uintptr_t kAddrDrawViewEnd        = ru::frostbite::render::kAddrDrawRootViewEnd;
+constexpr uintptr_t kAddrDrawViewHbaoMid    = 0x1406E0A47ULL;
+
+constexpr uint8_t kSigDrawViewHbaoMid[14] = {
+    0x8B, 0x96, 0x60, 0x05, 0x00, 0x00, // mov edx, dword ptr [rsi + 0x560]
+    0x49, 0x8B, 0xCE,                   // mov rcx, r14
+    0xE8, 0xEB, 0x8B, 0xED, 0xFF,       // call 0x1405b9640
+};
+
+// HbaoSystem::drawHbao (.pdata 0x1405C07E0..0x1405C0995)
+//   void __fastcall drawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t viewIndex, const void* hbaoDrawParams)
+constexpr uintptr_t kAddrDrawHbao    = 0x1405C07E0ULL;
+constexpr uintptr_t kAddrDrawHbaoEnd = 0x1405C0995ULL;
+
+constexpr uint8_t kSigDrawHbao[16] = {
+    0x48, 0x8B, 0xC4,       // mov rax, rsp
+    0x48, 0x89, 0x58, 0x10, // mov qword ptr [rax + 0x10], rbx
+    0x48, 0x89, 0x70, 0x18, // mov qword ptr [rax + 0x18], rsi
+    0x48, 0x89, 0x78, 0x20, // mov qword ptr [rax + 0x20], rdi
+    0x55,                   // push rbp
+};
+
+// HbaoSystem::init (.pdata 0x1405B9660..0x1405B9726) & HbaoSystem::destroy (.pdata 0x1405B9730..0x1405B9792):
+//   g_hbaoSystem (*0x141D36088) is ONLY referenced by drawHbaoThunk (0x1405B9640), init, and destroy.
+//   Deferring HbaoSystem::init while GTAO is active avoids allocating 24 B/px (47.46 MiB @ 1080p /
+//   189.84 MiB @ 4K) of unused stock HBAO render targets, lazily constructing them on demand if
+//   the user switches back to stock HBAO at runtime.
+constexpr uintptr_t kAddrHbaoInit       = 0x1405B9660ULL;
+constexpr uintptr_t kAddrHbaoInitEnd    = 0x1405B9726ULL;
+constexpr uintptr_t kAddrHbaoDestroy    = 0x1405B9730ULL;
+constexpr uintptr_t kAddrHbaoDestroyEnd = 0x1405B9792ULL;
+constexpr uintptr_t kAddrAssetRelease   = 0x14015CD50ULL;
+constexpr uintptr_t kGlobalHbaoSystem   = 0x141D36088ULL;
+
+constexpr uint8_t kSigHbaoInit[16] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x56, 0x57, 0x41,
+    0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44,
+};
+constexpr uint8_t kSigHbaoDestroy[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7,
+    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
+};
+constexpr uint8_t kSigAssetRelease[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0xD9, 0x83, 0xC8, 0xFF, 0xF0, 0x0F, 0xC1, 0x41,
+};
+
+struct HbaoViewSize {
+    uint32_t width  = 0u;
+    uint32_t height = 0u;
+};
+static_assert(sizeof(HbaoViewSize) == 8u);
+
+constexpr uint32_t kMaxSavedHbaoViews = 8u;
+using FnAssetRelease = void(__fastcall*)(void*);
+
+// Verified Frostbite WorldRendererView / Dx11RenderContext / Dx11RenderTarget / Dx11Texture offsets:
+constexpr uintptr_t kOffViewGB0Tex          = ru::frostbite::render::kOffViewGBuffer0Tex; // Dx11Texture* (world normal .xyz, smoothness .w)
+constexpr uintptr_t kOffViewGB1Tex          = 0x0158ULL; // Dx11Texture* (sqrt diffuse albedo .xyz, spec .w)
+constexpr uintptr_t kOffViewIndex           = ru::frostbite::render::kOffViewIndex; // uint32_t viewIndex
+
+constexpr uintptr_t kOffDx11CtxD3dContext   = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11RtRtv0          = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView* m_rtv[0]
+constexpr uintptr_t kOffDx11TextureSrv      = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView* primary m_srv
+
+// Verified HbaoDrawParams offsets (0x180 B, populated in WorldRenderer::drawView 0x1406E0456..0x1406E0A40):
+constexpr uintptr_t kOffHbaoTargetRt        = 0x0000ULL; // Dx11RenderTarget* (m_hdrSceneRt)
+constexpr uintptr_t kOffHbaoFullLinDepthTex = 0x0010ULL; // Dx11Texture* (full-res R32F linear depth)
+constexpr uintptr_t kOffHbaoViewMatrix      = 0x0040ULL; // float[16] (row-vector world -> RH view matrix)
+constexpr uintptr_t kOffHbaoFovY            = 0x0154ULL; // float (vertical FOV in radians)
+constexpr uintptr_t kOffHbaoMultiplyBlend   = 0x0158ULL; // uint8_t (0 = opaque WorldViewMode_DynamicAO)
+constexpr uintptr_t kOffHbaoRadius          = 0x015CULL; // float (DynamicAOState.hbaoRadius)
+constexpr uintptr_t kOffHbaoContrast        = 0x0168ULL; // float (DynamicAOState.hbaoContrast)
+constexpr uintptr_t kOffHbaoPowerExponent   = 0x0170ULL; // float (DynamicAOState.hbaoPowerExponent)
+
+constexpr uint32_t kDepthPyramidMips  = 4U; // half-res mips 0..3 (1/2, 1/4, 1/8, 1/16)
+constexpr uint32_t kPrefilterUavCount = kDepthPyramidMips;
+constexpr uint32_t kUpsampleSrvCount  = 2U;
+
+// ============================================================================
+// Constant Buffers
+// ============================================================================
+
+struct alignas(16) PrefilterCB {
+    uint32_t fullRes[2]{};
+    float    invFullRes[2]{};
+};
+static_assert(sizeof(PrefilterCB) == 16, "PrefilterCB size mismatch");
+
+struct alignas(16) GtaoCB {
+    float focalLen[2]{};
+    float invFocalLen[2]{};
+
+    float resolution[2]{};
+    float invResolution[2]{};
+
+    float aoResolution[2]{};
+    float invAoResolution[2]{};
+
+    float viewAxisX[4]{};
+    float viewAxisY[4]{};
+    float viewAxisZ[4]{};
+
+    float effectRadius        = 1.0f;
+    float maxScreenRadiusPx   = 307.2f;
+    float thickness           = 0.25f;
+    float thicknessDistScale  = 0.015f;
+
+    float normalBias          = 0.0022f;
+    float powerExponent       = 1.0f;
+    float contrast            = 1.25f;
+    float multiBounceStrength = 0.85f;
+
+    float mipBias             = 0.5f;
+    float depthSharpness      = 12.0f;
+    uint32_t fullResInt[2]{};
+
+    uint32_t aoResInt[2]{};
+    float maxThickness        = 0.55f;
+    uint32_t discardSky       = 1u;
+
+    uint32_t temporalActive     = 0u;
+    uint32_t temporalFrameIndex = 0u;
+    uint32_t temporalReset      = 0u;
+    float    temporalPad        = 0.0f;
+};
+static_assert(sizeof(GtaoCB) == 176, "GtaoCB size mismatch");
+
+// ============================================================================
+// State & Hook Storage (Zero thread_local, Trivially Destructible Statics)
+// ============================================================================
+
+ru::NoDestruct<SafetyHookMid>    g_drawViewHbaoMidHook{};
+ru::NoDestruct<SafetyHookInline> g_drawHbaoHook{};
+ru::NoDestruct<SafetyHookInline> g_hbaoInitHook{};
+ru::NoDestruct<SafetyHookInline> g_hbaoDestroyHook{};
+
+std::atomic<bool>     g_installed{false};
+std::atomic<bool>     g_shuttingDown{false};
+std::atomic<bool>     g_gtaoEnabled{false};
+std::atomic<bool>     g_lazyHbaoArmed{false};
+std::atomic<uint32_t> g_activeHookCalls{0};
+std::atomic<int>      g_lastLoggedState{-1}; // -1=unlogged, 0=stock, 1=gtao
+
+struct DeferredHbaoInitState {
+    bool                                    valid     = false;
+    void*                                   arena     = nullptr;
+    void*                                   assetPtr  = nullptr;
+    uint32_t                                viewCount = 0u;
+    std::array<HbaoViewSize, kMaxSavedHbaoViews> sizes{};
+};
+
+SRWLOCK               g_deferredHbaoLock = SRWLOCK_INIT;
+SRWLOCK               g_hbaoSystemLock   = SRWLOCK_INIT;
+DeferredHbaoInitState g_deferredHbao{};
+
+ru::seh::FaultSite g_gtaoSehFault{"Gtao::MemoryAccess"};
+
+struct CapturedViewGBuffer {
+    bool valid = false;
+    uint32_t viewIndex = 0;
+    const void* gb0Tex = nullptr;
+    const void* gb1Tex = nullptr;
+};
+
+SRWLOCK g_captureLock = SRWLOCK_INIT;
+CapturedViewGBuffer g_capturedView{};
+
+struct GtaoStaticResources {
+    ID3D11VertexShader*       vs                = nullptr;
+    ID3D11ComputeShader*      csPrefilter       = nullptr;
+    ID3D11ComputeShader*      csMain            = nullptr;
+    ID3D11ComputeShader*      csMainTemporal    = nullptr;
+    ID3D11ComputeShader*      csDenoise         = nullptr;
+    ID3D11ComputeShader*      csDenoiseTemporal = nullptr;
+    ID3D11PixelShader*        psComposite       = nullptr;
+    ID3D11Buffer*             cbPrefilter       = nullptr;
+    ID3D11Buffer*             cbGtao            = nullptr;
+    ID3D11SamplerState*       pointClamp        = nullptr;
+    ID3D11SamplerState*       linearClamp       = nullptr;
+    FullscreenPassStates      passStates{};
+    ID3D11BlendState*         bsMultiply        = nullptr;
+    ID3D11Texture2D*          blackTex          = nullptr;
+    ID3D11ShaderResourceView* blackSrv          = nullptr;
+    ID3D11Texture2D*          hilbertLutTex     = nullptr;
+    ID3D11ShaderResourceView* hilbertLutSrv     = nullptr;
+
+    ~GtaoStaticResources() noexcept {
+        SafeRelease(hilbertLutSrv);
+        SafeRelease(hilbertLutTex);
+        SafeRelease(blackSrv);
+        SafeRelease(blackTex);
+        SafeRelease(bsMultiply);
+        passStates.Release();
+        SafeRelease(linearClamp);
+        SafeRelease(pointClamp);
+        SafeRelease(cbGtao);
+        SafeRelease(cbPrefilter);
+        SafeRelease(psComposite);
+        SafeRelease(csDenoiseTemporal);
+        SafeRelease(csDenoise);
+        SafeRelease(csMainTemporal);
+        SafeRelease(csMain);
+        SafeRelease(csPrefilter);
+        SafeRelease(vs);
+    }
+
+    GtaoStaticResources() = default;
+    GtaoStaticResources(const GtaoStaticResources&) = delete;
+    GtaoStaticResources& operator=(const GtaoStaticResources&) = delete;
+};
+
+struct GtaoTargetResources {
+    uint32_t                   width    = 0u;
+    uint32_t                   height   = 0u;
+    uint32_t                   aoWidth  = 0u;
+    uint32_t                   aoHeight = 0u;
+    ID3D11Texture2D*           depthPyrTex = nullptr;
+    ID3D11ShaderResourceView*  depthPyrSrv = nullptr;
+    ID3D11UnorderedAccessView* depthPyrUav[kDepthPyramidMips]{};
+    Tex2dUavSrv                aoRaw{};
+    Tex2dUavSrv                aoDen{};
+    Tex2dUavSrv                prevAo[2]{};
+    Tex2dUavSrv                prevGuide[2]{};
+
+    ~GtaoTargetResources() noexcept {
+        for (uint32_t i = 0; i < 2u; ++i) {
+            prevGuide[i].Release();
+            prevAo[i].Release();
+        }
+        for (uint32_t i = 0; i < kDepthPyramidMips; ++i) {
+            SafeRelease(depthPyrUav[i]);
+        }
+        SafeRelease(depthPyrSrv);
+        SafeRelease(depthPyrTex);
+        aoRaw.Release();
+        aoDen.Release();
+    }
+
+    GtaoTargetResources() = default;
+    GtaoTargetResources(const GtaoTargetResources&) = delete;
+    GtaoTargetResources& operator=(const GtaoTargetResources&) = delete;
+};
+
+struct GtaoD3DState {
+    ID3D11Device*                                 device               = nullptr;
+    std::shared_ptr<const GtaoStaticResources>    stat;
+    std::shared_ptr<const GtaoTargetResources>    targets;
+    uint32_t                                      temporalCurrIdx      = 0u;
+    bool                                          temporalHistoryValid = false;
+    int32_t                                       lastDebugAoIdx       = -1;
+};
+
+SRWLOCK                      g_d3dLock = SRWLOCK_INIT;
+ru::NoDestruct<GtaoD3DState> g_d3d{};
+bool                         g_compileFailed = false;
+const ID3D11Device*          g_failedDevice  = nullptr;
+
+void ReleaseResolutionTargetsLocked(std::shared_ptr<const GtaoTargetResources>& outStale) noexcept {
+    outStale = std::move(g_d3d->targets);
+    g_d3d->temporalCurrIdx      = 0u;
+    g_d3d->temporalHistoryValid = false;
+    g_d3d->lastDebugAoIdx       = -1;
+}
+
+void ReleaseAllD3DResourcesLocked(
+    std::shared_ptr<const GtaoStaticResources>& outStaleStat,
+    std::shared_ptr<const GtaoTargetResources>& outStaleTargets) noexcept {
+    ReleaseResolutionTargetsLocked(outStaleTargets);
+    outStaleStat = std::move(g_d3d->stat);
+    SafeRelease(g_d3d->device);
+}
+
+std::shared_ptr<GtaoStaticResources> CreateStaticResources(ID3D11Device* dev) noexcept {
+    auto s = std::make_shared<GtaoStaticResources>();
+    const bool okShaders =
+        CreateVertexShader(dev, "Gtao", "VS_FullscreenTriangle", shaders::kFullscreenTriangleVs, s->vs) &&
+        CreateComputeShader(dev, "Gtao", "CS_GtaoPrefilterDepth", shaders::kGtaoPrefilterCs, s->csPrefilter) &&
+        CreateComputeShader(dev, "Gtao", "CS_GtaoMain_Static", shaders::kGtaoMainCs[0], s->csMain) &&
+        CreateComputeShader(dev, "Gtao", "CS_GtaoMain_Temporal", shaders::kGtaoMainCs[1], s->csMainTemporal) &&
+        CreateComputeShader(dev, "Gtao", "CS_GtaoDenoise_Static", shaders::kGtaoDenoiseCs[0], s->csDenoise) &&
+        CreateComputeShader(dev, "Gtao", "CS_GtaoDenoise_Temporal", shaders::kGtaoDenoiseCs[1], s->csDenoiseTemporal) &&
+        CreatePixelShader(dev, "Gtao", "PS_GtaoComposite", shaders::kGtaoCompositePs, s->psComposite);
+    bool ok =
+        okShaders &&
+        CreateDynamicConstantBuffer(dev, sizeof(PrefilterCB), s->cbPrefilter) &&
+        CreateDynamicConstantBuffer(dev, sizeof(GtaoCB), s->cbGtao) &&
+        CreateClampSampler(dev, false, s->pointClamp) &&
+        CreateClampSampler(dev, true, s->linearClamp) &&
+        s->passStates.Create(dev, true);
+
+    if (ok) {
+        // Hardware multiplicative composite onto m_hdrSceneRt (DestColor * SrcColor, preserving DestAlpha)
+        D3D11_BLEND_DESC bdMul{};
+        bdMul.RenderTarget[0].BlendEnable           = TRUE;
+        bdMul.RenderTarget[0].SrcBlend              = D3D11_BLEND_DEST_COLOR;
+        bdMul.RenderTarget[0].DestBlend             = D3D11_BLEND_ZERO;
+        bdMul.RenderTarget[0].BlendOp               = D3D11_BLEND_OP_ADD;
+        bdMul.RenderTarget[0].SrcBlendAlpha         = D3D11_BLEND_ZERO;
+        bdMul.RenderTarget[0].DestBlendAlpha        = D3D11_BLEND_ONE;
+        bdMul.RenderTarget[0].BlendOpAlpha          = D3D11_BLEND_OP_ADD;
+        bdMul.RenderTarget[0].RenderTargetWriteMask =
+            D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+        ok = SUCCEEDED(dev->CreateBlendState(&bdMul, &s->bsMultiply)) && s->bsMultiply != nullptr;
+    }
+
+    if (ok) {
+        const uint32_t zeroPx = 0U;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width            = 1;
+        td.Height           = 1;
+        td.MipLevels        = 1;
+        td.ArraySize        = 1;
+        td.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage            = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initData{&zeroPx, 4, 0};
+        ok = SUCCEEDED(dev->CreateTexture2D(&td, &initData, &s->blackTex)) &&
+             SUCCEEDED(dev->CreateShaderResourceView(s->blackTex, nullptr, &s->blackSrv));
+    }
+
+    if (ok) {
+        auto hilbertIndex64 = [](uint32_t x, uint32_t y) noexcept -> uint16_t {
+            uint32_t idx = 0u;
+            for (uint32_t curLevel = 32u; curLevel > 0u; curLevel >>= 1u) {
+                const uint32_t rx = (x & curLevel) ? 1u : 0u;
+                const uint32_t ry = (y & curLevel) ? 1u : 0u;
+                idx += curLevel * curLevel * ((3u * rx) ^ ry);
+                if (ry == 0u) {
+                    if (rx == 1u) {
+                        x = 63u - x;
+                        y = 63u - y;
+                    }
+                    const uint32_t t = x;
+                    x = y;
+                    y = t;
+                }
+            }
+            return static_cast<uint16_t>(idx);
+        };
+        uint16_t hilbertData[64u * 64u]{};
+        for (uint32_t y = 0u; y < 64u; ++y) {
+            for (uint32_t x = 0u; x < 64u; ++x) {
+                hilbertData[y * 64u + x] = hilbertIndex64(x, y);
+            }
+        }
+        D3D11_TEXTURE2D_DESC htd{};
+        htd.Width            = 64u;
+        htd.Height           = 64u;
+        htd.MipLevels        = 1u;
+        htd.ArraySize        = 1u;
+        htd.Format           = DXGI_FORMAT_R16_UINT;
+        htd.SampleDesc.Count = 1u;
+        htd.Usage            = D3D11_USAGE_IMMUTABLE;
+        htd.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA hInit{hilbertData, 64u * sizeof(uint16_t), 0u};
+        ok = SUCCEEDED(dev->CreateTexture2D(&htd, &hInit, &s->hilbertLutTex)) &&
+             SUCCEEDED(dev->CreateShaderResourceView(s->hilbertLutTex, nullptr, &s->hilbertLutSrv));
+    }
+
+    if (!ok) {
+        log::Error("Gtao: failed to create static D3D11 shaders/states.");
+        return nullptr;
+    }
+    return s;
+}
+
+std::shared_ptr<GtaoTargetResources> CreateResolutionTargets(ID3D11Device* dev, uint32_t w, uint32_t h) noexcept {
+    if (w < 16U || h < 16U || w > 16384U || h > 16384U) {
+        return nullptr;
+    }
+    auto t = std::make_shared<GtaoTargetResources>();
+    t->width    = w;
+    t->height   = h;
+    t->aoWidth  = w;
+    t->aoHeight = h;
+
+    bool ok = true;
+    {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width            = (std::max)(w >> 1u, 1u);
+        td.Height           = (std::max)(h >> 1u, 1u);
+        td.MipLevels        = kDepthPyramidMips;
+        td.ArraySize        = 1;
+        td.Format           = DXGI_FORMAT_R32_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Usage            = D3D11_USAGE_DEFAULT;
+        td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &t->depthPyrTex));
+        ok = ok && SUCCEEDED(dev->CreateShaderResourceView(t->depthPyrTex, nullptr, &t->depthPyrSrv));
+        for (uint32_t m = 0; ok && m < kDepthPyramidMips; ++m) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format             = DXGI_FORMAT_R32_FLOAT;
+            ud.ViewDimension      = D3D11_UAV_DIMENSION_TEXTURE2D;
+            ud.Texture2D.MipSlice = m;
+            ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(t->depthPyrTex, &ud, &t->depthPyrUav[m]));
+        }
+    }
+
+    ok = ok && t->aoRaw.Create(dev, w, h, DXGI_FORMAT_R8_UNORM);
+    ok = ok && t->aoDen.Create(dev, w, h, DXGI_FORMAT_R8_UNORM);
+    for (uint32_t i = 0; i < 2u && ok; ++i) {
+        ok = ok && t->prevAo[i].Create(dev, w, h, DXGI_FORMAT_R8_UNORM);
+        ok = ok && t->prevGuide[i].Create(dev, w, h, DXGI_FORMAT_R32_UINT);
+    }
+
+    if (!ok) {
+        log::Error("Gtao: failed to allocate %ux%u full-res scratch targets.", w, h);
+        return nullptr;
+    }
+    return t;
+}
+
+// ============================================================================
+// Complete D3D11 Immediate-Context State Guard (Graphics + Compute)
+// ============================================================================
+
+using ScopedD3D11State = ScopedD3dState<SavedCombinedD3dState<
+    D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, kUpsampleSrvCount, 1u, 1u, 7u, kPrefilterUavCount, 2u, 1u, 0u, 0u, true, true>>;
+
+// ============================================================================
+// SEH Input Extraction from WorldRendererView & HbaoDrawParams
+// ============================================================================
+
+ID3D11ShaderResourceView* ReadTextureSrvSeh(const void* dx11Tex) noexcept {
+    const auto addr = reinterpret_cast<uintptr_t>(dx11Tex);
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
+        return nullptr;
+    }
+    __try {
+        auto* srv = *reinterpret_cast<ID3D11ShaderResourceView* const*>(addr + kOffDx11TextureSrv);
+        return ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(srv)) ? srv : nullptr;
+    } __except (ru::seh::RecordFaultFilter(g_gtaoSehFault, GetExceptionCode())) {
+        return nullptr;
+    }
+}
+
+bool CaptureViewGBuffersSeh(uintptr_t viewAddr, CapturedViewGBuffer& out) noexcept {
+    out = {};
+    if (!ru::seh::IsPlausibleUserPtr(viewAddr)) {
+        return false;
+    }
+    __try {
+        out.viewIndex = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
+        out.gb0Tex    = *reinterpret_cast<const void* const*>(viewAddr + kOffViewGB0Tex);
+        out.gb1Tex    = *reinterpret_cast<const void* const*>(viewAddr + kOffViewGB1Tex);
+        out.valid     = ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.gb0Tex));
+        return out.valid;
+    } __except (ru::seh::RecordFaultFilter(g_gtaoSehFault, GetExceptionCode())) {
+        out = {};
+        return false;
+    }
+}
+
+struct GtaoDrawInputs {
+    uint32_t                  viewIndex     = 0u;
+    ID3D11DeviceContext*      d3dCtx       = nullptr;
+    ID3D11RenderTargetView*   dstRtv       = nullptr;
+    ID3D11ShaderResourceView* depthSrv     = nullptr;
+    ID3D11ShaderResourceView* gb0Srv       = nullptr;
+    ID3D11ShaderResourceView* gb1Srv       = nullptr;
+    float                     viewMat[16]{};
+    float                     fovY          = 1.0f;
+    bool                      multiplyBlend = true;
+    float                     hbaoRadius    = 1.0f;
+    float                     hbaoContrast  = 1.4f;
+    float                     hbaoPowerExp  = 1.0f;
+};
+
+bool ExtractGtaoInputsSeh(
+    void* dx11RenderCtx,
+    const void* hbaoDrawParams,
+    const CapturedViewGBuffer& captured,
+    GtaoDrawInputs& out) noexcept {
+    out = {};
+    const auto ctxAddr    = reinterpret_cast<uintptr_t>(dx11RenderCtx);
+    const auto paramsAddr = reinterpret_cast<uintptr_t>(hbaoDrawParams);
+    if (!ru::seh::IsPlausibleUserPtr(ctxAddr) || !ru::seh::IsPlausibleUserPtr(paramsAddr) || !captured.valid) {
+        return false;
+    }
+    __try {
+        const auto d3dCtx = *reinterpret_cast<ID3D11DeviceContext* const*>(ctxAddr + kOffDx11CtxD3dContext);
+        const auto targetRt = *reinterpret_cast<const uintptr_t*>(paramsAddr + kOffHbaoTargetRt);
+        const auto depthTex = *reinterpret_cast<const void* const*>(paramsAddr + kOffHbaoFullLinDepthTex);
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(d3dCtx)) ||
+            !ru::seh::IsPlausibleUserPtr(targetRt) ||
+            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(depthTex))) {
+            return false;
+        }
+
+        const auto dstRtv = *reinterpret_cast<ID3D11RenderTargetView* const*>(targetRt + kOffDx11RtRtv0);
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(dstRtv))) {
+            return false;
+        }
+
+        auto* depthSrv = ReadTextureSrvSeh(depthTex);
+        auto* gb0Srv   = ReadTextureSrvSeh(captured.gb0Tex);
+        if (!depthSrv || !gb0Srv) {
+            return false;
+        }
+
+        out.viewIndex     = captured.viewIndex;
+        out.d3dCtx        = d3dCtx;
+        out.dstRtv        = dstRtv;
+        out.depthSrv      = depthSrv;
+        out.gb0Srv        = gb0Srv;
+        out.gb1Srv        = ReadTextureSrvSeh(captured.gb1Tex);
+        std::memcpy(out.viewMat, reinterpret_cast<const void*>(paramsAddr + kOffHbaoViewMatrix), sizeof(out.viewMat));
+        out.fovY          = *reinterpret_cast<const float*>(paramsAddr + kOffHbaoFovY);
+        out.multiplyBlend = (*reinterpret_cast<const uint8_t*>(paramsAddr + kOffHbaoMultiplyBlend) != 0U);
+        out.hbaoRadius    = *reinterpret_cast<const float*>(paramsAddr + kOffHbaoRadius);
+        out.hbaoContrast  = *reinterpret_cast<const float*>(paramsAddr + kOffHbaoContrast);
+        out.hbaoPowerExp  = *reinterpret_cast<const float*>(paramsAddr + kOffHbaoPowerExponent);
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_gtaoSehFault, GetExceptionCode())) {
+        out = {};
+        return false;
+    }
+}
+
+bool QuerySrvDimensions(ID3D11ShaderResourceView* srv, uint32_t& outW, uint32_t& outH) noexcept {
+    outW = 0U;
+    outH = 0U;
+    D3D11_TEXTURE2D_DESC desc{};
+    if (!QueryViewTexture2DDesc(srv, desc) || desc.Width < 16U || desc.Height < 16U) {
+        return false;
+    }
+    outW = desc.Width;
+    outH = desc.Height;
+    return true;
+}
+
+bool AcquireGtaoSnapshot(
+    ID3D11Device* dev,
+    uint32_t w,
+    uint32_t h,
+    bool runTemporalPass,
+    bool historyReset,
+    std::shared_ptr<const GtaoStaticResources>& outStat,
+    std::shared_ptr<const GtaoTargetResources>& outTargets,
+    uint32_t& outReadIdx,
+    uint32_t& outWriteIdx,
+    bool& outPrevHistoryValid) noexcept {
+    outStat.reset();
+    outTargets.reset();
+    outReadIdx = 0u;
+    outWriteIdx = 0u;
+    outPrevHistoryValid = false;
+
+    std::shared_ptr<const GtaoStaticResources> staleStat;
+    std::shared_ptr<const GtaoTargetResources> staleTargets;
+    bool ready = false;
+    {
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        if ((g_d3d->device != nullptr && g_d3d->device != dev) ||
+            (g_failedDevice != nullptr && g_failedDevice != dev)) {
+            ReleaseAllD3DResourcesLocked(staleStat, staleTargets);
+            g_compileFailed = false;
+            g_failedDevice  = nullptr;
+        }
+
+        ready = (g_d3d->device == dev && g_d3d->stat != nullptr);
+        if (!ready && !g_compileFailed) {
+            auto stat = CreateStaticResources(dev);
+            if (stat) {
+                dev->AddRef();
+                g_d3d->device  = dev;
+                g_d3d->stat    = std::move(stat);
+                g_failedDevice = nullptr;
+                ready          = true;
+            } else {
+                g_compileFailed = true;
+                g_failedDevice  = dev;
+            }
+        }
+
+        if (ready && (!g_d3d->targets || g_d3d->targets->width != w || g_d3d->targets->height != h)) {
+            ReleaseResolutionTargetsLocked(staleTargets);
+            auto targets = CreateResolutionTargets(dev, w, h);
+            if (targets) {
+                g_d3d->targets = std::move(targets);
+            } else {
+                ready = false;
+            }
+        }
+
+        if (ready) {
+            if (runTemporalPass) {
+                outReadIdx = g_d3d->temporalCurrIdx & 1u;
+                outWriteIdx = outReadIdx ^ 1u;
+                outPrevHistoryValid = g_d3d->temporalHistoryValid && !historyReset;
+                g_d3d->temporalCurrIdx = outWriteIdx;
+                g_d3d->temporalHistoryValid = true;
+                g_d3d->lastDebugAoIdx = static_cast<int32_t>(outWriteIdx);
+            } else {
+                g_d3d->temporalHistoryValid = false;
+                g_d3d->lastDebugAoIdx = -1;
+            }
+            outStat    = g_d3d->stat;
+            outTargets = g_d3d->targets;
+        }
+    }
+    return ready;
+}
+
+bool BuildGtaoConstantBuffers(
+    uint32_t w,
+    uint32_t h,
+    uint32_t aoW,
+    uint32_t aoH,
+    const GtaoDrawInputs& in,
+    bool multiFrameTaa,
+    uint32_t temporalFrameIdx,
+    bool temporalReset,
+    PrefilterCB& prefCb,
+    GtaoCB& gtaoCb) noexcept {
+    const float fovY = std::clamp(fb::SanitizeFinite(in.fovY, 1.0f), 0.05f, 3.0f);
+    const float focalLenY = 1.0f / std::tan(fovY * 0.5f);
+    const float focalLenX = focalLenY * (static_cast<float>(h) / static_cast<float>(w));
+    if (!std::isfinite(focalLenX) || !std::isfinite(focalLenY) || focalLenX <= 1e-4f || focalLenY <= 1e-4f) {
+        return false;
+    }
+
+    const float rawRadius   = fb::SanitizeFinite(in.hbaoRadius, 1.0f);
+    const float rawContrast = fb::SanitizeFinite(in.hbaoContrast, 1.4f);
+    const float rawPower    = fb::SanitizeFinite(in.hbaoPowerExp, 1.0f);
+
+    prefCb = {};
+    prefCb.fullRes[0]    = w;
+    prefCb.fullRes[1]    = h;
+    prefCb.invFullRes[0] = 1.0f / static_cast<float>(w);
+    prefCb.invFullRes[1] = 1.0f / static_cast<float>(h);
+
+    gtaoCb = {};
+    gtaoCb.focalLen[0]        = focalLenX;
+    gtaoCb.focalLen[1]        = focalLenY;
+    gtaoCb.invFocalLen[0]     = 1.0f / focalLenX;
+    gtaoCb.invFocalLen[1]     = 1.0f / focalLenY;
+    gtaoCb.resolution[0]      = static_cast<float>(w);
+    gtaoCb.resolution[1]      = static_cast<float>(h);
+    gtaoCb.invResolution[0]   = 1.0f / static_cast<float>(w);
+    gtaoCb.invResolution[1]   = 1.0f / static_cast<float>(h);
+    gtaoCb.aoResolution[0]    = static_cast<float>(aoW);
+    gtaoCb.aoResolution[1]    = static_cast<float>(aoH);
+    gtaoCb.invAoResolution[0] = 1.0f / static_cast<float>(aoW);
+    gtaoCb.invAoResolution[1] = 1.0f / static_cast<float>(aoH);
+
+    // Frostbite's HbaoDrawParams::viewMatrix transforms world vectors via col-dot (row-vector mul(N, M)).
+    gtaoCb.viewAxisX[0] = in.viewMat[0]; gtaoCb.viewAxisX[1] = in.viewMat[4]; gtaoCb.viewAxisX[2] = in.viewMat[8];  gtaoCb.viewAxisX[3] = 0.0f;
+    gtaoCb.viewAxisY[0] = in.viewMat[1]; gtaoCb.viewAxisY[1] = in.viewMat[5]; gtaoCb.viewAxisY[2] = in.viewMat[9];  gtaoCb.viewAxisY[3] = 0.0f;
+    gtaoCb.viewAxisZ[0] = in.viewMat[2]; gtaoCb.viewAxisZ[1] = in.viewMat[6]; gtaoCb.viewAxisZ[2] = in.viewMat[10]; gtaoCb.viewAxisZ[3] = 0.0f;
+
+    gtaoCb.effectRadius        = std::clamp(rawRadius * 0.78f, 0.65f, 1.25f);
+    gtaoCb.maxScreenRadiusPx   = static_cast<float>(w) * 0.045f;
+    gtaoCb.thickness           = 0.65f; // XeGTAO foreground thinOccluderCompensation (D.z > 0)
+    gtaoCb.thicknessDistScale  = 0.78f; // XeGTAO falloffRange ratio of effectRadius
+    gtaoCb.maxThickness        = 0.0f;  // Unused; kept to preserve GtaoCB layout
+    gtaoCb.normalBias          = 0.0010f;
+    // Fold Frostbite's HbaoContrast + HbaoPowerExponent into a monotonic power curve (never linear
+    // subtraction 1 - (1 - vis) * contrast, which clips valid cosine-weighted crevices to 0.0).
+    const float normContrast   = std::clamp(rawContrast * 0.82f, 0.9f, 1.6f);
+    const float clampedPower   = std::clamp(rawPower, 0.85f, 1.6f);
+    gtaoCb.powerExponent       = std::clamp(clampedPower * (0.42f + 0.45f * normContrast), 0.85f, 1.02f);
+    gtaoCb.contrast            = normContrast;
+    gtaoCb.multiBounceStrength = (in.gb1Srv != nullptr) ? 0.85f : 0.0f;
+    gtaoCb.mipBias             = 0.5f;
+    gtaoCb.depthSharpness      = 12.0f;
+    gtaoCb.fullResInt[0]        = w;
+    gtaoCb.fullResInt[1]        = h;
+    gtaoCb.aoResInt[0]          = aoW;
+    gtaoCb.aoResInt[1]          = aoH;
+    gtaoCb.discardSky           = in.multiplyBlend ? 1u : 0u;
+    gtaoCb.temporalActive       = multiFrameTaa ? 1u : 0u;
+    gtaoCb.temporalFrameIndex   = multiFrameTaa ? (temporalFrameIdx & 63u) : 0u;
+    gtaoCb.temporalReset        = temporalReset ? 1u : 0u;
+    gtaoCb.temporalPad          = 0.0f;
+    return true;
+}
+
+ID3D11ShaderResourceView* DispatchGtaoComputePasses(
+    ID3D11DeviceContext* d3dCtx,
+    const GtaoStaticResources& s,
+    const GtaoTargetResources& t,
+    uint32_t w,
+    uint32_t h,
+    ID3D11ShaderResourceView* depthSrv,
+    ID3D11ShaderResourceView* gb0Srv,
+    bool runTemporalPass,
+    ID3D11ShaderResourceView* mvSrv,
+    uint32_t readIdx,
+    uint32_t writeIdx) noexcept {
+    ID3D11ShaderResourceView*  const nullSrvs[7]{};
+    ID3D11UnorderedAccessView* const nullUavs[kPrefilterUavCount]{};
+    ID3D11Buffer*              const nullCb[1]    = {nullptr};
+    ID3D11SamplerState*        const nullSamps[2]{};
+    UINT keepCounts[kPrefilterUavCount];
+    for (UINT& kc : keepCounts) kc = ~0u;
+
+    // Pass 1 (CS): 1-Dispatch 4-Mip Half-Res Linear Depth Pyramid (1/2..1/16)
+    ID3D11UnorderedAccessView* prefUavs[kPrefilterUavCount] = {
+        t.depthPyrUav[0],
+        t.depthPyrUav[1],
+        t.depthPyrUav[2],
+        t.depthPyrUav[3],
+    };
+    d3dCtx->CSSetShader(s.csPrefilter, nullptr, 0);
+    d3dCtx->CSSetConstantBuffers(0, 1, &s.cbPrefilter);
+    d3dCtx->CSSetSamplers(0, 1, &s.pointClamp);
+    d3dCtx->CSSetShaderResources(0, 1, &depthSrv);
+    d3dCtx->CSSetUnorderedAccessViews(0, kPrefilterUavCount, prefUavs, keepCounts);
+    d3dCtx->Dispatch((w + 15U) / 16U, (h + 15U) / 16U, 1U);
+
+    // Pass 2 (CS): Full-Res XeGTAO Horizon Integration (3x4 temporal, 4x4 static)
+    d3dCtx->CSSetUnorderedAccessViews(0, kPrefilterUavCount, nullUavs, keepCounts);
+    d3dCtx->CSSetShader(runTemporalPass ? s.csMainTemporal : s.csMain, nullptr, 0);
+    d3dCtx->CSSetConstantBuffers(0, 1, &s.cbGtao);
+    d3dCtx->CSSetSamplers(0, 1, &s.pointClamp);
+    ID3D11ShaderResourceView* mainSrvs[4] = {
+        depthSrv,
+        t.depthPyrSrv,
+        gb0Srv,
+        s.hilbertLutSrv,
+    };
+    d3dCtx->CSSetShaderResources(0, 4, mainSrvs);
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, &t.aoRaw.uav, keepCounts);
+    d3dCtx->Dispatch((t.aoWidth + 15U) / 16U, (t.aoHeight + 15U) / 16U, 1U);
+
+    // Pass 3 (CS): Full-Res LDS Bilateral Denoise (fused with temporal accumulation when active)
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, keepCounts);
+    ID3D11ShaderResourceView* finalAoSrv = t.aoDen.srv;
+    if (runTemporalPass && mvSrv != nullptr) {
+        d3dCtx->CSSetShader(s.csDenoiseTemporal, nullptr, 0);
+        ID3D11SamplerState* denSamps[2] = { s.linearClamp, s.pointClamp };
+        d3dCtx->CSSetSamplers(0, 2, denSamps);
+        ID3D11ShaderResourceView* denTempSrvs[7] = {
+            t.aoRaw.srv,
+            depthSrv,
+            gb0Srv,
+            t.depthPyrSrv,
+            mvSrv,
+            t.prevAo[readIdx].srv,
+            t.prevGuide[readIdx].srv,
+        };
+        ID3D11UnorderedAccessView* denTempUavs[2] = {
+            t.prevAo[writeIdx].uav,
+            t.prevGuide[writeIdx].uav,
+        };
+        d3dCtx->CSSetShaderResources(0, 7, denTempSrvs);
+        d3dCtx->CSSetUnorderedAccessViews(0, 2, denTempUavs, keepCounts);
+        d3dCtx->Dispatch((t.aoWidth + 15U) / 16U, (t.aoHeight + 15U) / 16U, 1U);
+        finalAoSrv = t.prevAo[writeIdx].srv;
+    } else {
+        d3dCtx->CSSetShader(s.csDenoise, nullptr, 0);
+        ID3D11ShaderResourceView* denSrvs[4] = {
+            t.aoRaw.srv,
+            depthSrv,
+            gb0Srv,
+            t.depthPyrSrv,
+        };
+        d3dCtx->CSSetShaderResources(0, 4, denSrvs);
+        d3dCtx->CSSetUnorderedAccessViews(0, 1, &t.aoDen.uav, keepCounts);
+        d3dCtx->Dispatch((t.aoWidth + 15U) / 16U, (t.aoHeight + 15U) / 16U, 1U);
+    }
+
+    // Cleanly unbind all CS state before single CS -> PS transition
+    d3dCtx->CSSetUnorderedAccessViews(0, 2, nullUavs, keepCounts);
+    d3dCtx->CSSetShaderResources(0, 7, nullSrvs);
+    d3dCtx->CSSetConstantBuffers(0, 1, nullCb);
+    d3dCtx->CSSetSamplers(0, 2, nullSamps);
+    d3dCtx->CSSetShader(nullptr, nullptr, 0);
+    return finalAoSrv;
+}
+
+bool RenderGtao(const GtaoDrawInputs& in) noexcept {
+    // Query exact view dimensions from Frostbite's full-res linear depth texture.
+    uint32_t w = 0U;
+    uint32_t h = 0U;
+    if (!QuerySrvDimensions(in.depthSrv, w, h)) {
+        return false;
+    }
+
+    const bool multiFrameTaa = (in.viewIndex == 0u) && ru::display::IsMultiFrameTaaActive();
+    const ScopedMotionVectorViewResources mvGuard{
+        multiFrameTaa ? ru::display::GetMotionVectorViewResources(0u) : MotionVectorViewResources{}
+    };
+    const MotionVectorViewResources& mvRes = mvGuard.res;
+    const bool runTemporalPass =
+        multiFrameTaa && mvRes.valid && (mvRes.mvSrv != nullptr) &&
+        (mvRes.width == w) && (mvRes.height == h);
+    const uint32_t temporalFrameIdx = multiFrameTaa ? (ru::display::GetTemporalFrameIndex() & 63u) : 0u;
+
+    ID3D11Device* dev = nullptr;
+    in.d3dCtx->GetDevice(&dev);
+    if (!dev) {
+        return false;
+    }
+
+    std::shared_ptr<const GtaoStaticResources> stat;
+    std::shared_ptr<const GtaoTargetResources> targets;
+    uint32_t readIdx = 0u;
+    uint32_t writeIdx = 0u;
+    bool prevHistoryValid = false;
+    const bool ready = AcquireGtaoSnapshot(
+        dev, w, h, runTemporalPass, mvRes.historyReset,
+        stat, targets, readIdx, writeIdx, prevHistoryValid);
+    dev->Release();
+    if (!ready) {
+        return false;
+    }
+
+    const bool temporalReset = !runTemporalPass || !prevHistoryValid || mvRes.historyReset;
+    PrefilterCB prefCb{};
+    GtaoCB      gtaoCb{};
+    if (!BuildGtaoConstantBuffers(
+            w, h, targets->aoWidth, targets->aoHeight, in,
+            runTemporalPass, temporalFrameIdx, temporalReset, prefCb, gtaoCb)) {
+        return false;
+    }
+
+    if (!UpdateDynamicConstantBuffer(in.d3dCtx, stat->cbPrefilter, prefCb) ||
+        !UpdateDynamicConstantBuffer(in.d3dCtx, stat->cbGtao, gtaoCb)) {
+        return false;
+    }
+
+    ScopedD3D11State savedState(in.d3dCtx);
+
+    // Unbind OM targets and PS SRVs so linear depth (just written by linearizeDepth) has zero RTV/SRV hazards.
+    ID3D11RenderTargetView*   nullRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    ID3D11ShaderResourceView* nullSrvs[kUpsampleSrvCount]{};
+    in.d3dCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, nullRtvs, nullptr);
+    in.d3dCtx->PSSetShaderResources(0, kUpsampleSrvCount, nullSrvs);
+
+    ID3D11ShaderResourceView* const finalAoSrv = DispatchGtaoComputePasses(
+        in.d3dCtx, *stat, *targets, w, h, in.depthSrv, in.gb0Srv,
+        runTemporalPass, mvRes.mvSrv, readIdx, writeIdx);
+
+    // ------------------------------------------------------------------------
+    // Pass 4 (PS): Full-Res Jimenez Multi-Bounce Composite
+    // ------------------------------------------------------------------------
+    ID3D11RenderTargetView* dstRtv = in.dstRtv;
+    in.d3dCtx->OMSetRenderTargets(1, &dstRtv, nullptr);
+
+    const D3D11_VIEWPORT vp = MakeViewport(w, h);
+    in.d3dCtx->RSSetViewports(1, &vp);
+
+    in.d3dCtx->GSSetShader(nullptr, nullptr, 0);
+    in.d3dCtx->HSSetShader(nullptr, nullptr, 0);
+    in.d3dCtx->DSSetShader(nullptr, nullptr, 0);
+    in.d3dCtx->IASetInputLayout(nullptr);
+    in.d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    in.d3dCtx->RSSetState(stat->passStates.rs);
+    in.d3dCtx->OMSetDepthStencilState(stat->passStates.dss, 0);
+    constexpr float kBlendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    in.d3dCtx->OMSetBlendState(in.multiplyBlend ? stat->bsMultiply : stat->passStates.bs, kBlendFactor, 0xFFFFFFFFU);
+
+    in.d3dCtx->VSSetShader(stat->vs, nullptr, 0);
+    in.d3dCtx->PSSetShader(stat->psComposite, nullptr, 0);
+    in.d3dCtx->PSSetConstantBuffers(0, 1, &stat->cbGtao);
+    ID3D11ShaderResourceView* upsSrvs[kUpsampleSrvCount] = {
+        finalAoSrv,
+        in.gb1Srv ? in.gb1Srv : stat->blackSrv,
+    };
+    in.d3dCtx->PSSetShaderResources(0, kUpsampleSrvCount, upsSrvs);
+    in.d3dCtx->Draw(3, 0);
+
+    const int prevLogged = g_lastLoggedState.exchange(1, std::memory_order_acq_rel);
+    if (prevLogged != 1) {
+        log::Info("Gtao: active (%ux%u, %s, multi-bounce=%s).",
+                  w, h,
+                  runTemporalPass ? "temporal" : "static",
+                  (in.gb1Srv != nullptr) ? "on" : "off");
+    }
+    return true;
+}
+
+// ============================================================================
+// Hooks
+// ============================================================================
+
+void OnDrawViewBeforeHbao(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire) || !g_gtaoEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    CapturedViewGBuffer cap{};
+    if (CaptureViewGBuffersSeh(static_cast<uintptr_t>(ctx.rsi), cap)) {
+        AcquireSRWLockExclusive(&g_captureLock);
+        g_capturedView = cap;
+        ReleaseSRWLockExclusive(&g_captureLock);
+    }
+}
+
+void AddRefHbaoAsset(void* assetPtr) noexcept {
+    if (assetPtr && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(assetPtr))) {
+        InterlockedIncrement(reinterpret_cast<volatile LONG*>(reinterpret_cast<uintptr_t>(assetPtr) + 0x08ULL));
+    }
+}
+
+void ReleaseHbaoAsset(void* assetPtr) noexcept {
+    if (assetPtr && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(assetPtr))) {
+        reinterpret_cast<FnAssetRelease>(kAddrAssetRelease)(assetPtr);
+    }
+}
+
+void ClearDeferredHbaoInit() noexcept {
+    void* oldAsset = nullptr;
+    AcquireSRWLockExclusive(&g_deferredHbaoLock);
+    oldAsset = g_deferredHbao.assetPtr;
+    g_deferredHbao = {};
+    ReleaseSRWLockExclusive(&g_deferredHbaoLock);
+    ReleaseHbaoAsset(oldAsset);
+}
+
+void __fastcall Hooked_HbaoSystemInit(void* arena, void* assetPtr, uint32_t viewCount, const HbaoViewSize* sizes) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+
+    bool validDims = (arena != nullptr && assetPtr != nullptr &&
+                      viewCount >= 1u && viewCount <= kMaxSavedHbaoViews && sizes != nullptr);
+    if (validDims) {
+        for (uint32_t i = 0u; i < viewCount; ++i) {
+            if (sizes[i].width < 16u || sizes[i].width > 16384u ||
+                sizes[i].height < 16u || sizes[i].height > 16384u) {
+                validDims = false;
+                break;
+            }
+        }
+    }
+    const bool canDefer = validDims;
+    void* oldAsset = nullptr;
+    if (canDefer) {
+        AddRefHbaoAsset(assetPtr);
+        AcquireSRWLockExclusive(&g_deferredHbaoLock);
+        oldAsset                 = g_deferredHbao.assetPtr;
+        g_deferredHbao.valid     = true;
+        g_deferredHbao.arena     = arena;
+        g_deferredHbao.assetPtr  = assetPtr;
+        g_deferredHbao.viewCount = viewCount;
+        for (uint32_t i = 0u; i < viewCount; ++i) {
+            g_deferredHbao.sizes[i] = sizes[i];
+        }
+        ReleaseSRWLockExclusive(&g_deferredHbaoLock);
+        ReleaseHbaoAsset(oldAsset);
+    } else {
+        ClearDeferredHbaoInit();
+    }
+
+    if (canDefer &&
+        !g_shuttingDown.load(std::memory_order_acquire) &&
+        g_gtaoEnabled.load(std::memory_order_acquire) &&
+        *g_hbaoDestroyHook) {
+        AcquireSRWLockExclusive(&g_hbaoSystemLock);
+        g_hbaoDestroyHook->call<void>();
+        ReleaseSRWLockExclusive(&g_hbaoSystemLock);
+        log::Debug("Gtao: deferred stock HbaoSystem render targets (%ux%u, %u view(s)) while GTAO is active.",
+                  sizes[0].width, sizes[0].height, viewCount);
+        return;
+    }
+
+    if (*g_hbaoInitHook) {
+        AcquireSRWLockExclusive(&g_hbaoSystemLock);
+        g_hbaoInitHook->call<void>(arena, assetPtr, viewCount, sizes);
+        ReleaseSRWLockExclusive(&g_hbaoSystemLock);
+    }
+}
+
+void __fastcall Hooked_HbaoSystemDestroy() {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ClearDeferredHbaoInit();
+    if (*g_hbaoDestroyHook) {
+        AcquireSRWLockExclusive(&g_hbaoSystemLock);
+        g_hbaoDestroyHook->call<void>();
+        ReleaseSRWLockExclusive(&g_hbaoSystemLock);
+    }
+}
+
+void* EnsureStockHbaoSystemAllocated() noexcept {
+    uintptr_t existing = 0;
+    if (ru::seh::SafeReadPtr(kGlobalHbaoSystem, existing) && existing != 0) {
+        return reinterpret_cast<void*>(existing);
+    }
+    if (!*g_hbaoInitHook) {
+        return nullptr;
+    }
+
+    DeferredHbaoInitState copy{};
+    AcquireSRWLockShared(&g_deferredHbaoLock);
+    copy = g_deferredHbao;
+    if (copy.valid) {
+        AddRefHbaoAsset(copy.assetPtr);
+    }
+    ReleaseSRWLockShared(&g_deferredHbaoLock);
+
+    if (!copy.valid || copy.arena == nullptr || copy.assetPtr == nullptr ||
+        copy.viewCount == 0u || copy.viewCount > kMaxSavedHbaoViews) {
+        if (copy.valid) {
+            ReleaseHbaoAsset(copy.assetPtr);
+        }
+        return nullptr;
+    }
+
+    AcquireSRWLockExclusive(&g_hbaoSystemLock);
+    g_hbaoInitHook->call<void>(copy.arena, copy.assetPtr, copy.viewCount, copy.sizes.data());
+    ReleaseSRWLockExclusive(&g_hbaoSystemLock);
+    ReleaseHbaoAsset(copy.assetPtr);
+
+    uintptr_t created = 0;
+    if (ru::seh::SafeReadPtr(kGlobalHbaoSystem, created) && created != 0) {
+        log::Debug("Gtao: lazily allocated stock HbaoSystem render targets (%ux%u, %u view(s)) for stock HBAO.",
+                  copy.sizes[0].width, copy.sizes[0].height, copy.viewCount);
+        return reinterpret_cast<void*>(created);
+    }
+    return nullptr;
+}
+
+void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t viewIndex, const void* hbaoDrawParams) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+
+    if (!g_shuttingDown.load(std::memory_order_acquire)) {
+        if (g_gtaoEnabled.load(std::memory_order_acquire)) {
+            CapturedViewGBuffer captured{};
+            AcquireSRWLockExclusive(&g_captureLock);
+            if (g_capturedView.valid && g_capturedView.viewIndex == viewIndex) {
+                captured = g_capturedView;
+            }
+            g_capturedView = {};
+            ReleaseSRWLockExclusive(&g_captureLock);
+
+            GtaoDrawInputs inputs{};
+            if (ExtractGtaoInputsSeh(dx11RenderCtx, hbaoDrawParams, captured, inputs) && RenderGtao(inputs)) {
+                if (hbaoSystem != nullptr &&
+                    g_lazyHbaoArmed.load(std::memory_order_acquire) &&
+                    *g_hbaoDestroyHook) {
+                    bool hasSavedInit = false;
+                    AcquireSRWLockShared(&g_deferredHbaoLock);
+                    hasSavedInit = g_deferredHbao.valid;
+                    ReleaseSRWLockShared(&g_deferredHbaoLock);
+                    if (hasSavedInit) {
+                        AcquireSRWLockExclusive(&g_hbaoSystemLock);
+                        g_hbaoDestroyHook->call<void>();
+                        ReleaseSRWLockExclusive(&g_hbaoSystemLock);
+                        log::Debug("Gtao: released stock HbaoSystem render targets after switching to GTAO.");
+                    }
+                }
+                return;
+            }
+        } else {
+            const int prevLogged = g_lastLoggedState.exchange(0, std::memory_order_acq_rel);
+            if (prevLogged == 1) {
+                log::Info("Gtao: switched back to Frostbite HBAO.");
+                AcquireSRWLockExclusive(&g_captureLock);
+                g_capturedView = {};
+                ReleaseSRWLockExclusive(&g_captureLock);
+                std::shared_ptr<const GtaoTargetResources> staleTargets;
+                {
+                    ru::SrwExclusiveLock lock(g_d3dLock);
+                    ReleaseResolutionTargetsLocked(staleTargets);
+                }
+            }
+        }
+    }
+
+    if (hbaoSystem == nullptr &&
+        !g_shuttingDown.load(std::memory_order_acquire) &&
+        !g_gtaoEnabled.load(std::memory_order_acquire) &&
+        g_lazyHbaoArmed.load(std::memory_order_acquire)) {
+        hbaoSystem = EnsureStockHbaoSystemAllocated();
+    }
+    if (hbaoSystem != nullptr && *g_drawHbaoHook) {
+        g_drawHbaoHook->call<void>(hbaoSystem, dx11RenderCtx, viewIndex, hbaoDrawParams);
+    }
+}
+
+void ShutdownGtao() noexcept {
+    g_shuttingDown.store(true, std::memory_order_release);
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        log::Warn("Gtao: active hook calls did not drain within 200 ms; skipping resource release.");
+        return;
+    }
+    AcquireSRWLockExclusive(&g_captureLock);
+    g_capturedView = {};
+    ReleaseSRWLockExclusive(&g_captureLock);
+    std::shared_ptr<const GtaoStaticResources> staleStat;
+    std::shared_ptr<const GtaoTargetResources> staleTargets;
+    {
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        ReleaseAllD3DResourcesLocked(staleStat, staleTargets);
+    }
+    ClearDeferredHbaoInit();
+}
+
+void SetGtaoEnabled(bool enabled) noexcept {
+    const bool prev = g_gtaoEnabled.exchange(enabled, std::memory_order_acq_rel);
+    if (prev != enabled) {
+        ru::SrwExclusiveLock lock(g_d3dLock);
+        g_d3d->temporalHistoryValid = false;
+        g_d3d->lastDebugAoIdx       = -1;
+    }
+}
+
+} // namespace
+
+GtaoDebugSrv GetGtaoDebugSrv() noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    GtaoDebugSrv out{};
+    if (g_shuttingDown.load(std::memory_order_acquire) || !g_gtaoEnabled.load(std::memory_order_acquire)) {
+        return out;
+    }
+    ru::SrwSharedLock lock(g_d3dLock);
+    if (!g_d3d->targets) {
+        return out;
+    }
+    const GtaoTargetResources& t = *g_d3d->targets;
+    ID3D11ShaderResourceView* srv = t.aoDen.srv;
+    if (g_d3d->lastDebugAoIdx == 0 || g_d3d->lastDebugAoIdx == 1) {
+        ID3D11ShaderResourceView* tempSrv = t.prevAo[g_d3d->lastDebugAoIdx].srv;
+        if (tempSrv != nullptr) {
+            srv = tempSrv;
+        }
+    }
+    if (srv != nullptr && t.aoWidth > 0u && t.aoHeight > 0u) {
+        srv->AddRef();
+        out.aoSrv  = srv;
+        out.width  = t.aoWidth;
+        out.height = t.aoHeight;
+        out.valid  = true;
+    }
+    return out;
+}
+
+void InstallGtao() noexcept {
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    ru::events::RegisterOnPostProcessAoSync(&SetGtaoEnabled);
+    ru::events::RegisterOnConfigChanged([](const Config& cfg) {
+        const bool want = (cfg.ambientOcclusion == AmbientOcclusionMode::Gtao);
+        if (want != g_gtaoEnabled.load(std::memory_order_acquire)) {
+            SetGtaoEnabled(want);
+        }
+    });
+    ru::events::RegisterOnCleanExit(&ShutdownGtao);
+    if (!mem::IsMainExecutableRivalsX64()) {
+        g_installed.store(false, std::memory_order_release);
+        return;
+    }
+
+    const bool enabled = (Config::Get().ambientOcclusion == AmbientOcclusionMode::Gtao);
+    g_gtaoEnabled.store(enabled, std::memory_order_release);
+
+    const bool midOk =
+        ru::hooks::VerifyFunctionPdataContaining(kAddrDrawViewHbaoMid, kAddrDrawViewRoot, kAddrDrawViewEnd, "WorldRenderer::drawView(HBAO)", true) &&
+        ru::hooks::VerifyPrologueBytes(kAddrDrawViewHbaoMid, kSigDrawViewHbaoMid, sizeof(kSigDrawViewHbaoMid), "WorldRenderer::drawView(HBAO)");
+
+    const bool drawOk =
+        ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrDrawHbao,
+            kAddrDrawHbaoEnd,
+            kSigDrawHbao,
+            sizeof(kSigDrawHbao),
+            "HbaoSystem::drawHbao",
+            true);
+
+    if (!midOk || !drawOk) {
+        g_installed.store(false, std::memory_order_release);
+        return;
+    }
+
+    g_shuttingDown.store(false, std::memory_order_release);
+
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
+    const bool hooksOk =
+        tx.AddMid(g_drawViewHbaoMidHook, kAddrDrawViewHbaoMid, &OnDrawViewBeforeHbao, "WorldRenderer::drawView(HBAO)") &&
+        tx.AddInline(g_drawHbaoHook, kAddrDrawHbao, reinterpret_cast<void*>(&Hooked_DrawHbao), "HbaoSystem::drawHbao");
+
+    if (!hooksOk) {
+        log::Error("Gtao: atomic hook installation failed.");
+        g_installed.store(false, std::memory_order_release);
+        return;
+    }
+    tx.Commit();
+
+    // Optionally hook HbaoSystem::init / ::destroy to lazily defer 24 B/px stock HBAO targets
+    // when GTAO is active (reclaims 47.46 MiB @ 1080p / 189.84 MiB @ 4K dead VRAM).
+    if (ru::hooks::VerifyPrologueBytes(kAddrAssetRelease, kSigAssetRelease, sizeof(kSigAssetRelease), "Gtao::AssetRelease")) {
+        ru::hooks::HookTransaction lazyTx;
+        lazyTx.SetDrainCounter(&g_activeHookCalls, 200);
+        const bool lazyOk =
+            lazyTx.AddInlineVerified(
+                g_hbaoInitHook,
+                kAddrHbaoInit,
+                kAddrHbaoInitEnd,
+                kSigHbaoInit,
+                sizeof(kSigHbaoInit),
+                reinterpret_cast<void*>(&Hooked_HbaoSystemInit),
+                "HbaoSystem::init",
+                true) &&
+            lazyTx.AddInlineVerified(
+                g_hbaoDestroyHook,
+                kAddrHbaoDestroy,
+                kAddrHbaoDestroyEnd,
+                kSigHbaoDestroy,
+                sizeof(kSigHbaoDestroy),
+                reinterpret_cast<void*>(&Hooked_HbaoSystemDestroy),
+                "HbaoSystem::destroy",
+                true);
+        if (lazyOk) {
+            lazyTx.Commit();
+            g_lazyHbaoArmed.store(true, std::memory_order_release);
+            log::Debug("Gtao: lazy HbaoSystem RT deferral armed (init=0x%llX, destroy=0x%llX).",
+                      static_cast<unsigned long long>(kAddrHbaoInit),
+                      static_cast<unsigned long long>(kAddrHbaoDestroy));
+        } else {
+            lazyTx.Rollback();
+            log::Warn("Gtao: lazy HbaoSystem deferral verification failed; stock targets will stay allocated.");
+        }
+    }
+
+    log::Debug("Gtao: hooked drawView(HBAO) @ 0x%llX, drawHbao @ 0x%llX (enabled=%d).",
+              static_cast<unsigned long long>(kAddrDrawViewHbaoMid),
+              static_cast<unsigned long long>(kAddrDrawHbao),
+              enabled ? 1 : 0);
+}
+
+} // namespace ru::display

@@ -5,7 +5,7 @@
 #include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/RuntimeState.h"
-#include "display/VehicleRenderFix.h"
+#include "display/world/VehicleRenderFix.h"
 #include "frostbite/EngineAddresses.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 

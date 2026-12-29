@@ -1,0 +1,913 @@
+// SPDX-License-Identifier: MIT
+#include "display/temporal/Upscaler.h"
+
+#include "display/rhi/D3d11Helpers.h"
+#include "shaders/CommonShaders.h"
+#include "shaders/PassShaders.h"
+#include "display/rhi/FsrDx12Bridge.h"
+#include "display/temporal/JitterController.h"
+#include "display/temporal/MotionVectors.h"
+#include "display/temporal/TemporalAa.h"
+
+#include "core/Callbacks.h"
+#include "core/Config.h"
+#include "core/HookTransaction.h"
+#include "core/Logger.h"
+#include "core/Memory.h"
+#include "core/NoDestruct.h"
+#include "frostbite/EngineSettings.h"
+
+#include <d3d11_1.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+namespace ru::display {
+namespace {
+
+using ru::mem::SafeRelease;
+
+constexpr uint32_t kMinInternalWidth  = 320u;
+constexpr uint32_t kMinInternalHeight = 180u;
+constexpr uint32_t kMaxUpscaleDim     = 16384u;
+
+// ============================================================================
+// Constant Buffers & Embedded HLSL Shader (FSR 1 EASU)
+// ============================================================================
+
+struct Fsr1EasuCB {
+    float    con0[4]{};    // (srcW/dstW, srcH/dstH, 0.5*srcW/dstW - 0.5, 0.5*srcH/dstH - 0.5)
+    float    con1[4]{};    // (1/srcW, 1/srcH, 1/srcW, -1/srcH)
+    float    con2[4]{};    // (-1/srcW, 2/srcH, 1/srcW, 2/srcH)
+    float    con3[4]{};    // (0, 4/srcH, 0, 0)
+    uint32_t srcDims[2]{};
+    uint32_t dstDims[2]{};
+};
+static_assert(sizeof(Fsr1EasuCB) == 80, "Fsr1EasuCB size mismatch");
+
+struct Fsr1RcasCB {
+    float   rcasConst = 0.25f;
+    int32_t maxCoord[2]{};
+    float   pad = 0.0f;
+};
+static_assert(sizeof(Fsr1RcasCB) == 16, "Fsr1RcasCB size mismatch");
+
+// ============================================================================
+// Resource Containers
+// ============================================================================
+
+struct Fsr1Assets {
+    ID3D11Device*              dev           = nullptr;
+    ID3D11VertexShader*        vs            = nullptr;
+    ID3D11PixelShader*         psEasu        = nullptr;
+    ID3D11ComputeShader*       csEasu        = nullptr;
+    ID3D11PixelShader*         psRcas        = nullptr;
+    ID3D11Buffer*              cb            = nullptr;
+    ID3D11Buffer*              cbRcas        = nullptr;
+    ID3D11SamplerState*        sampLinear    = nullptr;
+    Tex2dUavSrv                easuTemp{};
+    uint32_t                   easuTempW     = 0u;
+    uint32_t                   easuTempH     = 0u;
+    FullscreenPassStates       passStates{};
+    Fsr1EasuCB                 lastEasuCb{};
+    Fsr1RcasCB                 lastRcasCb{};
+    bool                       hasLastEasuCb = false;
+    bool                       hasLastRcasCb = false;
+    bool                       compileFailed = false;
+};
+
+struct UpscalerDebugCache {
+    ID3D11ShaderResourceView* currHdrSrv    = nullptr;
+    ID3D11ShaderResourceView* upscaledHdrSrv = nullptr;
+    Tex2dSrv                  fsr1InDbg{};
+    uint32_t                  fsr1InW       = 0u;
+    uint32_t                  fsr1InH       = 0u;
+    DXGI_FORMAT               fsr1InFmt     = DXGI_FORMAT_UNKNOWN;
+    Tex2dSrv                  fsr1OutDbg{};
+    uint32_t                  fsr1OutW      = 0u;
+    uint32_t                  fsr1OutH      = 0u;
+    DXGI_FORMAT               fsr1OutFmt    = DXGI_FORMAT_UNKNOWN;
+    uint32_t                  renderWidth   = 0u;
+    uint32_t                  renderHeight  = 0u;
+};
+
+struct UpscalerState {
+    SRWLOCK                  lock{};
+    Fsr1Assets               fsr1{};
+    UpscalerDebugCache       dbg{};
+    DisplayUpscalerTelemetry telemetry{};
+    bool                     lastMvActive             = false;
+    MipBiasMode              lastBiasMode             = MipBiasMode::NonTemporal;
+    bool                     hasPushedBias            = false;
+    float                    lastSetRatio             = 1.0f;
+    AntiAliasingMode         lastJitterAa             = AntiAliasingMode::None;
+    uint32_t                 lastJitterRenderW        = 0u;
+    uint32_t                 lastJitterDisplayW       = 0u;
+    uint64_t                 lastJitterVersionId      = 0ULL;
+    bool                     lastJitterFromDriver     = false;
+    uint32_t                 lastAppliedJitterPeriod  = 0u;
+    bool                     loggedFirstFsr1          = false;
+};
+
+ru::NoDestruct<UpscalerState> g_upscaler{};
+std::atomic<bool>             g_installed{ false };
+std::atomic<bool>             g_shuttingDown{ false };
+std::atomic<uint32_t>         g_activeDispatchCalls{ 0u };
+
+void ReleaseDebugTemporalSrvsLocked(UpscalerDebugCache& d) noexcept {
+    SafeRelease(d.currHdrSrv);
+    SafeRelease(d.upscaledHdrSrv);
+}
+
+void ReleaseDebugFsr1SrvsLocked(UpscalerDebugCache& d) noexcept {
+    d.fsr1InDbg.Release();
+    d.fsr1InW   = 0u;
+    d.fsr1InH   = 0u;
+    d.fsr1InFmt = DXGI_FORMAT_UNKNOWN;
+    d.fsr1OutDbg.Release();
+    d.fsr1OutW   = 0u;
+    d.fsr1OutH   = 0u;
+    d.fsr1OutFmt = DXGI_FORMAT_UNKNOWN;
+}
+
+void ReleaseAllDebugCacheLocked(UpscalerDebugCache& d) noexcept {
+    ReleaseDebugTemporalSrvsLocked(d);
+    ReleaseDebugFsr1SrvsLocked(d);
+    d.renderWidth  = 0u;
+    d.renderHeight = 0u;
+}
+
+void ReleaseAllFsr1Locked(Fsr1Assets& f) noexcept {
+    f.passStates.Release();
+    f.easuTemp.Release();
+    f.easuTempW = 0u;
+    f.easuTempH = 0u;
+    SafeRelease(f.sampLinear);
+    SafeRelease(f.cbRcas);
+    SafeRelease(f.cb);
+    SafeRelease(f.psRcas);
+    SafeRelease(f.csEasu);
+    SafeRelease(f.psEasu);
+    SafeRelease(f.vs);
+    SafeRelease(f.dev);
+    f.lastEasuCb    = {};
+    f.lastRcasCb    = {};
+    f.hasLastEasuCb = false;
+    f.hasLastRcasCb = false;
+    f.compileFailed = false;
+}
+
+bool EnsureFsr1ShadersLocked(ID3D11Device* dev, Fsr1Assets& f) noexcept {
+    if (dev == nullptr) {
+        return false;
+    }
+    if (f.dev != dev) {
+        ReleaseAllFsr1Locked(f);
+    } else if (f.compileFailed) {
+        return false;
+    }
+
+    if (f.dev == dev && f.vs != nullptr && f.psEasu != nullptr && f.csEasu != nullptr &&
+        f.psRcas != nullptr && f.cb != nullptr && f.cbRcas != nullptr && f.sampLinear != nullptr &&
+        f.passStates.rs != nullptr && f.passStates.dss != nullptr && f.passStates.bs != nullptr) {
+        return true;
+    }
+
+    dev->AddRef();
+    f.dev = dev;
+
+    if (!CreateVertexShader(dev, "Upscaler", "VS_FullscreenTriangle", shaders::kFullscreenTriangleVs, f.vs) ||
+        !CreatePixelShader(dev, "Upscaler", "PS_Fsr1Easu", shaders::kFsr1EasuPs, f.psEasu) ||
+        !CreateComputeShader(dev, "Upscaler", "CS_Fsr1Easu", shaders::kFsr1EasuCs, f.csEasu) ||
+        !CreatePixelShader(dev, "Upscaler", "PS_Fsr1Rcas", shaders::kFsr1RcasPs, f.psRcas)) {
+        ReleaseAllFsr1Locked(f);
+        dev->AddRef();
+        f.dev           = dev;
+        f.compileFailed = true;
+        return false;
+    }
+
+    if (!CreateDynamicConstantBuffer(dev, sizeof(Fsr1EasuCB), f.cb) ||
+        !CreateDynamicConstantBuffer(dev, sizeof(Fsr1RcasCB), f.cbRcas) ||
+        !CreateClampSampler(dev, true, f.sampLinear) ||
+        !f.passStates.Create(dev, false)) {
+        ReleaseAllFsr1Locked(f);
+        return false;
+    }
+
+    return true;
+}
+
+bool EnsureFsr1TempTargetLocked(
+    ID3D11Device* dev,
+    Fsr1Assets& f,
+    uint32_t w,
+    uint32_t h) noexcept {
+    if (f.easuTemp.tex != nullptr && f.easuTemp.uav != nullptr && f.easuTemp.srv != nullptr &&
+        f.easuTempW == w && f.easuTempH == h) {
+        return true;
+    }
+    f.easuTemp.Release();
+    f.easuTempW = 0u;
+    f.easuTempH = 0u;
+
+    if (!f.easuTemp.Create(dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM)) {
+        f.easuTemp.Release();
+        return false;
+    }
+    f.easuTempW = w;
+    f.easuTempH = h;
+    return true;
+}
+
+DXGI_FORMAT NormalizeRenderTargetFormat(DXGI_FORMAT fmt) noexcept {
+    switch (fmt) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
+    default: return fmt;
+    }
+}
+
+// ============================================================================
+// UpscalerDelegate Callbacks & Telemetry Helpers
+// ============================================================================
+
+bool EnsureDebugCopyTexLocked(
+    ID3D11Device* dev,
+    ID3D11Texture2D*& tex,
+    ID3D11ShaderResourceView*& srv,
+    uint32_t& curW,
+    uint32_t& curH,
+    DXGI_FORMAT& curFmt,
+    uint32_t w,
+    uint32_t h,
+    DXGI_FORMAT fmt) noexcept {
+    if (tex != nullptr && srv != nullptr && curW == w && curH == h && curFmt == fmt) {
+        return true;
+    }
+    SafeRelease(srv);
+    SafeRelease(tex);
+    curW   = 0u;
+    curH   = 0u;
+    curFmt = DXGI_FORMAT_UNKNOWN;
+
+    if (!CreateTex2dSrv(dev, w, h, fmt, tex, srv)) {
+        SafeRelease(srv);
+        SafeRelease(tex);
+        return false;
+    }
+    curW   = w;
+    curH   = h;
+    curFmt = fmt;
+    return true;
+}
+
+void OnBeginRootView(
+    uint32_t viewIndex,
+    uint32_t internalWidth,
+    uint32_t internalHeight,
+    uint32_t displayWidth,
+    uint32_t displayHeight) noexcept {
+    if (viewIndex != 0u || g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    const Config cfg = Config::Get();
+    const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
+    const float userSharpness = GetEffectiveSharpness(cfg);
+
+    const bool dimsValid =
+        internalWidth >= kMinInternalWidth && internalHeight >= kMinInternalHeight &&
+        displayWidth >= internalWidth && displayHeight >= internalHeight &&
+        displayWidth <= kMaxUpscaleDim && displayHeight <= kMaxUpscaleDim;
+
+    const bool temporalActive =
+        IsFidelityFxTemporalUpscaler(aa.effectiveAa) &&
+        !aa.photoModeSsaa;
+
+    const MipBiasMode biasMode = (temporalActive && !aa.photoModeSsaa)
+        ? MipBiasMode::FidelityFx
+        : MipBiasMode::NonTemporal;
+
+    const bool wantTemporalUpscaler =
+        temporalActive &&
+        (aa.effectiveScale <= 1.001f) &&
+        dimsValid;
+
+    const bool fsr1ConditionalActive =
+        IsConditionalFsr1Mode(aa.effectiveAa) &&
+        !aa.photoModeSsaa &&
+        (aa.effectiveScale < (1.0f - 1e-4f)) &&
+        dimsValid &&
+        (internalWidth < displayWidth) &&
+        (internalHeight < displayHeight);
+
+    SetMvConsumerActive(MvConsumer::Upscaler, wantTemporalUpscaler);
+
+    const AntiAliasingMode effectiveAa = aa.effectiveAa;
+    const float effectiveScale = aa.effectiveScale;
+    const float targetRatio = (dimsValid && displayWidth > internalWidth)
+        ? (static_cast<float>(displayWidth) / static_cast<float>(internalWidth))
+        : 1.0f;
+
+    const FsrDx12CapabilityReport& cap = GetCachedFsrDx12Capability();
+    const uint64_t activeVersionId = (effectiveAa == AntiAliasingMode::Fsr4)
+        ? cap.fsr4.versionId
+        : ((effectiveAa == AntiAliasingMode::Fsr3) ? cap.fsr3.versionId : 0ULL);
+    const bool activeVersionSupported = (effectiveAa == AntiAliasingMode::Fsr4)
+        ? cap.fsr4.supported
+        : ((effectiveAa == AntiAliasingMode::Fsr3) ? cap.fsr3.supported : false);
+    const uint32_t configuredPeriod = GetConfiguredHaltonPeriod();
+    const float currentAppliedBias  = GetAppliedMipmapBias();
+
+    bool ratioOrModeChanged = false;
+    AntiAliasingMode prevAa = AntiAliasingMode::None;
+    uint32_t prevRenderW = 0u;
+    uint32_t prevDisplayW = 0u;
+    uint32_t prevPeriod = 0u;
+    bool prevFromDriver = false;
+
+    AcquireSRWLockExclusive(&g_upscaler->lock);
+    if (!g_upscaler->hasPushedBias ||
+        std::fabs(g_upscaler->lastSetRatio - targetRatio) > 0.001f ||
+        g_upscaler->lastMvActive != wantTemporalUpscaler ||
+        g_upscaler->lastBiasMode != biasMode ||
+        g_upscaler->lastJitterAa != effectiveAa ||
+        g_upscaler->lastJitterRenderW != internalWidth ||
+        g_upscaler->lastJitterDisplayW != displayWidth ||
+        g_upscaler->lastJitterVersionId != activeVersionId ||
+        (wantTemporalUpscaler && !g_upscaler->lastJitterFromDriver && activeVersionSupported) ||
+        (wantTemporalUpscaler && dimsValid &&
+         g_upscaler->lastAppliedJitterPeriod != 0u &&
+         configuredPeriod != g_upscaler->lastAppliedJitterPeriod)) {
+        prevAa             = g_upscaler->lastJitterAa;
+        prevRenderW        = g_upscaler->lastJitterRenderW;
+        prevDisplayW       = g_upscaler->lastJitterDisplayW;
+        prevPeriod         = g_upscaler->lastAppliedJitterPeriod;
+        prevFromDriver     = g_upscaler->lastJitterFromDriver;
+        ratioOrModeChanged = true;
+    }
+
+    DisplayUpscalerTelemetry& t = g_upscaler->telemetry;
+    t.requestedAa             = cfg.antiAliasing;
+    t.effectiveAa             = effectiveAa;
+    t.fsr3Supported           = cap.fsr3.supported;
+    t.fsr4Supported           = cap.fsr4.supported;
+    t.fsr1ConditionalActive   = fsr1ConditionalActive;
+    t.preset                  = NormalizeFidelityFxPreset(cfg.upscalerPreset);
+    t.renderWidth             = internalWidth;
+    t.renderHeight            = internalHeight;
+    t.displayWidth            = displayWidth;
+    t.displayHeight           = displayHeight;
+    t.effectiveScaleFactor    = effectiveScale;
+    t.userSharpness           = userSharpness;
+    if (!ratioOrModeChanged) {
+        t.mipBiasApplied = currentAppliedBias;
+    }
+    if (fsr1ConditionalActive) {
+        t.builtInSharpeningActive = (userSharpness > 0.001f);
+    } else if (!wantTemporalUpscaler) {
+        t.builtInSharpeningActive = false;
+    }
+    g_upscaler->dbg.renderWidth  = internalWidth;
+    g_upscaler->dbg.renderHeight = internalHeight;
+    ReleaseSRWLockExclusive(&g_upscaler->lock);
+
+    if (ratioOrModeChanged) {
+        uint32_t explicitPeriod = 0u;
+        bool fromDriver = false;
+        const char* sourceTag = "formula";
+        if (wantTemporalUpscaler && dimsValid) {
+            if (QueryFsrJitterPhaseCount(effectiveAa, internalWidth, displayWidth, explicitPeriod)) {
+                fromDriver = true;
+                sourceTag = (effectiveAa == AntiAliasingMode::Fsr4) ? "FSR4 DX12" : "FSR3 DX12";
+            } else {
+                const float ratio = static_cast<float>(displayWidth) / static_cast<float>(internalWidth);
+                explicitPeriod = static_cast<uint32_t>(std::floor(8.0f * ratio * ratio));
+                if (explicitPeriod == 0u) {
+                    explicitPeriod = 1u;
+                }
+                sourceTag = "FSR formula fallback";
+            }
+            SetUpscalerJitterPeriodOverride(explicitPeriod);
+        } else {
+            ClearUpscalerJitterPeriodOverride();
+        }
+
+        SetUpscaleRatioForJitter(targetRatio, biasMode, explicitPeriod);
+        const uint32_t appliedPeriod = GetConfiguredHaltonPeriod();
+        const float appliedBias = GetAppliedMipmapBias();
+
+        AcquireSRWLockExclusive(&g_upscaler->lock);
+        g_upscaler->lastSetRatio            = targetRatio;
+        g_upscaler->lastMvActive            = wantTemporalUpscaler;
+        g_upscaler->lastBiasMode            = biasMode;
+        g_upscaler->hasPushedBias           = true;
+        g_upscaler->lastJitterAa            = effectiveAa;
+        g_upscaler->lastJitterRenderW       = internalWidth;
+        g_upscaler->lastJitterDisplayW      = displayWidth;
+        g_upscaler->lastJitterVersionId     = activeVersionId;
+        g_upscaler->lastJitterFromDriver    = fromDriver;
+        g_upscaler->lastAppliedJitterPeriod = appliedPeriod;
+        g_upscaler->telemetry.mipBiasApplied = appliedBias;
+        ReleaseSRWLockExclusive(&g_upscaler->lock);
+
+        if (temporalActive &&
+            (appliedPeriod != prevPeriod ||
+             effectiveAa != prevAa ||
+             internalWidth != prevRenderW ||
+             displayWidth != prevDisplayW ||
+             fromDriver != prevFromDriver)) {
+            log::Debug(
+                "Upscaler: jitter phase count = %u (source=%s, %ux%u -> %ux%u, mipBias=%.2f).",
+                appliedPeriod,
+                sourceTag,
+                internalWidth,
+                internalHeight,
+                displayWidth,
+                displayHeight,
+                static_cast<double>(appliedBias));
+        }
+    }
+}
+
+bool TryRunTemporalUpscale(
+    const UpscalerFinalPostInput& input,
+    UpscalerFinalPostOutput& output) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDispatchCalls);
+    output = UpscalerFinalPostOutput{};
+    const bool hasDepth = (input.rawDepthSrv != nullptr || input.linearDepthSrv != nullptr);
+    if (g_shuttingDown.load(std::memory_order_acquire) ||
+        input.viewIndex != 0u ||
+        input.d3dDev == nullptr ||
+        input.d3dCtx == nullptr ||
+        input.srcHdrSrv == nullptr ||
+        input.mvSrv == nullptr ||
+        !hasDepth) {
+        return false;
+    }
+
+    if (input.internalWidth < kMinInternalWidth ||
+        input.internalHeight < kMinInternalHeight ||
+        input.internalWidth > input.displayWidth ||
+        input.internalHeight > input.displayHeight ||
+        input.displayWidth > kMaxUpscaleDim ||
+        input.displayHeight > kMaxUpscaleDim) {
+        return false;
+    }
+
+    const Config cfg = Config::Get();
+    const AntiAliasingMode requestedAa = cfg.antiAliasing;
+    if (!IsFidelityFxTemporalUpscaler(requestedAa)) {
+        return false;
+    }
+
+    const AntiAliasingMode targetAa = ResolveEffectiveAntiAliasingMode(cfg);
+    if (!IsFidelityFxTemporalUpscaler(targetAa)) {
+        return false;
+    }
+
+    const float sharpness = GetEffectiveSharpness(cfg);
+    const bool enableSharpening = (sharpness > 0.0f);
+    const uint32_t passKind = (targetAa == AntiAliasingMode::Fsr4) ? kPassKindFsr4 : kPassKindFsr3;
+
+    NotifyTemporalGpuPass(input.d3dCtx, passKind, true);
+    const bool ok = TryDispatchFsrDx12(
+        targetAa,
+        input,
+        output,
+        enableSharpening,
+        sharpness,
+        input.cameraFovAngleVertical);
+    NotifyTemporalGpuPass(input.d3dCtx, passKind, false);
+
+    if (!ok || output.upscaledHdrSrv == nullptr) {
+        SafeRelease(output.upscaledHdrSrv);
+        output = UpscalerFinalPostOutput{};
+        return false;
+    }
+
+    const FsrDx12CapabilityReport& cap = GetCachedFsrDx12Capability();
+    AcquireSRWLockExclusive(&g_upscaler->lock);
+    DisplayUpscalerTelemetry& t = g_upscaler->telemetry;
+    t.requestedAa             = requestedAa;
+    t.effectiveAa             = targetAa;
+    t.fsr3Supported           = cap.fsr3.supported;
+    t.fsr4Supported           = cap.fsr4.supported;
+    t.fsr1ConditionalActive   = false;
+    t.userSharpness           = enableSharpening ? sharpness : 0.0f;
+    t.builtInSharpeningActive = output.builtInSharpeningApplied && enableSharpening;
+
+    ReleaseDebugTemporalSrvsLocked(g_upscaler->dbg);
+    if (input.captureDebug) {
+        if (input.srcHdrSrv != nullptr) {
+            input.srcHdrSrv->AddRef();
+            g_upscaler->dbg.currHdrSrv = input.srcHdrSrv;
+        }
+        if (output.upscaledHdrSrv != nullptr) {
+            output.upscaledHdrSrv->AddRef();
+            g_upscaler->dbg.upscaledHdrSrv = output.upscaledHdrSrv;
+        }
+        g_upscaler->dbg.renderWidth  = input.internalWidth;
+        g_upscaler->dbg.renderHeight = input.internalHeight;
+    }
+    ReleaseSRWLockExclusive(&g_upscaler->lock);
+    return true;
+}
+
+void ProbeSupport(ID3D11Device* d3dDev) noexcept {
+    (void)ProbeFsrDx12Support(d3dDev);
+}
+
+void ShutdownUpscaler() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    RegisterUpscalerDelegate(nullptr);
+    ClearUpscalerJitterPeriodOverride();
+    SetMvConsumerActive(MvConsumer::Upscaler, false);
+    if (!ru::hooks::DrainActiveCalls(g_activeDispatchCalls, 200u)) {
+        log::Warn("Upscaler: active dispatch calls did not drain within 200 ms; skipping GPU resource release.");
+        ShutdownFsrDx12Bridge();
+        return;
+    }
+    ShutdownFsrDx12Bridge();
+
+    if (g_installed.exchange(false, std::memory_order_acq_rel)) {
+        AcquireSRWLockExclusive(&g_upscaler->lock);
+        ReleaseAllDebugCacheLocked(g_upscaler->dbg);
+        ReleaseAllFsr1Locked(g_upscaler->fsr1);
+        g_upscaler->lastMvActive            = false;
+        g_upscaler->lastBiasMode            = MipBiasMode::NonTemporal;
+        g_upscaler->hasPushedBias           = false;
+        g_upscaler->lastSetRatio            = 1.0f;
+        g_upscaler->lastJitterAa            = AntiAliasingMode::None;
+        g_upscaler->lastJitterRenderW       = 0u;
+        g_upscaler->lastJitterDisplayW      = 0u;
+        g_upscaler->lastJitterVersionId     = 0ULL;
+        g_upscaler->lastJitterFromDriver    = false;
+        g_upscaler->lastAppliedJitterPeriod = 0u;
+        ReleaseSRWLockExclusive(&g_upscaler->lock);
+    }
+}
+
+constexpr UpscalerDelegate kUpscalerDelegate = {
+    &OnBeginRootView,
+    &TryRunTemporalUpscale,
+    &ShutdownUpscaler,
+    &ProbeSupport,
+    &StartAsyncProbeFsrDx12Support,
+    &IsFsrDebugViewActive,
+};
+
+} // namespace
+
+void InitUpscaler() noexcept {
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    g_shuttingDown.store(false, std::memory_order_release);
+
+    RegisterUpscalerDelegate(&kUpscalerDelegate);
+    ru::events::RegisterOnCleanExit(&ShutdownUpscaler);
+
+    log::Debug("Upscaler: registered DX12 FSR 3/4 bridge and conditional FSR 1 EASU/RCAS.");
+}
+
+bool DispatchFsr1Spatial(
+    ID3D11DeviceContext* d3dCtx,
+    ID3D11ShaderResourceView* srcSrv,
+    ID3D11RenderTargetView* dstRtv,
+    uint32_t srcW,
+    uint32_t srcH,
+    uint32_t dstW,
+    uint32_t dstH,
+    float sharpness) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDispatchCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire) ||
+        d3dCtx == nullptr || srcSrv == nullptr || dstRtv == nullptr ||
+        srcW < kMinInternalWidth || srcH < kMinInternalHeight ||
+        dstW <= srcW || dstH <= srcH ||
+        dstW > kMaxUpscaleDim || dstH > kMaxUpscaleDim) {
+        return false;
+    }
+
+    ID3D11Resource* srcRes = nullptr;
+    ID3D11Resource* dstRes = nullptr;
+    srcSrv->GetResource(&srcRes);
+    dstRtv->GetResource(&dstRes);
+    if (srcRes == nullptr || dstRes == nullptr) {
+        SafeRelease(srcRes);
+        SafeRelease(dstRes);
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    D3D11_TEXTURE2D_DESC dstDesc{};
+    const bool gotSrc2d = QueryTexture2DDesc(srcRes, srcDesc);
+    const bool gotDst2d = QueryTexture2DDesc(dstRes, dstDesc);
+    if (!gotSrc2d || !gotDst2d || dstDesc.Width != dstW || dstDesc.Height != dstH) {
+        SafeRelease(srcRes);
+        SafeRelease(dstRes);
+        return false;
+    }
+
+    ID3D11Device* dev = nullptr;
+    d3dCtx->GetDevice(&dev);
+    if (dev == nullptr) {
+        SafeRelease(srcRes);
+        SafeRelease(dstRes);
+        return false;
+    }
+
+    const bool captureDbg = IsTemporalDebugSrvsCaptureActive();
+    const DXGI_FORMAT normSrcFmt = NormalizeRenderTargetFormat(srcDesc.Format);
+    const DXGI_FORMAT normDstFmt = NormalizeRenderTargetFormat(dstDesc.Format);
+
+    AcquireSRWLockExclusive(&g_upscaler->lock);
+    Fsr1Assets& f = g_upscaler->fsr1;
+    if (!EnsureFsr1ShadersLocked(dev, f)) {
+        ReleaseSRWLockExclusive(&g_upscaler->lock);
+        dev->Release();
+        SafeRelease(srcRes);
+        SafeRelease(dstRes);
+        return false;
+    }
+
+    ID3D11Texture2D* dbgInTex  = nullptr;
+    ID3D11Texture2D* dbgOutTex = nullptr;
+    if (captureDbg) {
+        if (EnsureDebugCopyTexLocked(
+                dev, g_upscaler->dbg.fsr1InDbg.tex, g_upscaler->dbg.fsr1InDbg.srv,
+                g_upscaler->dbg.fsr1InW, g_upscaler->dbg.fsr1InH, g_upscaler->dbg.fsr1InFmt,
+                srcW, srcH, normSrcFmt)) {
+            dbgInTex = g_upscaler->dbg.fsr1InDbg.tex;
+            dbgInTex->AddRef();
+        }
+        if (EnsureDebugCopyTexLocked(
+                dev, g_upscaler->dbg.fsr1OutDbg.tex, g_upscaler->dbg.fsr1OutDbg.srv,
+                g_upscaler->dbg.fsr1OutW, g_upscaler->dbg.fsr1OutH, g_upscaler->dbg.fsr1OutFmt,
+                dstW, dstH, normDstFmt)) {
+            dbgOutTex = g_upscaler->dbg.fsr1OutDbg.tex;
+            dbgOutTex->AddRef();
+        }
+    } else if (g_upscaler->dbg.fsr1InDbg.tex != nullptr || g_upscaler->dbg.fsr1OutDbg.tex != nullptr) {
+        ReleaseDebugFsr1SrvsLocked(g_upscaler->dbg);
+    }
+
+    const float clampedSharp = std::isfinite(sharpness) ? std::clamp(sharpness, 0.0f, 1.0f) : 0.0f;
+    bool useRcas = (clampedSharp > 0.001f);
+
+    Fsr1EasuCB cbData{};
+    {
+        const float fSrcW = static_cast<float>(srcW);
+        const float fSrcH = static_cast<float>(srcH);
+        const float fDstW = static_cast<float>(dstW);
+        const float fDstH = static_cast<float>(dstH);
+        const float sx = fSrcW / fDstW;
+        const float sy = fSrcH / fDstH;
+        const float rx = 1.0f / fSrcW;
+        const float ry = 1.0f / fSrcH;
+        cbData.con0[0]    = sx;
+        cbData.con0[1]    = sy;
+        cbData.con0[2]    = 0.5f * sx - 0.5f;
+        cbData.con0[3]    = 0.5f * sy - 0.5f;
+        cbData.con1[0]    = rx;
+        cbData.con1[1]    = ry;
+        cbData.con1[2]    = rx;
+        cbData.con1[3]    = -ry;
+        cbData.con2[0]    = -rx;
+        cbData.con2[1]    = 2.0f * ry;
+        cbData.con2[2]    = rx;
+        cbData.con2[3]    = 2.0f * ry;
+        cbData.con3[0]    = 0.0f;
+        cbData.con3[1]    = 4.0f * ry;
+        cbData.srcDims[0] = srcW;
+        cbData.srcDims[1] = srcH;
+        cbData.dstDims[0] = dstW;
+        cbData.dstDims[1] = dstH;
+    }
+
+    ID3D11UnorderedAccessView* tempUav = nullptr;
+    ID3D11ShaderResourceView*  tempSrv = nullptr;
+    if (useRcas) {
+        if (EnsureFsr1TempTargetLocked(dev, f, dstW, dstH)) {
+            tempUav = f.easuTemp.uav;
+            tempSrv = f.easuTemp.srv;
+            tempUav->AddRef();
+            tempSrv->AddRef();
+        } else {
+            useRcas = false;
+        }
+    }
+
+    const bool uploadEasuCb =
+        !f.hasLastEasuCb || std::memcmp(&f.lastEasuCb, &cbData, sizeof(cbData)) != 0;
+    if (uploadEasuCb) {
+        f.lastEasuCb    = cbData;
+        f.hasLastEasuCb = true;
+    }
+
+    Fsr1RcasCB rcasData{};
+    bool uploadRcasCb = false;
+    if (useRcas) {
+        rcasData.rcasConst   = std::exp2(-(2.0f - 2.0f * clampedSharp));
+        rcasData.maxCoord[0] = static_cast<int32_t>(dstW) - 1;
+        rcasData.maxCoord[1] = static_cast<int32_t>(dstH) - 1;
+        uploadRcasCb =
+            !f.hasLastRcasCb || std::memcmp(&f.lastRcasCb, &rcasData, sizeof(rcasData)) != 0;
+        if (uploadRcasCb) {
+            f.lastRcasCb    = rcasData;
+            f.hasLastRcasCb = true;
+        }
+    }
+
+    ID3D11VertexShader*      vs      = f.vs;
+    ID3D11PixelShader*       psEasu  = f.psEasu;
+    ID3D11ComputeShader*     csEasu  = f.csEasu;
+    ID3D11PixelShader*       psRcas  = f.psRcas;
+    ID3D11Buffer*            cb      = f.cb;
+    ID3D11Buffer*            cbRcas  = f.cbRcas;
+    ID3D11SamplerState*      sampLin = f.sampLinear;
+    ID3D11RasterizerState*   rs      = f.passStates.rs;
+    ID3D11DepthStencilState* dss     = f.passStates.dss;
+    ID3D11BlendState*        bs      = f.passStates.bs;
+
+    vs->AddRef();
+    psEasu->AddRef();
+    csEasu->AddRef();
+    psRcas->AddRef();
+    cb->AddRef();
+    cbRcas->AddRef();
+    sampLin->AddRef();
+    rs->AddRef();
+    dss->AddRef();
+    bs->AddRef();
+
+    const bool logFirst = !g_upscaler->loggedFirstFsr1;
+    if (logFirst) {
+        g_upscaler->loggedFirstFsr1 = true;
+    }
+
+    g_upscaler->telemetry.fsr1ConditionalActive   = true;
+    g_upscaler->telemetry.builtInSharpeningActive = useRcas;
+    g_upscaler->telemetry.userSharpness           = useRcas ? clampedSharp : 0.0f;
+    g_upscaler->telemetry.renderWidth             = srcW;
+    g_upscaler->telemetry.renderHeight            = srcH;
+    g_upscaler->telemetry.displayWidth            = dstW;
+    g_upscaler->telemetry.displayHeight           = dstH;
+    ReleaseSRWLockExclusive(&g_upscaler->lock);
+    dev->Release();
+
+    // Save full graphics state cleanly (restore preserves bound OM/VP).
+    SavedGraphicsState<1u, 1u, 1u, 1u> saved{};
+    saved.Save(d3dCtx);
+
+    if (dbgInTex != nullptr) {
+        d3dCtx->CopyResource(dbgInTex, srcRes);
+    }
+
+    NotifyTemporalGpuPass(d3dCtx, kPassKindFsr1Easu, true);
+
+    if (uploadEasuCb && !UpdateDynamicConstantBuffer(d3dCtx, cb, cbData)) {
+        AcquireSRWLockExclusive(&g_upscaler->lock);
+        g_upscaler->fsr1.hasLastEasuCb = false;
+        ReleaseSRWLockExclusive(&g_upscaler->lock);
+    }
+
+    const D3D11_VIEWPORT vp = MakeViewport(dstW, dstH);
+    const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+
+    auto drawFullscreen = [&](ID3D11PixelShader* ps,
+                              ID3D11Buffer* psCb,
+                              ID3D11ShaderResourceView* psSrv,
+                              ID3D11SamplerState* psSamp) noexcept {
+        d3dCtx->OMSetRenderTargets(1u, &dstRtv, nullptr);
+        d3dCtx->RSSetViewports(1u, &vp);
+        d3dCtx->RSSetState(rs);
+        d3dCtx->OMSetDepthStencilState(dss, 0u);
+        d3dCtx->OMSetBlendState(bs, blendFactor, 0xFFFFFFFFu);
+        d3dCtx->IASetInputLayout(nullptr);
+        d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d3dCtx->GSSetShader(nullptr, nullptr, 0u);
+        d3dCtx->HSSetShader(nullptr, nullptr, 0u);
+        d3dCtx->DSSetShader(nullptr, nullptr, 0u);
+        d3dCtx->VSSetShader(vs, nullptr, 0u);
+        d3dCtx->PSSetShader(ps, nullptr, 0u);
+        d3dCtx->PSSetConstantBuffers(0u, 1u, &psCb);
+        if (psSamp != nullptr) {
+            d3dCtx->PSSetSamplers(0u, 1u, &psSamp);
+        }
+        d3dCtx->PSSetShaderResources(0u, 1u, &psSrv);
+        d3dCtx->Draw(3u, 0u);
+        d3dCtx->PSSetShaderResources(0u, 1u, &nullSrv);
+    };
+
+    if (useRcas) {
+        {
+            // Unbind OM RTVs before CS_Fsr1Easu so D3D11 hazard tracking cannot null srcSrv.
+            ID3D11RenderTargetView* nullRtv = nullptr;
+            d3dCtx->OMSetRenderTargets(1u, &nullRtv, nullptr);
+            SavedCsState<1u, 1u, 0u, 1u> savedCs{};
+            savedCs.Save(d3dCtx);
+            d3dCtx->CSSetShader(csEasu, nullptr, 0u);
+            d3dCtx->CSSetConstantBuffers(0u, 1u, &cb);
+            d3dCtx->CSSetShaderResources(0u, 1u, &srcSrv);
+            d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &tempUav, nullptr);
+            d3dCtx->Dispatch((dstW + 15u) / 16u, (dstH + 15u) / 16u, 1u);
+            savedCs.Restore(d3dCtx);
+        }
+
+        if (uploadRcasCb && !UpdateDynamicConstantBuffer(d3dCtx, cbRcas, rcasData)) {
+            AcquireSRWLockExclusive(&g_upscaler->lock);
+            g_upscaler->fsr1.hasLastRcasCb = false;
+            ReleaseSRWLockExclusive(&g_upscaler->lock);
+        }
+
+        drawFullscreen(psRcas, cbRcas, tempSrv, nullptr);
+    } else {
+        drawFullscreen(psEasu, cb, srcSrv, sampLin);
+    }
+
+    NotifyTemporalGpuPass(d3dCtx, kPassKindFsr1Easu, false);
+
+    if (dbgOutTex != nullptr) {
+        d3dCtx->CopyResource(dbgOutTex, dstRes);
+    }
+
+    saved.Restore(d3dCtx);
+
+    SafeRelease(tempSrv);
+    SafeRelease(tempUav);
+    SafeRelease(dbgOutTex);
+    SafeRelease(dbgInTex);
+    SafeRelease(srcRes);
+    SafeRelease(dstRes);
+    SafeRelease(bs);
+    SafeRelease(dss);
+    SafeRelease(rs);
+    SafeRelease(sampLin);
+    SafeRelease(cbRcas);
+    SafeRelease(cb);
+    SafeRelease(psRcas);
+    SafeRelease(csEasu);
+    SafeRelease(psEasu);
+    SafeRelease(vs);
+
+    if (logFirst) {
+        log::Info("Upscaler: FSR 1 active (%ux%u -> %ux%u, sharpness=%.2f).",
+                  srcW, srcH, dstW, dstH, static_cast<double>(clampedSharp));
+    }
+    return true;
+}
+
+DisplayUpscalerTelemetry GetDisplayUpscalerTelemetry() noexcept {
+    AcquireSRWLockShared(&g_upscaler->lock);
+    DisplayUpscalerTelemetry snap = g_upscaler->telemetry;
+    ReleaseSRWLockShared(&g_upscaler->lock);
+    return snap;
+}
+
+bool GetUpscalerDebugSrvs(UpscalerDebugSrvs& out) noexcept {
+    out = UpscalerDebugSrvs{};
+    if (g_shuttingDown.load(std::memory_order_acquire) ||
+        !IsTemporalDebugSrvsCaptureActive()) {
+        return false;
+    }
+
+    bool any = false;
+    AcquireSRWLockShared(&g_upscaler->lock);
+    const UpscalerDebugCache& d = g_upscaler->dbg;
+    auto copyRef = [&](ID3D11ShaderResourceView* src, ID3D11ShaderResourceView*& dst) noexcept {
+        if (src != nullptr) {
+            src->AddRef();
+            dst = src;
+            any = true;
+        }
+    };
+    copyRef(d.currHdrSrv,     out.currHdrSrv);
+    copyRef(d.upscaledHdrSrv, out.upscaledHdrSrv);
+    copyRef(d.fsr1InDbg.srv,   out.fsr1InputSrv);
+    copyRef(d.fsr1OutDbg.srv,  out.fsr1OutputSrv);
+    out.renderWidth  = d.renderWidth;
+    out.renderHeight = d.renderHeight;
+    ReleaseSRWLockShared(&g_upscaler->lock);
+    return any;
+}
+
+void ReleaseUpscalerDebugSrvs(UpscalerDebugSrvs& srvs) noexcept {
+    SafeRelease(srvs.currHdrSrv);
+    SafeRelease(srvs.upscaledHdrSrv);
+    SafeRelease(srvs.fsr1InputSrv);
+    SafeRelease(srvs.fsr1OutputSrv);
+    srvs = UpscalerDebugSrvs{};
+}
+
+} // namespace ru::display

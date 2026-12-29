@@ -12,10 +12,10 @@
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "core/Version.h"
-#include "display/D3d11Helpers.h"
-#include "display/RenderPipeline.h"
-#include "display/SmaaT2xFix.h"
-#include "display/TemporalAa.h"
+#include "display/rhi/D3d11Helpers.h"
+#include "display/temporal/RenderPipeline.h"
+#include "display/temporal/SmaaT2xFix.h"
+#include "display/temporal/TemporalAa.h"
 
 #include <windows.h>
 #include <d3d11.h>

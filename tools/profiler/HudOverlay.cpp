@@ -9,7 +9,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/Time.h"
-#include "display/D3d11Helpers.h"
+#include "display/rhi/D3d11Helpers.h"
 #include "shaders/ProfilerShaders.h"
 
 #include <windows.h>

@@ -124,7 +124,7 @@ target_link_libraries(ru_core PUBLIC ru_core_base)
 
 # Shared D3D11 helper library (zero Frostbite/feature dependencies; linked by profiler too)
 add_library(ru_d3d11_util STATIC
-    src/display/D3d11Helpers.cpp
+    src/display/rhi/D3d11Helpers.cpp
 )
 ru_configure_static_lib(ru_d3d11_util)
 target_link_libraries(ru_d3d11_util PUBLIC
@@ -135,11 +135,11 @@ target_link_libraries(ru_d3d11_util PUBLIC
 
 # Layer 2a: D3D11/DX12 RHI optimizations and FidelityFX DX12 interop bridge
 add_library(ru_rhi STATIC
-    src/display/Dx11RhiOpt.cpp
-    src/display/FsrDx12AmdBypass.cpp
-    src/display/FsrDx12Bridge.cpp
-    src/display/FsrDx12Bridge.h
-    src/display/UpscalerTypes.h
+    src/display/rhi/Dx11RhiOpt.cpp
+    src/display/rhi/FsrDx12AmdBypass.cpp
+    src/display/rhi/FsrDx12Bridge.cpp
+    src/display/rhi/FsrDx12Bridge.h
+    src/display/rhi/UpscalerTypes.h
 )
 ru_configure_static_lib(ru_rhi)
 target_link_libraries(ru_rhi PUBLIC
@@ -227,27 +227,27 @@ target_link_libraries(ru_interpolation PUBLIC ru_core ru_frostbite)
 
 # Layer 4a: windowing, swapchain hub, low-latency pacing, and HUD scaling
 add_library(ru_window STATIC
-    src/display/LowLatencyCommon.cpp
-    src/display/AntiLag2.cpp
-    src/display/NvidiaReflex.cpp
-    src/display/DisplayHub.cpp
-    src/display/WindowModeController.cpp
+    src/display/window/LowLatencyCommon.cpp
+    src/display/window/AntiLag2.cpp
+    src/display/window/NvidiaReflex.cpp
+    src/display/window/DisplayHub.cpp
+    src/display/window/WindowModeController.cpp
 )
 ru_configure_static_lib(ru_window)
 target_link_libraries(ru_window PUBLIC ru_core ru_frostbite ru_rhi)
 
 # Layer 4b-core: shared temporal state, jitter, motion vectors, and pass coordination (acyclic base)
 add_library(ru_render_core STATIC
-    src/display/HudScalingFix.cpp
-    src/display/JitterController.cpp
-    src/display/MotionVectors.cpp
-    src/display/MotionVectorsCapture.cpp
-    src/display/MotionVectorsGpu.cpp
-    src/display/MotionVectorsInternal.h
-    src/display/RenderPipeline.cpp
-    src/display/RenderPipeline.h
-    src/display/TemporalState.cpp
-    src/display/TemporalState.h
+    src/display/world/HudScalingFix.cpp
+    src/display/temporal/JitterController.cpp
+    src/display/temporal/MotionVectors.cpp
+    src/display/temporal/MotionVectorsCapture.cpp
+    src/display/temporal/MotionVectorsGpu.cpp
+    src/display/temporal/MotionVectorsInternal.h
+    src/display/temporal/RenderPipeline.cpp
+    src/display/temporal/RenderPipeline.h
+    src/display/temporal/TemporalState.cpp
+    src/display/temporal/TemporalState.h
 )
 ru_configure_static_lib(ru_render_core)
 target_link_libraries(ru_render_core PUBLIC
@@ -259,28 +259,28 @@ target_link_libraries(ru_render_core PUBLIC
 
 # Layer 4b-passes: WorldRenderer passes and post-processing pipeline
 add_library(ru_render_passes STATIC
-    src/display/ArOverlayFix.cpp
-    src/display/AutoExposureFix.cpp
-    src/display/DiaphragmDof.cpp
-    src/display/DynamicEnvmapOpt.cpp
-    src/display/HbaoTemporalFix.cpp
-    src/display/MotionBlur.cpp
-    src/display/OcclusionScaleFix.cpp
-    src/display/PlanarReflectionOpt.cpp
-    src/display/ResampleFix.cpp
-    src/display/SamplerBiasFix.cpp
-    src/display/ShadowCascadeCache.cpp
-    src/display/SmaaT2xFix.cpp
-    src/display/TemporalAa.cpp
-    src/display/TemporalAa.h
-    src/display/TiledLightsFix.cpp
-    src/display/Tonemapper.cpp
-    src/display/UnleashedShadows.cpp
-    src/display/Upscaler.cpp
-    src/display/Upscaler.h
-    src/display/VehicleRenderFix.cpp
-    src/display/WorldRenderPatches.cpp
-    src/display/Gtao.cpp
+    src/display/world/ArOverlayFix.cpp
+    src/display/passes/AutoExposureFix.cpp
+    src/display/passes/DiaphragmDof.cpp
+    src/display/lighting/DynamicEnvmapOpt.cpp
+    src/display/passes/HbaoTemporalFix.cpp
+    src/display/passes/MotionBlur.cpp
+    src/display/world/OcclusionScaleFix.cpp
+    src/display/lighting/PlanarReflectionOpt.cpp
+    src/display/temporal/ResampleFix.cpp
+    src/display/world/SamplerBiasFix.cpp
+    src/display/lighting/ShadowCascadeCache.cpp
+    src/display/temporal/SmaaT2xFix.cpp
+    src/display/temporal/TemporalAa.cpp
+    src/display/temporal/TemporalAa.h
+    src/display/lighting/TiledLightsFix.cpp
+    src/display/passes/Tonemapper.cpp
+    src/display/lighting/UnleashedShadows.cpp
+    src/display/temporal/Upscaler.cpp
+    src/display/temporal/Upscaler.h
+    src/display/world/VehicleRenderFix.cpp
+    src/display/world/WorldRenderPatches.cpp
+    src/display/passes/Gtao.cpp
 )
 ru_configure_static_lib(ru_render_passes)
 target_link_libraries(ru_render_passes PUBLIC

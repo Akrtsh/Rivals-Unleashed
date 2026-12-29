@@ -6,14 +6,14 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/RuntimeState.h"
-#include "display/DynamicEnvmapOpt.h"
-#include "display/FsrDx12Bridge.h"
-#include "display/JitterController.h"
-#include "display/MotionBlur.h"
-#include "display/MotionVectors.h"
-#include "display/TemporalAa.h"
-#include "display/Upscaler.h"
-#include "display/Gtao.h"
+#include "display/lighting/DynamicEnvmapOpt.h"
+#include "display/rhi/FsrDx12Bridge.h"
+#include "display/temporal/JitterController.h"
+#include "display/passes/MotionBlur.h"
+#include "display/temporal/MotionVectors.h"
+#include "display/temporal/TemporalAa.h"
+#include "display/temporal/Upscaler.h"
+#include "display/passes/Gtao.h"
 
 #include <d3d11.h>
 #include <windows.h>
