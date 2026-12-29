@@ -27,34 +27,23 @@ void* FindGettingStartedBlueprintFromManualContainer(uintptr_t manualContainerBp
     constexpr uintptr_t widgetRefVft = kVtableWidgetRefEntityData;
     constexpr uintptr_t widgetBpVft  = kVtableUIWidgetBlueprint;
 
-    void* const* layers = nullptr;
-    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
-    for (size_t li = 0; li < layerCount; ++li) {
-        if (!layers[li]) {
-            continue;
+    void* found = nullptr;
+    ru::frostbite::ForEachWidgetLayerElement(rootObj, [&](uintptr_t elemAddr) noexcept -> bool {
+        uintptr_t elemVft = 0;
+        uintptr_t childBp = 0;
+        uintptr_t childBpVft = 0;
+        const char* bpName = nullptr;
+        if (SafeReadPtr(elemAddr, elemVft) && elemVft == widgetRefVft &&
+            SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
+            SafeReadPtr(childBp, childBpVft) && childBpVft == widgetBpVft &&
+            SafeReadCStr(childBp + 0x10, bpName) && bpName &&
+            std::strstr(bpName, "SubMenuManualGettingStartedWidget") != nullptr) {
+            found = reinterpret_cast<void*>(childBp);
+            return true;
         }
-        void* const* elems = nullptr;
-        const size_t elemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(layers[li]) + 0x20, elems);
-        for (size_t ei = 0; ei < elemCount; ++ei) {
-            if (!elems[ei]) {
-                continue;
-            }
-            const auto elemAddr = reinterpret_cast<uintptr_t>(elems[ei]);
-            uintptr_t elemVft = 0;
-            uintptr_t childBp = 0;
-            uintptr_t childBpVft = 0;
-            const char* bpName = nullptr;
-            if (SafeReadPtr(elemAddr, elemVft) && elemVft == widgetRefVft &&
-                SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
-                SafeReadPtr(childBp, childBpVft) && childBpVft == widgetBpVft &&
-                SafeReadCStr(childBp + 0x10, bpName) && bpName) {
-                if (std::strstr(bpName, "SubMenuManualGettingStartedWidget") != nullptr) {
-                    return reinterpret_cast<void*>(childBp);
-                }
-            }
-        }
-    }
-    return nullptr;
+        return false;
+    });
+    return found;
 }
 
 void* CloneButtonInterfaceWithInfo(const void* templateBtn, const char* titleSid, const char* bodySid) noexcept {
@@ -250,42 +239,10 @@ void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) {
 //      pitch in 800x500 widget coords) into OBJ[18] UIElementLayerEntityData::Elements.
 //      UIElementColor::evaluate (0x140390A80) reads m_data + 0x60 live every frame, so
 //      toggling Color.Alpha live shows/hides the entire L3 leader.
-struct Xbox360DotSpec {
-    float x;
-    float y;
-    float w;
-    float h;
-    const char* name;
-};
-
 // Measured in 800x500 widget space from ui/textures/generic/settings/xbox360 (512x256 DXT5):
 // Left Stick cap center = (188.7, 316.7), 45-deg bend = (94.4, 411.0), leftmost dot = (28.0, 411.0),
 // matching LS ("Steering", Offset.Y=293, line Y=317 = Offset.Y+24) and L3 (Offset.Y=387, line Y=411).
-constexpr Xbox360DotSpec kXbox360L3DotSpecs[kXbox360L3DotCount] = {
-    {186.20f, 314.20f, 5.0f, 5.0f, "RuL3Dot00"}, // Left Stick center marker (matches R3 center dot)
-    {180.91f, 321.49f, 3.0f, 3.0f, "RuL3Dot01"},
-    {174.63f, 327.77f, 3.0f, 3.0f, "RuL3Dot02"},
-    {168.34f, 334.06f, 3.0f, 3.0f, "RuL3Dot03"},
-    {162.05f, 340.35f, 3.0f, 3.0f, "RuL3Dot04"},
-    {155.77f, 346.63f, 3.0f, 3.0f, "RuL3Dot05"},
-    {149.48f, 352.92f, 3.0f, 3.0f, "RuL3Dot06"},
-    {143.19f, 359.21f, 3.0f, 3.0f, "RuL3Dot07"},
-    {136.91f, 365.49f, 3.0f, 3.0f, "RuL3Dot08"},
-    {130.62f, 371.78f, 3.0f, 3.0f, "RuL3Dot09"},
-    {124.33f, 378.07f, 3.0f, 3.0f, "RuL3Dot10"},
-    {118.05f, 384.35f, 3.0f, 3.0f, "RuL3Dot11"},
-    {111.76f, 390.64f, 3.0f, 3.0f, "RuL3Dot12"},
-    {105.47f, 396.93f, 3.0f, 3.0f, "RuL3Dot13"},
-    { 99.19f, 403.21f, 3.0f, 3.0f, "RuL3Dot14"},
-    { 92.90f, 409.50f, 3.0f, 3.0f, "RuL3Dot15"}, // 45-deg corner
-    { 83.41f, 409.50f, 3.0f, 3.0f, "RuL3Dot16"},
-    { 73.93f, 409.50f, 3.0f, 3.0f, "RuL3Dot17"},
-    { 64.44f, 409.50f, 3.0f, 3.0f, "RuL3Dot18"},
-    { 54.96f, 409.50f, 3.0f, 3.0f, "RuL3Dot19"},
-    { 45.47f, 409.50f, 3.0f, 3.0f, "RuL3Dot20"},
-    { 35.99f, 409.50f, 3.0f, 3.0f, "RuL3Dot21"},
-    { 26.50f, 409.50f, 3.0f, 3.0f, "RuL3Dot22"}, // Leftmost dot (X=28.0 center, matching LS/DUp)
-};
+char g_xbox360L3DotNames[kXbox360L3DotCount][12]{};
 
 bool EnsureXbox360L3LeaderDots(uintptr_t l3TemplateElem, bool l3Active) noexcept {
     if (l3TemplateElem == 0) {
@@ -313,11 +270,27 @@ bool EnsureXbox360L3LeaderDots(uintptr_t l3TemplateElem, bool l3Active) noexcept
             break;
         }
         const auto dAddr = reinterpret_cast<uintptr_t>(dot);
-        const auto& spec = kXbox360L3DotSpecs[i];
+        float x = 0.0f;
+        float y = 0.0f;
+        float size = 3.0f;
+        if (i == 0) {
+            x = 186.20f;
+            y = 314.20f;
+            size = 5.0f;
+        } else if (i <= 15) {
+            const float t = static_cast<float>(i - 1) / 14.0f;
+            x = 180.91f + (92.90f - 180.91f) * t;
+            y = 321.49f + (409.50f - 321.49f) * t;
+        } else {
+            const float t = static_cast<float>(i - 15) / 7.0f;
+            x = 92.90f + (26.50f - 92.90f) * t;
+            y = 409.50f;
+        }
+        std::snprintf(g_xbox360L3DotNames[i], sizeof(g_xbox360L3DotNames[i]), "RuL3Dot%02zu", i);
         const float dotAlpha = l3Active ? (i == 0 ? 1.0f : 0.92f) : 0.0f;
 
         ru::frostbite::InitUIElementBase(
-            dAddr, fillVft, spec.name, spec.x, spec.y, spec.w, spec.h, true, 0.0f, 0.0f, 0.0f);
+            dAddr, fillVft, g_xbox360L3DotNames[i], x, y, size, size, true, 0.0f, 0.0f, 0.0f);
         ru::frostbite::InitRaceUIElementPart(dAddr, 1.0f, 1.0f, 1.0f, 1.0f, 1);
         *reinterpret_cast<uint32_t*>(dAddr + 0x10ULL) = 0U;
         *reinterpret_cast<float*>(dAddr + 0x60ULL)    = dotAlpha;

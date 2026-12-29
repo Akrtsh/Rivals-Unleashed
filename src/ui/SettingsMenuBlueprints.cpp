@@ -2414,31 +2414,18 @@ void PatchSubMenuSettingsContainerChildren(uintptr_t containerBpAddr) {
     constexpr uintptr_t widgetRefVft = kVtableWidgetRefEntityData;
     constexpr uintptr_t widgetBpVft  = kVtableUIWidgetBlueprint;
 
-    void* const* layers = nullptr;
-    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
-
     std::vector<uintptr_t> childBps;
-    for (size_t li = 0; li < layerCount; ++li) {
-        if (!layers[li]) {
-            continue;
+    ru::frostbite::ForEachWidgetLayerElement(rootObj, [&](uintptr_t elemAddr) noexcept -> bool {
+        uintptr_t elemVft = 0;
+        uintptr_t childBp = 0;
+        uintptr_t childBpVft = 0;
+        if (SafeReadPtr(elemAddr, elemVft) && elemVft == widgetRefVft &&
+            SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
+            SafeReadPtr(childBp, childBpVft) && childBpVft == widgetBpVft) {
+            childBps.push_back(childBp);
         }
-        void* const* elems = nullptr;
-        const size_t elemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(layers[li]) + 0x20, elems);
-        for (size_t ei = 0; ei < elemCount; ++ei) {
-            if (!elems[ei]) {
-                continue;
-            }
-            const auto elemAddr = reinterpret_cast<uintptr_t>(elems[ei]);
-            uintptr_t elemVft = 0;
-            uintptr_t childBp = 0;
-            uintptr_t childBpVft = 0;
-            if (SafeReadPtr(elemAddr, elemVft) && elemVft == widgetRefVft &&
-                SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
-                SafeReadPtr(childBp, childBpVft) && childBpVft == widgetBpVft) {
-                childBps.push_back(childBp);
-            }
-        }
-    }
+        return false;
+    });
 
     // Patch Display first so g_templateListIfaceBytes is populated before Gameplay.
     for (uintptr_t cbp : childBps) {

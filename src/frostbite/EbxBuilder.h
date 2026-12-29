@@ -115,4 +115,27 @@ size_t ReadFbArraySpan(uintptr_t arrayFieldAddr, const T*& outPtr) noexcept {
     return static_cast<size_t>(count);
 }
 
+// Walks every non-null element across all layers of a Frostbite UIWidgetEntityData root object.
+// Stops early if `fn(elemAddr)` returns true.
+template <typename Fn>
+void ForEachWidgetLayerElement(uintptr_t rootObj, Fn&& fn) noexcept {
+    void* const* layers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
+    for (size_t li = 0; li < layerCount; ++li) {
+        if (!layers[li]) {
+            continue;
+        }
+        void* const* elems = nullptr;
+        const size_t elemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(layers[li]) + 0x20, elems);
+        for (size_t ei = 0; ei < elemCount; ++ei) {
+            if (!elems[ei]) {
+                continue;
+            }
+            if (fn(reinterpret_cast<uintptr_t>(elems[ei]))) {
+                return;
+            }
+        }
+    }
+}
+
 } // namespace ru::frostbite

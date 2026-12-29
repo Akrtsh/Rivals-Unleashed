@@ -1806,26 +1806,13 @@ void SyncTierBeforeSave(
 bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     const int32_t curAo = GetProfileEnumIndexSeh(1, "AmbientOcclusion", -1);
-    const bool isExtendedAo = (curAo == 3 || curAo == 4);
-    if (isExtendedAo) {
-        const AmbientOcclusionMode targetAo =
-            (curAo == 4) ? AmbientOcclusionMode::Gtao : AmbientOcclusionMode::HbaoFull;
-        Config cfg = Config::Get();
-        if (cfg.ambientOcclusion != targetAo) {
-            cfg.ambientOcclusion = targetAo;
-            Config::Update(cfg);
-        }
-        // Clamp to stock-valid HBAO (2) while Frostbite synchronously serializes
-        // PROFILEOPTIONS_profile so disabling the mod never crashes stock NFS14.exe.
-        SetProfileEnumIndexSeh(1, "AmbientOcclusion", 2);
-    } else if (curAo == 0 || curAo == 1 ||
-               (curAo == 2 && g_aoPromotedToProfile.load(std::memory_order_acquire))) {
-        Config cfg = Config::Get();
-        if (cfg.ambientOcclusion != AmbientOcclusionMode::Default) {
-            cfg.ambientOcclusion = AmbientOcclusionMode::Default;
-            Config::Update(cfg);
-        }
-    }
+    bool isExtendedAo = false;
+    SyncTierBeforeSave<AmbientOcclusionMode>(
+        "AmbientOcclusion", curAo, (curAo == 3 || curAo == 4) ? curAo : -1, 2, g_aoPromotedToProfile,
+        &Config::ambientOcclusion,
+        (curAo == 4) ? AmbientOcclusionMode::Gtao : AmbientOcclusionMode::HbaoFull,
+        AmbientOcclusionMode::Default,
+        isExtendedAo);
 
     const int32_t curShadow = GetProfileEnumIndexSeh(1, "ShadowQuality", -1);
     bool isExtendedShadow = false;
@@ -1843,15 +1830,9 @@ bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
 
     const bool ok = g_saveSettingsHook->call<bool>(mgr);
 
-    if (isExtendedAo) {
-        SetProfileEnumIndexSeh(1, "AmbientOcclusion", curAo);
-    }
-    if (isExtendedShadow) {
-        SetProfileEnumIndexSeh(1, "ShadowQuality", curShadow);
-    }
-    if (isExtendedRefl) {
-        SetProfileEnumIndexSeh(1, "ReflectionQuality", curRefl);
-    }
+    if (isExtendedAo)     SetProfileEnumIndexSeh(1, "AmbientOcclusion", curAo);
+    if (isExtendedShadow) SetProfileEnumIndexSeh(1, "ShadowQuality", curShadow);
+    if (isExtendedRefl)   SetProfileEnumIndexSeh(1, "ReflectionQuality", curRefl);
     (void)Config::Save();
     return ok;
 }
@@ -1865,42 +1846,38 @@ const char* __fastcall Hooked_SelectorListGetValue(void* self) {
     return g_selectorGetValueHook->call<const char*>(self);
 }
 
-bool __fastcall Hooked_SelectorListCanPrev(void* self) {
-    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
+bool TryEvalSelectorCanStep(void* self, bool next, bool& outCanStep) noexcept {
     CustomSelectorKind kind{};
     if (TryFindCustomSelectorKindSeh(self, kind)) {
         int count = 0;
         const int idx = GetCustomSelectorIndexAndCount(kind, count);
-        return idx > 0;
+        outCanStep = next ? ((count > 1) && (idx + 1 < count)) : (idx > 0);
+        return true;
     }
     bool canPrev = true;
     bool canNext = true;
-    if (TryEvalProfileEnumBoundsSeh(self, canPrev, canNext)) {
-        return canPrev;
+    if (TryEvalProfileEnumBoundsSeh(self, canPrev, canNext) ||
+        TryEvalResolutionBoundsSeh(self, canPrev, canNext)) {
+        outCanStep = next ? canNext : canPrev;
+        return true;
     }
-    if (TryEvalResolutionBoundsSeh(self, canPrev, canNext)) {
-        return canPrev;
-    }
-    return g_selectorCanPrevHook->call<bool>(self);
+    return false;
+}
+
+bool __fastcall Hooked_SelectorListCanPrev(void* self) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
+    bool canStep = false;
+    return TryEvalSelectorCanStep(self, false, canStep)
+        ? canStep
+        : g_selectorCanPrevHook->call<bool>(self);
 }
 
 bool __fastcall Hooked_SelectorListCanNext(void* self) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
-    CustomSelectorKind kind{};
-    if (TryFindCustomSelectorKindSeh(self, kind)) {
-        int count = 0;
-        const int idx = GetCustomSelectorIndexAndCount(kind, count);
-        return (count > 1) && (idx + 1 < count);
-    }
-    bool canPrev = true;
-    bool canNext = true;
-    if (TryEvalProfileEnumBoundsSeh(self, canPrev, canNext)) {
-        return canNext;
-    }
-    if (TryEvalResolutionBoundsSeh(self, canPrev, canNext)) {
-        return canNext;
-    }
-    return g_selectorCanNextHook->call<bool>(self);
+    bool canStep = false;
+    return TryEvalSelectorCanStep(self, true, canStep)
+        ? canStep
+        : g_selectorCanNextHook->call<bool>(self);
 }
 
 bool __fastcall Hooked_SelectorListSelPrev(void* self) {

@@ -562,13 +562,22 @@ void OnTruncTextLoopGuardMid(SafetyHookContext& ctx) {
 struct ScopedPinnedUiScreen0 {
     uintptr_t pinned = 0u;
 
+    static void ReleaseUiScreenRaw(uintptr_t elem) noexcept {
+        using ReleaseFn = void(__fastcall*)(uintptr_t);
+        if (ru::seh::IsPlausibleUserPtr(elem)) {
+            const uintptr_t evft = *reinterpret_cast<const uintptr_t*>(elem);
+            if (ru::seh::IsPlausibleUserPtr(evft)) {
+                (*reinterpret_cast<const ReleaseFn*>(evft + 0x08ULL))(elem);
+            }
+        }
+    }
+
     explicit ScopedPinnedUiScreen0(void* uiSystem) noexcept {
         if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(uiSystem))) {
             return;
         }
         alignas(16) uint8_t vecBuf[0xA0]{};
         using GetLayersFn = void*(__fastcall*)(void*, void*);
-        using ReleaseFn   = void(__fastcall*)(uintptr_t);
         __try {
             const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(uiSystem);
             if (!ru::seh::IsPlausibleUserPtr(vft)) {
@@ -581,38 +590,22 @@ struct ScopedPinnedUiScreen0 {
             getLayers(uiSystem, vecBuf);
             auto** begin = *reinterpret_cast<uintptr_t***>(vecBuf + 0x00ULL);
             auto** end   = *reinterpret_cast<uintptr_t***>(vecBuf + 0x08ULL);
+            if (begin == nullptr || end <= begin) {
+                return;
+            }
             const uintptr_t inlineBase = reinterpret_cast<uintptr_t>(vecBuf + 0x20ULL);
-            if (reinterpret_cast<uintptr_t>(begin) != inlineBase || end <= begin) {
-                // Only handle inline <=16 layer vector to avoid leaking heap overflow storage.
-                if (begin != nullptr && end > begin) {
-                    const size_t count = static_cast<size_t>(end - begin);
-                    if (count <= 64u) {
-                        for (size_t i = 0u; i < count; ++i) {
-                            const uintptr_t elem = reinterpret_cast<uintptr_t>(begin[i]);
-                            if (ru::seh::IsPlausibleUserPtr(elem)) {
-                                const uintptr_t evft = *reinterpret_cast<const uintptr_t*>(elem);
-                                if (ru::seh::IsPlausibleUserPtr(evft)) {
-                                    (*reinterpret_cast<const ReleaseFn*>(evft + 0x08ULL))(elem);
-                                }
-                            }
-                        }
-                    }
-                }
-                return;
-            }
             const size_t count = static_cast<size_t>(end - begin);
-            if (count > 16u) {
+            const bool isInline = (reinterpret_cast<uintptr_t>(begin) == inlineBase);
+            if (count > (isInline ? 16u : 64u)) {
                 return;
             }
-            pinned = reinterpret_cast<uintptr_t>(begin[0]);
-            for (size_t i = 1u; i < count; ++i) {
-                const uintptr_t elem = reinterpret_cast<uintptr_t>(begin[i]);
-                if (ru::seh::IsPlausibleUserPtr(elem)) {
-                    const uintptr_t evft = *reinterpret_cast<const uintptr_t*>(elem);
-                    if (ru::seh::IsPlausibleUserPtr(evft)) {
-                        (*reinterpret_cast<const ReleaseFn*>(evft + 0x08ULL))(elem);
-                    }
-                }
+            size_t releaseStart = 0u;
+            if (isInline) {
+                pinned = reinterpret_cast<uintptr_t>(begin[0]);
+                releaseStart = 1u;
+            }
+            for (size_t i = releaseStart; i < count; ++i) {
+                ReleaseUiScreenRaw(reinterpret_cast<uintptr_t>(begin[i]));
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             pinned = 0u;
@@ -623,12 +616,8 @@ struct ScopedPinnedUiScreen0 {
         if (pinned == 0u) {
             return;
         }
-        using ReleaseFn = void(__fastcall*)(uintptr_t);
         __try {
-            const uintptr_t evft = *reinterpret_cast<const uintptr_t*>(pinned);
-            if (ru::seh::IsPlausibleUserPtr(evft)) {
-                (*reinterpret_cast<const ReleaseFn*>(evft + 0x08ULL))(pinned);
-            }
+            ReleaseUiScreenRaw(pinned);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -909,37 +898,27 @@ void InstallScaleformFix() {
     const size_t midCount = ru::hooks::InstallMidHookTable(kIndependentMidSpecs, sizeof(kIndependentMidSpecs) / sizeof(kIndependentMidSpecs[0]));
     log::Debug("ScaleformFix: installed %zu/%zu independent mid hooks.", midCount, sizeof(kIndependentMidSpecs) / sizeof(kIndependentMidSpecs[0]));
 
-    // 4. ThreatLocatorWidget mirror height
-    bool threatLocOk = false;
-    if (hooks::VerifyFunctionPdataContaining(
-            kAddrThreatLocY1Store, kAddrThreatLocChunkBegin, kAddrThreatLocChunkEnd, "ClientUIThreatLocatorWidget::render_chunk2", true)) {
-        if (mem::PatchBytesVerified(
-                kAddrThreatLocY1Store, kOrigThreatLocY1Store, kPatchThreatLocY1Nop, sizeof(kOrigThreatLocY1Store),
-                "ThreatLocatorWidget rect.y1 nop")) {
-            threatLocOk = true;
-        }
-    }
-
-    // 6. UISystem::onViewportResize & setSafeArea SmartRef UAF
-    // 7. UIRenderBackend state dirty bits, RT batch flush/guards & depth underflow
-    bool uiBlendOk = false;
-    bool uiStencilOk = false;
-    if (hooks::VerifyFunctionPdataContaining(
-            kAddrUiBlendDirtySite, kAddrUiApplyStateBegin, kAddrUiApplyStateEnd, "UIRenderBackend::applyRenderState_chunk1", true)) {
-        if (mem::PatchBytesVerified(
-                kAddrUiBlendDirtySite, kOrigUiBlendDirty, kPatchUiBlendDirty, sizeof(kOrigUiBlendDirty),
-                "UIRenderBackend blendOp dirty bits")) {
-            uiBlendOk = true;
-        }
-    }
-    if (hooks::VerifyFunctionPdataContaining(
-            kAddrUiStencilDirtySite, kAddrUiApplyStateBegin, kAddrUiApplyStateEnd, "UIRenderBackend::applyRenderState_chunk1", true)) {
-        if (mem::PatchBytesVerified(
-                kAddrUiStencilDirtySite, kOrigUiStencilDirty, kPatchUiStencilDirty, sizeof(kOrigUiStencilDirty),
-                "UIRenderBackend stencilPassOp dirty bit")) {
-            uiStencilOk = true;
-        }
-    }
+    // 4/6/7. ThreatLocatorWidget mirror height + UIRenderBackend dirty bits
+    auto patchInChunk = [](uintptr_t site, uintptr_t begin, uintptr_t end, const char* chunkLabel,
+                           const void* orig, const void* patch, size_t len, const char* patchLabel) noexcept -> bool {
+        return hooks::VerifyFunctionPdataContaining(site, begin, end, chunkLabel, true) &&
+               mem::PatchBytesVerified(site, orig, patch, len, patchLabel);
+    };
+    const bool threatLocOk = patchInChunk(
+        kAddrThreatLocY1Store, kAddrThreatLocChunkBegin, kAddrThreatLocChunkEnd,
+        "ClientUIThreatLocatorWidget::render_chunk2",
+        kOrigThreatLocY1Store, kPatchThreatLocY1Nop, sizeof(kOrigThreatLocY1Store),
+        "ThreatLocatorWidget rect.y1 nop");
+    const bool uiBlendOk = patchInChunk(
+        kAddrUiBlendDirtySite, kAddrUiApplyStateBegin, kAddrUiApplyStateEnd,
+        "UIRenderBackend::applyRenderState_chunk1",
+        kOrigUiBlendDirty, kPatchUiBlendDirty, sizeof(kOrigUiBlendDirty),
+        "UIRenderBackend blendOp dirty bits");
+    const bool uiStencilOk = patchInChunk(
+        kAddrUiStencilDirtySite, kAddrUiApplyStateBegin, kAddrUiApplyStateEnd,
+        "UIRenderBackend::applyRenderState_chunk1",
+        kOrigUiStencilDirty, kPatchUiStencilDirty, sizeof(kOrigUiStencilDirty),
+        "UIRenderBackend stencilPassOp dirty bit");
 
     const bool flushVerified = hooks::VerifyFunctionPdataAndPrologue(
         kAddrUiFlushBatchBegin, kAddrUiFlushBatchEnd, kSigUiFlushBatch, sizeof(kSigUiFlushBatch),

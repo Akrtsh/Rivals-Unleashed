@@ -338,87 +338,35 @@ bool VerifyLeafFunctionAndPrologue(
 }
 
 size_t TryInstallKeyboardVirtualRowHooksAtomic() {
-    const bool allVerified =
-        VerifyLeafFunctionAndPrologue(kAddrKbGetRowCount, kPrologKbGetRowCount, "KeyboardWidget::vt45_getRowCount") &&
-        VerifyLeafFunctionAndPrologue(kAddrKbGetRowLabelSid, kPrologKbGetRowLabelSid, "KeyboardWidget::vt62_getRowLabelSid") &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrKbGetRowKeyName,
-            kAddrKbGetRowKeyNameEnd,
-            kPrologKbGetRowKeyName,
-            sizeof(kPrologKbGetRowKeyName),
-            "KeyboardWidget::getRowKeyName",
-            true) &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrKbOnSelect,
-            kAddrKbOnSelectEnd,
-            kPrologKbOnSelect,
-            sizeof(kPrologKbOnSelect),
-            "KeyboardWidget::vt53_onSelect",
-            true) &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrKbApplyCapturedKey,
-            kAddrKbApplyCapturedKeyEnd,
-            kPrologKbApplyCapturedKey,
-            sizeof(kPrologKbApplyCapturedKey),
-            "KeyboardWidget::applyCapturedKeyBinding",
-            true) &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrCustomInputProxyOnEvent,
-            kAddrCustomInputProxyOnEventEnd,
-            kPrologCustomInputProxyOnEvent,
-            sizeof(kPrologCustomInputProxyOnEvent),
-            "CustomInputManagerProxy::onEvent",
-            true) &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrInputKeyGetDisplayName,
-            kAddrInputKeyGetDisplayNameEnd,
-            kPrologInputKeyGetDisplayName,
-            sizeof(kPrologInputKeyGetDisplayName),
-            "InputDeviceKeys::getDisplayName",
-            true);
-    if (!allVerified) {
+    const ru::hooks::VerifyTargetSpec kHelperTarget{
+        kAddrInputKeyGetDisplayName, 0, kAddrInputKeyGetDisplayNameEnd,
+        kPrologInputKeyGetDisplayName, sizeof(kPrologInputKeyGetDisplayName),
+        "InputDeviceKeys::getDisplayName", true, false,
+    };
+    if (!VerifyLeafFunctionAndPrologue(kAddrKbGetRowCount, kPrologKbGetRowCount, "KeyboardWidget::vt45_getRowCount") ||
+        !VerifyLeafFunctionAndPrologue(kAddrKbGetRowLabelSid, kPrologKbGetRowLabelSid, "KeyboardWidget::vt62_getRowLabelSid") ||
+        !ru::hooks::VerifyTargetTable(&kHelperTarget, 1u)) {
         return 0;
     }
 
     // Install all 6 keyboard virtual-row and rebind hooks atomically (guarding capture/label/key/select
     // before exposing count) so a partial failure rolls back cleanly and never exposes an unguarded row.
+    const ru::hooks::InlineHookSpec kInlineHooks[] = {
+        { &g_kbGetRowLabelSidHook,        kAddrKbGetRowLabelSid,        0,                              kPrologKbGetRowLabelSid,        sizeof(kPrologKbGetRowLabelSid),        reinterpret_cast<void*>(&Hooked_KeyboardGetRowLabelSid),         "KeyboardWidget::vt62_getRowLabelSid",      true },
+        { &g_kbGetRowKeyNameHook,         kAddrKbGetRowKeyName,         kAddrKbGetRowKeyNameEnd,        kPrologKbGetRowKeyName,         sizeof(kPrologKbGetRowKeyName),         reinterpret_cast<void*>(&Hooked_KeyboardGetRowKeyName),          "KeyboardWidget::getRowKeyName",            true },
+        { &g_kbApplyCapturedKeyHook,      kAddrKbApplyCapturedKey,      kAddrKbApplyCapturedKeyEnd,     kPrologKbApplyCapturedKey,      sizeof(kPrologKbApplyCapturedKey),      reinterpret_cast<void*>(&Hooked_KeyboardApplyCapturedKeyBinding),"KeyboardWidget::applyCapturedKeyBinding",  true },
+        { &g_customInputProxyOnEventHook, kAddrCustomInputProxyOnEvent, kAddrCustomInputProxyOnEventEnd,kPrologCustomInputProxyOnEvent, sizeof(kPrologCustomInputProxyOnEvent), reinterpret_cast<void*>(&Hooked_CustomInputProxyOnEvent),        "CustomInputManagerProxy::onEvent",         true },
+        { &g_kbOnSelectHook,              kAddrKbOnSelect,              kAddrKbOnSelectEnd,             kPrologKbOnSelect,              sizeof(kPrologKbOnSelect),              reinterpret_cast<void*>(&Hooked_KeyboardOnSelect),               "KeyboardWidget::vt53_onSelect",            true },
+        { &g_kbGetRowCountHook,           kAddrKbGetRowCount,           0,                              kPrologKbGetRowCount,           sizeof(kPrologKbGetRowCount),           reinterpret_cast<void*>(&Hooked_KeyboardGetRowCount),            "KeyboardWidget::vt45_getRowCount",         true },
+    };
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
-    if (!tx.AddInline(
-            g_kbGetRowLabelSidHook,
-            kAddrKbGetRowLabelSid,
-            reinterpret_cast<void*>(&Hooked_KeyboardGetRowLabelSid),
-            "KeyboardWidget::vt62_getRowLabelSid") ||
-        !tx.AddInline(
-            g_kbGetRowKeyNameHook,
-            kAddrKbGetRowKeyName,
-            reinterpret_cast<void*>(&Hooked_KeyboardGetRowKeyName),
-            "KeyboardWidget::getRowKeyName") ||
-        !tx.AddInline(
-            g_kbApplyCapturedKeyHook,
-            kAddrKbApplyCapturedKey,
-            reinterpret_cast<void*>(&Hooked_KeyboardApplyCapturedKeyBinding),
-            "KeyboardWidget::applyCapturedKeyBinding") ||
-        !tx.AddInline(
-            g_customInputProxyOnEventHook,
-            kAddrCustomInputProxyOnEvent,
-            reinterpret_cast<void*>(&Hooked_CustomInputProxyOnEvent),
-            "CustomInputManagerProxy::onEvent") ||
-        !tx.AddInline(
-            g_kbOnSelectHook,
-            kAddrKbOnSelect,
-            reinterpret_cast<void*>(&Hooked_KeyboardOnSelect),
-            "KeyboardWidget::vt53_onSelect") ||
-        !tx.AddInline(
-            g_kbGetRowCountHook,
-            kAddrKbGetRowCount,
-            reinterpret_cast<void*>(&Hooked_KeyboardGetRowCount),
-            "KeyboardWidget::vt45_getRowCount")) {
+    if (!tx.AddInlineTable(kInlineHooks, std::size(kInlineHooks))) {
         return 0;
     }
 
     tx.Commit();
-    return 6;
+    return std::size(kInlineHooks);
 }
 
 bool WriteXbox360L3AlphaIfValidSeh(uintptr_t l3Addr, float alpha) noexcept {
