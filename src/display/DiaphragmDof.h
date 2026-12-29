@@ -48,13 +48,11 @@ bool PrepareDeferredDof(
     uint32_t             colorWidth,
     uint32_t             colorHeight) noexcept;
 
-// Executes the prepared 7-blade bokeh passes from srcSrv -> dstRtv (must not alias).
+// Executes the prepared 7-blade linear-HDR bokeh passes from srcSrv -> dstRtv (must not alias).
 // Consumes the prepared state.
 bool ExecuteDeferredDof(
     ID3D11DeviceContext*      d3dCtx,
     ID3D11ShaderResourceView* srcSrv,
-    ID3D11RenderTargetView*   dstRtv,
-    bool                      decodeSrgbInput,
-    bool                      encodeSrgbOutput) noexcept;
+    ID3D11RenderTargetView*   dstRtv) noexcept;
 
 } // namespace ru::display

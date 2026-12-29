@@ -16,12 +16,14 @@ cbuffer MotionBlurCB : register(b0) {
     float  g_maxBlurPx;
     float  g_centerBias;
     uint   g_maxTiles;
-    uint   g_colorFlags;
+    uint   g_pad0;
     float4 g_radialParams;
     float  g_radialOffsetScaled;
     float  g_pairThresh2Px;
     float  g_pairThresh4Px;
     float  g_pairThresh6Px;
+    float2 g_mvDepthJitterStepUv;
+    float2 g_padJitter;
 };
 
 float ClampDepth(float d) {
@@ -92,12 +94,47 @@ void CS_TileMinMax(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         mv = float2(0.0f, 0.0f);
     }
     float2 repV = ClampVelPx(mv * g_velScalePx);
-    if (basePx.x < g_frameDims.x && basePx.y < g_frameDims.y) {
-        g_halfVelDepthOut[gid.xy * 8u + gtid.xy] = float4(repV, repZ, 0.0f);
-    }
     bestV = repV;
     minV  = repV;
     maxV  = repV;
+
+    // When jittered MV/depth are paired with unjittered post-AA color, check the
+    // 1-internal-texel neighbors in the jitter direction so silhouette edges do not
+    // expose background depth/velocity on foreground pixels.
+    if (any(g_mvDepthJitterStepUv != 0.0f)) {
+        float2 uvHalf     = (float2(basePx) + 1.0f) * g_rcpFrame;
+        float  snapThresh = max(0.05f, 0.02f * repZ);
+        float  bestJZ     = repZ;
+        float2 bestJUv    = uvHalf;
+        float2 jOff[3]    = {
+            float2(g_mvDepthJitterStepUv.x, 0.0f),
+            float2(0.0f, g_mvDepthJitterStepUv.y),
+            g_mvDepthJitterStepUv
+        };
+        [unroll]
+        for (uint ji = 0u; ji < 3u; ++ji) {
+            float2 uJ = saturate(uvHalf + jOff[ji]);
+            float  zJ = ClampDepth(g_linearDepthTex.SampleLevel(g_ptClamp, uJ, 0.0f));
+            if (zJ < bestJZ) {
+                bestJZ  = zJ;
+                bestJUv = uJ;
+            }
+        }
+        if (bestJZ < repZ - snapThresh) {
+            float2 mvJ = g_mvTex.SampleLevel(g_ptClamp, bestJUv, 0.0f);
+            repZ = bestJZ;
+            repV = ClampVelPx((all(isfinite(mvJ)) ? mvJ : float2(0.0f, 0.0f)) * g_velScalePx);
+            minV = min(minV, repV);
+            maxV = max(maxV, repV);
+            if (dot(repV, repV) > dot(bestV, bestV)) {
+                bestV = repV;
+            }
+        }
+    }
+
+    if (basePx.x < g_frameDims.x && basePx.y < g_frameDims.y) {
+        g_halfVelDepthOut[gid.xy * 8u + gtid.xy] = float4(repV, repZ, 0.0f);
+    }
 #else
 #if (MV_RES_MODE == 1) && !RADIAL_BLUR
     // Exact 1:1 MV/depth vs color resolution: 3 hardware Gather ops replace 8 SampleLevels.
@@ -145,10 +182,6 @@ void CS_TileMinMax(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     if (z01 < repZ) { repZ = z01; repV = v01; }
     if (z11 < repZ) { repZ = z11; repV = v11; }
 
-    if (basePx.x < g_frameDims.x && basePx.y < g_frameDims.y) {
-        g_halfVelDepthOut[gid.xy * 8u + gtid.xy] = float4(repV, repZ, 0.0f);
-    }
-
     bestV = v00;
     float bestL = dot(v00, v00);
     float l10   = dot(v10, v10);
@@ -160,6 +193,87 @@ void CS_TileMinMax(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     minV = min(min(v00, v10), min(v01, v11));
     maxV = max(max(v00, v10), max(v01, v11));
+
+    if (any(g_mvDepthJitterStepUv != 0.0f)) {
+        float snapThresh = max(0.05f, 0.02f * repZ);
+#if (MV_RES_MODE == 1) && !RADIAL_BLUR
+        float  bestJZ    = repZ;
+        float2 bestJUv   = uv2x2;
+        uint   bestJComp = 0u;
+        float2 jOff[3]   = {
+            float2(g_mvDepthJitterStepUv.x, 0.0f),
+            float2(0.0f, g_mvDepthJitterStepUv.y),
+            g_mvDepthJitterStepUv
+        };
+        [unroll]
+        for (uint ji = 0u; ji < 3u; ++ji) {
+            float2 uJ  = saturate(uv2x2 + jOff[ji]);
+            float4 z4J = g_linearDepthTex.GatherRed(g_ptClamp, uJ);
+            float  zJw = ClampDepth(z4J.w);
+            float  zJz = ClampDepth(z4J.z);
+            float  zJx = ClampDepth(z4J.x);
+            float  zJy = ClampDepth(z4J.y);
+            if (zJw < bestJZ) { bestJZ = zJw; bestJUv = uJ; bestJComp = 0u; }
+            if (zJz < bestJZ) { bestJZ = zJz; bestJUv = uJ; bestJComp = 1u; }
+            if (zJx < bestJZ) { bestJZ = zJx; bestJUv = uJ; bestJComp = 2u; }
+            if (zJy < bestJZ) { bestJZ = zJy; bestJUv = uJ; bestJComp = 3u; }
+        }
+        if (bestJZ < repZ - snapThresh) {
+            float4 mvRJ = g_mvTex.GatherRed(g_ptClamp, bestJUv);
+            float4 mvGJ = g_mvTex.GatherGreen(g_ptClamp, bestJUv);
+            float2 mvJ  = (bestJComp == 0u) ? float2(mvRJ.w, mvGJ.w) :
+                          (bestJComp == 1u) ? float2(mvRJ.z, mvGJ.z) :
+                          (bestJComp == 2u) ? float2(mvRJ.x, mvGJ.x) :
+                                              float2(mvRJ.y, mvGJ.y);
+            repZ = bestJZ;
+            repV = ClampVelPx((all(isfinite(mvJ)) ? mvJ : float2(0.0f, 0.0f)) * g_velScalePx);
+            minV = min(minV, repV);
+            maxV = max(maxV, repV);
+            if (dot(repV, repV) > dot(bestV, bestV)) {
+                bestV = repV;
+            }
+        }
+#else
+        float2 step  = g_mvDepthJitterStepUv;
+        float  edgeX = (float(basePx.x) + ((step.x > 0.0f) ? 1.5f : 0.5f)) * g_rcpFrame.x + step.x;
+        float  edgeY = (float(basePx.y) + ((step.y > 0.0f) ? 1.5f : 0.5f)) * g_rcpFrame.y + step.y;
+        float  x0    = (float(basePx.x) + 0.5f) * g_rcpFrame.x;
+        float  x1    = (float(basePx.x) + 1.5f) * g_rcpFrame.x;
+        float  y0    = (float(basePx.y) + 0.5f) * g_rcpFrame.y;
+        float  y1    = (float(basePx.y) + 1.5f) * g_rcpFrame.y;
+        float2 jUvs[5] = {
+            float2(edgeX, y0),
+            float2(edgeX, y1),
+            float2(x0, edgeY),
+            float2(x1, edgeY),
+            float2(edgeX, edgeY)
+        };
+        float  bestJZ  = repZ;
+        float2 bestJUv = float2(x0, y0);
+        [unroll]
+        for (uint ji = 0u; ji < 5u; ++ji) {
+            float2 uJ = saturate(jUvs[ji]);
+            float  zJ = ClampDepth(g_linearDepthTex.SampleLevel(g_ptClamp, uJ, 0.0f));
+            if (zJ < bestJZ) {
+                bestJZ  = zJ;
+                bestJUv = uJ;
+            }
+        }
+        if (bestJZ < repZ - snapThresh) {
+            repZ = bestJZ;
+            repV = EvalClampedVelPxFromMv(g_mvTex.SampleLevel(g_ptClamp, bestJUv, 0.0f), bestJUv);
+            minV = min(minV, repV);
+            maxV = max(maxV, repV);
+            if (dot(repV, repV) > dot(bestV, bestV)) {
+                bestV = repV;
+            }
+        }
+#endif
+    }
+
+    if (basePx.x < g_frameDims.x && basePx.y < g_frameDims.y) {
+        g_halfVelDepthOut[gid.xy * 8u + gtid.xy] = float4(repV, repZ, 0.0f);
+    }
 #endif
 
     uint tid = gtid.y * 8u + gtid.x;
@@ -414,9 +528,6 @@ SamplerState      g_ptClamp         : register(s1);
 #ifndef PAIR_COUNT
 #define PAIR_COUNT 8u
 #endif
-#ifndef SRGB_MODE
-#define SRGB_MODE 0
-#endif
 #ifndef TRAILING_SHUTTER
 #define TRAILING_SHUTTER 0
 #endif
@@ -460,20 +571,7 @@ TileQuadVelOut VS_TileQuadVel(uint vid : SV_VertexID, uint iid : SV_InstanceID) 
 }
 
 float3 ReadColor(float3 c) {
-    c = RuSanitizeHdr(c, 65504.0f);
-#if SRGB_MODE
-    return ((g_colorFlags & 1u) != 0u) ? RuSrgbToLinear(c) : c;
-#else
-    return c;
-#endif
-}
-
-float3 WriteColor(float3 c) {
-#if SRGB_MODE
-    return ((g_colorFlags & 2u) != 0u) ? RuLinearToSrgb(c) : c;
-#else
-    return c;
-#endif
+    return RuSanitizeHdr(c, 65504.0f);
 }
 
 float SoftDepthCompare(float zFront, float zBack, float invSoftZ) {
@@ -488,6 +586,7 @@ float VelocityReachAlongDir(float2 v, float2 stepDir, bool trailing) {
 float3 EvalBoundaryPair(
     float2 uv,
     float3 cCenter,
+    float2 vCenter,
     float  zCenter,
     float  invSoftZ,
     float2 stepVec,
@@ -508,8 +607,8 @@ float3 EvalBoundaryPair(
     float2 uvPos    = saturate(rawUvPos);
     float2 uvNeg    = saturate(rawUvNeg);
 
-    float3 cPos  = ReadColor(g_hdrTex.SampleLevel(g_linClamp, uvPos, 0.0f).rgb);
-    float3 cNeg  = ReadColor(g_hdrTex.SampleLevel(g_linClamp, uvNeg, 0.0f).rgb);
+    float3 cPos  = ReadColor(g_hdrTex.SampleLevel(g_ptClamp, uvPos, 0.0f).rgb);
+    float3 cNeg  = ReadColor(g_hdrTex.SampleLevel(g_ptClamp, uvNeg, 0.0f).rgb);
     float3 vzPos = g_halfVelDepthTex.SampleLevel(g_ptClamp, uvPos, 0.0f).xyz;
     float3 vzNeg = g_halfVelDepthTex.SampleLevel(g_ptClamp, uvNeg, 0.0f).xyz;
     float2 vPos  = vzPos.xy;
@@ -517,26 +616,46 @@ float3 EvalBoundaryPair(
     float2 vNeg  = vzNeg.xy;
     float  zNeg  = vzNeg.z;
 
-    float reachPos = VelocityReachAlongDir(vPos, stepDir, trailing);
-    float fgPos    = SoftDepthCompare(zPos, zCenter, invSoftZ);
-    float bgPos    = SoftDepthCompare(zCenter, zPos, invSoftZ);
-    float covPosS  = saturate((reachPos - dPxPos) + 0.5f);
-    float covPosC  = saturate((reachC   - dPxPos) + 0.5f);
-    float wPos     = inPos ? saturate(max(fgPos * covPosS, bgPos * covPosC)) : 0.0f;
+    float fgMargin   = clamp(0.02f * zCenter, 0.06f, 0.25f) * saturate(1.5f - reachC);
+    float bgStaticZ  = zCenter + max(0.35f * zCenter, 1.5f);
+    float velThresh  = 0.15f * reachC;
+    float invVelSpan = rcp(max(0.35f * reachC, 1.0f));
 
-    float reachNeg = VelocityReachAlongDir(vNeg, stepDir, trailing);
-    float fgNeg    = SoftDepthCompare(zNeg, zCenter, invSoftZ);
-    float bgNeg    = SoftDepthCompare(zCenter, zNeg, invSoftZ);
-    float covNegS  = saturate((reachNeg - dPxNeg) + 0.5f);
-    float covNegC  = saturate((reachC   - dPxNeg) + 0.5f);
-    float wNeg     = inNeg ? saturate(max(fgNeg * covNegS, bgNeg * covNegC)) : 0.0f;
+    float reachPos        = VelocityReachAlongDir(vPos, stepDir, trailing);
+    float fgPos           = SoftDepthCompare(zPos + fgMargin, zCenter, invSoftZ);
+    float bgPos           = SoftDepthCompare(zCenter, zPos, invSoftZ);
+    float bgStaticGatePos = saturate((zPos - bgStaticZ) * invSoftZ);
+    float velMatchPos     = saturate((reachPos - velThresh) * invVelSpan);
+    float effBgPos        = bgPos * max(velMatchPos, bgStaticGatePos);
+    float covPosS         = saturate((reachPos - dPxPos) + 0.5f);
+    float covPosC         = saturate((reachC   - dPxPos) + 0.5f);
+    float wPos            = inPos ? saturate(max(fgPos * covPosS, effBgPos * covPosC)) : 0.0f;
 
-    // Mirror opposite valid background sample when a moving background sample is occluded by
-    // a closer non-blurring silhouette or goes off-screen, otherwise fill with cCenter.
-    bool   posOccludedBg = (!inPos || bgPos < 0.5f) && (wPos < 0.5f) && (covPosC > 0.5f);
-    bool   negOccludedBg = (!inNeg || bgNeg < 0.5f) && (wNeg < 0.5f) && (covNegC > 0.5f);
-    float3 fillPos       = (posOccludedBg && inNeg && wNeg > 0.5f && bgNeg > 0.5f) ? cNeg : cCenter;
-    float3 fillNeg       = (negOccludedBg && inPos && wPos > 0.5f && bgPos > 0.5f) ? cPos : cCenter;
+    float reachNeg        = VelocityReachAlongDir(vNeg, stepDir, trailing);
+    float fgNeg           = SoftDepthCompare(zNeg + fgMargin, zCenter, invSoftZ);
+    float bgNeg           = SoftDepthCompare(zCenter, zNeg, invSoftZ);
+    float bgStaticGateNeg = saturate((zNeg - bgStaticZ) * invSoftZ);
+    float velMatchNeg     = saturate((reachNeg - velThresh) * invVelSpan);
+    float effBgNeg        = bgNeg * max(velMatchNeg, bgStaticGateNeg);
+    float covNegS         = saturate((reachNeg - dPxNeg) + 0.5f);
+    float covNegC         = saturate((reachC   - dPxNeg) + 0.5f);
+    float wNeg            = inNeg ? saturate(max(fgNeg * covNegS, effBgNeg * covNegC)) : 0.0f;
+
+    // Mirror the opposite valid sample when a moving surface is occluded by a closer or
+    // stationary silhouette or goes off-screen. Accept both background samples and continuous
+    // sloped surfaces (same velocity direction, compatible depth) while rejecting static
+    // occluders and unrelated much-closer foreground objects.
+    float  minMirrorZ    = 0.45f * zCenter;
+    bool   posOccludedBg = (!inPos || effBgPos < 0.5f) && (wPos < 0.5f) && (covPosC > 0.5f);
+    bool   negOccludedBg = (!inNeg || effBgNeg < 0.5f) && (wNeg < 0.5f) && (covNegC > 0.5f);
+    bool   canMirrorNeg  = inNeg && (wNeg > 0.5f) &&
+                           ((effBgNeg > 0.5f) ||
+                            ((velMatchNeg > 0.5f) && (dot(vNeg, vCenter) > 0.0f) && (zNeg >= minMirrorZ)));
+    bool   canMirrorPos  = inPos && (wPos > 0.5f) &&
+                           ((effBgPos > 0.5f) ||
+                            ((velMatchPos > 0.5f) && (dot(vPos, vCenter) > 0.0f) && (zPos >= minMirrorZ)));
+    float3 fillPos       = (posOccludedBg && canMirrorNeg) ? cNeg : cCenter;
+    float3 fillNeg       = (negOccludedBg && canMirrorPos) ? cPos : cCenter;
 
     return lerp(fillPos, cPos, wPos) + lerp(fillNeg, cNeg, wNeg);
 }
@@ -545,6 +664,7 @@ float3 EvalBoundaryPair(
 float3 EvalBoundaryPairCentered(
     float2 uv,
     float3 cCenter,
+    float2 vCenter,
     float  zCenter,
     float  invSoftZ,
     float2 halfStepUv,
@@ -561,8 +681,8 @@ float3 EvalBoundaryPairCentered(
     float2 uvPos    = saturate(rawUvPos);
     float2 uvNeg    = saturate(rawUvNeg);
 
-    float3 cPos  = ReadColor(g_hdrTex.SampleLevel(g_linClamp, uvPos, 0.0f).rgb);
-    float3 cNeg  = ReadColor(g_hdrTex.SampleLevel(g_linClamp, uvNeg, 0.0f).rgb);
+    float3 cPos  = ReadColor(g_hdrTex.SampleLevel(g_ptClamp, uvPos, 0.0f).rgb);
+    float3 cNeg  = ReadColor(g_hdrTex.SampleLevel(g_ptClamp, uvNeg, 0.0f).rgb);
     float3 vzPos = g_halfVelDepthTex.SampleLevel(g_ptClamp, uvPos, 0.0f).xyz;
     float3 vzNeg = g_halfVelDepthTex.SampleLevel(g_ptClamp, uvNeg, 0.0f).xyz;
     float2 vPos  = vzPos.xy;
@@ -570,39 +690,48 @@ float3 EvalBoundaryPairCentered(
     float2 vNeg  = vzNeg.xy;
     float  zNeg  = vzNeg.z;
 
-    float covC     = saturate((reachC - dPx) + 0.5f);
-    float reachPos = abs(dot(vPos, halfStepDir));
-    float fgPos    = SoftDepthCompare(zPos, zCenter, invSoftZ);
-    float bgPos    = SoftDepthCompare(zCenter, zPos, invSoftZ);
-    float covPosS  = saturate((reachPos - dPx) + 0.5f);
-    float wPos     = inPos ? saturate(max(fgPos * covPosS, bgPos * covC)) : 0.0f;
+    float fgMargin   = clamp(0.02f * zCenter, 0.06f, 0.25f) * saturate(1.5f - reachC);
+    float bgStaticZ  = zCenter + max(0.35f * zCenter, 1.5f);
+    float velThresh  = 0.15f * reachC;
+    float invVelSpan = rcp(max(0.35f * reachC, 1.0f));
 
-    float reachNeg = abs(dot(vNeg, halfStepDir));
-    float fgNeg    = SoftDepthCompare(zNeg, zCenter, invSoftZ);
-    float bgNeg    = SoftDepthCompare(zCenter, zNeg, invSoftZ);
-    float covNegS  = saturate((reachNeg - dPx) + 0.5f);
-    float wNeg     = inNeg ? saturate(max(fgNeg * covNegS, bgNeg * covC)) : 0.0f;
+    float covC            = saturate((reachC - dPx) + 0.5f);
+    float reachPos        = abs(dot(vPos, halfStepDir));
+    float fgPos           = SoftDepthCompare(zPos + fgMargin, zCenter, invSoftZ);
+    float bgPos           = SoftDepthCompare(zCenter, zPos, invSoftZ);
+    float bgStaticGatePos = saturate((zPos - bgStaticZ) * invSoftZ);
+    float velMatchPos     = saturate((reachPos - velThresh) * invVelSpan);
+    float effBgPos        = bgPos * max(velMatchPos, bgStaticGatePos);
+    float covPosS         = saturate((reachPos - dPx) + 0.5f);
+    float wPos            = inPos ? saturate(max(fgPos * covPosS, effBgPos * covC)) : 0.0f;
 
-    bool   posOccludedBg = (!inPos || bgPos < 0.5f) && (wPos < 0.5f) && (covC > 0.5f);
-    bool   negOccludedBg = (!inNeg || bgNeg < 0.5f) && (wNeg < 0.5f) && (covC > 0.5f);
-    float3 fillPos       = (posOccludedBg && inNeg && wNeg > 0.5f && bgNeg > 0.5f) ? cNeg : cCenter;
-    float3 fillNeg       = (negOccludedBg && inPos && wPos > 0.5f && bgPos > 0.5f) ? cPos : cCenter;
+    float reachNeg        = abs(dot(vNeg, halfStepDir));
+    float fgNeg           = SoftDepthCompare(zNeg + fgMargin, zCenter, invSoftZ);
+    float bgNeg           = SoftDepthCompare(zCenter, zNeg, invSoftZ);
+    float bgStaticGateNeg = saturate((zNeg - bgStaticZ) * invSoftZ);
+    float velMatchNeg     = saturate((reachNeg - velThresh) * invVelSpan);
+    float effBgNeg        = bgNeg * max(velMatchNeg, bgStaticGateNeg);
+    float covNegS         = saturate((reachNeg - dPx) + 0.5f);
+    float wNeg            = inNeg ? saturate(max(fgNeg * covNegS, effBgNeg * covC)) : 0.0f;
+
+    float  minMirrorZ    = 0.45f * zCenter;
+    bool   posOccludedBg = (!inPos || effBgPos < 0.5f) && (wPos < 0.5f) && (covC > 0.5f);
+    bool   negOccludedBg = (!inNeg || effBgNeg < 0.5f) && (wNeg < 0.5f) && (covC > 0.5f);
+    bool   canMirrorNeg  = inNeg && (wNeg > 0.5f) &&
+                           ((effBgNeg > 0.5f) ||
+                            ((velMatchNeg > 0.5f) && (dot(vNeg, vCenter) > 0.0f) && (zNeg >= minMirrorZ)));
+    bool   canMirrorPos  = inPos && (wPos > 0.5f) &&
+                           ((effBgPos > 0.5f) ||
+                            ((velMatchPos > 0.5f) && (dot(vPos, vCenter) > 0.0f) && (zPos >= minMirrorZ)));
+    float3 fillPos       = (posOccludedBg && canMirrorNeg) ? cNeg : cCenter;
+    float3 fillNeg       = (negOccludedBg && canMirrorPos) ? cPos : cCenter;
 
     return lerp(fillPos, cPos, wPos) + lerp(fillNeg, cNeg, wNeg);
 }
 
 // Tier 0: Static tile passthrough (single HDR load, minimal registers).
 float4 PS_Tier0_Copy(TileQuadOut input) : SV_Target0 {
-    float4 c = g_hdrTex.Load(int3(int2(input.svPos.xy), 0));
-#if SRGB_MODE
-    uint cf = g_colorFlags & 3u;
-    if (cf == 0u || cf == 3u) {
-        return c;
-    }
-    return float4(WriteColor(ReadColor(c.rgb)), c.a);
-#else
-    return c;
-#endif
+    return g_hdrTex.Load(int3(int2(input.svPos.xy), 0));
 }
 
 // Tier 1: Uniform motion fast path (color-only unrolled gather, zero depth/neighbor MV reads).
@@ -612,12 +741,7 @@ float4 PS_Tier1_Uniform(TileQuadOut input) : SV_Target0 {
     float2 uv   = input.svPos.xy * g_rcpFrame;
     float2 vC   = EvalClampedVelPxFromMv(g_mvTex.SampleLevel(g_ptClamp, uv, 0.0f), uv);
     if (dot(vC, vC) < 0.25f) {
-#if SRGB_MODE
-        uint cf = g_colorFlags & 3u;
-        return (cf == 0u || cf == 3u) ? hdrC : float4(WriteColor(ReadColor(hdrC.rgb)), hdrC.a);
-#else
         return hdrC;
-#endif
     }
 
     float  j      = RuInterleavedGradientNoise(input.svPos.xy);
@@ -640,7 +764,7 @@ float4 PS_Tier1_Uniform(TileQuadOut input) : SV_Target0 {
         wSum  += wP + wN;
     }
 
-    return float4(WriteColor((wSum > 0.5f) ? (accum / wSum) : ReadColor(hdrC.rgb)), hdrC.a);
+    return float4((wSum > 0.5f) ? (accum / wSum) : ReadColor(hdrC.rgb), hdrC.a);
 }
 
 // Tier 2: Boundary reconstruction (fully unrolled per pair count, Jimenez Soft-Z + Guertin dual-direction).
@@ -663,16 +787,35 @@ float4 PS_Tier2_Boundary(TileQuadVelOut input) : SV_Target0 {
         lenDom = length(vDom);
     }
     if (max(lenC, lenDom) < 0.5f) {
-#if SRGB_MODE
-        uint cf = g_colorFlags & 3u;
-        return (cf == 0u || cf == 3u) ? hdrC : float4(WriteColor(cCenter), hdrC.a);
-#else
         return hdrC;
-#endif
     }
 
     float  zCenter  = ClampDepth(g_linearDepthTex.SampleLevel(g_ptClamp, uv, 0.0f));
-    float  softZ    = clamp(0.05f * zCenter, 0.15f, 2.0f);
+    if (any(g_mvDepthJitterStepUv != 0.0f)) {
+        float  snapThresh = max(0.05f, 0.02f * zCenter);
+        float  bestZ      = zCenter;
+        float2 bestUv     = uv;
+        float2 jOff[3]    = {
+            float2(g_mvDepthJitterStepUv.x, 0.0f),
+            float2(0.0f, g_mvDepthJitterStepUv.y),
+            g_mvDepthJitterStepUv
+        };
+        [unroll]
+        for (uint ji = 0u; ji < 3u; ++ji) {
+            float2 uJ = saturate(uv + jOff[ji]);
+            float  zJ = ClampDepth(g_linearDepthTex.SampleLevel(g_ptClamp, uJ, 0.0f));
+            if (zJ < bestZ) {
+                bestZ  = zJ;
+                bestUv = uJ;
+            }
+        }
+        if (bestZ < zCenter - snapThresh) {
+            zCenter = bestZ;
+            vC      = EvalClampedVelPxFromMv(g_mvTex.SampleLevel(g_ptClamp, bestUv, 0.0f), bestUv);
+            lenC    = length(vC);
+        }
+    }
+    float  softZ    = clamp(0.015f * zCenter, 0.04f, 0.40f);
     float  invSoftZ = rcp(softZ);
 
     bool   splitDir = (lenC > 1.5f) && (lenDom > 1.5f) &&
@@ -699,7 +842,7 @@ float4 PS_Tier2_Boundary(TileQuadVelOut input) : SV_Target0 {
 #endif
         for (uint k = 0u; k < PAIR_COUNT; ++k) {
             accum += EvalBoundaryPairCentered(
-                uv, cCenter, zCenter, invSoftZ,
+                uv, cCenter, vC, zCenter, invSoftZ,
                 mainHalfUv, mainHalfLen, mainHalfDir, reachCMain,
                 (float(k) + j) * rcpPairs);
         }
@@ -717,11 +860,11 @@ float4 PS_Tier2_Boundary(TileQuadVelOut input) : SV_Target0 {
 #endif
         for (uint k = 0u; k < PAIR_COUNT; k += 2u) {
             accum += EvalBoundaryPairCentered(
-                uv, cCenter, zCenter, invSoftZ,
+                uv, cCenter, vC, zCenter, invSoftZ,
                 mainHalfUv, mainHalfLen, mainHalfDir, reachCMain,
                 (float(k) + j) * rcpPairs);
             accum += EvalBoundaryPairCentered(
-                uv, cCenter, zCenter, invSoftZ,
+                uv, cCenter, vC, zCenter, invSoftZ,
                 altHalfUv, altHalfLen, altHalfDir, reachCAlt,
                 (float(k + 1u) + j) * rcpPairs);
         }
@@ -738,7 +881,7 @@ float4 PS_Tier2_Boundary(TileQuadVelOut input) : SV_Target0 {
         bool  useAlt = splitDir && ((k & 1u) != 0u);
         float t      = (float(k) + j) * rcpPairs;
         accum += EvalBoundaryPair(
-            uv, cCenter, zCenter, invSoftZ,
+            uv, cCenter, vC, zCenter, invSoftZ,
             useAlt ? altVec : mainVec,
             useAlt ? altLen : mainLen,
             useAlt ? altDir : mainDir,
@@ -748,7 +891,7 @@ float4 PS_Tier2_Boundary(TileQuadVelOut input) : SV_Target0 {
     }
 #endif
 
-    return float4(WriteColor(accum * (0.5f * rcpPairs)), hdrC.a);
+    return float4(accum * (0.5f * rcpPairs), hdrC.a);
 }
 )HLSL";
 

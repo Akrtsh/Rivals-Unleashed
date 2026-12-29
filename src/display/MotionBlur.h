@@ -35,7 +35,7 @@ void SetPhotoModeMotionBlurParams(const PhotoModeMotionBlurParams& params) noexc
 // Clears any captured Stage 20 deferred motion blur state for the given view.
 void ResetDeferredMotionBlur(uint32_t viewIndex = 0u) noexcept;
 
-// Captures Stage 20 per-object and camera motion blur parameters for deferred post-AA execution.
+// Captures Stage 20 per-object and camera motion blur parameters for deferred linear-HDR execution.
 void CaptureMotionBlurForView(
     void* worldRenderer,
     void* view,
@@ -44,8 +44,9 @@ void CaptureMotionBlurForView(
 // Returns true if viewIndex has an active non-zero motion blur pass queued for this frame.
 bool HasPendingDeferredMotionBlur(uint32_t viewIndex = 0u) noexcept;
 
-// Executes deferred post-AA motion blur from srcColorSrv -> dstColorRtv (must not alias).
-// Consumes the captured pending state for viewIndex.
+// Executes deferred linear-HDR motion blur from srcColorSrv -> dstColorRtv (must not alias).
+// Consumes the captured pending state for viewIndex. Set colorIsUnjittered=true only when
+// srcColorSrv has already been unjittered by temporal AA (post-FSR); keep false on pre-AA HDR.
 bool ExecuteDeferredMotionBlur(
     ID3D11DeviceContext*      d3dCtx,
     uint32_t                  viewIndex,
@@ -53,8 +54,7 @@ bool ExecuteDeferredMotionBlur(
     ID3D11RenderTargetView*   dstColorRtv,
     uint32_t                  colorWidth,
     uint32_t                  colorHeight,
-    bool                      decodeSrgbInput,
-    bool                      encodeSrgbOutput) noexcept;
+    bool                      colorIsUnjittered = true) noexcept;
 
 // Returns AddRef'd handles to the current view's 9-bucket indirect tile lists and args buffer.
 MotionBlurTileSnapshot GetMotionBlurTileSnapshot(uint32_t viewIndex = 0u) noexcept;

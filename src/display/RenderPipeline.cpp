@@ -5,7 +5,6 @@
 #include "core/Logger.h"
 #include "display/MotionBlur.h"
 #include "display/MotionVectors.h"
-#include "display/TemporalAa.h"
 
 #include <atomic>
 
@@ -44,26 +43,6 @@ void InstallRenderPipeline() noexcept {
 
 void NotifyPipelineDofPassthrough(uint32_t viewIndex, bool passthrough) noexcept {
     NotifyDofPassthrough(viewIndex, passthrough);
-}
-
-void ExecuteDeferredPostAa(
-    ID3D11DeviceContext*      d3dCtx,
-    ID3D11Texture2D*          targetTex,
-    ID3D11ShaderResourceView* targetSrvOrNull,
-    ID3D11RenderTargetView*   targetRtvOrNull,
-    bool                      allowDirectResampleHandoff) noexcept {
-    ExecuteDeferredPostAaOnLdr(
-        d3dCtx,
-        targetTex,
-        targetSrvOrNull,
-        targetRtvOrNull,
-        allowDirectResampleHandoff);
-}
-
-ID3D11ShaderResourceView* ConsumeDeferredPostAaResampleSrv(
-    uint32_t expectedW,
-    uint32_t expectedH) noexcept {
-    return ConsumePostAaResampleSrcSrv(expectedW, expectedH);
 }
 
 void RegisterPreResampleCaptureCallback(PreResampleCaptureCallback fn) noexcept {

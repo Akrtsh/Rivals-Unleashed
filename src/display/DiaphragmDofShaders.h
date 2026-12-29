@@ -30,7 +30,7 @@ cbuffer FrameCB : register(b0)
     float4 gAfUvRect;        // (uMin, vMin, uMax, vMax) in [0..1]
     float4 gAfZRange;        // (zMinM, zMaxM, percentile, 0) strict linear-Z gate
     float4 gDofPerfParams;   // (tileDilateRadius [1..21], maxPyramidMip [0..4], skipNear, blendFloorPx)
-    float4 gTemporalParams;  // (temporalIgnPhase, temporalTaaActive [0 or 1], decodeSrgbInput, encodeSrgbOutput)
+    float4 gTemporalParams;  // (temporalIgnPhase, temporalTaaActive [0 or 1], 0, 0)
 };
 
 cbuffer KernelCB : register(b1)
@@ -125,10 +125,6 @@ float4 EvalPrefilterCore(
     for (int i = 0; i < 4; ++i)
     {
         float3 rgb = SanitizeHdr(gSrcHdr.SampleLevel(gPointClamp, uvs[i], 0).rgb);
-        if (gTemporalParams.z > 0.5)
-        {
-            rgb = RuSrgbToLinear(rgb);
-        }
         float z     = gLinearZ.SampleLevel(gPointClamp, uvs[i], 0).r;
         float rHalf = ComputeSignedRadiusPx(z) * 0.5;
 
@@ -360,7 +356,7 @@ float4 PS_DiaphragmGatherFar(VSOut inp) : SV_Target0
             float  depthGate = saturate(sR / max(centerFarR * 0.65, 0.25));
             float  luma      = dot(sRgb, float3(0.2126, 0.7152, 0.0722));
             float  hlPop     = gBokehHighlightPop * smoothstep(1.0, 3.0, centerFarR);
-            float  hlCurve   = (gTemporalParams.z > 0.5) ? smoothstep(0.35, 0.95, luma) : smoothstep(0.50, 5.0, luma);
+            float  hlCurve   = smoothstep(0.50, 5.0, luma);
             float  hlBoost   = 1.0 + hlCurve * hlPop;
             float  covFrac   = saturate(sR / max(centerFarR, 0.25));
             float  farOverCenter = max(sR / max(centerFarR, 0.25), 1.0);
@@ -535,10 +531,6 @@ float4 PS_Composite(VSOut inp) : SV_Target0
 {
     float4 sharp   = gSrcHdr.SampleLevel(gPointClamp, inp.uv, 0);
     sharp.rgb      = isfinite(sharp.rgb) ? max(sharp.rgb, 0.0) : float3(0.0, 0.0, 0.0);
-    if (gTemporalParams.z > 0.5)
-    {
-        sharp.rgb = RuSrgbToLinear(sharp.rgb);
-    }
     float  z       = gLinearZ.SampleLevel(gPointClamp, inp.uv, 0).r;
     float  rFull   = ComputeSignedRadiusPx(z);
 
@@ -564,10 +556,6 @@ float4 PS_Composite(VSOut inp) : SV_Target0
         col = lerp(col, nearCol, nearAlpha);
     }
 
-    if (gTemporalParams.w > 0.5)
-    {
-        col = RuLinearToSrgb(col);
-    }
     return float4(col, isfinite(sharp.a) ? sharp.a : 1.0);
 }
 

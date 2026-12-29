@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/MotionVectors.h"
 #include "display/MotionVectorsInternal.h"
+#include "display/TemporalAa.h"
 
 namespace ru::display::mv_detail {
 
@@ -1053,10 +1054,10 @@ void OnStage22_23Mid(SafetyHookContext& ctx) {
         v.stage22PostTmValid  = false;
 
         if (doClear || doDiff) {
-            // When Stage 24 foreground transparents are present and DoF is off or expected to
-            // passthrough, write the tonemapped post-Stage-21 HDR into preTm2Tex via MRT1 so
-            // Stage 24 Pre skips a redundant full-frame HDR snapshot read.
-            const bool wantPostTmSnap = doDiff && (s24Blocks != 0u) &&
+            // When Stage 24 foreground transparents are present and not deferred past post-AA, and
+            // DoF is off or expected to passthrough, write the tonemapped post-Stage-21 HDR into
+            // preTm2Tex via MRT1 so Stage 24 Pre skips a redundant full-frame HDR snapshot read.
+            const bool wantPostTmSnap = doDiff && (s24Blocks != 0u) && !IsStage24FgDeferralActive() &&
                 (!spriteDof || v.lastDofPassthrough) && EnsurePreTm2Target(v) &&
                 (v.preTm2Uav != nullptr && g_shaders->csReactiveDiffAndSnap[v.reactiveHalfRes ? 1u : 0u] != nullptr);
             std::vector<std::shared_ptr<FinishedDrawListData>> emitterLists;
@@ -1136,17 +1137,47 @@ bool ReadStage24PreInputsSeh(
 
 void OnStage24PreMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
+    const uintptr_t viewAddr    = static_cast<uintptr_t>(ctx.rsi);
+    const uintptr_t renderCtx   = static_cast<uintptr_t>(ctx.r14);
+    const uintptr_t drawViewOut = static_cast<uintptr_t>(ctx.r12);
+
+    const bool deferFgForFsr = IsStage24FgDeferralActive();
+    if (deferFgForFsr && TryDeferStage24FgTransparent(viewAddr, drawViewOut)) {
+        if (IsReactiveMaskNeeded()) {
+            AcquireSRWLockExclusive(&g_gpuLock);
+            PerViewResources& v = g_viewPool->views[0u];
+            v.stage22PostTmValid     = false;
+            v.stage24Taken           = false;
+            v.stage24PreSrv          = nullptr;
+            v.stage24DeferredValid   = false;
+            v.stage24DeferredHalfRes = false;
+            v.stage24DeferredPreSrv  = nullptr;
+            v.stage24DeferredHdrSrv  = nullptr;
+            ReleaseSRWLockExclusive(&g_gpuLock);
+        }
+        ctx.rip = kAddrDrawRootViewStage24Post;
+        return;
+    }
+
+    // In FSR mode, MB and DoF always run post-FSR in Hooked_DrawFinalPost even when
+    // Stage 24 has zero foreground transparent draw blocks on the current frame.
+    const bool ranPreFgMbOrDof = !deferFgForFsr && RunPreFinalPostHdrMbAndDof(viewAddr, renderCtx);
+    if (ranPreFgMbOrDof && IsReactiveMaskNeeded()) {
+        AcquireSRWLockExclusive(&g_gpuLock);
+        g_viewPool->views[0u].stage22PostTmValid = false;
+        ReleaseSRWLockExclusive(&g_gpuLock);
+    }
+
     if (!IsReactiveMaskNeeded()) {
         return;
     }
-    const uintptr_t viewAddr = static_cast<uintptr_t>(ctx.rsi);
     uint32_t viewIdx    = 0u;
     uint32_t activeIdx  = 0u;
     bool     spriteDof  = false;
     uint32_t blockCount = 0u;
     ID3D11DeviceContext* d3dCtx = nullptr;
     if (!ReadStage24PreInputsSeh(
-            viewAddr, static_cast<uintptr_t>(ctx.r14), static_cast<uintptr_t>(ctx.r12),
+            viewAddr, renderCtx, drawViewOut,
             viewIdx, activeIdx, spriteDof, blockCount, d3dCtx)) {
         return;
     }

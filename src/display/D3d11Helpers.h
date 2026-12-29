@@ -50,17 +50,6 @@ float RuInterleavedGradientNoise(float2 pixelPos) {
 }
 )";
 
-inline constexpr char kHlslSrgbConversion[] = R"(
-float3 RuSrgbToLinear(float3 c) {
-    c = max(c, 0.0f);
-    return lerp(c / 12.92f, pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f), step(0.04045f, c));
-}
-float3 RuLinearToSrgb(float3 c) {
-    c = max(c, 0.0f);
-    return lerp(c * 12.92f, 1.055f * pow(max(c, 0.0f), 1.0f / 2.4f) - 0.055f, step(0.0031308f, c));
-}
-)";
-
 inline D3D11_VIEWPORT MakeViewport(uint32_t width, uint32_t height) noexcept {
     D3D11_VIEWPORT vp{};
     vp.Width    = static_cast<float>(width);

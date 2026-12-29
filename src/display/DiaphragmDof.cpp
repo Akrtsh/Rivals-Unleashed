@@ -587,10 +587,9 @@ constexpr DofPsSpec kDofPsSpecs[] = {
 
 std::string BuildDofHlslPrefix() {
     std::string prefix;
-    prefix.reserve(sizeof(kHlslSanitizeHdr) + sizeof(kHlslInterleavedGradientNoise) + sizeof(kHlslSrgbConversion));
+    prefix.reserve(sizeof(kHlslSanitizeHdr) + sizeof(kHlslInterleavedGradientNoise));
     prefix.append(kHlslSanitizeHdr, sizeof(kHlslSanitizeHdr) - 1u);
     prefix.append(kHlslInterleavedGradientNoise, sizeof(kHlslInterleavedGradientNoise) - 1u);
-    prefix.append(kHlslSrgbConversion, sizeof(kHlslSrgbConversion) - 1u);
     return prefix;
 }
 
@@ -1976,9 +1975,7 @@ bool PrepareDeferredDofImpl(
 bool ExecuteDeferredDofImpl(
     ID3D11DeviceContext*      d3dCtx,
     ID3D11ShaderResourceView* srcSrv,
-    ID3D11RenderTargetView*   dstRtv,
-    bool                      decodeSrgbInput,
-    bool                      encodeSrgbOutput) noexcept {
+    ID3D11RenderTargetView*   dstRtv) noexcept {
     if (!d3dCtx || !srcSrv || !dstRtv) {
         return false;
     }
@@ -2015,10 +2012,7 @@ bool ExecuteDeferredDofImpl(
         }
     }
 
-    const bool needCbUpload = decodeSrgbInput || encodeSrgbOutput || !cbMatchesPrep;
-    if (needCbUpload) {
-        prep.fcb.temporalParams[2] = decodeSrgbInput ? 1.0f : 0.0f;
-        prep.fcb.temporalParams[3] = encodeSrgbOutput ? 1.0f : 0.0f;
+    if (!cbMatchesPrep) {
         if (!UpdateDynamicConstantBuffer(d3dCtx, g_cbFrame, prep.fcb)) {
             prep.depthSrv->Release();
             ReleaseSRWLockExclusive(&g_d3dLock);
@@ -2339,15 +2333,13 @@ bool PrepareDeferredDof(
 bool ExecuteDeferredDof(
     ID3D11DeviceContext*      d3dCtx,
     ID3D11ShaderResourceView* srcSrv,
-    ID3D11RenderTargetView*   dstRtv,
-    bool                      decodeSrgbInput,
-    bool                      encodeSrgbOutput) noexcept {
+    ID3D11RenderTargetView*   dstRtv) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> guard(g_activeHookCalls);
     if (g_shuttingDown.load(std::memory_order_acquire)) {
         ResetDeferredDof(0u);
         return false;
     }
-    return ExecuteDeferredDofImpl(d3dCtx, srcSrv, dstRtv, decodeSrgbInput, encodeSrgbOutput);
+    return ExecuteDeferredDofImpl(d3dCtx, srcSrv, dstRtv);
 }
 
 } // namespace ru::display

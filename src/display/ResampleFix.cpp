@@ -14,7 +14,6 @@
 #include "core/Memory.h"
 #include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
-#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/EngineSettings.h"
 #include "frostbite/RendererLayout.h"
@@ -75,12 +74,9 @@ constexpr uintptr_t kOffPpDrawCtxRenderContext     = ru::frostbite::render::kOff
 constexpr uintptr_t kOffDx11CtxD3dContext          = ru::frostbite::render::kOffDx11CtxD3dContext; // ID3D11DeviceContext*
 constexpr uintptr_t kOffDx11CtxCurrentRt           = 0x0028ULL; // Dx11RenderTarget*
 constexpr uintptr_t kOffDx11RtRtv0                 = ru::frostbite::render::kOffDx11RtRtv0; // ID3D11RenderTargetView* rtv[0]
-constexpr uintptr_t kOffDx11TextureD3dTex          = ru::frostbite::render::kOffDx11TextureD3dRes; // ID3D11Texture2D* m_texture
 constexpr uintptr_t kOffDx11TextureSrv             = ru::frostbite::render::kOffDx11TextureSrv; // ID3D11ShaderResourceView* m_srv
-constexpr uintptr_t kOffViewLdrTextureArray        = 0x00A0ULL; // Dx11Texture* ldrTex[3] (+0xA0, +0xA8, +0xB0)
 constexpr uintptr_t kOffViewIndex                  = ru::frostbite::render::kOffViewIndex; // uint32_t viewIndex
 constexpr uintptr_t kOffViewWorldViewMode          = 0x0588ULL; // uint32_t worldViewMode
-constexpr uintptr_t kOffViewUseRenderScaleResample = 0x327A5ULL; // uint8_t useRenderScaleResample
 constexpr uintptr_t kOffViewInternalWidth          = ru::frostbite::render::kOffViewInternalWidth; // uint32_t W_int
 constexpr uintptr_t kOffViewInternalHeight         = ru::frostbite::render::kOffViewInternalHeight; // uint32_t H_int
 constexpr uintptr_t kOffViewOutputRenderTarget     = 0x329C0ULL; // Dx11RenderTarget*
@@ -332,7 +328,6 @@ ru::NoDestruct<SafetyHookMid>    g_stage28_5ConvergedHook;
 ru::NoDestruct<SafetyHookMid>    g_stage29BypassHook;
 std::atomic<bool>                g_installed{false};
 std::atomic<bool>                g_shuttingDown{false};
-std::atomic<bool>                g_lanczosResampleObserved{false};
 std::atomic<uint32_t>            g_activeHookCalls{0};
 
 ru::seh::FaultSite g_sehFaultSite{"ResampleFix::ExtractInputs"};
@@ -797,16 +792,10 @@ void __fastcall Hooked_DrawRenderScaleResampleLanczos(
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
     if (!g_shuttingDown.load(std::memory_order_acquire)) {
-        g_lanczosResampleObserved.store(true, std::memory_order_release);
         LanczosInputs inputs{};
         uint32_t srcW = 0u, srcH = 0u, dstW = 0u, dstH = 0u;
         if (ExtractLanczosInputsSeh(ppDrawCtx, srcTex, inputs) &&
             ValidateResampleTargets(inputs, srcW, srcH, dstW, dstH)) {
-            ID3D11ShaderResourceView* postAaSrv = ConsumeDeferredPostAaResampleSrv(srcW, srcH);
-            if (postAaSrv != nullptr) {
-                inputs.srcSrv = postAaSrv;
-            }
-
             const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
             const bool fsr1ConditionalActive =
                 IsConditionalFsr1Mode(aa.effectiveAa) && (aa.effectiveScale < (1.0f - 1e-4f));
@@ -818,15 +807,12 @@ void __fastcall Hooked_DrawRenderScaleResampleLanczos(
                     inputs.d3dCtx, inputs.srcSrv, inputs.dstRtv,
                     srcW, srcH, dstW, dstH,
                     GetEffectiveSharpness(Config::Get()))) {
-                SafeRelease(postAaSrv);
                 return;
             }
 
             if (RenderSignedBilinearSinc(inputs, srcW, srcH, dstW, dstH)) {
-                SafeRelease(postAaSrv);
                 return;
             }
-            SafeRelease(postAaSrv);
         }
     }
 
@@ -836,25 +822,21 @@ void __fastcall Hooked_DrawRenderScaleResampleLanczos(
 }
 
 struct Stage28_5Context {
-    uint32_t                  viewIndex    = 0xFFFFFFFFu;
-    uint32_t                  worldViewMode = 0xFFFFFFFFu;
-    uint8_t                   useResample  = 0u;
-    uintptr_t                 outputRtAddr = 0ULL;
-    uintptr_t                 viewportAddr = 0ULL;
-    ID3D11DeviceContext*      d3dCtx       = nullptr;
-    ID3D11RenderTargetView*   outputRtv    = nullptr;
-    ID3D11Texture2D*          ldrD3dTex    = nullptr;
-    ID3D11ShaderResourceView* ldrSrv       = nullptr;
+    uint32_t                viewIndex     = 0xFFFFFFFFu;
+    uint32_t                worldViewMode = 0xFFFFFFFFu;
+    uintptr_t               outputRtAddr  = 0ULL;
+    uintptr_t               viewportAddr  = 0ULL;
+    ID3D11DeviceContext*    d3dCtx        = nullptr;
+    ID3D11RenderTargetView* outputRtv     = nullptr;
 };
 
-bool ReadStage28_5ContextSeh(uintptr_t viewAddr, uintptr_t renderCtxAddr, uintptr_t rbx, Stage28_5Context& out) noexcept {
+bool ReadStage28_5ContextSeh(uintptr_t viewAddr, uintptr_t renderCtxAddr, Stage28_5Context& out) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(viewAddr) || !ru::seh::IsPlausibleUserPtr(renderCtxAddr)) {
         return false;
     }
     __try {
         out.viewIndex     = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
         out.worldViewMode = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewWorldViewMode);
-        out.useResample   = *reinterpret_cast<const uint8_t*>(viewAddr + kOffViewUseRenderScaleResample);
         out.outputRtAddr  = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewOutputRenderTarget);
         out.viewportAddr  = viewAddr + kOffViewOutputViewport;
         out.d3dCtx        = *reinterpret_cast<ID3D11DeviceContext* const*>(renderCtxAddr + kOffDx11CtxD3dContext);
@@ -863,18 +845,7 @@ bool ReadStage28_5ContextSeh(uintptr_t viewAddr, uintptr_t renderCtxAddr, uintpt
             return false;
         }
         out.outputRtv = *reinterpret_cast<ID3D11RenderTargetView* const*>(out.outputRtAddr + kOffDx11RtRtv0);
-        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.outputRtv))) {
-            return false;
-        }
-        if (out.useResample != 0u) {
-            const uintptr_t ldrIdx    = static_cast<uintptr_t>(rbx & 1ULL);
-            const uintptr_t ldrTexObj = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewLdrTextureArray + ldrIdx * sizeof(uintptr_t));
-            if (ru::seh::IsPlausibleUserPtr(ldrTexObj)) {
-                out.ldrD3dTex = *reinterpret_cast<ID3D11Texture2D* const*>(ldrTexObj + kOffDx11TextureD3dTex);
-                out.ldrSrv    = *reinterpret_cast<ID3D11ShaderResourceView* const*>(ldrTexObj + kOffDx11TextureSrv);
-            }
-        }
-        return true;
+        return ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.outputRtv));
     } __except (ru::seh::RecordFaultFilter(g_sehFaultSite, GetExceptionCode())) {
         return false;
     }
@@ -897,47 +868,24 @@ void BindOutputRtAndViewportSeh(uintptr_t renderCtxAddr, uintptr_t outputRtAddr,
     }
 }
 
-void RunStage28_5PostAa(const SafetyHookContext& ctx) noexcept {
+void RunStage28_5DisplayBlit(const SafetyHookContext& ctx) noexcept {
+    if (!HasViewProducedDisplayResInFinalPost(0u)) {
+        return;
+    }
     Stage28_5Context s{};
-    if (!ReadStage28_5ContextSeh(ctx.rsi, ctx.r14, ctx.rbx, s) ||
+    if (!ReadStage28_5ContextSeh(ctx.rsi, ctx.r14, s) ||
         s.viewIndex != 0u || s.worldViewMode != 0u) {
         return;
     }
 
-    if (HasViewProducedDisplayResInFinalPost(0u)) {
-        ID3D11ShaderResourceView* dispSrv = nullptr;
-        ID3D11Texture2D*          dispTex = nullptr;
-        uint32_t                  dspW    = 0u;
-        uint32_t                  dspH    = 0u;
-        if (GetUpscaledDisplayLdrInfo(0u, &dispSrv, &dispTex, dspW, dspH) && dispSrv != nullptr) {
-            (void)BlitDisplayTexture(s.d3dCtx, dispSrv, s.outputRtv, dspW, dspH);
-            BindOutputRtAndViewportSeh(ctx.r14, s.outputRtAddr, s.viewportAddr);
-        }
-        SafeRelease(dispTex);
-        SafeRelease(dispSrv);
-        return;
+    ID3D11ShaderResourceView* dispSrv = nullptr;
+    uint32_t                  dspW    = 0u;
+    uint32_t                  dspH    = 0u;
+    if (GetUpscaledDisplayLdrInfo(0u, &dispSrv, nullptr, dspW, dspH) && dispSrv != nullptr) {
+        (void)BlitDisplayTexture(s.d3dCtx, dispSrv, s.outputRtv, dspW, dspH);
+        BindOutputRtAndViewportSeh(ctx.r14, s.outputRtAddr, s.viewportAddr);
     }
-
-    if (s.useResample != 0u) {
-        if (s.ldrD3dTex != nullptr && s.ldrSrv != nullptr) {
-            const bool allowHandoff =
-                g_lanczosResampleObserved.load(std::memory_order_acquire) &&
-                !ru::state::IsPhotoModeCaptureBusy();
-            ExecuteDeferredPostAa(s.d3dCtx, s.ldrD3dTex, s.ldrSrv, nullptr, allowHandoff);
-        }
-    } else if (s.outputRtv != nullptr) {
-        ID3D11Resource* outRes = nullptr;
-        ID3D11Texture2D* outTex = nullptr;
-        s.outputRtv->GetResource(&outRes);
-        if (outRes != nullptr) {
-            (void)outRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&outTex));
-            outRes->Release();
-        }
-        if (outTex != nullptr) {
-            ExecuteDeferredPostAa(s.d3dCtx, outTex, nullptr, s.outputRtv);
-            outTex->Release();
-        }
-    }
+    SafeRelease(dispSrv);
 }
 
 void OnStage28_5Converged(SafetyHookContext& ctx) noexcept {
@@ -946,7 +894,7 @@ void OnStage28_5Converged(SafetyHookContext& ctx) noexcept {
         return;
     }
 
-    RunStage28_5PostAa(ctx);
+    RunStage28_5DisplayBlit(ctx);
     DispatchPreResampleCapture(
         ctx.rsi,
         ctx.r15,

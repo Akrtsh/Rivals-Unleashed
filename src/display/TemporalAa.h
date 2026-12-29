@@ -54,22 +54,12 @@ bool BlitDisplayTexture(
     uint32_t width,
     uint32_t height) noexcept;
 
-// Executes any captured deferred DoF and Motion Blur on a post-AA LDR target.
-// When targetSrvOrNull is null, targetTex is copied into an SRV-capable scratch texture.
-// When targetRtvOrNull is null, output is rendered into a scratch texture and copied back to targetTex,
-// unless allowDirectResampleHandoff is true (defers the result as a 1-shot SRV for Stage 29 resample).
-void ExecuteDeferredPostAaOnLdr(
-    ID3D11DeviceContext*      d3dCtx,
-    ID3D11Texture2D*          targetTex,
-    ID3D11ShaderResourceView* targetSrvOrNull,
-    ID3D11RenderTargetView*   targetRtvOrNull,
-    bool                      allowDirectResampleHandoff = false) noexcept;
-
-// Consumes a 1-shot post-AA LDR SRV produced by ExecuteDeferredPostAaOnLdr for Stage 29 resample.
-// Returns an AddRef'd SRV matching expectedW x expectedH, or nullptr if unavailable.
-ID3D11ShaderResourceView* ConsumePostAaResampleSrcSrv(
-    uint32_t expectedW,
-    uint32_t expectedH) noexcept;
+// Executes pending linear-HDR Motion Blur -> DoF on Frostbite's active internal HDR target
+// right before Stage 24 (worldFgTransparent) for non-FSR modes (SMAA 1x, SMAA T2x, AA Off, SSAA).
+// Returns true if HDR was modified by either pass.
+bool RunPreFinalPostHdrMbAndDof(
+    uintptr_t viewAddr,
+    uintptr_t renderCtxAddr) noexcept;
 
 // Display-resolution FinalPost status and LDR target queries (consumed by ResampleFix & PhotoModeCapture).
 bool HasViewProducedDisplayResInFinalPost(uint32_t viewIndex = 0u) noexcept;
@@ -82,5 +72,13 @@ bool GetUpscaledDisplayLdrInfo(
 
 // Single-owner hook delegation seam between TemporalAa (0x1406DF0C0 / 0x1405C38C0) and Upscaler.
 void RegisterUpscalerDelegate(const UpscalerDelegate* delegate) noexcept;
+
+// Stage 24 (worldFgTransparent / lens flares & lens dirt) deferral seam for the FSR HDR path.
+// When active, MotionVectors Stage 24 Pre skips early execution and TemporalAa replays the pass
+// onto the post-AA / post-MB / post-DoF HDR target right before drawFinalPost.
+bool IsStage24FgDeferralActive() noexcept;
+bool TryDeferStage24FgTransparent(
+    uintptr_t viewAddr,
+    uintptr_t drawViewOutAddr) noexcept;
 
 } // namespace ru::display
