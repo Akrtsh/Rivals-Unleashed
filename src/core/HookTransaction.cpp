@@ -707,8 +707,13 @@ size_t InstallInlineHookTable(const InlineHookSpec* specs, size_t count) noexcep
     size_t installed = 0u;
     for (size_t i = 0u; i < count; ++i) {
         const InlineHookSpec& s = specs[i];
-        if (s.slot &&
-            InstallInlineHookVerified(*s.slot, s.target, s.expectedEnd, s.sig, s.sigLen, s.detour, s.label, s.exactEnd)) {
+        if (!s.slot) {
+            continue;
+        }
+        const bool ok = (s.expectedEnd != 0u)
+            ? InstallInlineHookVerified(*s.slot, s.target, s.expectedEnd, s.sig, s.sigLen, s.detour, s.label, s.exactEnd)
+            : (VerifyPrologueBytes(s.target, s.sig, s.sigLen, s.label) && InstallInlineHook(*s.slot, s.target, s.detour, s.label));
+        if (ok) {
             ++installed;
         }
     }
@@ -722,8 +727,17 @@ size_t InstallMidHookTable(const MidHookSpec* specs, size_t count) noexcept {
     size_t installed = 0u;
     for (size_t i = 0u; i < count; ++i) {
         const MidHookSpec& s = specs[i];
-        if (s.slot &&
-            VerifyFunctionPdataContaining(s.target, s.funcBegin, s.funcEnd, s.label, s.exactEnd) &&
+        if (!s.slot) {
+            continue;
+        }
+        const bool pdataOk = (s.funcEnd == 0u) ||
+            VerifyFunctionPdataContaining(
+                s.target,
+                (s.funcBegin != 0u) ? s.funcBegin : s.target,
+                s.funcEnd,
+                s.label,
+                s.exactEnd);
+        if (pdataOk &&
             VerifyPrologueBytes(s.target, s.sig, s.sigLen, s.label) &&
             InstallMidHook(*s.slot, s.target, s.detour, s.label, s.hotWorker)) {
             ++installed;
