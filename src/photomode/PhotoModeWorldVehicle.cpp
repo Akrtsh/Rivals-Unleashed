@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "photomode/PhotoModeWorldInternal.h"
 
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Types.h"
 #include "interpolation/DriverAndAeroInterpolation.h"
 
@@ -40,7 +41,7 @@ constexpr uintptr_t kVtValueTrackingEntity        = 0x141602930ULL; // Pagani Hu
 
 // Callable native Frostbite helpers:
 constexpr uintptr_t kAddrSpatialEntitySetRender   = 0x14024DD00ULL; // void (SpatialEntity*, bool renderable) -> SpatialEntity::updateFlags (0x14024CB50)
-constexpr uintptr_t kAddrDriverUpdateRuntimeParam = 0x140872630ULL; // (driverComp*)
+constexpr uintptr_t kAddrDriverUpdateRuntimeParam = ru::frostbite::kAddrDriverUpdateRuntimeParam; // (driverComp*)
 constexpr uintptr_t kAddrProxyWriterFloatAssign   = 0x1407B7270ULL; // (writer*, const float*)
 constexpr uintptr_t kAddrProxyWriterVec4Assign    = 0x1407B7340ULL; // (writer*, const Vec4*)
 constexpr uintptr_t kAddrCompFireEventOn          = 0x14081E4B0ULL; // (comp*, uint32 eventHash)

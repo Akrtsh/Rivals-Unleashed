@@ -779,7 +779,7 @@ class MemoryArena
 public:
     void* alloc(size_t size, size_t alignment) const
     {
-        auto native = reinterpret_cast<void*(__fastcall*)(const MemoryArena*, size_t, size_t)>(0x140146020);
+        auto native = reinterpret_cast<void*(__fastcall*)(const MemoryArena*, size_t, size_t)>(ru::frostbite::kAddrMemoryArenaAlloc);
         return native(this, size, alignment);
     }
 

@@ -314,7 +314,7 @@ inline uintptr_t QuerySettingsContainerSafe(uintptr_t typeInfoAddr) noexcept {
 }
 
 inline bool IsVisualFrameInterpolationEnabled() noexcept {
-    constexpr uintptr_t kClientSettingsTypeInfo = 0x141F717F0ULL;
+    constexpr uintptr_t kClientSettingsTypeInfo = kAddrTypeInfoClientSettings;
 
     uintptr_t container = 0u;
     if (!ru::seh::SafeReadPtr(kCachedClientSettingsAddr, container) || container == 0u) {

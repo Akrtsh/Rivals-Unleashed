@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "core/SehMemory.h"
+
 #include <cstddef>
 #include <cstdint>
+
+struct ID3D11DeviceContext;
+struct ID3D11Resource;
+struct ID3D11ShaderResourceView;
+struct ID3D11RenderTargetView;
+struct ID3D11DepthStencilView;
 
 namespace ru::frostbite::render {
 
@@ -85,5 +93,57 @@ inline constexpr size_t kOffFinalPostSrcHdrTex        = 0x00030ULL;
 inline constexpr size_t kOffDrawViewOutFgTransparent  = 0x000F0ULL;
 inline constexpr size_t kOffDispatchListChunkCount    = 0x00128ULL;
 inline constexpr size_t kOffDispatchListChunksPtr     = 0x00130ULL;
+
+// SEH-guarded Frostbite DX11 object accessors shared across display passes and Photo Mode.
+inline ID3D11DeviceContext* ReadDx11DeviceContext(uintptr_t renderCtxAddr) noexcept {
+    uintptr_t ptr = 0u;
+    if (!ru::seh::IsPlausibleUserPtr(renderCtxAddr) ||
+        !ru::seh::SafeReadPtr(renderCtxAddr + kOffDx11CtxD3dContext, ptr) ||
+        !ru::seh::IsPlausibleUserPtr(ptr)) {
+        return nullptr;
+    }
+    return reinterpret_cast<ID3D11DeviceContext*>(ptr);
+}
+
+inline ID3D11ShaderResourceView* ReadDx11TextureSrv(uintptr_t dx11TexAddr, bool linear = false) noexcept {
+    uintptr_t ptr = 0u;
+    const size_t off = linear ? kOffDx11TextureSrvLinear : kOffDx11TextureSrv;
+    if (!ru::seh::IsPlausibleUserPtr(dx11TexAddr) ||
+        !ru::seh::SafeReadPtr(dx11TexAddr + off, ptr) ||
+        !ru::seh::IsPlausibleUserPtr(ptr)) {
+        return nullptr;
+    }
+    return reinterpret_cast<ID3D11ShaderResourceView*>(ptr);
+}
+
+inline ID3D11Resource* ReadDx11TextureResource(uintptr_t dx11TexAddr) noexcept {
+    uintptr_t ptr = 0u;
+    if (!ru::seh::IsPlausibleUserPtr(dx11TexAddr) ||
+        !ru::seh::SafeReadPtr(dx11TexAddr + kOffDx11TextureD3dRes, ptr) ||
+        !ru::seh::IsPlausibleUserPtr(ptr)) {
+        return nullptr;
+    }
+    return reinterpret_cast<ID3D11Resource*>(ptr);
+}
+
+inline ID3D11RenderTargetView* ReadDx11RtRtv0(uintptr_t dx11RtAddr) noexcept {
+    uintptr_t ptr = 0u;
+    if (!ru::seh::IsPlausibleUserPtr(dx11RtAddr) ||
+        !ru::seh::SafeReadPtr(dx11RtAddr + kOffDx11RtRtv0, ptr) ||
+        !ru::seh::IsPlausibleUserPtr(ptr)) {
+        return nullptr;
+    }
+    return reinterpret_cast<ID3D11RenderTargetView*>(ptr);
+}
+
+inline ID3D11DepthStencilView* ReadDx11RtDsv(uintptr_t dx11RtAddr) noexcept {
+    uintptr_t ptr = 0u;
+    if (!ru::seh::IsPlausibleUserPtr(dx11RtAddr) ||
+        !ru::seh::SafeReadPtr(dx11RtAddr + kOffDx11RtDsv, ptr) ||
+        !ru::seh::IsPlausibleUserPtr(ptr)) {
+        return nullptr;
+    }
+    return reinterpret_cast<ID3D11DepthStencilView*>(ptr);
+}
 
 } // namespace ru::frostbite::render

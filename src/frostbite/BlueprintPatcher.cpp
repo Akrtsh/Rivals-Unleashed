@@ -132,7 +132,7 @@ size_t g_prefabObjectsOffset   = 0x40;
 size_t g_objectBpObjectOffset  = 0x40;
 
 constexpr uintptr_t kAddrGlobalMemoryArena = 0x141C833B0ULL;
-constexpr uintptr_t kAddrMemoryArenaAlloc  = 0x140146020ULL;
+constexpr uintptr_t kAddrMemoryArenaAlloc  = ru::frostbite::kAddrMemoryArenaAlloc;
 
 constexpr uint8_t kSigMemoryArenaAlloc[16] = {
     0x8B, 0x41, 0x08, 0x4C, 0x8B, 0xD2, 0xFF, 0xC8,

@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineAddresses.h"
 #include "frostbite/Singletons.h"
 #include "display/passes/DiaphragmDof.h"
 #include "display/passes/MotionBlur.h"
@@ -38,7 +39,7 @@ namespace {
 // ============================================================================
 
 constexpr uintptr_t kClassInfoGlobalPostProc     = 0x141F8D1F0ULL; // GlobalPostProcessSettings TI (size 0x220)
-constexpr uintptr_t kGlobalWorldRenderSettings   = 0x141D04600ULL; // WorldRenderSettings*
+constexpr uintptr_t kGlobalWorldRenderSettings   = ru::frostbite::kGlobalWorldRenderSettings; // WorldRenderSettings*
 constexpr uintptr_t kGlobalVemPtr                = 0x141D3BA10ULL; // VisualEnvironmentManager*
 
 // Inline hook targets (.pdata verified against unpacked NFS14.exe v1.4.0.0):

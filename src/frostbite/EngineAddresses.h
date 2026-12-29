@@ -45,6 +45,7 @@ inline constexpr uintptr_t kGlobalSupportedDacModeCount    = 0x141DF2348ULL;
 inline constexpr uintptr_t kGlobalSoundSystem              = 0x141DF2BA8ULL; // SoundSystem*
 inline constexpr uintptr_t kGlobalAudioSettings            = 0x141DF2BD0ULL; // AudioSettings*
 inline constexpr uintptr_t kAddrTypeInfoFloat32            = 0x141F2F2A8ULL;
+inline constexpr uintptr_t kAddrTypeInfoClientSettings     = 0x141F717F0ULL;
 inline constexpr uintptr_t kVtableMenuRootWidget           = 0x1415BE8A0ULL;
 
 // Shared Frostbite helper / vtable stub addresses duplicated across multiple modules.
@@ -79,5 +80,6 @@ inline constexpr uintptr_t kAddrProfileCategorySetFloatEnd = 0x1402A7E6FULL;
 inline constexpr uintptr_t kAddrGameTimeTick               = 0x1403B7230ULL;
 inline constexpr uintptr_t kAddrGameTimeTickEnd            = 0x1403B78B5ULL;
 inline constexpr uintptr_t kAddrJobHandleIsDone            = 0x1407112E0ULL;
+inline constexpr uintptr_t kAddrDriverUpdateRuntimeParam   = 0x140872630ULL;
 
 } // namespace ru::frostbite

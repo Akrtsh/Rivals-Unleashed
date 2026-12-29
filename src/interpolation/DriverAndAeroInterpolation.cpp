@@ -86,7 +86,7 @@ void __fastcall hkAnimatedDriverOnFrameInterpolationUpdate(
         const uint8_t savedEvent210     = *reinterpret_cast<const uint8_t*>(base + 0x210);
         const int32_t savedPrevGear250  = *reinterpret_cast<const int32_t*>(base + 0x250);
 
-        auto updateVehicleRuntimeParameters = reinterpret_cast<void(__fastcall*)(void*)>(0x140872630);
+        auto updateVehicleRuntimeParameters = reinterpret_cast<void(__fastcall*)(void*)>(ru::frostbite::kAddrDriverUpdateRuntimeParam);
         updateVehicleRuntimeParameters(self);
 
         *reinterpret_cast<uint8_t*>(base + 0x19C) = savedFlags19C;
