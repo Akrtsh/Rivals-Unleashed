@@ -178,49 +178,24 @@ bool SafeIsReadableRangeSeh(uintptr_t addr, size_t len) noexcept {
     }
 }
 
-bool InvokeOrigSpaceAddResourceSeh(
-    void* spaceHandle,
-    const void* imagePtr,
-    const void* offsetParams,
-    void** outNode) noexcept {
+bool InvokeOrigSpaceAddResourceSeh(void* spaceHandle, const void* imagePtr, const void* offsetParams, void** outNode) noexcept {
     *outNode = nullptr;
     const auto orig = g_bfxSpaceAddResourceHook->original<FnBfxSpaceAddResource>();
-    if (!orig) {
-        return false;
-    }
-    __try {
-        *outNode = orig(spaceHandle, imagePtr, offsetParams);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    if (!orig || !ru::seh::TryCall(nullptr, [&]() { *outNode = orig(spaceHandle, imagePtr, offsetParams); })) {
         *outNode = nullptr;
         return false;
     }
+    return true;
 }
 
 bool InvokeOrigSpaceRemoveResourceSeh(void* spaceHandle, const void* resourceHandle) noexcept {
     const auto orig = g_bfxSpaceRemoveResourceHook->original<FnBfxSpaceRemoveResource>();
-    if (!orig) {
-        return false;
-    }
-    __try {
-        orig(spaceHandle, resourceHandle);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return orig && ru::seh::TryCall(nullptr, [&]() { orig(spaceHandle, resourceHandle); });
 }
 
 bool InvokeOrigSpaceRemoveByPtrSeh(void* spaceHandle, const void* imagePtr) noexcept {
     const auto orig = g_bfxSpaceRemoveByPtrHook->original<FnBfxSpaceRemoveByPtr>();
-    if (!orig) {
-        return false;
-    }
-    __try {
-        orig(spaceHandle, imagePtr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return orig && ru::seh::TryCall(nullptr, [&]() { orig(spaceHandle, imagePtr); });
 }
 
 void* __fastcall Hooked_BfxSpaceAddResource(

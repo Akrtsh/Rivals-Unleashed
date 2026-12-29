@@ -210,32 +210,16 @@ bool ReadDx11TexturePointersSeh(
     ID3D11Texture2D*& outTex) noexcept {
     outSrv = nullptr;
     outTex = nullptr;
-    if (!ru::seh::IsPlausibleUserPtr(fbTexAddr)) {
-        return false;
-    }
-    __try {
-        outSrv = *reinterpret_cast<ID3D11ShaderResourceView* const*>(fbTexAddr + kOffDx11TextureSrv);
-        outTex = *reinterpret_cast<ID3D11Texture2D* const*>(fbTexAddr + kOffDx11TextureD3dTex);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        outSrv = nullptr;
-        outTex = nullptr;
-        return false;
-    }
+    return ru::seh::IsPlausibleUserPtr(fbTexAddr) &&
+           ru::seh::SafeRead(fbTexAddr + kOffDx11TextureSrv, outSrv) &&
+           ru::seh::SafeRead(fbTexAddr + kOffDx11TextureD3dTex, outTex);
 }
 
 bool ReadDx11RenderTargetRtv0Seh(uintptr_t rtAddr, ID3D11RenderTargetView*& outRtv0) noexcept {
     outRtv0 = nullptr;
-    if (!ru::seh::IsPlausibleUserPtr(rtAddr)) {
-        return false;
-    }
-    __try {
-        outRtv0 = *reinterpret_cast<ID3D11RenderTargetView* const*>(rtAddr + kOffDx11RtRtv0);
-        return ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(outRtv0));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        outRtv0 = nullptr;
-        return false;
-    }
+    return ru::seh::IsPlausibleUserPtr(rtAddr) &&
+           ru::seh::SafeRead(rtAddr + kOffDx11RtRtv0, outRtv0) &&
+           ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(outRtv0));
 }
 
 bool QueryTexture2DFromViewSeh(ID3D11View* view, ID3D11Texture2D*& outTex2d) noexcept {

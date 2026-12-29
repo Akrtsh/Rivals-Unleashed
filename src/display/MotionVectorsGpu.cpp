@@ -1109,15 +1109,7 @@ bool ReadRawMeshParamsSeh(uintptr_t paramsAddr, DrawTier tier, RawMeshParamsPod&
 }
 
 bool ReadFloatArraySeh(uintptr_t srcAddr, float* dst, size_t floatCount) noexcept {
-    __try {
-        if (!ru::seh::IsPlausibleUserPtr(srcAddr) || dst == nullptr || floatCount == 0u) {
-            return false;
-        }
-        std::memcpy(dst, reinterpret_cast<const void*>(srcAddr), floatCount * sizeof(float));
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {
-        return false;
-    }
+    return ru::seh::SafeReadArray<float>(srcAddr, dst, floatCount, &g_mvMemFault);
 }
 
 bool ReadSubsetIndexAndVisibilitySeh(

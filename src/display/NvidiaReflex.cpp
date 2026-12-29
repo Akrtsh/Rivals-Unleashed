@@ -253,99 +253,45 @@ void ClearRenderFrameFifo() noexcept {
 }
 
 void* QueryNvApiFnSeh(PfnNvApiQueryInterface qi, uint32_t id) noexcept {
-    if (!qi) {
-        return nullptr;
-    }
-    __try {
-        return qi(id);
-    } __except (ru::seh::RecordFaultFilter(g_nvApiFault, GetExceptionCode())) {
-        return nullptr;
-    }
+    return qi ? ru::seh::TryCallResult<void*>(&g_nvApiFault, nullptr, [&]() { return qi(id); }) : nullptr;
 }
 
 int32_t CallNvApiNoArgSeh(int32_t(__cdecl* fn)()) noexcept {
-    if (!fn) {
-        return -1;
-    }
-    __try {
-        return fn();
-    } __except (ru::seh::RecordFaultFilter(g_nvApiFault, GetExceptionCode())) {
-        return -1;
-    }
+    return fn ? ru::seh::TryCallResult<int32_t>(&g_nvApiFault, -1, [&]() { return fn(); }) : -1;
 }
 
-int32_t CallSetSleepModeSeh(
-    PfnNvApiD3dSetSleepMode fn,
-    IUnknown* dev,
-    NvSetSleepModeParamsV1* params) noexcept {
-    if (!fn || !dev || !params) {
-        return -1;
-    }
-    __try {
-        return fn(dev, params);
-    } __except (ru::seh::RecordFaultFilter(g_nvApiFault, GetExceptionCode())) {
-        return -1;
-    }
+int32_t CallSetSleepModeSeh(PfnNvApiD3dSetSleepMode fn, IUnknown* dev, NvSetSleepModeParamsV1* params) noexcept {
+    return (fn && dev && params) ? ru::seh::TryCallResult<int32_t>(&g_nvApiFault, -1, [&]() { return fn(dev, params); }) : -1;
 }
 
 int32_t CallD3dSleepSeh(PfnNvApiD3dSleep fn, IUnknown* dev) noexcept {
-    if (!fn || !dev) {
-        return -1;
-    }
-    __try {
-        return fn(dev);
-    } __except (ru::seh::RecordFaultFilter(g_nvApiFault, GetExceptionCode())) {
-        return -1;
-    }
+    return (fn && dev) ? ru::seh::TryCallResult<int32_t>(&g_nvApiFault, -1, [&]() { return fn(dev); }) : -1;
 }
 
-int32_t CallSetLatencyMarkerSeh(
-    PfnNvApiD3dSetLatencyMarker fn,
-    IUnknown* dev,
-    NvLatencyMarkerParamsV1* params) noexcept {
-    if (!fn || !dev || !params) {
-        return -1;
-    }
-    __try {
-        return fn(dev, params);
-    } __except (ru::seh::RecordFaultFilter(g_nvApiFault, GetExceptionCode())) {
-        return -1;
-    }
+int32_t CallSetLatencyMarkerSeh(PfnNvApiD3dSetLatencyMarker fn, IUnknown* dev, NvLatencyMarkerParamsV1* params) noexcept {
+    return (fn && dev && params) ? ru::seh::TryCallResult<int32_t>(&g_nvApiFault, -1, [&]() { return fn(dev, params); }) : -1;
 }
 
 uint8_t ReadByteSeh(uintptr_t addr, uint8_t fallback) noexcept {
-    if (addr < 0x10000ULL) {
-        return fallback;
-    }
-    __try {
-        return *reinterpret_cast<const uint8_t*>(addr);
-    } __except (ru::seh::RecordFaultFilter(g_d3dDevFault, GetExceptionCode())) {
-        return fallback;
-    }
+    uint8_t val = fallback;
+    return ru::seh::SafeRead<uint8_t>(addr, val, &g_d3dDevFault) ? val : fallback;
 }
 
 ID3D11Device* QueryD3d11DeviceSeh(IUnknown* pDevice) noexcept {
     if (!pDevice) {
         return nullptr;
     }
-    __try {
+    return ru::seh::TryCallResult<ID3D11Device*>(&g_d3dDevFault, nullptr, [&]() -> ID3D11Device* {
         ID3D11Device* d3dDevice = nullptr;
-        if (FAILED(pDevice->QueryInterface(__uuidof(ID3D11Device), reinterpret_cast<void**>(&d3dDevice)))) {
-            return nullptr;
-        }
-        return d3dDevice;
-    } __except (ru::seh::RecordFaultFilter(g_d3dDevFault, GetExceptionCode())) {
-        return nullptr;
-    }
+        return SUCCEEDED(pDevice->QueryInterface(__uuidof(ID3D11Device), reinterpret_cast<void**>(&d3dDevice)))
+            ? d3dDevice
+            : nullptr;
+    });
 }
 
 void SafeReleaseDeviceSeh(ID3D11Device* dev) noexcept {
-    if (!dev) {
-        return;
-    }
-    __try {
-        dev->Release();
-    } __except (ru::seh::RecordFaultFilter(g_d3dDevFault, GetExceptionCode())) {
+    if (dev) {
+        (void)ru::seh::TryCall(&g_d3dDevFault, [&]() { dev->Release(); });
     }
 }
 

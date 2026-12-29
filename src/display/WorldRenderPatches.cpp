@@ -374,18 +374,13 @@ std::atomic<uint32_t>  g_lastSkyEnvmapRedSig{0u};
 std::atomic<bool>      g_vemSkyDirtyFixLogged{false};
 
 uint8_t ReadWorldRendererRoDepthFlagSeh(uintptr_t worldRendererAddr) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(worldRendererAddr)) {
-        return 0u;
-    }
-    __try {
-        const uintptr_t wrsAddr = *reinterpret_cast<const uintptr_t*>(worldRendererAddr + kOffWorldRendererSettings);
-        if (!ru::seh::IsPlausibleUserPtr(wrsAddr)) {
-            return 0u;
-        }
-        return *reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsReadOnlyDepthEnable);
-    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
-        return 0u;
-    }
+    uintptr_t wrsAddr = 0u;
+    uint8_t flag = 0u;
+    return (ru::seh::IsPlausibleUserPtr(worldRendererAddr) &&
+            ru::seh::SafeRead(worldRendererAddr + kOffWorldRendererSettings, wrsAddr, &g_patchMemFault) &&
+            ru::seh::SafeRead(wrsAddr + kOffWrsReadOnlyDepthEnable, flag, &g_patchMemFault))
+        ? flag
+        : 0u;
 }
 
 void OnPrepareViewDecalVolRoDepthMid(SafetyHookContext& ctx) {

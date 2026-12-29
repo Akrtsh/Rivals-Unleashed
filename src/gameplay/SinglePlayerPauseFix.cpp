@@ -421,32 +421,17 @@ ru::seh::FaultSite g_engineStateFault{"SinglePlayerPauseFix::EngineState"};
 
 bool ReadPtrSeh(uintptr_t addr, uintptr_t& outVal) noexcept {
     outVal = 0;
-    if (!ru::seh::IsPlausibleUserPtr(addr)) {
-        return false;
-    }
-    __try {
-        outVal = *reinterpret_cast<const uintptr_t*>(addr);
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
-        outVal = 0;
-        return false;
-    }
+    return ru::seh::SafeRead<uintptr_t>(addr, outVal, &g_engineStateFault);
 }
 
 bool ReadMainPausedSeh(void* mainPtr, bool& outPaused) noexcept {
     outPaused = false;
-    const auto addr = reinterpret_cast<uintptr_t>(mainPtr);
-    if (!ru::seh::IsPlausibleUserPtr(addr)) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(mainPtr))) {
         return false;
     }
-    __try {
-        auto fn = reinterpret_cast<FnMainIsPaused>(kAddrMainIsPaused);
-        outPaused = fn(mainPtr);
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
-        outPaused = false;
-        return false;
-    }
+    return ru::seh::TryCall(&g_engineStateFault, [&]() {
+        outPaused = reinterpret_cast<FnMainIsPaused>(kAddrMainIsPaused)(mainPtr);
+    });
 }
 
 // ============================================================================
@@ -722,15 +707,8 @@ bool ReadGameTimeSettingsTimeScaleSeh(uintptr_t& outGtsAddr, float& outScale) no
 }
 
 bool WriteGameTimeSettingsTimeScaleSeh(uintptr_t gtsAddr, float scale) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(gtsAddr)) {
-        return false;
-    }
-    __try {
-        *reinterpret_cast<float*>(gtsAddr + kOffGtsTimeScale) = scale;
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
-        return false;
-    }
+    return ru::seh::IsPlausibleUserPtr(gtsAddr) &&
+           ru::seh::SafeWrite<float>(gtsAddr + kOffGtsTimeScale, scale, &g_engineStateFault);
 }
 
 void RestoreSavedTimeScaleIfActive() noexcept {
@@ -1041,37 +1019,16 @@ bool StepOrPopDelayEntrySeh(
 }
 
 bool PrepareDelayOutEventSeh(uintptr_t eventAddr) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(eventAddr)) {
-        return false;
-    }
-    __try {
-        *reinterpret_cast<uint32_t*>(eventAddr + kOffEventId) = kEventDelayOut;
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
-        return false;
-    }
+    return ru::seh::IsPlausibleUserPtr(eventAddr) &&
+           ru::seh::SafeWrite<uint32_t>(eventAddr + kOffEventId, kEventDelayOut, &g_engineStateFault);
 }
 
 bool ReadEventDtorSeh(uintptr_t eventAddr, FnEventScalarDtor& outDtor) noexcept {
-    outDtor = nullptr;
-    if (!ru::seh::IsPlausibleUserPtr(eventAddr)) {
-        return false;
-    }
-    __try {
-        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(eventAddr);
-        if (!ru::seh::IsPlausibleUserPtr(vt)) {
-            return false;
-        }
-        const uintptr_t fnAddr = *reinterpret_cast<const uintptr_t*>(vt + 0x20ULL);
-        if (!ru::seh::IsPlausibleUserPtr(fnAddr)) {
-            return false;
-        }
-        outDtor = reinterpret_cast<FnEventScalarDtor>(fnAddr);
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
-        outDtor = nullptr;
-        return false;
-    }
+    uintptr_t fnAddr = 0u;
+    outDtor = ru::seh::SafeReadVtableSlot(eventAddr, 0x20ULL, fnAddr, &g_engineStateFault)
+        ? reinterpret_cast<FnEventScalarDtor>(fnAddr)
+        : nullptr;
+    return outDtor != nullptr;
 }
 
 void PumpDelayEntities(float dt) {
@@ -1398,18 +1355,8 @@ void PumpStopWatchEntities(float dt) {
 
 // 3.6 Purely-UI / Map-Route Singleton Updaters (3 Pass 1 + 5 UI Pass 2 updaters)
 bool VerifySingletonUpdaterSeh(uintptr_t updaterAddr, uintptr_t expectedFnAddr) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(updaterAddr)) {
-        return false;
-    }
-    __try {
-        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(updaterAddr);
-        if (!ru::seh::IsPlausibleUserPtr(vt)) {
-            return false;
-        }
-        return *reinterpret_cast<const uintptr_t*>(vt + 0x10ULL) == expectedFnAddr;
-    } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
-        return false;
-    }
+    uintptr_t fnAddr = 0u;
+    return ru::seh::SafeReadVtableSlot(updaterAddr, 0x10ULL, fnAddr, &g_engineStateFault) && fnAddr == expectedFnAddr;
 }
 
 void PumpSingletonUpdater(uintptr_t globalPtrAddr, uintptr_t expectedFnAddr, fb::UpdatePass updatePass, float dt) {

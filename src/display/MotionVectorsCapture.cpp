@@ -230,15 +230,6 @@ bool ReadDispatchPassHeaderSeh(
     }
 }
 
-bool ReadDispatchDrawListPtrSeh(uintptr_t dlArr, uint32_t k, uintptr_t& outDl) noexcept {
-    __try {
-        outDl = *reinterpret_cast<const uintptr_t*>(dlArr + static_cast<size_t>(k) * 8u);
-        return outDl != 0u;
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {
-        return false;
-    }
-}
-
 void __fastcall Hooked_ShaderRendererBuildDispatch(
     void*    self,
     void*    outHandle,
@@ -268,7 +259,7 @@ void __fastcall Hooked_ShaderRendererBuildDispatch(
             auto& vec = entry.lists;
             for (uint32_t k = 0u; k < dlCount; ++k) {
                 uintptr_t dl = 0u;
-                if (ReadDispatchDrawListPtrSeh(dlArr, k, dl)) {
+                if (ru::seh::SafeRead<uintptr_t>(dlArr + static_cast<size_t>(k) * 8u, dl, &g_mvMemFault) && dl != 0u) {
                     if (std::find(vec.begin(), vec.end(), dl) == vec.end()) {
                         vec.push_back(dl);
                     }
@@ -554,15 +545,6 @@ bool ReadBatcherHeaderSeh(
     }
 }
 
-bool ReadBatcherEntryIdxSeh(uintptr_t keysBeg, size_t i, uint32_t& outEntryIdx) noexcept {
-    __try {
-        outEntryIdx = *reinterpret_cast<const uint32_t*>(keysBeg + i * 12u + 4u);
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {
-        return false;
-    }
-}
-
 void CaptureMeshBatcherEntries(
     void*     batcher,
     void*     drawList,
@@ -585,7 +567,7 @@ void CaptureMeshBatcherEntries(
     }
     for (size_t i = 0u; i < keyCount; ++i) {
         uint32_t entryIdx = 0u;
-        if (!ReadBatcherEntryIdxSeh(keysBeg, i, entryIdx)) {
+        if (!ru::seh::SafeRead<uint32_t>(keysBeg + i * 12u + 4u, entryIdx, &g_mvMemFault)) {
             continue;
         }
         const uintptr_t paramsAddr = entriesBase + static_cast<size_t>(entryIdx) * entryStride;
@@ -629,18 +611,6 @@ void __fastcall Hooked_MeshBatcherFlushSkinned(void* self, void* drawList) {
         *g_hookFlushSkinned);
 }
 
-bool ReadDrawListStackDepthSeh(uintptr_t drawListAddr, uint32_t& outDepth) noexcept {
-    __try {
-        if (!ru::seh::IsPlausibleUserPtr(drawListAddr)) {
-            return false;
-        }
-        outDepth = *reinterpret_cast<const uint32_t*>(drawListAddr + 0x78ULL);
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {
-        return false;
-    }
-}
-
 bool ReadProcAnimBindInputsSeh(
     uintptr_t drawListAddr,
     uintptr_t params1Addr,
@@ -648,19 +618,9 @@ bool ReadProcAnimBindInputsSeh(
     uint32_t& outDepth,
     float     outParams[4],
     float     outDir[4]) noexcept {
-    __try {
-        if (!ru::seh::IsPlausibleUserPtr(drawListAddr) ||
-            !ru::seh::IsPlausibleUserPtr(params1Addr) ||
-            !ru::seh::IsPlausibleUserPtr(dirAddr)) {
-            return false;
-        }
-        outDepth = *reinterpret_cast<const uint32_t*>(drawListAddr + 0x78ULL);
-        std::memcpy(outParams, reinterpret_cast<const void*>(params1Addr), 16u);
-        std::memcpy(outDir, reinterpret_cast<const void*>(dirAddr), 16u);
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {
-        return false;
-    }
+    return ru::seh::SafeRead<uint32_t>(drawListAddr + 0x78ULL, outDepth, &g_mvMemFault) &&
+           ru::seh::SafeReadArray<float>(params1Addr, outParams, 4u, &g_mvMemFault) &&
+           ru::seh::SafeReadArray<float>(dirAddr, outDir, 4u, &g_mvMemFault);
 }
 
 uint8_t MapProcAnimTypeToMode(uint64_t animType) noexcept {
@@ -722,7 +682,7 @@ const ActiveProcAnim* GetActiveProcAnimForDrawList(ThreadCaptureState* state, ui
         return nullptr;
     }
     uint32_t curDepth = 0u;
-    if (!ReadDrawListStackDepthSeh(drawListAddr, curDepth) || curDepth < state->activeProcAnim.stackDepth) {
+    if (!ru::seh::SafeRead<uint32_t>(drawListAddr + 0x78ULL, curDepth, &g_mvMemFault) || curDepth < state->activeProcAnim.stackDepth) {
         state->activeProcAnim.mode = 0u;
         return nullptr;
     }
@@ -768,18 +728,6 @@ void __fastcall Hooked_DrawSkinnedMesh(void* params, void* drawList) {
     g_hookDrawSkinned->call<void>(params, drawList);
 }
 
-bool ReadEntityFromCullInfoSeh(uintptr_t entityInfoAddr, uintptr_t& outEntityPtr) noexcept {
-    __try {
-        if (!ru::seh::IsPlausibleUserPtr(entityInfoAddr)) {
-            return false;
-        }
-        outEntityPtr = *reinterpret_cast<const uintptr_t*>(entityInfoAddr);
-        return ru::seh::IsPlausibleUserPtr(outEntityPtr);
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {
-        return false;
-    }
-}
-
 void* __fastcall Hooked_AllocRenderPrimitive(
     void*       builder,
     const void* entityInfo,
@@ -789,7 +737,8 @@ void* __fastcall Hooked_AllocRenderPrimitive(
     void* const prim = g_hookAllocPrimitive->call<void*>(builder, entityInfo, sizeBytes, flags);
     if (prim != nullptr && entityInfo != nullptr && IsMotionVectorsActive()) {
         uintptr_t entPtr = 0u;
-        if (ReadEntityFromCullInfoSeh(reinterpret_cast<uintptr_t>(entityInfo), entPtr)) {
+        if (ru::seh::SafeRead<uintptr_t>(reinterpret_cast<uintptr_t>(entityInfo), entPtr, &g_mvMemFault) &&
+            ru::seh::IsPlausibleUserPtr(entPtr)) {
             g_primTable.Insert(reinterpret_cast<uintptr_t>(prim), entPtr);
         }
     }
@@ -831,13 +780,6 @@ bool ReadVehicleSnapSeh(
     } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {
         return false;
     }
-}
-
-void ReadVehiclePostLodPtrsSeh(uintptr_t snapAddr, uintptr_t& outXfPtr, uintptr_t& outPtPtr) noexcept {
-    __try {
-        outXfPtr = *reinterpret_cast<const uintptr_t*>(snapAddr + 0x70ULL + kOffMeshParamsWorldTransform);
-        outPtPtr = *reinterpret_cast<const uintptr_t*>(snapAddr + 0x70ULL + kOffMeshParamsPartTransforms);
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {}
 }
 
 void InsertVehiclePoolEntry(const VehicleRenderContext& vc, uintptr_t xfPtr, uintptr_t ptPtr) noexcept {
@@ -886,7 +828,8 @@ void __fastcall Hooked_VehicleSubmitMesh(
         const uintptr_t snapAddr = reinterpret_cast<uintptr_t>(snap);
         uintptr_t postXf = 0u;
         uintptr_t postPt = 0u;
-        ReadVehiclePostLodPtrsSeh(snapAddr, postXf, postPt);
+        (void)ru::seh::SafeRead<uintptr_t>(snapAddr + 0x70ULL + kOffMeshParamsWorldTransform, postXf, &g_mvMemFault);
+        (void)ru::seh::SafeRead<uintptr_t>(snapAddr + 0x70ULL + kOffMeshParamsPartTransforms, postPt, &g_mvMemFault);
         if (postXf == 0u) postXf = xfPtr;
         if (postPt == 0u) postPt = ptPtr;
         if ((postXf != 0u || postPt != 0u) && (postXf != xfPtr || postPt != ptPtr)) {
@@ -896,23 +839,13 @@ void __fastcall Hooked_VehicleSubmitMesh(
 }
 
 uint32_t ReadCullCountSeh(uintptr_t cullOutAddr) noexcept {
-    __try {
-        if (!ru::seh::IsPlausibleUserPtr(cullOutAddr)) {
-            return 0u;
-        }
-        return *reinterpret_cast<const uint32_t*>(cullOutAddr + 0x34ULL);
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {
-        return 0u;
-    }
+    uint32_t count = 0u;
+    return ru::seh::SafeRead<uint32_t>(cullOutAddr + 0x34ULL, count, &g_mvMemFault) ? count : 0u;
 }
 
 bool ReadCullChunksBaseSeh(uintptr_t cullOutAddr, uintptr_t& outChunksBase) noexcept {
-    __try {
-        outChunksBase = *reinterpret_cast<const uintptr_t*>(cullOutAddr + 0x38ULL);
-        return ru::seh::IsPlausibleUserPtr(outChunksBase);
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {
-        return false;
-    }
+    return ru::seh::SafeRead<uintptr_t>(cullOutAddr + 0x38ULL, outChunksBase, &g_mvMemFault) &&
+           ru::seh::IsPlausibleUserPtr(outChunksBase);
 }
 
 bool ReadVegPrimitivePodSeh(
@@ -990,22 +923,14 @@ void __fastcall Hooked_VegetationBuildPrimitives(
     ReleaseSRWLockExclusive(&g_dynPtrTable->lock);
 }
 
-void ReadVegWindTimeSeh(uintptr_t sysAddr) noexcept {
-    __try {
-        if (ru::seh::IsPlausibleUserPtr(sysAddr)) {
-            const float wt = *reinterpret_cast<const float*>(sysAddr + 0x420ULL);
-            if (std::isfinite(wt)) {
-                g_vegWindTime.store(wt, std::memory_order_release);
-            }
-        }
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {}
-}
-
 void __fastcall Hooked_VegetationSystemUpdate(void* self, void* outJobHandle, float dt) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     g_hookVegSystemUpdate->call<void>(self, outJobHandle, dt);
     if (IsMotionVectorsActive() && self != nullptr) {
-        ReadVegWindTimeSeh(reinterpret_cast<uintptr_t>(self));
+        float wt = 0.0f;
+        if (ru::seh::SafeRead<float>(reinterpret_cast<uintptr_t>(self) + 0x420ULL, wt, &g_mvMemFault) && std::isfinite(wt)) {
+            g_vegWindTime.store(wt, std::memory_order_release);
+        }
     }
 }
 
@@ -1096,40 +1021,24 @@ void __fastcall Hooked_VehicleWeaponProjBuild(void* self, uint32_t count, void* 
     RecordCulledRangeEntities(self, count, reinterpret_cast<uintptr_t>(cullOut), n0, 0xE0ULL, 0u);
 }
 
-bool ReadDebrisHeaderSeh(uintptr_t outAddr, uintptr_t& outEntries, uint32_t& outCount) noexcept {
-    __try {
-        outEntries = *reinterpret_cast<const uintptr_t*>(outAddr + 0x08ULL);
-        outCount   = *reinterpret_cast<const uint32_t*>(outAddr + 0x10ULL);
-        return ru::seh::IsPlausibleUserPtr(outEntries) && outCount > 0u && outCount <= 4096u;
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {
-        return false;
-    }
-}
-
-bool ReadDebrisPartPtrSeh(uintptr_t entries, uint32_t i, uintptr_t& outPtPtr) noexcept {
-    __try {
-        outPtPtr = *reinterpret_cast<const uintptr_t*>(entries + static_cast<size_t>(i) * 0x70ULL + 0x60ULL);
-        return outPtPtr != 0u;
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {
-        return false;
-    }
-}
-
 void __fastcall Hooked_DebrisWprBuild(void* self, void* rootViewState) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     g_hookDebrisBuild->call<void>(self, rootViewState);
     if (!IsMotionVectorsActive() || rootViewState == nullptr) {
         return;
     }
+    const auto outAddr = reinterpret_cast<uintptr_t>(rootViewState);
     uintptr_t entries = 0u;
     uint32_t  count   = 0u;
-    if (!ReadDebrisHeaderSeh(reinterpret_cast<uintptr_t>(rootViewState), entries, count)) {
+    if (!ru::seh::SafeRead<uintptr_t>(outAddr + 0x08ULL, entries, &g_mvMemFault) ||
+        !ru::seh::SafeRead<uint32_t>(outAddr + 0x10ULL, count, &g_mvMemFault) ||
+        !ru::seh::IsPlausibleUserPtr(entries) || count == 0u || count > 4096u) {
         return;
     }
     AcquireSRWLockExclusive(&g_dynPtrTable->lock);
     for (uint32_t i = 0u; i < count; ++i) {
         uintptr_t ptPtr = 0u;
-        if (ReadDebrisPartPtrSeh(entries, i, ptPtr)) {
+        if (ru::seh::SafeRead<uintptr_t>(entries + static_cast<size_t>(i) * 0x70ULL + 0x60ULL, ptPtr, &g_mvMemFault) && ptPtr != 0u) {
             const uint32_t idx = static_cast<uint32_t>(g_dynPtrTable->keyPool.size());
             g_dynPtrTable->keyPool.push_back(HashCombine64(reinterpret_cast<uintptr_t>(self), i));
             g_dynPtrTable->InsertIndexLocked(ptPtr, kDynPtrKindDebris, idx);
@@ -1175,18 +1084,6 @@ bool ReadBuildAnimBonesResultSeh(
     }
 }
 
-void ZeroOriginOffsetSeh(uintptr_t originOffsetAddr) noexcept {
-    __try {
-        if (ru::seh::IsPlausibleUserPtr(originOffsetAddr)) {
-            float* off = reinterpret_cast<float*>(originOffsetAddr);
-            off[0] = 0.0f;
-            off[1] = 0.0f;
-            off[2] = 0.0f;
-            off[3] = 0.0f;
-        }
-    } __except (ru::seh::RecordFaultFilter(g_mvMemFault, GetExceptionCode())) {}
-}
-
 void __fastcall Hooked_BuildAnimatableBoneTransforms(
     void*    params,
     void*    builder,
@@ -1199,7 +1096,8 @@ void __fastcall Hooked_BuildAnimatableBoneTransforms(
     // buildAnimatableBoneTransforms only writes outOriginOffset when poseProvider returns
     // a bone array; zero it beforehand so uninitialized arena memory is never read as an offset.
     if (outOriginOffset != nullptr && IsMotionVectorsActive()) {
-        ZeroOriginOffsetSeh(reinterpret_cast<uintptr_t>(outOriginOffset));
+        constexpr float kZero4[4]{};
+        (void)ru::seh::SafeWrite(reinterpret_cast<uintptr_t>(outOriginOffset), kZero4, &g_mvMemFault);
     }
     g_hookBuildAnimBones->call<void>(
         params, builder, worldTransform, poseProvider, bindPoseArr, defaultBoneCnt, outOriginOffset);

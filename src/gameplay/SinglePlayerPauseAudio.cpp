@@ -189,16 +189,7 @@ uint8_t ReadVolatileU8(uintptr_t addr) noexcept {
 
 bool ReadPtrSeh(uintptr_t addr, uintptr_t& outVal) noexcept {
     outVal = 0;
-    if (!ru::seh::IsPlausibleUserPtr(addr)) {
-        return false;
-    }
-    __try {
-        outVal = *reinterpret_cast<const uintptr_t*>(addr);
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_audioPauseFault, GetExceptionCode())) {
-        outVal = 0;
-        return false;
-    }
+    return ru::seh::SafeRead<uintptr_t>(addr, outVal, &g_audioPauseFault);
 }
 
 // ============================================================================

@@ -377,27 +377,19 @@ uint8_t* TryGetGlobalPostProcessSettingsSeh() noexcept {
 }
 
 uint8_t* TryGetWorldRenderSettingsSeh() noexcept {
-    __try {
-        const uintptr_t wrs = *reinterpret_cast<const uintptr_t*>(kGlobalWorldRenderSettings);
-        if (!ru::seh::IsPlausibleUserPtr(wrs)) {
-            return nullptr;
-        }
-        return reinterpret_cast<uint8_t*>(wrs);
-    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
-        return nullptr;
-    }
+    uintptr_t wrs = 0u;
+    return (ru::seh::SafeRead<uintptr_t>(kGlobalWorldRenderSettings, wrs, &g_postProcessFault) &&
+            ru::seh::IsPlausibleUserPtr(wrs))
+        ? reinterpret_cast<uint8_t*>(wrs)
+        : nullptr;
 }
 
 uint8_t* TryGetVisualEnvironmentManagerSeh() noexcept {
-    __try {
-        const uintptr_t vem = *reinterpret_cast<const uintptr_t*>(kGlobalVemPtr);
-        if (!ru::seh::IsPlausibleUserPtr(vem)) {
-            return nullptr;
-        }
-        return reinterpret_cast<uint8_t*>(vem);
-    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
-        return nullptr;
-    }
+    uintptr_t vem = 0u;
+    return (ru::seh::SafeRead<uintptr_t>(kGlobalVemPtr, vem, &g_postProcessFault) &&
+            ru::seh::IsPlausibleUserPtr(vem))
+        ? reinterpret_cast<uint8_t*>(vem)
+        : nullptr;
 }
 
 bool TryApplyGlobalSpriteDofPerfFixSeh(

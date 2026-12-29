@@ -86,41 +86,25 @@ unsigned int g_loggedUserMaxFps = 0u;
 std::atomic<uint32_t> g_activeWaitCalls{0u};
 ru::seh::FaultSite g_driverApiFault{"AntiLag2::DriverApi"};
 
-HRESULT CallAmdDxExtCreate11Seh(
-    PfnAmdDxExtCreate11 fn,
-    IAmdDxExtAntiLagApi*& outApi) noexcept {
-    __try {
-        const uint64_t magic = kAntiLag2ExtMagic;
-        std::memcpy(&outApi, &magic, sizeof(magic));
-        return fn(nullptr, reinterpret_cast<IAmdDxExtInterface**>(&outApi));
-    } __except (ru::seh::RecordFaultFilter(g_driverApiFault, GetExceptionCode())) {
+HRESULT CallAmdDxExtCreate11Seh(PfnAmdDxExtCreate11 fn, IAmdDxExtAntiLagApi*& outApi) noexcept {
+    HRESULT hr = E_FAIL;
+    if (!ru::seh::TryCall(&g_driverApiFault, [&]() {
+            const uint64_t magic = kAntiLag2ExtMagic;
+            std::memcpy(&outApi, &magic, sizeof(magic));
+            hr = fn(nullptr, reinterpret_cast<IAmdDxExtInterface**>(&outApi));
+        })) {
         outApi = nullptr;
         return E_FAIL;
     }
+    return hr;
 }
 
-HRESULT CallUpdateAntiLagStateSeh(
-    IAmdDxExtAntiLagApi* api,
-    AntiLag2ApiDataV1* data) noexcept {
-    if (!api) {
-        return E_POINTER;
-    }
-    __try {
-        return api->UpdateAntiLagStateDx11(data);
-    } __except (ru::seh::RecordFaultFilter(g_driverApiFault, GetExceptionCode())) {
-        return E_FAIL;
-    }
+HRESULT CallUpdateAntiLagStateSeh(IAmdDxExtAntiLagApi* api, AntiLag2ApiDataV1* data) noexcept {
+    return api ? ru::seh::TryCallResult<HRESULT>(&g_driverApiFault, E_FAIL, [&]() { return api->UpdateAntiLagStateDx11(data); }) : E_POINTER;
 }
 
 ULONG CallReleaseAntiLagSeh(IAmdDxExtAntiLagApi* api) noexcept {
-    if (!api) {
-        return 0u;
-    }
-    __try {
-        return api->Release();
-    } __except (ru::seh::RecordFaultFilter(g_driverApiFault, GetExceptionCode())) {
-        return 0u;
-    }
+    return api ? ru::seh::TryCallResult<ULONG>(&g_driverApiFault, 0u, [&]() { return api->Release(); }) : 0u;
 }
 
 unsigned int ResolveAntiLag2MaxFps(const Config& cfg) noexcept {
