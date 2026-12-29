@@ -150,7 +150,9 @@ target_link_libraries(ru_rhi PUBLIC
 # Layer 2b: Frostbite engine hooks, bootstrap, settings, and blueprint patching
 add_library(ru_frostbite STATIC
     src/frostbite/Bootstrap.cpp
+    src/frostbite/DecoupledLoadingOpt.cpp
     src/frostbite/EngineLoadingOpt.cpp
+    src/frostbite/LoadingIoOpt.cpp
     src/frostbite/EnginePatches.cpp
     src/frostbite/EngineSettings.cpp
     src/frostbite/Math.cpp
