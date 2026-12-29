@@ -2128,7 +2128,7 @@ void RenderStageBForView(
                         }
                     }
                 }
-                const bool hasCurrDeform = !frozenMbReadOnly && d.deformEnable && (d.deformSrv1 != nullptr);
+                const bool hasCurrDeform = d.deformEnable && (d.deformSrv1 != nullptr);
                 ccb.usePartTransforms = (d.usePartTransforms && d.partCount > 0u) ? d.partCount : 0u;
                 ccb.deformScale[0]    = d.deformScale[0];
                 ccb.deformScale[1]    = d.deformScale[1];
@@ -2168,11 +2168,11 @@ void RenderStageBForView(
                 }
 
                 ID3D11ShaderResourceView* prevDeformBindSrv = nullptr;
-                if (firstSeen && hasCurrDeform) {
+                if ((frozenMbReadOnly || firstSeen) && hasCurrDeform) {
                     std::memcpy(ccb.prevDeformScale, ccb.deformScale, sizeof(ccb.prevDeformScale));
                     std::memcpy(ccb.prevDeformOffset, ccb.deformOffset, sizeof(ccb.prevDeformOffset));
                     prevDeformBindSrv = d.deformSrv1;
-                } else if (!firstSeen && entry.hasPrevDeform) {
+                } else if (!frozenMbReadOnly && !firstSeen && entry.hasPrevDeform) {
                     std::memcpy(ccb.prevDeformScale, entry.prevDeformScale, sizeof(ccb.prevDeformScale));
                     std::memcpy(ccb.prevDeformOffset, entry.prevDeformOffset, sizeof(ccb.prevDeformOffset));
                     ccb.prevDeformScale[3] = 1.0f;
