@@ -560,7 +560,14 @@ void ReleaseRadialBlurViewScratch(RadialBlurViewScratch& s) noexcept {
     s.format = DXGI_FORMAT_UNKNOWN;
 }
 
+std::atomic<bool> g_radialBlurShuttingDown{false};
+
 void ReleaseAllRadialBlurScratch() noexcept {
+    g_radialBlurShuttingDown.store(true, std::memory_order_release);
+    if (!ru::hooks::DrainActiveCalls(g_activePatchCalls, 200u)) {
+        log::Warn("WorldRenderPatches: active hook calls did not drain within 200 ms; skipping radial blur scratch release.");
+        return;
+    }
     ru::SrwExclusiveLock lock(g_radialBlurScratch->lock);
     for (uint32_t i = 0u; i < kMaxWorldRendererViews; ++i) {
         ReleaseRadialBlurViewScratch(g_radialBlurScratch->views[i]);
@@ -682,7 +689,17 @@ bool ReadRadialBlurInvokeParamsSeh(
     }
 }
 
-void* PrepareHdr0CopyForRadialBlurSeh(const RadialBlurInvokeParams& p) noexcept {
+struct PreparedRadialBlurHdr {
+    void*                     dx11Tex  = nullptr;
+    ID3D11Texture2D*          heldTex  = nullptr;
+    ID3D11ShaderResourceView* heldSrv  = nullptr;
+};
+
+PreparedRadialBlurHdr PrepareHdr0CopyForRadialBlurSeh(const RadialBlurInvokeParams& p) noexcept {
+    PreparedRadialBlurHdr result{};
+    if (g_radialBlurShuttingDown.load(std::memory_order_acquire)) {
+        return result;
+    }
     ID3D11Texture2D* srcD3dTex = nullptr;
     ID3D11ShaderResourceView* srcSrv = nullptr;
     ID3D11Texture2D* hdr1D3dTex = nullptr;
@@ -696,23 +713,23 @@ void* PrepareHdr0CopyForRadialBlurSeh(const RadialBlurInvokeParams& p) noexcept 
             hdr1Srv = *reinterpret_cast<ID3D11ShaderResourceView* const*>(p.hdr1TexAddr + kOffDx11TextureSrv);
         }
     } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
-        return nullptr;
+        return result;
     }
 
     if (srcD3dTex == nullptr || srcSrv == nullptr) {
-        return nullptr;
+        return result;
     }
 
     ID3D11Device* dev = nullptr;
     srcSrv->GetDevice(&dev);
     if (dev == nullptr) {
-        return nullptr;
+        return result;
     }
     ID3D11DeviceContext* d3dCtx = nullptr;
     dev->GetImmediateContext(&d3dCtx);
     if (d3dCtx == nullptr) {
         dev->Release();
-        return nullptr;
+        return result;
     }
 
     D3D11_TEXTURE2D_DESC srcDesc{};
@@ -738,58 +755,64 @@ void* PrepareHdr0CopyForRadialBlurSeh(const RadialBlurInvokeParams& p) noexcept 
 
     if (outDx11Tex == nullptr) {
         AcquireSRWLockExclusive(&g_radialBlurScratch->lock);
-        RadialBlurViewScratch& s = g_radialBlurScratch->views[p.viewIdx];
-        if (s.dev != dev ||
-            s.width != srcDesc.Width ||
-            s.height != srcDesc.Height ||
-            s.format != srcDesc.Format ||
-            s.tex == nullptr ||
-            s.srv == nullptr) {
-            ReleaseRadialBlurViewScratch(s);
+        if (!g_radialBlurShuttingDown.load(std::memory_order_acquire)) {
+            RadialBlurViewScratch& s = g_radialBlurScratch->views[p.viewIdx];
+            if (s.dev != dev ||
+                s.width != srcDesc.Width ||
+                s.height != srcDesc.Height ||
+                s.format != srcDesc.Format ||
+                s.tex == nullptr ||
+                s.srv == nullptr) {
+                ReleaseRadialBlurViewScratch(s);
 
-            D3D11_TEXTURE2D_DESC scratchDesc = srcDesc;
-            scratchDesc.Usage = D3D11_USAGE_DEFAULT;
-            scratchDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            scratchDesc.CPUAccessFlags = 0u;
-            scratchDesc.MiscFlags = 0u;
+                D3D11_TEXTURE2D_DESC scratchDesc = srcDesc;
+                scratchDesc.Usage = D3D11_USAGE_DEFAULT;
+                scratchDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                scratchDesc.CPUAccessFlags = 0u;
+                scratchDesc.MiscFlags = 0u;
 
-            ID3D11Texture2D* newTex = nullptr;
-            ID3D11ShaderResourceView* newSrv = nullptr;
-            if (SUCCEEDED(dev->CreateTexture2D(&scratchDesc, nullptr, &newTex)) && newTex != nullptr) {
-                D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-                srcSrv->GetDesc(&srvDesc);
-                if (SUCCEEDED(dev->CreateShaderResourceView(newTex, &srvDesc, &newSrv)) && newSrv != nullptr) {
-                    dev->AddRef();
-                    s.dev = dev;
-                    s.tex = newTex;
-                    s.srv = newSrv;
-                    s.width = srcDesc.Width;
-                    s.height = srcDesc.Height;
-                    s.format = srcDesc.Format;
-                    s.parity ^= 1u;
-                } else {
-                    if (newSrv != nullptr) {
-                        newSrv->Release();
+                ID3D11Texture2D* newTex = nullptr;
+                ID3D11ShaderResourceView* newSrv = nullptr;
+                if (SUCCEEDED(dev->CreateTexture2D(&scratchDesc, nullptr, &newTex)) && newTex != nullptr) {
+                    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+                    srcSrv->GetDesc(&srvDesc);
+                    if (SUCCEEDED(dev->CreateShaderResourceView(newTex, &srvDesc, &newSrv)) && newSrv != nullptr) {
+                        dev->AddRef();
+                        s.dev = dev;
+                        s.tex = newTex;
+                        s.srv = newSrv;
+                        s.width = srcDesc.Width;
+                        s.height = srcDesc.Height;
+                        s.format = srcDesc.Format;
+                        s.parity ^= 1u;
+                    } else {
+                        if (newSrv != nullptr) {
+                            newSrv->Release();
+                        }
+                        newTex->Release();
                     }
-                    newTex->Release();
                 }
             }
-        }
 
-        if (s.tex != nullptr && s.srv != nullptr) {
-            auto* hdr = reinterpret_cast<uint8_t*>(s.shadowHeader[s.parity]);
-            bool copiedHdr = false;
-            __try {
-                std::memcpy(hdr, reinterpret_cast<const void*>(p.hdr0TexAddr), sizeof(s.shadowHeader[0]));
-                copiedHdr = true;
-            } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
-                copiedHdr = false;
-            }
-            if (copiedHdr) {
-                *reinterpret_cast<ID3D11Texture2D**>(hdr + kOffDx11TextureD3dTex) = s.tex;
-                *reinterpret_cast<ID3D11ShaderResourceView**>(hdr + kOffDx11TextureSrv) = s.srv;
-                dstD3dTex = s.tex;
-                outDx11Tex = hdr;
+            if (s.tex != nullptr && s.srv != nullptr) {
+                auto* hdr = reinterpret_cast<uint8_t*>(s.shadowHeader[s.parity]);
+                bool copiedHdr = false;
+                __try {
+                    std::memcpy(hdr, reinterpret_cast<const void*>(p.hdr0TexAddr), sizeof(s.shadowHeader[0]));
+                    copiedHdr = true;
+                } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+                    copiedHdr = false;
+                }
+                if (copiedHdr) {
+                    *reinterpret_cast<ID3D11Texture2D**>(hdr + kOffDx11TextureD3dTex) = s.tex;
+                    *reinterpret_cast<ID3D11ShaderResourceView**>(hdr + kOffDx11TextureSrv) = s.srv;
+                    s.tex->AddRef();
+                    s.srv->AddRef();
+                    result.heldTex = s.tex;
+                    result.heldSrv = s.srv;
+                    dstD3dTex = s.tex;
+                    outDx11Tex = hdr;
+                }
             }
         }
         ReleaseSRWLockExclusive(&g_radialBlurScratch->lock);
@@ -798,13 +821,21 @@ void* PrepareHdr0CopyForRadialBlurSeh(const RadialBlurInvokeParams& p) noexcept 
     if (dstD3dTex != nullptr && outDx11Tex != nullptr) {
         // Unbind OM target briefly around CopyResource from active HDR 0 RTV.
         CopyResourceWithOmUnbind<1u>(d3dCtx, dstD3dTex, srcD3dTex);
+        result.dx11Tex = outDx11Tex;
     } else {
-        outDx11Tex = nullptr;
+        if (result.heldSrv != nullptr) {
+            result.heldSrv->Release();
+            result.heldSrv = nullptr;
+        }
+        if (result.heldTex != nullptr) {
+            result.heldTex->Release();
+            result.heldTex = nullptr;
+        }
     }
 
     d3dCtx->Release();
     dev->Release();
-    return outDx11Tex;
+    return result;
 }
 
 void OnDrawRootViewPreTransparentMid(SafetyHookContext& ctx) {
@@ -816,21 +847,28 @@ void OnDrawRootViewPreTransparentMid(SafetyHookContext& ctx) {
         reinterpret_cast<void*>(ctx.r12));
 
     RadialBlurInvokeParams params{};
-    if (ReadRadialBlurInvokeParamsSeh(
+    if (!g_radialBlurShuttingDown.load(std::memory_order_acquire) &&
+        ReadRadialBlurInvokeParamsSeh(
             static_cast<uintptr_t>(ctx.r15),
             static_cast<uintptr_t>(ctx.rsi),
             static_cast<uintptr_t>(ctx.r14),
             params) &&
         params.shouldRun) {
-        void* const hdrCopyDx11Tex = PrepareHdr0CopyForRadialBlurSeh(params);
-        if (hdrCopyDx11Tex != nullptr) {
+        PreparedRadialBlurHdr prepared = PrepareHdr0CopyForRadialBlurSeh(params);
+        if (prepared.dx11Tex != nullptr) {
             reinterpret_cast<FnDrawRadialMotionBlur>(kAddrDrawRadialMotionBlur)(
                 reinterpret_cast<void*>(params.rfAddr),
                 reinterpret_cast<void*>(params.renderCtxAddr),
                 params.viewIdx,
                 params.renderView,
-                hdrCopyDx11Tex,
+                prepared.dx11Tex,
                 params.ppsTex);
+        }
+        if (prepared.heldSrv != nullptr) {
+            prepared.heldSrv->Release();
+        }
+        if (prepared.heldTex != nullptr) {
+            prepared.heldTex->Release();
         }
     }
 

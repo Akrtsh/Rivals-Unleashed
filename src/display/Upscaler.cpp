@@ -9,6 +9,7 @@
 
 #include "core/Callbacks.h"
 #include "core/Config.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -413,6 +414,7 @@ struct UpscalerState {
 ru::NoDestruct<UpscalerState> g_upscaler{};
 std::atomic<bool>             g_installed{ false };
 std::atomic<bool>             g_shuttingDown{ false };
+std::atomic<uint32_t>         g_activeDispatchCalls{ 0u };
 
 void ReleaseDebugTemporalSrvsLocked(UpscalerDebugCache& d) noexcept {
     SafeRelease(d.currHdrSrv);
@@ -752,6 +754,7 @@ void OnBeginRootView(
 bool TryRunTemporalUpscale(
     const UpscalerFinalPostInput& input,
     UpscalerFinalPostOutput& output) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDispatchCalls);
     output = UpscalerFinalPostOutput{};
     const bool hasDepth = (input.rawDepthSrv != nullptr || input.linearDepthSrv != nullptr);
     if (g_shuttingDown.load(std::memory_order_acquire) ||
@@ -844,6 +847,11 @@ void ShutdownUpscaler() noexcept {
     RegisterUpscalerDelegate(nullptr);
     ClearUpscalerJitterPeriodOverride();
     SetMvConsumerActive(MvConsumer::Upscaler, false);
+    if (!ru::hooks::DrainActiveCalls(g_activeDispatchCalls, 200u)) {
+        log::Warn("Upscaler: active dispatch calls did not drain within 200 ms; skipping GPU resource release.");
+        ShutdownFsrDx12Bridge();
+        return;
+    }
     ShutdownFsrDx12Bridge();
 
     if (g_installed.exchange(false, std::memory_order_acq_rel)) {
@@ -913,6 +921,7 @@ bool DispatchFsr1Spatial(
     uint32_t dstW,
     uint32_t dstH,
     float sharpness) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDispatchCalls);
     if (g_shuttingDown.load(std::memory_order_acquire) ||
         d3dCtx == nullptr || srcSrv == nullptr || dstRtv == nullptr ||
         srcW < kMinInternalWidth || srcH < kMinInternalHeight ||

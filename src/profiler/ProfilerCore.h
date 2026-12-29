@@ -47,6 +47,7 @@ struct HudSnapshot {
 };
 
 void InitProfilerCore(const std::filesystem::path& outputDir, bool isVanillaMode) noexcept;
+void ShutdownProfilerCore() noexcept;
 
 void AddSubsystemTicks(SubsystemId id, int64_t ticks) noexcept;
 void SetHavokCounts(uint32_t wakeupQueue, uint32_t primaryIslands, uint32_t effectIslands, uint32_t toiQueue) noexcept;

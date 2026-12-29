@@ -2241,17 +2241,6 @@ void InstallDiaphragmDof() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    ru::events::RegisterOnCleanExit([]() {
-        g_shuttingDown.store(true, std::memory_order_release);
-        if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
-            log::Warn("DiaphragmDof: active hook calls did not drain within 200 ms; skipping resource release.");
-            return;
-        }
-        AcquireSRWLockExclusive(&g_d3dLock);
-        ReleaseAllD3DResourcesLocked();
-        ReleaseSRWLockExclusive(&g_d3dLock);
-    });
-
     if (!ru::hooks::VerifyFunctionPdataAndPrologue(
             kAddrDrawSpriteDof,
             kAddrDrawSpriteDofMinEnd,
@@ -2272,6 +2261,16 @@ void InstallDiaphragmDof() noexcept {
         g_installed.store(false, std::memory_order_release);
         return;
     }
+    ru::events::RegisterOnCleanExit([]() {
+        g_shuttingDown.store(true, std::memory_order_release);
+        if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+            log::Warn("DiaphragmDof: active hook calls did not drain within 200 ms; skipping resource release.");
+            return;
+        }
+        AcquireSRWLockExclusive(&g_d3dLock);
+        ReleaseAllD3DResourcesLocked();
+        ReleaseSRWLockExclusive(&g_d3dLock);
+    });
     log::Debug("DiaphragmDof: hooked SpriteDof @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawSpriteDof));
 

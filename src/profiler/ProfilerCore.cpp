@@ -89,6 +89,9 @@ uint32_t              g_refocusCooldownFrames = 0u;
 std::atomic<bool>     g_overlayEnabled{true};
 std::atomic<bool>     g_dumpRequested{false};
 std::atomic<bool>     g_dumpInProgress{false};
+std::atomic<bool>     g_dumpShuttingDown{false};
+SRWLOCK               g_dumpThreadLock = SRWLOCK_INIT;
+HANDLE                g_dumpThread     = nullptr;
 
 char                 g_toastText[160]{};
 std::atomic<int64_t> g_toastExpireQpc{0};
@@ -387,6 +390,9 @@ DWORD WINAPI DumpWorkerThreadProc(LPVOID param) {
 }
 
 void WriteDumpFiles() noexcept {
+    if (g_dumpShuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
     if (g_dumpInProgress.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
@@ -419,7 +425,11 @@ void WriteDumpFiles() noexcept {
 
     HANDLE thread = CreateThread(nullptr, 0, &DumpWorkerThreadProc, payload, 0, nullptr);
     if (thread != nullptr) {
-        CloseHandle(thread);
+        ru::SrwExclusiveLock lock(g_dumpThreadLock);
+        if (g_dumpThread != nullptr) {
+            CloseHandle(g_dumpThread);
+        }
+        g_dumpThread = thread;
         return;
     }
 
@@ -828,6 +838,20 @@ void GetHudSnapshot(HudSnapshot& out) noexcept {
     if (toastExpire > 0 && ru::time::NowQpc() < toastExpire && g_toastText[0] != '\0') {
         std::snprintf(out.toastText, sizeof(out.toastText), "%s", g_toastText);
         out.showToast = true;
+    }
+}
+
+void ShutdownProfilerCore() noexcept {
+    g_dumpShuttingDown.store(true, std::memory_order_release);
+    HANDLE hThread = nullptr;
+    {
+        ru::SrwExclusiveLock lock(g_dumpThreadLock);
+        hThread = g_dumpThread;
+        g_dumpThread = nullptr;
+    }
+    if (hThread != nullptr) {
+        (void)WaitForSingleObject(hThread, 5000u);
+        CloseHandle(hThread);
     }
 }
 

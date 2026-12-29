@@ -187,10 +187,12 @@ FsrDx12CapabilityReport ReadCachedCapabilitySnapshot() noexcept {
     return snap;
 }
 SRWLOCK                                 g_asyncProbeLock = SRWLOCK_INIT;
+CONDITION_VARIABLE                      g_asyncProbeCv   = CONDITION_VARIABLE_INIT;
 HANDLE                                  g_asyncProbeThread = nullptr;
-HANDLE                                  g_asyncProbeDoneEvent = nullptr;
 std::atomic<DWORD>                      g_asyncProbeThreadId{0u};
 std::atomic<bool>                       g_asyncProbeInFlight{false};
+SRWLOCK                                 g_lastDispatchLock = SRWLOCK_INIT;
+LastFsrDispatchSnapshot                 g_lastDispatchCopy{};
 std::atomic<bool>                       g_probeCompletionDirty{false};
 std::atomic<bool>                       g_bridgeShuttingDown{false};
 std::atomic<bool>                       g_fsr3Failed{false};
@@ -1491,17 +1493,23 @@ void WaitForPendingAsyncProbe(DWORD timeoutMs) noexcept {
     if (GetCurrentThreadId() == g_asyncProbeThreadId.load(std::memory_order_acquire)) {
         return;
     }
-    HANDLE ev = nullptr;
-    AcquireSRWLockShared(&g_asyncProbeLock);
-    ev = g_asyncProbeDoneEvent;
-    ReleaseSRWLockShared(&g_asyncProbeLock);
-    if (ev != nullptr) {
-        (void)WaitForSingleObject(ev, timeoutMs);
+    const ULONGLONG deadlineMs = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+    AcquireSRWLockExclusive(&g_asyncProbeLock);
+    while (g_asyncProbeInFlight.load(std::memory_order_acquire)) {
+        const ULONGLONG nowMs = GetTickCount64();
+        if (nowMs >= deadlineMs) {
+            break;
+        }
+        const DWORD remMs = static_cast<DWORD>(deadlineMs - nowMs);
+        if (!SleepConditionVariableSRW(&g_asyncProbeCv, &g_asyncProbeLock, remMs, 0u)) {
+            break;
+        }
     }
+    ReleaseSRWLockExclusive(&g_asyncProbeLock);
 }
 
 FsrDx12CapabilityReport ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device) noexcept {
-    if (dx11Device == nullptr) {
+    if (dx11Device == nullptr || g_bridgeShuttingDown.load(std::memory_order_acquire)) {
         return *g_unprobedCap;
     }
 
@@ -1511,6 +1519,10 @@ FsrDx12CapabilityReport ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device) noexce
     }
 
     AcquireSRWLockExclusive(&g_bridge->lock);
+    if (g_bridgeShuttingDown.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_bridge->lock);
+        return *g_unprobedCap;
+    }
     if (g_capProbed.load(std::memory_order_relaxed) &&
         g_probedDevice.load(std::memory_order_relaxed) == dx11Device) {
         ReleaseSRWLockExclusive(&g_bridge->lock);
@@ -1692,14 +1704,11 @@ DWORD WINAPI FsrProbeWorkerProc(LPVOID param) noexcept {
         }
         dev->Release();
     }
-    AcquireSRWLockShared(&g_asyncProbeLock);
-    HANDLE ev = g_asyncProbeDoneEvent;
+    AcquireSRWLockExclusive(&g_asyncProbeLock);
     g_asyncProbeThreadId.store(0u, std::memory_order_release);
     g_asyncProbeInFlight.store(false, std::memory_order_release);
-    if (ev != nullptr) {
-        SetEvent(ev);
-    }
-    ReleaseSRWLockShared(&g_asyncProbeLock);
+    WakeAllConditionVariable(&g_asyncProbeCv);
+    ReleaseSRWLockExclusive(&g_asyncProbeLock);
     return 0u;
 }
 
@@ -1736,13 +1745,6 @@ void StartAsyncProbeFsrDx12Support(ID3D11Device* dx11Device) noexcept {
         }
     }
 
-    if (g_asyncProbeDoneEvent == nullptr) {
-        g_asyncProbeDoneEvent = CreateEventW(nullptr, TRUE, TRUE, nullptr);
-    }
-    if (g_asyncProbeDoneEvent != nullptr) {
-        ResetEvent(g_asyncProbeDoneEvent);
-    }
-
     dx11Device->AddRef();
     g_asyncProbeInFlight.store(true, std::memory_order_release);
     HANDLE hThread = CreateThread(nullptr, 0, &FsrProbeWorkerProc, dx11Device, 0, nullptr);
@@ -1753,9 +1755,7 @@ void StartAsyncProbeFsrDx12Support(ID3D11Device* dx11Device) noexcept {
     }
 
     g_asyncProbeInFlight.store(false, std::memory_order_release);
-    if (g_asyncProbeDoneEvent != nullptr) {
-        SetEvent(g_asyncProbeDoneEvent);
-    }
+    WakeAllConditionVariable(&g_asyncProbeCv);
     ReleaseSRWLockExclusive(&g_asyncProbeLock);
 
     (void)ProbeFsrDx12SupportImpl(dx11Device);
@@ -1844,7 +1844,8 @@ bool TryDispatchFsrDx12(
     output = UpscalerFinalPostOutput{};
 
     const bool hasDepth = (input.rawDepthSrv != nullptr || input.linearDepthSrv != nullptr);
-    if (!IsFidelityFxTemporalUpscaler(mode) ||
+    if (g_bridgeShuttingDown.load(std::memory_order_acquire) ||
+        !IsFidelityFxTemporalUpscaler(mode) ||
         input.d3dDev == nullptr || input.d3dCtx == nullptr ||
         input.srcHdrSrv == nullptr || input.mvSrv == nullptr || !hasDepth ||
         input.internalWidth < 320u || input.internalHeight < 180u ||
@@ -1854,7 +1855,7 @@ bool TryDispatchFsrDx12(
 
     WaitForPendingAsyncProbe(5000u);
 
-    if (!IsFsrFamilySupported(mode)) {
+    if (g_bridgeShuttingDown.load(std::memory_order_acquire) || !IsFsrFamilySupported(mode)) {
         return false;
     }
 
@@ -1863,6 +1864,10 @@ bool TryDispatchFsrDx12(
     const bool wantDebugCheck = (Config::Get().logLevel == LogLevel::Debug) || wantDebugView;
 
     AcquireSRWLockExclusive(&g_bridge->lock);
+    if (g_bridgeShuttingDown.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_bridge->lock);
+        return false;
+    }
     FsrBridgeState& b = *g_bridge;
 
     auto exitLocked = [&]() noexcept -> bool {
@@ -1946,7 +1951,7 @@ bool TryDispatchFsrDx12(
     bool dispatchEnableSharpening = enableSharpening && (clampedSharpness > 0.0f);
     const bool fuseStage24 =
         (input.stage24PreTmSrv != nullptr) &&
-        (input.stage24ExpectedHdrSrv == input.srcHdrSrv);
+        (input.stage24ExpectedHdrToken == reinterpret_cast<uintptr_t>(input.srcHdrSrv));
     ID3D12Resource* activeMvD3d12    = nullptr;
     ID3D12Resource* activeReactD3d12 = nullptr;
     bool            usedSharedMv     = false;
@@ -2181,6 +2186,9 @@ bool TryDispatchFsrDx12(
         return failBridgeLocked("D3D12 queue Signal failed", hr);
     }
     b.lastDispatch.signalD3d12 = signalD3d12;
+    AcquireSRWLockExclusive(&g_lastDispatchLock);
+    g_lastDispatchCopy = b.lastDispatch;
+    ReleaseSRWLockExclusive(&g_lastDispatchLock);
     b.allocFenceValues[slot] = signalD3d12;
     b.allocIndex = (slot + 1u) % kAllocatorSlots;
     hr = ctx4->Wait(b.d3d11Fence, signalD3d12);
@@ -2218,10 +2226,23 @@ void LogFsrDx12DeviceRemovedDiagnostics(const char* sourceTag, long d3d11Reason)
         LogDredReportSehLocked(*g_bridge, sourceTag, static_cast<HRESULT>(d3d11Reason));
         ReleaseSRWLockShared(&g_bridge->lock);
     } else if (!g_loggedDredReport.exchange(true, std::memory_order_acq_rel)) {
+        LastFsrDispatchSnapshot snap{};
+        AcquireSRWLockShared(&g_lastDispatchLock);
+        snap = g_lastDispatchCopy;
+        ReleaseSRWLockShared(&g_lastDispatchLock);
         log::Error(
-            "FsrDx12Bridge [DRED] source='%s' d3d11Reason=0x%08lX (bridge lock contended; skipped DRED walk).",
+            "FsrDx12Bridge [DRED] source='%s' d3d11Reason=0x%08lX (bridge lock contended; "
+            "lastSeq=%llu mode=%u int=%ux%u dsp=%ux%u sig11=%llu sig12=%llu).",
             sourceTag != nullptr ? sourceTag : "<unknown>",
-            static_cast<unsigned long>(d3d11Reason));
+            static_cast<unsigned long>(d3d11Reason),
+            static_cast<unsigned long long>(snap.dispatchSeq),
+            static_cast<unsigned>(snap.mode),
+            snap.intW,
+            snap.intH,
+            snap.dspW,
+            snap.dspH,
+            static_cast<unsigned long long>(snap.signalD3d11),
+            static_cast<unsigned long long>(snap.signalD3d12));
         log::Flush();
     }
 }
@@ -2242,20 +2263,19 @@ void ShutdownFsrDx12Bridge() noexcept {
         CloseHandle(hThread);
     } else {
         WaitForPendingAsyncProbe(5000u);
+        threadExited = !g_asyncProbeInFlight.load(std::memory_order_acquire);
     }
 
-    if (threadExited) {
-        HANDLE hEvent = nullptr;
-        AcquireSRWLockExclusive(&g_asyncProbeLock);
-        hEvent = g_asyncProbeDoneEvent;
-        g_asyncProbeDoneEvent = nullptr;
-        ReleaseSRWLockExclusive(&g_asyncProbeLock);
-        if (hEvent != nullptr) {
-            CloseHandle(hEvent);
-        }
-        g_asyncProbeInFlight.store(false, std::memory_order_release);
-        g_asyncProbeThreadId.store(0u, std::memory_order_release);
+    if (!threadExited) {
+        log::Warn("FsrDx12Bridge: async probe worker did not exit within 5000 ms; skipping bridge teardown.");
+        return;
     }
+
+    AcquireSRWLockExclusive(&g_asyncProbeLock);
+    g_asyncProbeInFlight.store(false, std::memory_order_release);
+    g_asyncProbeThreadId.store(0u, std::memory_order_release);
+    WakeAllConditionVariable(&g_asyncProbeCv);
+    ReleaseSRWLockExclusive(&g_asyncProbeLock);
     g_probeCompletionDirty.store(false, std::memory_order_release);
 
     AcquireSRWLockExclusive(&g_bridge->lock);
@@ -2271,6 +2291,9 @@ void ShutdownFsrDx12Bridge() noexcept {
     g_bridge->dredAttempted     = false;
     g_bridge->dredEnabled       = false;
     g_bridge->lastDispatch      = LastFsrDispatchSnapshot{};
+    AcquireSRWLockExclusive(&g_lastDispatchLock);
+    g_lastDispatchCopy = LastFsrDispatchSnapshot{};
+    ReleaseSRWLockExclusive(&g_lastDispatchLock);
     g_loggedDredReport.store(false, std::memory_order_release);
     g_bridgeFailed.store(false, std::memory_order_release);
     g_fsr3Failed.store(false, std::memory_order_release);

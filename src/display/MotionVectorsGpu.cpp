@@ -147,7 +147,7 @@ void ReleaseViewGpuResources(PerViewResources& v, bool clearFrozenSnapshot = tru
     v.stage24DeferredValid    = false;
     v.stage24DeferredHalfRes  = false;
     v.stage24DeferredPreSrv   = nullptr;
-    v.stage24DeferredHdrSrv   = nullptr;
+    v.stage24DeferredHdrToken = 0u;
     v.width                   = 0u;
     v.height                  = 0u;
     v.valid                   = false;
@@ -721,8 +721,8 @@ bool EnsurePerViewTargets(
         v.stage24PreSrv       = nullptr;
         v.stage24DeferredValid   = false;
         v.stage24DeferredHalfRes = false;
-        v.stage24DeferredPreSrv  = nullptr;
-        v.stage24DeferredHdrSrv  = nullptr;
+        v.stage24DeferredPreSrv   = nullptr;
+        v.stage24DeferredHdrToken = 0u;
     }
 
     return true;

@@ -1852,24 +1852,6 @@ void InstallShadowCascadeCache() noexcept {
         return;
     }
     g_cachedResScaleCfg.store(Config::Get().resolutionScale, std::memory_order_release);
-    ru::events::RegisterOnConfigChanged([](const Config& cfg) {
-        g_cachedResScaleCfg.store(cfg.resolutionScale, std::memory_order_release);
-    });
-    ru::events::RegisterOnWorldRenderSettingsSync([](const ru::events::WorldRenderSyncEvent& evt) {
-        if (evt.shadowTargetsChanged) {
-            InvalidateShadowCascadeCache();
-        }
-    });
-    ru::events::RegisterOnCleanExit([]() {
-        g_shuttingDown.store(true, std::memory_order_release);
-        if (!ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
-            log::Warn("ShadowCascadeCache: active hook calls did not drain within 200 ms; skipping resource release.");
-            return;
-        }
-        AcquireSRWLockExclusive(&g_cacheLock);
-        ReleaseAllD3dResourcesLocked();
-        ReleaseSRWLockExclusive(&g_cacheLock);
-    });
     if (!mem::IsMainExecutableRivalsX64()) {
         g_installed.store(false, std::memory_order_release);
         return;
@@ -1954,6 +1936,25 @@ void InstallShadowCascadeCache() noexcept {
         return;
     }
     tx.Commit();
+
+    ru::events::RegisterOnConfigChanged([](const Config& cfg) {
+        g_cachedResScaleCfg.store(cfg.resolutionScale, std::memory_order_release);
+    });
+    ru::events::RegisterOnWorldRenderSettingsSync([](const ru::events::WorldRenderSyncEvent& evt) {
+        if (evt.shadowTargetsChanged) {
+            InvalidateShadowCascadeCache();
+        }
+    });
+    ru::events::RegisterOnCleanExit([]() {
+        g_shuttingDown.store(true, std::memory_order_release);
+        if (!ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
+            log::Warn("ShadowCascadeCache: active hook calls did not drain within 200 ms; skipping resource release.");
+            return;
+        }
+        AcquireSRWLockExclusive(&g_cacheLock);
+        ReleaseAllD3dResourcesLocked();
+        ReleaseSRWLockExclusive(&g_cacheLock);
+    });
 
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrSetupSunShadowSlicesMid,

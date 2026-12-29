@@ -444,6 +444,8 @@ struct ShaderCacheState {
     uint32_t                  batchCompiledCount = 0u;
     uint64_t                  compilerStamp      = 0ULL;
     PTP_WORK                  saveWork           = nullptr;
+    PTP_WORK                  precompileWork     = nullptr;
+    std::atomic<bool>         precompileStopping{false};
     std::atomic<bool>         savePending{false};
     bool                      saveDirty          = false;
     bool                      shuttingDown       = false;
@@ -451,6 +453,11 @@ struct ShaderCacheState {
     bool                      saveWarned         = false;
     std::wstring              diskCachePath;
 };
+
+VOID CALLBACK ShaderPrecompileWorkProc(
+    PTP_CALLBACK_INSTANCE /*instance*/,
+    PVOID context,
+    PTP_WORK /*work*/);
 
 bool LoadShaderCacheFromFile(
     const std::wstring& path,
@@ -872,6 +879,23 @@ void ShutdownShaderCache() noexcept {
     if (state == nullptr) {
         return;
     }
+
+    // Stop precompile workers first so no worker touches state->cache or schedules saves after shutdown.
+    state->precompileStopping.store(true, std::memory_order_release);
+    PTP_WORK precompileToWait = nullptr;
+    AcquireSRWLockExclusive(&state->lock);
+    state->highQueue.clear();
+    state->lowQueue.clear();
+    state->queuedKeys.clear();
+    precompileToWait = state->precompileWork;
+    state->precompileWork = nullptr;
+    ReleaseSRWLockExclusive(&state->lock);
+
+    if (precompileToWait != nullptr) {
+        WaitForThreadpoolWorkCallbacks(precompileToWait, TRUE);
+        CloseThreadpoolWork(precompileToWait);
+    }
+
     PTP_WORK workToWait = nullptr;
     AcquireSRWLockExclusive(&state->saveWorkLock);
     state->shuttingDown = true;
@@ -924,6 +948,7 @@ ShaderCacheState* GetOrCreateCacheState() noexcept {
                 kMaxPrecompileWorkers);
             state->compilerStamp = ComputeD3dCompilerStamp();
             LoadShaderCacheAtInit(state);
+            state->precompileWork = CreateThreadpoolWork(&ShaderPrecompileWorkProc, state, nullptr);
             if (state->compilerStamp != 0ULL) {
                 state->saveWork = CreateThreadpoolWork(&ShaderCacheSaveWorkProc, state, nullptr);
                 if (state->saveWork == nullptr) {
@@ -932,9 +957,7 @@ ShaderCacheState* GetOrCreateCacheState() noexcept {
                 }
             }
             g_cacheState.store(state, std::memory_order_release);
-            if (state->compilerStamp != 0ULL) {
-                ru::events::RegisterOnCleanExit(&ShutdownShaderCache);
-            }
+            ru::events::RegisterOnCleanExit(&ShutdownShaderCache);
         }
     }
     ReleaseSRWLockExclusive(&g_stateInitLock);
@@ -1003,10 +1026,13 @@ bool CompileHlslUncached(
     return true;
 }
 
-DWORD WINAPI ShaderPrecompileWorkerProc(LPVOID param) {
+VOID CALLBACK ShaderPrecompileWorkProc(
+    PTP_CALLBACK_INSTANCE /*instance*/,
+    PVOID param,
+    PTP_WORK /*work*/) {
     auto* state = static_cast<ShaderCacheState*>(param);
     if (state == nullptr) {
-        return 0;
+        return;
     }
 
     uint32_t localCompiled = 0u;
@@ -1021,11 +1047,14 @@ DWORD WINAPI ShaderPrecompileWorkerProc(LPVOID param) {
         AcquireSRWLockExclusive(&state->lock);
         while (!haveJob) {
             std::deque<PrecompileJob>* srcQueue = nullptr;
-            if (!state->highQueue.empty()) {
+            if (state->precompileStopping.load(std::memory_order_acquire)) {
+                srcQueue = nullptr;
+            } else if (!state->highQueue.empty()) {
                 srcQueue = &state->highQueue;
             } else if (!state->lowQueue.empty()) {
                 srcQueue = &state->lowQueue;
-            } else {
+            }
+            if (srcQueue == nullptr) {
                 state->batchCompiledCount += localCompiled;
                 if (state->activeWorkers > 0u) {
                     --state->activeWorkers;
@@ -1035,7 +1064,7 @@ DWORD WINAPI ShaderPrecompileWorkerProc(LPVOID param) {
                     peakWorkers               = state->batchWorkersPeak;
                     state->batchCompiledCount = 0u;
                     state->batchWorkersPeak   = 0u;
-                    if (state->diskDirty) {
+                    if (state->diskDirty && !state->precompileStopping.load(std::memory_order_acquire)) {
                         state->diskDirty = false;
                         shouldSave       = true;
                     }
@@ -1109,10 +1138,9 @@ DWORD WINAPI ShaderPrecompileWorkerProc(LPVOID param) {
                   totalCompiled,
                   peakWorkers);
     }
-    if (shouldSave) {
+    if (shouldSave && !state->precompileStopping.load(std::memory_order_acquire)) {
         SaveShaderCacheToDisk(state);
     }
-    return 0;
 }
 
 bool ResolveD3dCompilerProcs(
@@ -1334,10 +1362,10 @@ void PrecompileHlslShaderAsync(
         return;
     }
 
-    bool spawnWorker = false;
-
     AcquireSRWLockExclusive(&state->lock);
-    if (state->cache.find(job.key) == state->cache.end() &&
+    if (!state->precompileStopping.load(std::memory_order_acquire) &&
+        state->precompileWork != nullptr &&
+        state->cache.find(job.key) == state->cache.end() &&
         state->queuedKeys.find(job.key) == state->queuedKeys.end()) {
         try {
             state->queuedKeys.insert(job.key);
@@ -1355,32 +1383,13 @@ void PrecompileHlslShaderAsync(
                 if (state->activeWorkers > state->batchWorkersPeak) {
                     state->batchWorkersPeak = state->activeWorkers;
                 }
-                spawnWorker = true;
+                SubmitThreadpoolWork(state->precompileWork);
             }
         } catch (...) {
             // Non-fatal: foreground CompileHlslShader will still compile on demand.
         }
     }
     ReleaseSRWLockExclusive(&state->lock);
-
-    if (spawnWorker) {
-        // Use normal priority so precompilation finishes during early boot before the
-        // first frame touches these shaders. The module is pinned for process lifetime.
-        HANDLE hThread = CreateThread(nullptr, 0, &ShaderPrecompileWorkerProc, state, 0, nullptr);
-        if (hThread != nullptr) {
-            CloseHandle(hThread);
-        } else {
-            AcquireSRWLockExclusive(&state->lock);
-            if (state->activeWorkers > 0u) {
-                --state->activeWorkers;
-            }
-            if (state->activeWorkers == 0u) {
-                state->batchCompiledCount = 0u;
-                state->batchWorkersPeak   = 0u;
-            }
-            ReleaseSRWLockExclusive(&state->lock);
-        }
-    }
 }
 
 void PrecompileHlslShaderWithPrefixAsync(

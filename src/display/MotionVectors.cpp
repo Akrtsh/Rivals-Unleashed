@@ -654,7 +654,7 @@ void OnStage15_5DrawRootViewMid(SafetyHookContext& ctx) {
     v.stage24DeferredValid    = false;
     v.stage24DeferredHalfRes  = false;
     v.stage24DeferredPreSrv   = nullptr;
-    v.stage24DeferredHdrSrv   = nullptr;
+    v.stage24DeferredHdrToken = 0u;
     v.lastDrawViewOut       = drawViewOut;
     v.lastCurrCamPos[0]     = currCamPos[0];
     v.lastCurrCamPos[1]     = currCamPos[1];
@@ -1033,7 +1033,7 @@ void OnStage22_23Mid(SafetyHookContext& ctx) {
     v.stage24DeferredValid   = false;
     v.stage24DeferredHalfRes = false;
     v.stage24DeferredPreSrv  = nullptr;
-    v.stage24DeferredHdrSrv  = nullptr;
+    v.stage24DeferredHdrToken = 0u;
     if (v.valid) {
         if (v.lastPausedStaticSuppressReactive) {
             if (!v.pausedReactiveCleared && v.reactiveRtv != nullptr) {
@@ -1152,7 +1152,7 @@ void OnStage24PreMid(SafetyHookContext& ctx) {
             v.stage24DeferredValid   = false;
             v.stage24DeferredHalfRes = false;
             v.stage24DeferredPreSrv  = nullptr;
-            v.stage24DeferredHdrSrv  = nullptr;
+            v.stage24DeferredHdrToken = 0u;
             ReleaseSRWLockExclusive(&g_gpuLock);
         }
         ctx.rip = kAddrDrawRootViewStage24Post;
@@ -1190,7 +1190,7 @@ void OnStage24PreMid(SafetyHookContext& ctx) {
     v.stage24DeferredValid   = false;
     v.stage24DeferredHalfRes = false;
     v.stage24DeferredPreSrv  = nullptr;
-    v.stage24DeferredHdrSrv  = nullptr;
+    v.stage24DeferredHdrToken = 0u;
     if (v.valid) {
         if (v.lastPausedStaticSuppressReactive) {
             v.stage22PostTmValid = false;
@@ -1265,13 +1265,13 @@ void OnStage24PostMid(SafetyHookContext& ctx) {
     v.stage24DeferredValid   = false;
     v.stage24DeferredHalfRes = false;
     v.stage24DeferredPreSrv  = nullptr;
-    v.stage24DeferredHdrSrv  = nullptr;
+    v.stage24DeferredHdrToken = 0u;
     if (v.valid && !v.lastPausedStaticSuppressReactive && v.stage24Taken && v.stage24PreSrv != nullptr) {
         if (ShouldDeferStage24ToFsr()) {
             v.stage24DeferredValid   = true;
             v.stage24DeferredHalfRes = v.reactiveHalfRes;
-            v.stage24DeferredPreSrv  = v.stage24PreSrv;
-            v.stage24DeferredHdrSrv  = postHdrSrv;
+            v.stage24DeferredPreSrv   = v.stage24PreSrv;
+            v.stage24DeferredHdrToken = reinterpret_cast<uintptr_t>(postHdrSrv);
         } else {
             DispatchReactivePass(d3dCtx, v, v.stage24PreSrv, postHdrSrv, true, false);
         }
@@ -1335,7 +1335,7 @@ void OnPreMainTransparent(void* worldRenderer, void* view, void* renderCtx, void
     v.stage24DeferredValid   = false;
     v.stage24DeferredHalfRes = false;
     v.stage24DeferredPreSrv  = nullptr;
-    v.stage24DeferredHdrSrv  = nullptr;
+    v.stage24DeferredHdrToken = 0u;
     if (v.valid) {
         if (v.lastPausedStaticSuppressReactive) {
             if (!v.pausedReactiveCleared && v.reactiveRtv != nullptr) {
@@ -1451,9 +1451,9 @@ MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex) noexc
         out.rawDepthSrv         = v.lastDepthSrv;
         out.reactiveSrv           = v.reactiveSrv;
         if (v.stage24DeferredValid) {
-            out.stage24PreTmSrv       = v.stage24DeferredPreSrv;
-            out.stage24ExpectedHdrSrv = v.stage24DeferredHdrSrv;
-            out.stage24HalfRes        = v.stage24DeferredHalfRes;
+            out.stage24PreTmSrv         = v.stage24DeferredPreSrv;
+            out.stage24ExpectedHdrToken = v.stage24DeferredHdrToken;
+            out.stage24HalfRes          = v.stage24DeferredHalfRes;
         }
         if (out.mvSrv != nullptr) out.mvSrv->AddRef();
         if (out.motionBlurMvSrv != nullptr) out.motionBlurMvSrv->AddRef();
@@ -1461,7 +1461,6 @@ MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex) noexc
         if (out.rawDepthSrv != nullptr) out.rawDepthSrv->AddRef();
         if (out.reactiveSrv != nullptr) out.reactiveSrv->AddRef();
         if (out.stage24PreTmSrv != nullptr) out.stage24PreTmSrv->AddRef();
-        if (out.stage24ExpectedHdrSrv != nullptr) out.stage24ExpectedHdrSrv->AddRef();
         out.width               = v.width;
         out.height              = v.height;
         out.historyReset        = v.historyReset;
@@ -1481,7 +1480,6 @@ void ReleaseMotionVectorViewResources(MotionVectorViewResources& res) noexcept {
     SafeRelease(res.rawDepthSrv);
     SafeRelease(res.reactiveSrv);
     SafeRelease(res.stage24PreTmSrv);
-    SafeRelease(res.stage24ExpectedHdrSrv);
     res = MotionVectorViewResources{};
 }
 

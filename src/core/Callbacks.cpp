@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "core/Callbacks.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 
 #include <atomic>
@@ -11,6 +12,7 @@ namespace {
 template <typename Fn, size_t Capacity>
 struct CallbackList {
     const char*         name = "unnamed";
+    SRWLOCK             registerLock = SRWLOCK_INIT;
     std::atomic<Fn>     slots[Capacity]{};
     std::atomic<size_t> count{0u};
 
@@ -18,15 +20,16 @@ struct CallbackList {
         if (fn == nullptr) {
             return;
         }
-        const size_t current = count.load(std::memory_order_acquire);
-        for (size_t i = 0u; i < current && i < Capacity; ++i) {
-            if (slots[i].load(std::memory_order_acquire) == fn) {
+        ru::SrwExclusiveLock lock(registerLock);
+        const size_t current = count.load(std::memory_order_relaxed);
+        for (size_t i = 0u; i < current; ++i) {
+            if (slots[i].load(std::memory_order_relaxed) == fn) {
                 return;
             }
         }
-        const size_t idx = count.fetch_add(1u, std::memory_order_acq_rel);
-        if (idx < Capacity) {
-            slots[idx].store(fn, std::memory_order_release);
+        if (current < Capacity) {
+            slots[current].store(fn, std::memory_order_release);
+            count.store(current + 1u, std::memory_order_release);
         } else {
             ru::log::Error(
                 "Callbacks: %s registry capacity (%zu) exceeded; callback dropped.",
@@ -43,6 +46,20 @@ struct CallbackList {
         }
         for (size_t i = 0u; i < n; ++i) {
             Fn fn = slots[i].load(std::memory_order_acquire);
+            if (fn != nullptr) {
+                invoke(fn);
+            }
+        }
+    }
+
+    template <typename InvokeFn>
+    void ForEachReverse(InvokeFn&& invoke) const noexcept {
+        size_t n = count.load(std::memory_order_acquire);
+        if (n > Capacity) {
+            n = Capacity;
+        }
+        for (size_t i = n; i > 0u; --i) {
+            Fn fn = slots[i - 1u].load(std::memory_order_acquire);
             if (fn != nullptr) {
                 invoke(fn);
             }
@@ -283,7 +300,9 @@ void DispatchCleanExit() noexcept {
     if (g_cleanExitDispatched.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    g_cleanExitCallbacks.ForEach([](VoidCallback fn) { fn(); });
+    // Run clean-exit callbacks in reverse (LIFO) registration order so upper-layer
+    // consumers tear down before lower-layer providers and final log flush runs last.
+    g_cleanExitCallbacks.ForEachReverse([](VoidCallback fn) { fn(); });
 }
 
 } // namespace ru::events

@@ -230,12 +230,18 @@ void Stop(bool waitForWatchdog) noexcept {
         hEventToSignal = g_watchdogStopEvent;
         if (waitForWatchdog &&
             g_watchdogThread != nullptr &&
-            !g_watchdogWaitInProgress &&
-            g_watchdogTid.load(std::memory_order_acquire) != GetCurrentThreadId()) {
-            hThread = g_watchdogThread;
-            g_watchdogThread = nullptr;
-            g_watchdogWaitInProgress = true;
-            shouldWait = true;
+            !g_watchdogWaitInProgress) {
+            if (g_watchdogTid.load(std::memory_order_acquire) != GetCurrentThreadId()) {
+                hThread = g_watchdogThread;
+                g_watchdogThread = nullptr;
+                g_watchdogWaitInProgress = true;
+                shouldWait = true;
+            } else {
+                // Self-thread Stop() invoked from FireReady inside the watchdog: close the
+                // thread handle now; g_watchdogStopEvent is released when the final Stop() runs.
+                CloseHandle(g_watchdogThread);
+                g_watchdogThread = nullptr;
+            }
         } else if (!shouldWait && g_watchdogThread == nullptr && !g_watchdogWaitInProgress) {
             hEventToClose = g_watchdogStopEvent;
             g_watchdogStopEvent = nullptr;

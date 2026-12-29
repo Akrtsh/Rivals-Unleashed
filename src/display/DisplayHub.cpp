@@ -376,6 +376,9 @@ bool IsWindowInCurrentProcess(HWND target) noexcept {
     return (pid == GetCurrentProcessId());
 }
 
+constexpr UINT kMsgApplyWindowPos = WM_APP + 0x52u;
+void ApplyPendingWindowPosOnOwnerThread(HWND expectedHwnd) noexcept;
+
 void ClearPendingAsyncWindowPos() noexcept;
 
 bool ComputeFullscreenTaskbarStyles(
@@ -500,6 +503,13 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             }
         }
+    }
+
+    // Apply any deferred style/position update posted from a non-owner thread directly on the
+    // window-owning GUI thread (avoids cross-thread SetWindowLongPtrW / WM_NCDESTROY deadlocks).
+    if (msg == kMsgApplyWindowPos) {
+        ApplyPendingWindowPosOnOwnerThread(hwnd);
+        return 0;
     }
 
     switch (msg) {
@@ -696,8 +706,7 @@ struct AsyncWindowPosParams {
 SRWLOCK g_windowPosLock = SRWLOCK_INIT;
 AsyncWindowPosParams g_pendingWindowPos{};
 bool g_hasPendingWindowPos = false;
-bool g_windowWorkerActive = false;
-PTP_WORK g_windowPosWork = nullptr;
+
 std::atomic<bool> g_shuttingDownWindowWorker{false};
 
 void ClearPendingAsyncWindowPos() noexcept {
@@ -708,62 +717,46 @@ void ClearPendingAsyncWindowPos() noexcept {
 
 void ShutdownDisplayHub() noexcept {
     g_shuttingDownWindowWorker.store(true, std::memory_order_release);
-
-    AcquireSRWLockExclusive(&g_windowPosLock);
-    g_hasPendingWindowPos = false;
-    g_windowWorkerActive  = false;
-    PTP_WORK work         = g_windowPosWork;
-    g_windowPosWork       = nullptr;
-    ReleaseSRWLockExclusive(&g_windowPosLock);
-
-    if (work != nullptr) {
-        WaitForThreadpoolWorkCallbacks(work, TRUE);
-        CloseThreadpoolWork(work);
-    }
+    ClearPendingAsyncWindowPos();
 }
 
-VOID CALLBACK ApplyWindowPosWorkCallback(
-    PTP_CALLBACK_INSTANCE /*instance*/,
-    PVOID /*context*/,
-    PTP_WORK /*work*/) {
-    for (;;) {
-        AsyncWindowPosParams p{};
-        AcquireSRWLockExclusive(&g_windowPosLock);
-        if (!g_hasPendingWindowPos || g_shuttingDownWindowWorker.load(std::memory_order_acquire)) {
-            g_windowWorkerActive = false;
-            g_hasPendingWindowPos = false;
-            ReleaseSRWLockExclusive(&g_windowPosLock);
-            return;
-        }
-        p = g_pendingWindowPos;
+void ApplyPendingWindowPosOnOwnerThread(HWND expectedHwnd) noexcept {
+    AsyncWindowPosParams p{};
+    AcquireSRWLockExclusive(&g_windowPosLock);
+    if (!g_hasPendingWindowPos || g_shuttingDownWindowWorker.load(std::memory_order_acquire)) {
         g_hasPendingWindowPos = false;
         ReleaseSRWLockExclusive(&g_windowPosLock);
-
-        if (p.skipIfExclusive && g_isSwapChainExclusive.load(std::memory_order_acquire)) {
-            continue;
-        }
-
-        if (p.hwnd && IsWindow(p.hwnd) && !IsIconic(p.hwnd)) {
-            const LONG_PTR curStyle = GetWindowLongPtrW(p.hwnd, GWL_STYLE);
-            if (curStyle != p.desiredStyle) {
-                SetWindowLongPtrW(p.hwnd, GWL_STYLE, p.desiredStyle);
-            }
-
-            const LONG_PTR curExStyle = GetWindowLongPtrW(p.hwnd, GWL_EXSTYLE);
-            if (curExStyle != p.desiredExStyle) {
-                SetWindowLongPtrW(p.hwnd, GWL_EXSTYLE, p.desiredExStyle);
-            }
-
-            SetWindowPos(
-                p.hwnd,
-                p.insertAfter,
-                p.x,
-                p.y,
-                p.w,
-                p.h,
-                p.swpFlags | SWP_ASYNCWINDOWPOS);
-        }
+        return;
     }
+    p = g_pendingWindowPos;
+    g_hasPendingWindowPos = false;
+    ReleaseSRWLockExclusive(&g_windowPosLock);
+
+    if (p.skipIfExclusive && g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (p.hwnd == nullptr || p.hwnd != expectedHwnd || !IsWindow(p.hwnd) || IsIconic(p.hwnd)) {
+        return;
+    }
+
+    const LONG_PTR curStyle = GetWindowLongPtrW(p.hwnd, GWL_STYLE);
+    if (curStyle != p.desiredStyle) {
+        SetWindowLongPtrW(p.hwnd, GWL_STYLE, p.desiredStyle);
+    }
+
+    const LONG_PTR curExStyle = GetWindowLongPtrW(p.hwnd, GWL_EXSTYLE);
+    if (curExStyle != p.desiredExStyle) {
+        SetWindowLongPtrW(p.hwnd, GWL_EXSTYLE, p.desiredExStyle);
+    }
+
+    SetWindowPos(
+        p.hwnd,
+        p.insertAfter,
+        p.x,
+        p.y,
+        p.w,
+        p.h,
+        p.swpFlags);
 }
 
 void DispatchWindowStyleAndPos(
@@ -795,14 +788,19 @@ void DispatchWindowStyleAndPos(
         }
         SetWindowPos(hwnd, insertAfter, x, y, w, h, swpFlags);
     } else {
-        // Never send synchronous cross-thread WM_STYLECHANGED / WM_NCCALCSIZE / WM_SIZE from a DXGI
-        // render thread while WinMain may be waiting on an engine/render lock during level transitions.
-        // Use a latest-wins SRWLOCK mailbox so back-to-back style/rect updates are never dropped.
-        // SubmitThreadpoolWork runs under g_windowPosLock so CloseThreadpoolWork in shutdown can
-        // never race an in-flight submit.
-        bool fallbackSync = false;
+        // Never call synchronous cross-thread SetWindowLongPtrW / SetWindowPos from a DXGI
+        // render thread or a worker thread (which can deadlock with WM_NCDESTROY on the GUI
+        // thread). Store latest-wins parameters in the mailbox and post a message to the
+        // subclassed window so Hooked_GameWndProc applies them on the owning GUI thread.
+        bool shouldPost = false;
+        bool isSubclassed = false;
+        {
+            AcquireSRWLockShared(&g_wndProcLock);
+            isSubclassed = (g_subclassedHwnd == hwnd && g_origGameWndProc != nullptr);
+            ReleaseSRWLockShared(&g_wndProcLock);
+        }
         AcquireSRWLockExclusive(&g_windowPosLock);
-        if (!g_shuttingDownWindowWorker.load(std::memory_order_acquire)) {
+        if (!g_shuttingDownWindowWorker.load(std::memory_order_acquire) && isSubclassed) {
             g_pendingWindowPos = AsyncWindowPosParams{
                 hwnd,
                 insertAfter,
@@ -816,22 +814,15 @@ void DispatchWindowStyleAndPos(
                 skipIfExclusive,
             };
             g_hasPendingWindowPos = true;
-            if (!g_windowWorkerActive) {
-                if (!g_windowPosWork) {
-                    g_windowPosWork = CreateThreadpoolWork(&ApplyWindowPosWorkCallback, nullptr, nullptr);
-                }
-                if (g_windowPosWork) {
-                    g_windowWorkerActive = true;
-                    SubmitThreadpoolWork(g_windowPosWork);
-                } else {
-                    g_hasPendingWindowPos = false;
-                    fallbackSync = true;
-                }
-            }
+            shouldPost = true;
         }
         ReleaseSRWLockExclusive(&g_windowPosLock);
 
-        if (fallbackSync) {
+        if (shouldPost) {
+            if (!PostMessageW(hwnd, kMsgApplyWindowPos, 0, 0)) {
+                ClearPendingAsyncWindowPos();
+            }
+        } else if (!g_shuttingDownWindowWorker.load(std::memory_order_acquire)) {
             SetWindowPos(hwnd, insertAfter, x, y, w, h, swpFlags | SWP_ASYNCWINDOWPOS);
         }
     }

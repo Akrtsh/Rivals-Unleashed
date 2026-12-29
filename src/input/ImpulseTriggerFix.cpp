@@ -221,6 +221,7 @@ HANDLE                g_wgiWorkerThread = nullptr;
 HANDLE                g_wgiWorkerEvent  = nullptr;
 std::atomic<bool>     g_wgiWorkerRunning{false};
 std::atomic<bool>     g_wgiWorkerStop{false};
+std::atomic<bool>     g_shuttingDown{false};
 std::atomic<uint32_t> g_cachedGamepadCountAtomic{0};
 std::atomic<uint32_t> g_cachedDeadzoneBits{0x3E6147AEu}; // 0.22f IEEE-754
 std::atomic<ULONGLONG> g_cachedDeadzoneMs{0};
@@ -1110,11 +1111,17 @@ DWORD WINAPI WgiVibrationWorkerProc(LPVOID /*param*/) {
 }
 
 bool EnsureWgiWorkerStarted() noexcept {
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (g_wgiWorkerRunning.load(std::memory_order_acquire)) {
         return true;
     }
 
     ru::SrwExclusiveLock lock(g_wgiWorkerLock);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (g_wgiWorkerRunning.load(std::memory_order_acquire)) {
         return true;
     }
@@ -1148,7 +1155,8 @@ bool TryApplyWgiVibration(
     float leftTrigger,
     float rightTrigger,
     ULONGLONG nowMs) noexcept {
-    if (userIndex >= kMaxXInputUsers || !g_wgiReady.load(std::memory_order_acquire)) {
+    if (g_shuttingDown.load(std::memory_order_acquire) ||
+        userIndex >= kMaxXInputUsers || !g_wgiReady.load(std::memory_order_acquire)) {
         return false;
     }
 
@@ -1601,6 +1609,7 @@ bool VerifyIsLeafNoPdata(uintptr_t addr, const char* label) noexcept {
 }
 
 void ShutdownImpulseTriggerFix() noexcept {
+    g_shuttingDown.store(true, std::memory_order_release);
     g_wgiWorkerStop.store(true, std::memory_order_release);
 
     HANDLE hThread = nullptr;
@@ -1619,7 +1628,8 @@ void ShutdownImpulseTriggerFix() noexcept {
         CloseHandle(hThread);
     }
 
-    if (exited) {
+    const bool hooksDrained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 200u);
+    if (exited && hooksDrained) {
         ru::SrwExclusiveLock lock(g_wgiWorkerLock);
         if (g_wgiWorkerEvent != nullptr) {
             CloseHandle(g_wgiWorkerEvent);
@@ -1629,6 +1639,9 @@ void ShutdownImpulseTriggerFix() noexcept {
 }
 
 void SetImpulseTriggersEnabled(bool enabled) {
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
     const bool prev = g_enabled.exchange(enabled, std::memory_order_acq_rel);
 
     if (enabled) {

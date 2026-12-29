@@ -1039,7 +1039,7 @@ struct PerViewResources {
     bool                       stage24DeferredValid    = false;
     bool                       stage24DeferredHalfRes  = false;
     ID3D11ShaderResourceView*  stage24DeferredPreSrv   = nullptr;
-    ID3D11ShaderResourceView*  stage24DeferredHdrSrv   = nullptr;
+    uintptr_t                  stage24DeferredHdrToken = 0u;
 
     ID3D11ShaderResourceView* lastDepthSrv          = nullptr;
     ID3D11ShaderResourceView* lastLinearDepthSrv    = nullptr;

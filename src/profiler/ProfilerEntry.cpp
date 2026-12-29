@@ -260,6 +260,7 @@ void OnModdedCleanExit() noexcept {
     ShutdownBufferViewer();
     ShutdownHudOverlay();
     ShutdownGpuProfiler();
+    ShutdownProfilerCore();
     ru::seh::DumpFaultSummary();
     ru::log::Flush();
 }
@@ -285,6 +286,7 @@ void DoVanillaCleanExit() noexcept {
     LogBootLoadSummary("CleanExit");
     ShutdownHudOverlay();
     ShutdownGpuProfiler();
+    ShutdownProfilerCore();
     ru::seh::DumpFaultSummary();
     ru::log::Flush();
 }
