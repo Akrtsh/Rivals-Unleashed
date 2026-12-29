@@ -366,15 +366,7 @@ SRWLOCK g_lifecycleLock = SRWLOCK_INIT;
 // ============================================================================
 
 ULONGLONG GetMonotonicTimeMs() noexcept {
-    const int64_t freq = ru::time::QpcFreq();
-    const int64_t now  = ru::time::NowQpc();
-    if (freq > 0 && now >= 0) {
-        return static_cast<ULONGLONG>(
-            (static_cast<uint64_t>(now) / static_cast<uint64_t>(freq)) * 1000ULL +
-            ((static_cast<uint64_t>(now) % static_cast<uint64_t>(freq)) * 1000ULL) /
-                static_cast<uint64_t>(freq));
-    }
-    return GetTickCount64();
+    return ru::time::NowMsU64();
 }
 
 bool IsWindowFocusedSeh() noexcept {

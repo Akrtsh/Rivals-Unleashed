@@ -1500,42 +1500,32 @@ void __fastcall Hooked_HrtfEncoderProcess(
     // can never leak across resets, bypasses, or mode toggles.
     const uint32_t dryMask = g_tier2.activeSlotMask.exchange(0U, std::memory_order_acq_rel);
 
+    auto enterTier1Fallback = [&]() noexcept {
+        g_tier1FallbackActive.store(true, std::memory_order_release);
+        g_wasBypassed = true;
+        g_tier2.prevSlotGainInit = false;
+        g_tier2.voDuckEnv = 0.0f;
+    };
     auto callOrigHrtf = [&](EaHrtfEncoderHeader* s, uint8_t* c, uint32_t oc) noexcept {
         if (*g_hrtfEncoderHook) {
             g_hrtfEncoderHook->call<void>(s, c, oc);
         }
     };
     if (!self || !ctx) {
-        g_tier1FallbackActive.store(true, std::memory_order_release);
-        g_wasBypassed = true;
-        g_tier2.prevSlotGainInit = false;
-        g_tier2.voDuckEnv = 0.0f;
+        enterTier1Fallback();
         return;
     }
 
     HrtfCallParams callParams{};
-    if (!TryReadHrtfCallParamsSeh(self, ctx, callParams)) {
-        g_tier1FallbackActive.store(true, std::memory_order_release);
-        g_wasBypassed = true;
-        g_tier2.prevSlotGainInit = false;
-        g_tier2.voDuckEnv = 0.0f;
-        return;
-    }
-
-    if (!callParams.inBuf || !callParams.outBuf ||
+    if (!TryReadHrtfCallParamsSeh(self, ctx, callParams) ||
+        !callParams.inBuf || !callParams.outBuf ||
         !callParams.inData || !callParams.outData) {
-        g_tier1FallbackActive.store(true, std::memory_order_release);
-        g_wasBypassed = true;
-        g_tier2.prevSlotGainInit = false;
-        g_tier2.voDuckEnv = 0.0f;
+        enterTier1Fallback();
         return;
     }
 
     if (outChannels < 2U) {
-        g_tier1FallbackActive.store(true, std::memory_order_release);
-        g_wasBypassed = true;
-        g_tier2.prevSlotGainInit = false;
-        g_tier2.voDuckEnv = 0.0f;
+        enterTier1Fallback();
         TrySwapHrtfBufSlotsSeh(ctx);
         return;
     }
@@ -1544,10 +1534,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
     if (!IsSupportedChannelLayout(inChannels) ||
         !IsSupportedChannelLayout(outChannels) ||
         callParams.numTaps != kBank0TapCount) {
-        g_tier1FallbackActive.store(true, std::memory_order_release);
-        g_wasBypassed = true;
-        g_tier2.prevSlotGainInit = false;
-        g_tier2.voDuckEnv = 0.0f;
+        enterTier1Fallback();
         callOrigHrtf(self, ctx, outChannels);
         return;
     }
@@ -1568,27 +1555,16 @@ void __fastcall Hooked_HrtfEncoderProcess(
         g_lastInChannels = inChannels;
     }
 
-    if (!g_sampleRateIs48k) {
-        g_tier1FallbackActive.store(true, std::memory_order_release);
-        g_wasBypassed = true;
-        g_tier2.prevSlotGainInit = false;
-        g_tier2.voDuckEnv = 0.0f;
-        callOrigHrtf(self, ctx, outChannels);
-        return;
-    }
-
     auto** const inBufSlot       = callParams.inBufSlot;
     auto** const outBufSlot      = callParams.outBufSlot;
     EaSampleBuffer* const inBuf  = callParams.inBuf;
     EaSampleBuffer* const outBuf = callParams.outBuf;
 
-    if (inBuf == outBuf ||
+    if (!g_sampleRateIs48k ||
+        inBuf == outBuf ||
         callParams.inStride < static_cast<uint16_t>(kBlockFrames) ||
         callParams.outStride < static_cast<uint16_t>(kBlockFrames)) {
-        g_tier1FallbackActive.store(true, std::memory_order_release);
-        g_wasBypassed = true;
-        g_tier2.prevSlotGainInit = false;
-        g_tier2.voDuckEnv = 0.0f;
+        enterTier1Fallback();
         callOrigHrtf(self, ctx, outChannels);
         return;
     }
@@ -1878,85 +1854,54 @@ void InstallHeadphoneBinauralFix() {
     g_lastRefreshQpc.store(0, std::memory_order_release);
     g_lastPublishedDiag = DiagRecord{};
 
-    {
+    auto installInline = [](const ru::hooks::InlineHookSpec& spec) noexcept -> bool {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (!tx.AddInlineVerified(
-                g_hrtfEncoderHook,
-                kAddrHrtfEncoderProcess,
-                kAddrHrtfEncoderProcessEnd,
-                kExpectedHrtfProcessPrologue,
-                sizeof(kExpectedHrtfProcessPrologue),
-                reinterpret_cast<void*>(&Hooked_HrtfEncoderProcess),
-                "HrtfEncoder::Process",
-                true)) {
-            g_hookInstalled.store(false, std::memory_order_release);
-            return;
+        if (!tx.AddInlineTable(&spec, 1u)) {
+            return false;
         }
         tx.Commit();
+        return true;
+    };
+
+    const ru::hooks::InlineHookSpec kHrtfSpec{
+        &g_hrtfEncoderHook, kAddrHrtfEncoderProcess, kAddrHrtfEncoderProcessEnd,
+        kExpectedHrtfProcessPrologue, sizeof(kExpectedHrtfProcessPrologue),
+        reinterpret_cast<void*>(&Hooked_HrtfEncoderProcess), "HrtfEncoder::Process", true
+    };
+    if (!installInline(kHrtfSpec)) {
+        g_hookInstalled.store(false, std::memory_order_release);
+        return;
     }
     ru::events::RegisterOnPeriodicTick(&PollHeadphoneBinauralDiagnostics);
 
     // Tier 2: hook Send::Process (0x14103C750) for dry stereo bypass & V26 LFE routing fix.
-    bool sendHookActive = false;
-    {
-        g_sendHookInstalled.store(true, std::memory_order_release);
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (tx.AddInlineVerified(
-                g_sendProcessHook,
-                kAddrSendProcess,
-                kAddrSendProcessEnd,
-                kExpectedSendProcessPrologue,
-                sizeof(kExpectedSendProcessPrologue),
-                reinterpret_cast<void*>(&Hooked_SendProcess),
-                "Send::Process",
-                true)) {
-            tx.Commit();
-            sendHookActive = true;
-        } else {
-            g_sendHookInstalled.store(false, std::memory_order_release);
-        }
+    g_sendHookInstalled.store(true, std::memory_order_release);
+    const ru::hooks::InlineHookSpec kSendSpec{
+        &g_sendProcessHook, kAddrSendProcess, kAddrSendProcessEnd,
+        kExpectedSendProcessPrologue, sizeof(kExpectedSendProcessPrologue),
+        reinterpret_cast<void*>(&Hooked_SendProcess), "Send::Process", true
+    };
+    const bool sendHookActive = installInline(kSendSpec);
+    if (!sendHookActive) {
+        g_sendHookInstalled.store(false, std::memory_order_release);
     }
 
     // Guard Dac::SetSpeakerMode (0x14101C5A0) and Dac::releaseDirectSoundBuffers (0x14101B260)
     // to skip unnecessary DirectSound teardown on same-channel switches (Stereo <-> Headphones)
     // and stop playing secondary buffers before Release().
-    bool setModeOk = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (tx.AddInlineVerified(
-                g_setSpeakerModeHook,
-                kAddrDacSetSpeakerMode,
-                kAddrDacSetSpeakerModeEnd,
-                kExpectedSetSpeakerModePrologue,
-                sizeof(kExpectedSetSpeakerModePrologue),
-                reinterpret_cast<void*>(&Hooked_DacSetSpeakerMode),
-                "Dac::SetSpeakerMode",
-                true)) {
-            tx.Commit();
-            setModeOk = true;
-        }
-    }
-
-    bool releaseBufsOk = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (tx.AddInlineVerified(
-                g_releaseDsBufsHook,
-                kAddrDacReleaseDsBuffers,
-                kAddrDacReleaseDsBuffersEnd,
-                kExpectedReleaseDsBuffersPrologue,
-                sizeof(kExpectedReleaseDsBuffersPrologue),
-                reinterpret_cast<void*>(&Hooked_DacReleaseDirectSoundBuffers),
-                "Dac::releaseDirectSoundBuffers",
-                true)) {
-            tx.Commit();
-            releaseBufsOk = true;
-        }
-    }
+    const ru::hooks::InlineHookSpec kSetModeSpec{
+        &g_setSpeakerModeHook, kAddrDacSetSpeakerMode, kAddrDacSetSpeakerModeEnd,
+        kExpectedSetSpeakerModePrologue, sizeof(kExpectedSetSpeakerModePrologue),
+        reinterpret_cast<void*>(&Hooked_DacSetSpeakerMode), "Dac::SetSpeakerMode", true
+    };
+    const ru::hooks::InlineHookSpec kReleaseBufsSpec{
+        &g_releaseDsBufsHook, kAddrDacReleaseDsBuffers, kAddrDacReleaseDsBuffersEnd,
+        kExpectedReleaseDsBuffersPrologue, sizeof(kExpectedReleaseDsBuffersPrologue),
+        reinterpret_cast<void*>(&Hooked_DacReleaseDirectSoundBuffers), "Dac::releaseDirectSoundBuffers", true
+    };
+    const bool setModeOk     = installInline(kSetModeSpec);
+    const bool releaseBufsOk = installInline(kReleaseBufsSpec);
 
     log::Debug(
         "HeadphoneBinauralFix: installed (HrtfEncoder::Process=0x%llX, Send::Process=%s, SetSpeakerMode=%d, ReleaseDsBufs=%d).",

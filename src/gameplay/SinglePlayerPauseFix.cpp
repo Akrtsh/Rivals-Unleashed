@@ -6,6 +6,7 @@
 #include "core/HookTransaction.h"
 #include "core/Locks.h"
 #include "core/Logger.h"
+#include "core/LruCache.h"
 #include "core/Memory.h"
 #include "frostbite/DelayEntityFix.h"
 #include "frostbite/EngineAddresses.h"
@@ -336,12 +337,12 @@ uintptr_t                          g_savedTimeScaleGtsAddr  = 0;
 
 // Virtual SessionClock pause-offset state (shared across Client & Server clock instances)
 struct SessionClockSlot {
-    uintptr_t ptr           = 0;
+    uintptr_t key           = 0;
+    uint64_t  lastSeq       = 0;
     double    lastRaw       = 0.0;
     double    lastOut       = 0.0;
     double    frozenVal     = 0.0;
     double    basePausedSec = 0.0;
-    uint64_t  lastUseSeq    = 0;
     bool      frozenValid   = false;
 };
 
@@ -352,8 +353,7 @@ int64_t           g_pauseStartQpc = 0;
 double            g_clockTimeScale = 1.0;
 int64_t           g_clockScaleStartQpc = 0;
 double            g_totalPausedSec = 0.0;
-uint64_t          g_clockUseSeq = 0;
-SessionClockSlot  g_clockSlots[4]{};
+ru::FixedLruTable<SessionClockSlot, 4> g_clockTable{};
 std::atomic<bool> g_clockNeedsReset{false};
 std::atomic<bool> g_soloSpSessionActive{false};
 
@@ -1439,7 +1439,7 @@ void OnSessionClockPaused() noexcept {
     g_clockTimeScale = 1.0;
     g_pauseStartQpc  = nowQpc;
     g_clockPaused    = true;
-    for (SessionClockSlot& slot : g_clockSlots) {
+    for (SessionClockSlot& slot : g_clockTable.entries) {
         slot.frozenValid = false;
     }
     g_clockNeedsReset.store(true, std::memory_order_release);
@@ -1455,7 +1455,7 @@ void OnSessionClockUnpaused() noexcept {
         }
         g_clockPaused        = false;
         g_clockScaleStartQpc = nowQpc;
-        for (SessionClockSlot& slot : g_clockSlots) {
+        for (SessionClockSlot& slot : g_clockTable.entries) {
             slot.frozenValid = false;
         }
     }
@@ -1498,8 +1498,8 @@ void ResetSessionClockOffset() noexcept {
         g_totalPausedSec     = 0.0;
         g_clockTimeScale     = 1.0;
         g_clockScaleStartQpc = 0;
-        g_clockUseSeq        = 0;
-        for (SessionClockSlot& slot : g_clockSlots) {
+        g_clockTable.seq     = 0;
+        for (SessionClockSlot& slot : g_clockTable.entries) {
             slot = {};
         }
         g_clockNeedsReset.store(false, std::memory_order_release);
@@ -1531,26 +1531,9 @@ double GetSessionClockTimeInnerSeh(void* clockPtr, uintptr_t key) noexcept {
 
         // Find existing per-clock slot or allocate/LRU-evict one (used for zero-jitter freeze,
         // monotonic clamping, and per-slot basePausedSec if a clock is created mid-Ingame).
-        SessionClockSlot* slot = nullptr;
-        for (SessionClockSlot& candidate : g_clockSlots) {
-            if (candidate.ptr == key) {
-                slot = &candidate;
-                break;
-            }
-        }
-        if (!slot) {
-            slot = &g_clockSlots[0];
-            for (SessionClockSlot& candidate : g_clockSlots) {
-                if (candidate.ptr == 0ULL) {
-                    slot = &candidate;
-                    break;
-                }
-                if (candidate.lastUseSeq < slot->lastUseSeq) {
-                    slot = &candidate;
-                }
-            }
-            *slot = {};
-            slot->ptr           = key;
+        bool created = false;
+        SessionClockSlot* slot = g_clockTable.FindOrAllocate(key, created);
+        if (created) {
             slot->lastRaw       = rawNow;
             slot->basePausedSec = (rawNow < curTotalPausedSec) ? curTotalPausedSec : 0.0;
         } else if (rawNow < slot->lastRaw - 1.0) {
@@ -1561,8 +1544,7 @@ double GetSessionClockTimeInnerSeh(void* clockPtr, uintptr_t key) noexcept {
             slot->frozenValid   = false;
         }
 
-        slot->lastRaw    = rawNow;
-        slot->lastUseSeq = ++g_clockUseSeq;
+        slot->lastRaw = rawNow;
 
         const double slotOffset =
             (curTotalPausedSec > slot->basePausedSec) ? (curTotalPausedSec - slot->basePausedSec) : 0.0;

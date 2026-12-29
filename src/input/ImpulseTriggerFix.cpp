@@ -320,17 +320,8 @@ constexpr ULONGLONG kVibDedupKeepaliveMs       = 250ULL; // Periodic refresh whi
 constexpr ULONGLONG kWgiMinSendIntervalMs      = 16ULL;  // ~62.5 Hz cap for continuous updates (~2x 30 Hz sim; stops/impulses bypass)
 constexpr ULONGLONG kDeadzoneCacheRefreshMs    = 500ULL; // Avoid per-frame GstInput CS lock during stick steering
 
-// Monotonic 1 ms clock via QPC (avoids GetTickCount64's coarse 15.625 ms quantum jitter on 30 FPS frames).
 ULONGLONG GetMonotonicTimeMs() noexcept {
-    const int64_t freq = ru::time::QpcFreq();
-    const int64_t now  = ru::time::NowQpc();
-    if (freq > 0 && now >= 0) {
-        return static_cast<ULONGLONG>(
-            (static_cast<uint64_t>(now) / static_cast<uint64_t>(freq)) * 1000ULL +
-            ((static_cast<uint64_t>(now) % static_cast<uint64_t>(freq)) * 1000ULL) /
-                static_cast<uint64_t>(freq));
-    }
-    return GetTickCount64();
+    return ru::time::NowMsU64();
 }
 
 __forceinline float Clamp01(float v) noexcept {

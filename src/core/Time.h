@@ -35,4 +35,15 @@ inline double NowMs() noexcept {
     return QpcToMs(NowQpc());
 }
 
+inline uint64_t NowMsU64() noexcept {
+    const int64_t freq = QpcFreq();
+    const int64_t now  = NowQpc();
+    if (freq > 0 && now >= 0) {
+        const auto uNow  = static_cast<uint64_t>(now);
+        const auto uFreq = static_cast<uint64_t>(freq);
+        return (uNow / uFreq) * 1000ULL + ((uNow % uFreq) * 1000ULL) / uFreq;
+    }
+    return static_cast<uint64_t>(GetTickCount64());
+}
+
 } // namespace ru::time

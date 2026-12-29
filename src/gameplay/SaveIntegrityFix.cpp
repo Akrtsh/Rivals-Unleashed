@@ -1282,21 +1282,23 @@ void InstallSaveIntegrityFix() {
         }
     }
 
-    const bool okArena =
-        ru::hooks::VerifyPrologueBytes(kAddrMemoryArenaAlloc, kSigMemoryArenaAlloc, sizeof(kSigMemoryArenaAlloc), "MemoryArena::alloc") &&
-        ru::hooks::VerifyPrologueBytes(kAddrMemoryArenaFree, kSigMemoryArenaFree, sizeof(kSigMemoryArenaFree), "MemoryArena::free");
+    const hooks::VerifyTargetSpec kArenaVerify[] = {
+        {kAddrMemoryArenaAlloc, 0u, 0u, kSigMemoryArenaAlloc, sizeof(kSigMemoryArenaAlloc), "MemoryArena::alloc", true, false},
+        {kAddrMemoryArenaFree,  0u, 0u, kSigMemoryArenaFree,  sizeof(kSigMemoryArenaFree),  "MemoryArena::free",  true, false},
+    };
+    const hooks::VerifyTargetSpec kVfsVerify[] = {
+        {kAddrGetVfs,     0u, 0u, kSigGetVfs,     sizeof(kSigGetVfs),     "getVfs",                   true, false},
+        {kAddrVfsResolve, 0u, 0u, kSigVfsResolve, sizeof(kSigVfsResolve), "VfsResolvedPath::resolve", true, false},
+    };
+    const hooks::VerifyTargetSpec kThreadVerify{
+        kAddrEaThreadGetStatus, 0u, 0u, kSigEaThreadGetStatus, sizeof(kSigEaThreadGetStatus), "EA::Thread::Thread::GetStatus", true, false,
+    };
+
+    const bool okArena  = ru::hooks::VerifyTargetTable(kArenaVerify, std::size(kArenaVerify));
+    const bool okVfs    = ru::hooks::VerifyTargetTable(kVfsVerify, std::size(kVfsVerify));
+    const bool okThread = ru::hooks::VerifyTargetTable(&kThreadVerify, 1u);
     g_arenaHelpersVerified.store(okArena, std::memory_order_release);
-
-    const bool okVfs =
-        ru::hooks::VerifyPrologueBytes(kAddrGetVfs, kSigGetVfs, sizeof(kSigGetVfs), "getVfs") &&
-        ru::hooks::VerifyPrologueBytes(kAddrVfsResolve, kSigVfsResolve, sizeof(kSigVfsResolve), "VfsResolvedPath::resolve");
     g_vfsHelpersVerified.store(okVfs, std::memory_order_release);
-
-    const bool okThread = ru::hooks::VerifyPrologueBytes(
-        kAddrEaThreadGetStatus,
-        kSigEaThreadGetStatus,
-        sizeof(kSigEaThreadGetStatus),
-        "EA::Thread::Thread::GetStatus");
     g_threadHelpersVerified.store(okThread, std::memory_order_release);
 
     if (!okArena || !okVfs || !okThread) {

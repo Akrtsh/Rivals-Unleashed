@@ -907,44 +907,26 @@ ru::events::WndProcResult RawInputWndProcObserver(void* rawHwnd, uint32_t msg, u
             break;
         }
         case WM_LBUTTONDOWN:
-            if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
-                g_mouseButtons.fetch_or(0x1u, std::memory_order_release);
-                g_mouseButtonsPressed.fetch_or(0x1u, std::memory_order_release);
-            }
-            if (suppressed) { res.handled = true; res.lresult = 0; return res; }
-            break;
         case WM_LBUTTONUP:
-            if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
-                g_mouseButtons.fetch_and(~0x1u, std::memory_order_release);
-            }
-            if (suppressed) { res.handled = true; res.lresult = 0; return res; }
-            break;
         case WM_RBUTTONDOWN:
-            if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
-                g_mouseButtons.fetch_or(0x2u, std::memory_order_release);
-                g_mouseButtonsPressed.fetch_or(0x2u, std::memory_order_release);
-            }
-            if (suppressed) { res.handled = true; res.lresult = 0; return res; }
-            break;
         case WM_RBUTTONUP:
-            if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
-                g_mouseButtons.fetch_and(~0x2u, std::memory_order_release);
-            }
-            if (suppressed) { res.handled = true; res.lresult = 0; return res; }
-            break;
         case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP: {
             if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
-                g_mouseButtons.fetch_or(0x4u, std::memory_order_release);
-                g_mouseButtonsPressed.fetch_or(0x4u, std::memory_order_release);
+                const uint32_t bit =
+                    (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) ? 0x1u :
+                    (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? 0x2u : 0x4u;
+                const bool down = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN);
+                if (down) {
+                    g_mouseButtons.fetch_or(bit, std::memory_order_release);
+                    g_mouseButtonsPressed.fetch_or(bit, std::memory_order_release);
+                } else {
+                    g_mouseButtons.fetch_and(~bit, std::memory_order_release);
+                }
             }
             if (suppressed) { res.handled = true; res.lresult = 0; return res; }
             break;
-        case WM_MBUTTONUP:
-            if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
-                g_mouseButtons.fetch_and(~0x4u, std::memory_order_release);
-            }
-            if (suppressed) { res.handled = true; res.lresult = 0; return res; }
-            break;
+        }
         case WM_MOUSEWHEEL: {
             if (!g_sawRawMouseWheel.load(std::memory_order_acquire)) {
                 const int16_t wheel = static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wParam));
