@@ -363,9 +363,7 @@ struct Fsr1Assets {
     ID3D11Buffer*              cb            = nullptr;
     ID3D11Buffer*              cbRcas        = nullptr;
     ID3D11SamplerState*        sampLinear    = nullptr;
-    ID3D11Texture2D*           easuTempTex   = nullptr;
-    ID3D11UnorderedAccessView* easuTempUav   = nullptr;
-    ID3D11ShaderResourceView*  easuTempSrv   = nullptr;
+    Tex2dUavSrv                easuTemp{};
     uint32_t                   easuTempW     = 0u;
     uint32_t                   easuTempH     = 0u;
     FullscreenPassStates       passStates{};
@@ -379,13 +377,11 @@ struct Fsr1Assets {
 struct UpscalerDebugCache {
     ID3D11ShaderResourceView* currHdrSrv    = nullptr;
     ID3D11ShaderResourceView* upscaledHdrSrv = nullptr;
-    ID3D11Texture2D*          fsr1InDbgTex  = nullptr;
-    ID3D11ShaderResourceView* fsr1InDbgSrv  = nullptr;
+    Tex2dSrv                  fsr1InDbg{};
     uint32_t                  fsr1InW       = 0u;
     uint32_t                  fsr1InH       = 0u;
     DXGI_FORMAT               fsr1InFmt     = DXGI_FORMAT_UNKNOWN;
-    ID3D11Texture2D*          fsr1OutDbgTex = nullptr;
-    ID3D11ShaderResourceView* fsr1OutDbgSrv = nullptr;
+    Tex2dSrv                  fsr1OutDbg{};
     uint32_t                  fsr1OutW      = 0u;
     uint32_t                  fsr1OutH      = 0u;
     DXGI_FORMAT               fsr1OutFmt    = DXGI_FORMAT_UNKNOWN;
@@ -422,13 +418,11 @@ void ReleaseDebugTemporalSrvsLocked(UpscalerDebugCache& d) noexcept {
 }
 
 void ReleaseDebugFsr1SrvsLocked(UpscalerDebugCache& d) noexcept {
-    SafeRelease(d.fsr1InDbgSrv);
-    SafeRelease(d.fsr1InDbgTex);
+    d.fsr1InDbg.Release();
     d.fsr1InW   = 0u;
     d.fsr1InH   = 0u;
     d.fsr1InFmt = DXGI_FORMAT_UNKNOWN;
-    SafeRelease(d.fsr1OutDbgSrv);
-    SafeRelease(d.fsr1OutDbgTex);
+    d.fsr1OutDbg.Release();
     d.fsr1OutW   = 0u;
     d.fsr1OutH   = 0u;
     d.fsr1OutFmt = DXGI_FORMAT_UNKNOWN;
@@ -443,9 +437,7 @@ void ReleaseAllDebugCacheLocked(UpscalerDebugCache& d) noexcept {
 
 void ReleaseAllFsr1Locked(Fsr1Assets& f) noexcept {
     f.passStates.Release();
-    SafeRelease(f.easuTempSrv);
-    SafeRelease(f.easuTempUav);
-    SafeRelease(f.easuTempTex);
+    f.easuTemp.Release();
     f.easuTempW = 0u;
     f.easuTempH = 0u;
     SafeRelease(f.sampLinear);
@@ -518,20 +510,16 @@ bool EnsureFsr1TempTargetLocked(
     Fsr1Assets& f,
     uint32_t w,
     uint32_t h) noexcept {
-    if (f.easuTempTex != nullptr && f.easuTempUav != nullptr && f.easuTempSrv != nullptr &&
+    if (f.easuTemp.tex != nullptr && f.easuTemp.uav != nullptr && f.easuTemp.srv != nullptr &&
         f.easuTempW == w && f.easuTempH == h) {
         return true;
     }
-    SafeRelease(f.easuTempSrv);
-    SafeRelease(f.easuTempUav);
-    SafeRelease(f.easuTempTex);
+    f.easuTemp.Release();
     f.easuTempW = 0u;
     f.easuTempH = 0u;
 
-    if (!CreateTex2dUavSrv(dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, f.easuTempTex, f.easuTempUav, f.easuTempSrv)) {
-        SafeRelease(f.easuTempSrv);
-        SafeRelease(f.easuTempUav);
-        SafeRelease(f.easuTempTex);
+    if (!f.easuTemp.Create(dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM)) {
+        f.easuTemp.Release();
         return false;
     }
     f.easuTempW = w;
@@ -976,20 +964,20 @@ bool DispatchFsr1Spatial(
     ID3D11Texture2D* dbgOutTex = nullptr;
     if (captureDbg) {
         if (EnsureDebugCopyTexLocked(
-                dev, g_upscaler->dbg.fsr1InDbgTex, g_upscaler->dbg.fsr1InDbgSrv,
+                dev, g_upscaler->dbg.fsr1InDbg.tex, g_upscaler->dbg.fsr1InDbg.srv,
                 g_upscaler->dbg.fsr1InW, g_upscaler->dbg.fsr1InH, g_upscaler->dbg.fsr1InFmt,
                 srcW, srcH, normSrcFmt)) {
-            dbgInTex = g_upscaler->dbg.fsr1InDbgTex;
+            dbgInTex = g_upscaler->dbg.fsr1InDbg.tex;
             dbgInTex->AddRef();
         }
         if (EnsureDebugCopyTexLocked(
-                dev, g_upscaler->dbg.fsr1OutDbgTex, g_upscaler->dbg.fsr1OutDbgSrv,
+                dev, g_upscaler->dbg.fsr1OutDbg.tex, g_upscaler->dbg.fsr1OutDbg.srv,
                 g_upscaler->dbg.fsr1OutW, g_upscaler->dbg.fsr1OutH, g_upscaler->dbg.fsr1OutFmt,
                 dstW, dstH, normDstFmt)) {
-            dbgOutTex = g_upscaler->dbg.fsr1OutDbgTex;
+            dbgOutTex = g_upscaler->dbg.fsr1OutDbg.tex;
             dbgOutTex->AddRef();
         }
-    } else if (g_upscaler->dbg.fsr1InDbgTex != nullptr || g_upscaler->dbg.fsr1OutDbgTex != nullptr) {
+    } else if (g_upscaler->dbg.fsr1InDbg.tex != nullptr || g_upscaler->dbg.fsr1OutDbg.tex != nullptr) {
         ReleaseDebugFsr1SrvsLocked(g_upscaler->dbg);
     }
 
@@ -1030,8 +1018,8 @@ bool DispatchFsr1Spatial(
     ID3D11ShaderResourceView*  tempSrv = nullptr;
     if (useRcas) {
         if (EnsureFsr1TempTargetLocked(dev, f, dstW, dstH)) {
-            tempUav = f.easuTempUav;
-            tempSrv = f.easuTempSrv;
+            tempUav = f.easuTemp.uav;
+            tempSrv = f.easuTemp.srv;
             tempUav->AddRef();
             tempSrv->AddRef();
         } else {
@@ -1226,8 +1214,8 @@ bool GetUpscalerDebugSrvs(UpscalerDebugSrvs& out) noexcept {
     };
     copyRef(d.currHdrSrv,     out.currHdrSrv);
     copyRef(d.upscaledHdrSrv, out.upscaledHdrSrv);
-    copyRef(d.fsr1InDbgSrv,   out.fsr1InputSrv);
-    copyRef(d.fsr1OutDbgSrv,  out.fsr1OutputSrv);
+    copyRef(d.fsr1InDbg.srv,   out.fsr1InputSrv);
+    copyRef(d.fsr1OutDbg.srv,  out.fsr1OutputSrv);
     out.renderWidth  = d.renderWidth;
     out.renderHeight = d.renderHeight;
     ReleaseSRWLockShared(&g_upscaler->lock);

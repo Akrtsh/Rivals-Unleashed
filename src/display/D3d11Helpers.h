@@ -408,6 +408,56 @@ bool CreateTex2dSrv(
     ID3D11Texture2D*& outTex,
     ID3D11ShaderResourceView*& outSrv) noexcept;
 
+// Trivially destructible D3D11 Texture2D + view bundles (explicit Release() required).
+struct Tex2dRtSrv {
+    ID3D11Texture2D*          tex = nullptr;
+    ID3D11RenderTargetView*   rtv = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+
+    bool Create(ID3D11Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt,
+                const D3D11_SHADER_RESOURCE_VIEW_DESC* srvDesc = nullptr) noexcept {
+        return CreateTex2dRtSrv(dev, w, h, fmt, tex, rtv, srv, srvDesc);
+    }
+    void Release() noexcept {
+        SafeRelease(srv);
+        SafeRelease(rtv);
+        SafeRelease(tex);
+    }
+};
+static_assert(std::is_trivially_destructible_v<Tex2dRtSrv>);
+
+struct Tex2dUavSrv {
+    ID3D11Texture2D*           tex = nullptr;
+    ID3D11UnorderedAccessView* uav = nullptr;
+    ID3D11ShaderResourceView*  srv = nullptr;
+
+    bool Create(ID3D11Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt,
+                const D3D11_SHADER_RESOURCE_VIEW_DESC* srvDesc = nullptr,
+                const D3D11_UNORDERED_ACCESS_VIEW_DESC* uavDesc = nullptr) noexcept {
+        return CreateTex2dUavSrv(dev, w, h, fmt, tex, uav, srv, srvDesc, uavDesc);
+    }
+    void Release() noexcept {
+        SafeRelease(srv);
+        SafeRelease(uav);
+        SafeRelease(tex);
+    }
+};
+static_assert(std::is_trivially_destructible_v<Tex2dUavSrv>);
+
+struct Tex2dSrv {
+    ID3D11Texture2D*          tex = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+
+    bool Create(ID3D11Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt) noexcept {
+        return CreateTex2dSrv(dev, w, h, fmt, tex, srv);
+    }
+    void Release() noexcept {
+        SafeRelease(srv);
+        SafeRelease(tex);
+    }
+};
+static_assert(std::is_trivially_destructible_v<Tex2dSrv>);
+
 bool QueryTexture2DDesc(ID3D11Resource* res, D3D11_TEXTURE2D_DESC& outDesc) noexcept;
 bool QueryViewTexture2DDesc(ID3D11View* view, D3D11_TEXTURE2D_DESC& outDesc) noexcept;
 

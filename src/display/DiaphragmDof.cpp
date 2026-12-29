@@ -159,17 +159,7 @@ static_assert(sizeof(DofKernelCB) == kMaxKernelTaps * 16, "DofKernelCB must matc
 // Internal D3D11 State & Synchronization (Zero thread_local, Zero .tls)
 // ============================================================================
 
-struct RenderTargetPair {
-    ID3D11Texture2D*          tex = nullptr;
-    ID3D11RenderTargetView*   rtv = nullptr;
-    ID3D11ShaderResourceView* srv = nullptr;
-
-    void Release() noexcept {
-        SafeRelease(srv);
-        SafeRelease(rtv);
-        SafeRelease(tex);
-    }
-};
+using RenderTargetPair = Tex2dRtSrv;
 
 struct PyramidTarget {
     ID3D11Texture2D*          tex = nullptr;
@@ -481,13 +471,8 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     g_cachedCatsEye      = -1.0f;
 }
 
-bool CreateRenderTargetPair(
-    ID3D11Device* device,
-    uint32_t w,
-    uint32_t h,
-    DXGI_FORMAT fmt,
-    RenderTargetPair& out) noexcept {
-    return CreateTex2dRtSrv(device, w, h, fmt, out.tex, out.rtv, out.srv);
+bool CreateRenderTargetPair(ID3D11Device* device, uint32_t w, uint32_t h, DXGI_FORMAT fmt, RenderTargetPair& out) noexcept {
+    return out.Create(device, w, h, fmt);
 }
 
 bool CreatePyramidTarget(

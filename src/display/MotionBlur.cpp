@@ -148,46 +148,23 @@ struct ViewGpuTargets {
     uint32_t                   height          = 0u;
     uint32_t                   tileW           = 0u;
     uint32_t                   tileH           = 0u;
-
-    ID3D11Texture2D*           tileMaxTex      = nullptr;
-    ID3D11UnorderedAccessView* tileMaxUav      = nullptr;
-    ID3D11ShaderResourceView*  tileMaxSrv      = nullptr;
-
-    ID3D11Texture2D*           tileBoundsTex   = nullptr;
-    ID3D11UnorderedAccessView* tileBoundsUav   = nullptr;
-    ID3D11ShaderResourceView*  tileBoundsSrv   = nullptr;
-
-    ID3D11Texture2D*           halfVelDepthTex = nullptr;
-    ID3D11UnorderedAccessView* halfVelDepthUav = nullptr;
-    ID3D11ShaderResourceView*  halfVelDepthSrv = nullptr;
-
-    ID3D11Texture2D*           scatterMaxTex   = nullptr;
-    ID3D11RenderTargetView*    scatterMaxRtv   = nullptr;
-    ID3D11ShaderResourceView*  scatterMaxSrv   = nullptr;
-
+    Tex2dUavSrv                tileMax{};
+    Tex2dUavSrv                tileBounds{};
+    Tex2dUavSrv                halfVelDepth{};
+    Tex2dRtSrv                 scatterMax{};
     ID3D11Texture2D*           scatterDepthTex = nullptr;
     ID3D11DepthStencilView*    scatterDepthDsv = nullptr;
-
     ID3D11Buffer*              tileListBuf     = nullptr;
     ID3D11UnorderedAccessView* tileListUav     = nullptr;
     ID3D11ShaderResourceView*  tileListSrv[kTileBucketCount]{};
-
     ID3D11Buffer*              tileArgsBuf     = nullptr;
     ID3D11UnorderedAccessView* tileArgsUav     = nullptr;
 
     ~ViewGpuTargets() noexcept {
-        SafeRelease(tileMaxSrv);
-        SafeRelease(tileMaxUav);
-        SafeRelease(tileMaxTex);
-        SafeRelease(tileBoundsSrv);
-        SafeRelease(tileBoundsUav);
-        SafeRelease(tileBoundsTex);
-        SafeRelease(halfVelDepthSrv);
-        SafeRelease(halfVelDepthUav);
-        SafeRelease(halfVelDepthTex);
-        SafeRelease(scatterMaxSrv);
-        SafeRelease(scatterMaxRtv);
-        SafeRelease(scatterMaxTex);
+        tileMax.Release();
+        tileBounds.Release();
+        halfVelDepth.Release();
+        scatterMax.Release();
         SafeRelease(scatterDepthDsv);
         SafeRelease(scatterDepthTex);
         for (auto*& srv : tileListSrv) SafeRelease(srv);
@@ -514,10 +491,10 @@ bool EnsureTileTargetsLocked(
     t.tileH  = tileH;
 
     bool ok = true;
-    ok = ok && CreateTex2dUavSrv(dev, tileW, tileH, DXGI_FORMAT_R16G16_FLOAT, t.tileMaxTex, t.tileMaxUav, t.tileMaxSrv);
-    ok = ok && CreateTex2dUavSrv(dev, tileW, tileH, DXGI_FORMAT_R16G16B16A16_FLOAT, t.tileBoundsTex, t.tileBoundsUav, t.tileBoundsSrv);
-    ok = ok && CreateTex2dUavSrv(dev, (width + 1u) / 2u, (height + 1u) / 2u, DXGI_FORMAT_R16G16B16A16_FLOAT, t.halfVelDepthTex, t.halfVelDepthUav, t.halfVelDepthSrv);
-    ok = ok && CreateTex2dRtSrv(dev, tileW, tileH, DXGI_FORMAT_R16G16_FLOAT, t.scatterMaxTex, t.scatterMaxRtv, t.scatterMaxSrv);
+    ok = ok && t.tileMax.Create(dev, tileW, tileH, DXGI_FORMAT_R16G16_FLOAT);
+    ok = ok && t.tileBounds.Create(dev, tileW, tileH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    ok = ok && t.halfVelDepth.Create(dev, (width + 1u) / 2u, (height + 1u) / 2u, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    ok = ok && t.scatterMax.Create(dev, tileW, tileH, DXGI_FORMAT_R16G16_FLOAT);
 
     if (ok) {
         D3D11_TEXTURE2D_DESC td{};
@@ -1119,7 +1096,7 @@ bool ExecuteDeferredMotionBlur(
     ctx->CSSetSamplers(0u, 1u, &s.sampPointClamp);
     ID3D11ShaderResourceView*  p1Srvs[2] = { snap.mvSrv, snap.linearDepthSrv };
     ctx->CSSetShaderResources(0u, 2u, p1Srvs);
-    ID3D11UnorderedAccessView* p1Uavs[3] = { t.tileMaxUav, t.tileBoundsUav, t.halfVelDepthUav };
+    ID3D11UnorderedAccessView* p1Uavs[3] = { t.tileMax.uav, t.tileBounds.uav, t.halfVelDepth.uav };
     ctx->CSSetUnorderedAccessViews(0u, 3u, p1Uavs, nullptr);
     ctx->Dispatch(t.tileW, t.tileH, 1u);
     ctx->CSSetUnorderedAccessViews(0u, 3u, nullUavs, nullptr);
@@ -1128,12 +1105,12 @@ bool ExecuteDeferredMotionBlur(
 
     // Pass 2: Hardware VS/PS_VelocityScatter into tile-resolution RG16F + D16.
     const float clearVel[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    ctx->ClearRenderTargetView(t.scatterMaxRtv, clearVel);
+    ctx->ClearRenderTargetView(t.scatterMax.rtv, clearVel);
     ctx->ClearDepthStencilView(t.scatterDepthDsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
 
     const D3D11_VIEWPORT tileVp = MakeViewport(t.tileW, t.tileH);
 
-    ctx->OMSetRenderTargets(1u, &t.scatterMaxRtv, t.scatterDepthDsv);
+    ctx->OMSetRenderTargets(1u, &t.scatterMax.rtv, t.scatterDepthDsv);
     ctx->RSSetViewports(1u, &tileVp);
     ctx->RSSetState(s.passStates.rs);
     ctx->OMSetDepthStencilState(s.dssScatterLess, 0u);
@@ -1143,7 +1120,7 @@ bool ExecuteDeferredMotionBlur(
     ctx->VSSetShader(s.vsScatter, nullptr, 0u);
     ctx->PSSetShader(s.psScatter, nullptr, 0u);
     ctx->VSSetConstantBuffers(0u, 1u, &s.cbParams);
-    ctx->VSSetShaderResources(0u, 1u, &t.tileMaxSrv);
+    ctx->VSSetShaderResources(0u, 1u, &t.tileMax.srv);
     ctx->DrawInstanced(4u, t.tileW * t.tileH, 0u, 0u);
 
     ctx->VSSetShaderResources(0u, 2u, nullSrvs);
@@ -1151,7 +1128,7 @@ bool ExecuteDeferredMotionBlur(
 
     // Pass 2.5: CS_TileClassify (discontinuity DDA walk + group-compacted 9-bucket indirect tile lists).
     ctx->CopyResource(t.tileArgsBuf, s.tileArgsInitBuf);
-    ID3D11ShaderResourceView*  p25Srvs[2] = { t.scatterMaxSrv, t.tileBoundsSrv };
+    ID3D11ShaderResourceView*  p25Srvs[2] = { t.scatterMax.srv, t.tileBounds.srv };
     ID3D11UnorderedAccessView* p25Uavs[2] = { t.tileListUav, t.tileArgsUav };
     ctx->CSSetShader(s.csTileClassify, nullptr, 0u);
     ctx->CSSetConstantBuffers(0u, 1u, &s.cbParams);
@@ -1199,11 +1176,11 @@ bool ExecuteDeferredMotionBlur(
         srcColorSrv,
         snap.mvSrv,
         snap.linearDepthSrv,
-        t.scatterMaxSrv,
-        t.halfVelDepthSrv,
+        t.scatterMax.srv,
+        t.halfVelDepth.srv,
     };
     ctx->VSSetShader(s.vsTileQuadVel, nullptr, 0u);
-    ctx->VSSetShaderResources(1u, 1u, &t.scatterMaxSrv);
+    ctx->VSSetShaderResources(1u, 1u, &t.scatterMax.srv);
     ctx->PSSetShaderResources(0u, 5u, t2PsSrvs);
     for (uint32_t pair = 0u; pair < 4u; ++pair) {
         const uint32_t bucket = 5u + pair;

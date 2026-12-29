@@ -204,23 +204,11 @@ struct ShadowC0Targets {
     uint32_t tileW   = 0u;
     uint32_t tileH   = 0u;
 
-    ID3D11Texture2D*           tileTexA = nullptr;
-    ID3D11ShaderResourceView*  tileSrvA = nullptr;
-    ID3D11UnorderedAccessView* tileUavA = nullptr;
-    ID3D11Texture2D*           tileTexB = nullptr;
-    ID3D11ShaderResourceView*  tileSrvB = nullptr;
-    ID3D11UnorderedAccessView* tileUavB = nullptr;
-
-    ID3D11Texture2D*           halfTexA = nullptr;
-    ID3D11ShaderResourceView*  halfSrvA = nullptr;
-    ID3D11UnorderedAccessView* halfUavA = nullptr;
-    ID3D11Texture2D*           halfTexB = nullptr;
-    ID3D11ShaderResourceView*  halfSrvB = nullptr;
-    ID3D11UnorderedAccessView* halfUavB = nullptr;
-
-    ID3D11Texture2D*           halfDTex = nullptr;
-    ID3D11ShaderResourceView*  halfDSrv = nullptr;
-    ID3D11UnorderedAccessView* halfDUav = nullptr;
+    Tex2dUavSrv                tileA{};
+    Tex2dUavSrv                tileB{};
+    Tex2dUavSrv                halfA{};
+    Tex2dUavSrv                halfB{};
+    Tex2dUavSrv                halfD{};
 
     ID3D11Buffer*              penumbraTileBuf     = nullptr;
     ID3D11ShaderResourceView*  penumbraTileSrv     = nullptr;
@@ -242,21 +230,11 @@ struct ShadowC0Targets {
         SafeRelease(penumbraTileUav);
         SafeRelease(penumbraTileSrv);
         SafeRelease(penumbraTileBuf);
-        SafeRelease(halfDUav);
-        SafeRelease(halfDSrv);
-        SafeRelease(halfDTex);
-        SafeRelease(halfUavB);
-        SafeRelease(halfSrvB);
-        SafeRelease(halfTexB);
-        SafeRelease(halfUavA);
-        SafeRelease(halfSrvA);
-        SafeRelease(halfTexA);
-        SafeRelease(tileUavB);
-        SafeRelease(tileSrvB);
-        SafeRelease(tileTexB);
-        SafeRelease(tileUavA);
-        SafeRelease(tileSrvA);
-        SafeRelease(tileTexA);
+        halfD.Release();
+        halfB.Release();
+        halfA.Release();
+        tileB.Release();
+        tileA.Release();
     }
 
     ShadowC0Targets() = default;
@@ -371,11 +349,11 @@ std::shared_ptr<ShadowC0Targets> CreateIntermediateTargets(ID3D11Device* dev, ui
     const uint32_t maxTiles = tileW * tileH;
 
     const bool ok =
-        CreateTex2dUavSrv(dev, tileW, tileH, DXGI_FORMAT_R8_UINT, t->tileTexA, t->tileUavA, t->tileSrvA) &&
-        CreateTex2dUavSrv(dev, tileW, tileH, DXGI_FORMAT_R8_UINT, t->tileTexB, t->tileUavB, t->tileSrvB) &&
-        CreateTex2dUavSrv(dev, halfW, halfH, DXGI_FORMAT_R8G8_UNORM, t->halfTexA, t->halfUavA, t->halfSrvA) &&
-        CreateTex2dUavSrv(dev, halfW, halfH, DXGI_FORMAT_R8G8_UNORM, t->halfTexB, t->halfUavB, t->halfSrvB) &&
-        CreateTex2dUavSrv(dev, halfW, halfH, DXGI_FORMAT_R16_FLOAT, t->halfDTex, t->halfDUav, t->halfDSrv) &&
+        t->tileA.Create(dev, tileW, tileH, DXGI_FORMAT_R8_UINT) &&
+        t->tileB.Create(dev, tileW, tileH, DXGI_FORMAT_R8_UINT) &&
+        t->halfA.Create(dev, halfW, halfH, DXGI_FORMAT_R8G8_UNORM) &&
+        t->halfB.Create(dev, halfW, halfH, DXGI_FORMAT_R8G8_UNORM) &&
+        t->halfD.Create(dev, halfW, halfH, DXGI_FORMAT_R16_FLOAT) &&
         CreateStructuredUintBufferLocked(dev, maxTiles, t->penumbraTileBuf, t->penumbraTileSrv, t->penumbraTileUav) &&
         CreateStructuredUintBufferLocked(dev, maxTiles, t->solidTileBuf, t->solidTileSrv, t->solidTileUav) &&
         CreateIndirectArgsBuffersLocked(dev, t->indirectArgsBuf, t->indirectArgsUav, t->indirectArgsInitBuf);
@@ -922,16 +900,16 @@ bool ExecuteC0TieredDrawSeh(
                     ID3D11ShaderResourceView* const nullSrv = nullptr;
                     sc.d3dCtx->CSSetShaderResources(6u, 1u, &nullSrv);
                     sc.d3dCtx->CSSetShaderResources(0u, 3u, psSrvs);
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &c0.tileUavA, nullptr);
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &c0.tileA.uav, nullptr);
                     sc.d3dCtx->CSSetShader(pcss.csClassify[t], nullptr, 0u);
                     sc.d3dCtx->Dispatch((c0.tileW + 1u) / 2u, (c0.tileH + 1u) / 2u, 1u);
 
                     // Pass 2: Conservative 3x3 Tile Dilation + DispatchIndirect Tile List Compaction
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
                     sc.d3dCtx->CopyResource(c0.indirectArgsBuf, c0.indirectArgsInitBuf);
-                    sc.d3dCtx->CSSetShaderResources(5u, 1u, &c0.tileSrvA);
+                    sc.d3dCtx->CSSetShaderResources(5u, 1u, &c0.tileA.srv);
                     ID3D11UnorderedAccessView* dilateUavs[4] = {
-                        c0.tileUavB,
+                        c0.tileB.uav,
                         c0.penumbraTileUav,
                         c0.solidTileUav,
                         c0.indirectArgsUav,
@@ -942,12 +920,12 @@ bool ExecuteC0TieredDrawSeh(
 
                     // Pass 3a: Solid C0 Tile Halo Border Fill (skips sky/out-of-cascade tiles)
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
-                    sc.d3dCtx->CSSetShaderResources(5u, 1u, &c0.tileSrvB);
+                    sc.d3dCtx->CSSetShaderResources(5u, 1u, &c0.tileB.srv);
                     sc.d3dCtx->CSSetShaderResources(6u, 1u, &c0.solidTileSrv);
                     ID3D11UnorderedAccessView* borderUavs[3] = {
-                        c0.halfUavA,
-                        c0.halfUavB,
-                        c0.halfDUav,
+                        c0.halfA.uav,
+                        c0.halfB.uav,
+                        c0.halfD.uav,
                     };
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 3u, borderUavs, nullptr);
                     sc.d3dCtx->CSSetShader(pcss.csSolidBorder, nullptr, 0u);
@@ -956,16 +934,16 @@ bool ExecuteC0TieredDrawSeh(
                     // Pass 3b: Indirect Penumbra-Only Half-Res TGSM PCSS + R16F Linear Camera Distance
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
                     sc.d3dCtx->CSSetShaderResources(6u, 1u, &c0.penumbraTileSrv);
-                    ID3D11UnorderedAccessView* halfUavs[2] = {c0.halfUavA, c0.halfDUav};
+                    ID3D11UnorderedAccessView* halfUavs[2] = {c0.halfA.uav, c0.halfD.uav};
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, halfUavs, nullptr);
                     sc.d3dCtx->CSSetShader(pcss.csHalfPcss[t][tm], nullptr, 0u);
                     sc.d3dCtx->DispatchIndirect(c0.indirectArgsBuf, 0u);
 
                     // Pass 4: Indirect Penumbra-Only Half-Res Gather-LDS 5-Tap Cross Bilateral Denoise
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
-                    ID3D11ShaderResourceView* bilatSrvs[2] = {c0.halfSrvA, c0.halfDSrv};
+                    ID3D11ShaderResourceView* bilatSrvs[2] = {c0.halfA.srv, c0.halfD.srv};
                     sc.d3dCtx->CSSetShaderResources(3u, 2u, bilatSrvs);
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &c0.halfUavB, nullptr);
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &c0.halfB.uav, nullptr);
                     sc.d3dCtx->CSSetShader(pcss.csHalfBilat[tm], nullptr, 0u);
                     sc.d3dCtx->DispatchIndirect(c0.indirectArgsBuf, 0u);
 
@@ -976,7 +954,7 @@ bool ExecuteC0TieredDrawSeh(
 
                     // Pass 5: Full-Res Reconstruction + Contact Shadow Draw inside Frostbite's stencil pass
                     sc.d3dCtx->PSGetShaderResources(3u, 3u, prevPsSrvs35);
-                    ID3D11ShaderResourceView* c0Srvs[3] = {c0.halfSrvB, c0.halfDSrv, c0.tileSrvB};
+                    ID3D11ShaderResourceView* c0Srvs[3] = {c0.halfB.srv, c0.halfD.srv, c0.tileB.srv};
                     sc.d3dCtx->PSSetShaderResources(3u, 3u, c0Srvs);
                     swappedPsSrvs35 = true;
 

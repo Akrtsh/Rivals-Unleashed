@@ -300,39 +300,23 @@ struct GtaoTargetResources {
     ID3D11Texture2D*           depthPyrTex = nullptr;
     ID3D11ShaderResourceView*  depthPyrSrv = nullptr;
     ID3D11UnorderedAccessView* depthPyrUav[kDepthPyramidMips]{};
-    ID3D11Texture2D*           aoRawTex    = nullptr;
-    ID3D11ShaderResourceView*  aoRawSrv    = nullptr;
-    ID3D11UnorderedAccessView* aoRawUav    = nullptr;
-    ID3D11Texture2D*           aoDenTex    = nullptr;
-    ID3D11ShaderResourceView*  aoDenSrv    = nullptr;
-    ID3D11UnorderedAccessView* aoDenUav    = nullptr;
-    ID3D11Texture2D*           prevAoTex[2]{};
-    ID3D11ShaderResourceView*  prevAoSrv[2]{};
-    ID3D11UnorderedAccessView* prevAoUav[2]{};
-    ID3D11Texture2D*           prevGuideTex[2]{};
-    ID3D11ShaderResourceView*  prevGuideSrv[2]{};
-    ID3D11UnorderedAccessView* prevGuideUav[2]{};
+    Tex2dUavSrv                aoRaw{};
+    Tex2dUavSrv                aoDen{};
+    Tex2dUavSrv                prevAo[2]{};
+    Tex2dUavSrv                prevGuide[2]{};
 
     ~GtaoTargetResources() noexcept {
         for (uint32_t i = 0; i < 2u; ++i) {
-            SafeRelease(prevGuideUav[i]);
-            SafeRelease(prevGuideSrv[i]);
-            SafeRelease(prevGuideTex[i]);
-            SafeRelease(prevAoUav[i]);
-            SafeRelease(prevAoSrv[i]);
-            SafeRelease(prevAoTex[i]);
+            prevGuide[i].Release();
+            prevAo[i].Release();
         }
         for (uint32_t i = 0; i < kDepthPyramidMips; ++i) {
             SafeRelease(depthPyrUav[i]);
         }
         SafeRelease(depthPyrSrv);
         SafeRelease(depthPyrTex);
-        SafeRelease(aoRawUav);
-        SafeRelease(aoRawSrv);
-        SafeRelease(aoRawTex);
-        SafeRelease(aoDenUav);
-        SafeRelease(aoDenSrv);
-        SafeRelease(aoDenTex);
+        aoRaw.Release();
+        aoDen.Release();
     }
 
     GtaoTargetResources() = default;
@@ -527,11 +511,11 @@ std::shared_ptr<GtaoTargetResources> CreateResolutionTargets(ID3D11Device* dev, 
         }
     }
 
-    ok = ok && CreateTex2dUavSrv(dev, w, h, DXGI_FORMAT_R8_UNORM, t->aoRawTex, t->aoRawUav, t->aoRawSrv);
-    ok = ok && CreateTex2dUavSrv(dev, w, h, DXGI_FORMAT_R8_UNORM, t->aoDenTex, t->aoDenUav, t->aoDenSrv);
+    ok = ok && t->aoRaw.Create(dev, w, h, DXGI_FORMAT_R8_UNORM);
+    ok = ok && t->aoDen.Create(dev, w, h, DXGI_FORMAT_R8_UNORM);
     for (uint32_t i = 0; i < 2u && ok; ++i) {
-        ok = ok && CreateTex2dUavSrv(dev, w, h, DXGI_FORMAT_R8_UNORM, t->prevAoTex[i], t->prevAoUav[i], t->prevAoSrv[i]);
-        ok = ok && CreateTex2dUavSrv(dev, w, h, DXGI_FORMAT_R32_UINT, t->prevGuideTex[i], t->prevGuideUav[i], t->prevGuideSrv[i]);
+        ok = ok && t->prevAo[i].Create(dev, w, h, DXGI_FORMAT_R8_UNORM);
+        ok = ok && t->prevGuide[i].Create(dev, w, h, DXGI_FORMAT_R32_UINT);
     }
 
     if (!ok) {
@@ -852,43 +836,43 @@ ID3D11ShaderResourceView* DispatchGtaoComputePasses(
         s.hilbertLutSrv,
     };
     d3dCtx->CSSetShaderResources(0, 4, mainSrvs);
-    d3dCtx->CSSetUnorderedAccessViews(0, 1, &t.aoRawUav, keepCounts);
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, &t.aoRaw.uav, keepCounts);
     d3dCtx->Dispatch((t.aoWidth + 15U) / 16U, (t.aoHeight + 15U) / 16U, 1U);
 
     // Pass 3 (CS): Full-Res LDS Bilateral Denoise (fused with temporal accumulation when active)
     d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, keepCounts);
-    ID3D11ShaderResourceView* finalAoSrv = t.aoDenSrv;
+    ID3D11ShaderResourceView* finalAoSrv = t.aoDen.srv;
     if (runTemporalPass && mvSrv != nullptr) {
         d3dCtx->CSSetShader(s.csDenoiseTemporal, nullptr, 0);
         ID3D11SamplerState* denSamps[2] = { s.linearClamp, s.pointClamp };
         d3dCtx->CSSetSamplers(0, 2, denSamps);
         ID3D11ShaderResourceView* denTempSrvs[7] = {
-            t.aoRawSrv,
+            t.aoRaw.srv,
             depthSrv,
             gb0Srv,
             t.depthPyrSrv,
             mvSrv,
-            t.prevAoSrv[readIdx],
-            t.prevGuideSrv[readIdx],
+            t.prevAo[readIdx].srv,
+            t.prevGuide[readIdx].srv,
         };
         ID3D11UnorderedAccessView* denTempUavs[2] = {
-            t.prevAoUav[writeIdx],
-            t.prevGuideUav[writeIdx],
+            t.prevAo[writeIdx].uav,
+            t.prevGuide[writeIdx].uav,
         };
         d3dCtx->CSSetShaderResources(0, 7, denTempSrvs);
         d3dCtx->CSSetUnorderedAccessViews(0, 2, denTempUavs, keepCounts);
         d3dCtx->Dispatch((t.aoWidth + 15U) / 16U, (t.aoHeight + 15U) / 16U, 1U);
-        finalAoSrv = t.prevAoSrv[writeIdx];
+        finalAoSrv = t.prevAo[writeIdx].srv;
     } else {
         d3dCtx->CSSetShader(s.csDenoise, nullptr, 0);
         ID3D11ShaderResourceView* denSrvs[4] = {
-            t.aoRawSrv,
+            t.aoRaw.srv,
             depthSrv,
             gb0Srv,
             t.depthPyrSrv,
         };
         d3dCtx->CSSetShaderResources(0, 4, denSrvs);
-        d3dCtx->CSSetUnorderedAccessViews(0, 1, &t.aoDenUav, keepCounts);
+        d3dCtx->CSSetUnorderedAccessViews(0, 1, &t.aoDen.uav, keepCounts);
         d3dCtx->Dispatch((t.aoWidth + 15U) / 16U, (t.aoHeight + 15U) / 16U, 1U);
     }
 
@@ -1241,9 +1225,9 @@ GtaoDebugSrv GetGtaoDebugSrv() noexcept {
         return out;
     }
     const GtaoTargetResources& t = *g_d3d->targets;
-    ID3D11ShaderResourceView* srv = t.aoDenSrv;
+    ID3D11ShaderResourceView* srv = t.aoDen.srv;
     if (g_d3d->lastDebugAoIdx == 0 || g_d3d->lastDebugAoIdx == 1) {
-        ID3D11ShaderResourceView* tempSrv = t.prevAoSrv[g_d3d->lastDebugAoIdx];
+        ID3D11ShaderResourceView* tempSrv = t.prevAo[g_d3d->lastDebugAoIdx].srv;
         if (tempSrv != nullptr) {
             srv = tempSrv;
         }
