@@ -604,51 +604,24 @@ bool HasOnlyLocalRoutePlannerPeers(uintptr_t pktSock) noexcept {
     if (root == 0ULL) {
         return true;
     }
-    if (!ru::seh::IsPlausibleUserPtr(root)) {
+    uintptr_t peerSlot = 0ULL;
+    uintptr_t left = 0ULL;
+    uintptr_t right = 0ULL;
+    uint8_t addrLen = 0u;
+    uint32_t routeHeader = 0u;
+    if (!ru::seh::IsPlausibleUserPtr(root) ||
+        !ru::seh::SafeReadPtr(root + kOffPktSockTreeNodeVal, peerSlot) ||
+        !ru::seh::IsPlausibleUserPtr(peerSlot) ||
+        !ru::seh::SafeReadU8(peerSlot + kOffPktSockPeerAddrLen, addrLen) ||
+        !ru::seh::SafeReadU32(peerSlot + kOffPktSockPeerAddr, routeHeader) ||
+        !ru::seh::SafeReadPtr(root, left) ||
+        !ru::seh::SafeReadPtr(root + 0x08ULL, right)) {
         return false;
     }
-
-    uintptr_t stack[8]{};
-    uint32_t sp = 0u;
-    stack[sp++] = root;
-    uint32_t visited = 0u;
-    while (sp > 0u) {
-        if (visited >= 1u) {
-            return false;
-        }
-        const uintptr_t node = stack[--sp];
-        ++visited;
-        uintptr_t peerSlot = 0ULL;
-        uint8_t addrLen = 0u;
-        uint32_t routeHeader = 0u;
-        if (!ru::seh::SafeReadPtr(node + kOffPktSockTreeNodeVal, peerSlot) ||
-            !ru::seh::IsPlausibleUserPtr(peerSlot) ||
-            !ru::seh::SafeReadU8(peerSlot + kOffPktSockPeerAddrLen, addrLen) ||
-            !ru::seh::SafeReadU32(peerSlot + kOffPktSockPeerAddr, routeHeader)) {
-            return false;
-        }
-        if (addrLen >= 4u && (routeHeader & 3u) != 0u) {
-            return false;
-        }
-        uintptr_t left = 0ULL;
-        uintptr_t right = 0ULL;
-        if (!ru::seh::SafeReadPtr(node, left) || !ru::seh::SafeReadPtr(node + 0x08ULL, right)) {
-            return false;
-        }
-        if (left != 0ULL) {
-            if (!ru::seh::IsPlausibleUserPtr(left) || sp >= 8u) {
-                return false;
-            }
-            stack[sp++] = left;
-        }
-        if (right != 0ULL) {
-            if (!ru::seh::IsPlausibleUserPtr(right) || sp >= 8u) {
-                return false;
-            }
-            stack[sp++] = right;
-        }
+    if (left != 0ULL || right != 0ULL) {
+        return false;
     }
-    return true;
+    return !(addrLen >= 4u && (routeHeader & 3u) != 0u);
 }
 
 bool IsLocalSocketConnectionPeer(uintptr_t connPeer) noexcept {

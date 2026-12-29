@@ -472,7 +472,6 @@ void PublishDisplayNameLocked(
 bool LoadFidelityFxApiLocked(FsrBridgeState& b, const char*& outErr) noexcept {
     if (b.pfnCreateContext != nullptr &&
         b.pfnDestroyContext != nullptr &&
-        b.pfnConfigure != nullptr &&
         b.pfnQuery != nullptr &&
         b.pfnDispatch != nullptr) {
         return true;
@@ -499,18 +498,15 @@ bool LoadFidelityFxApiLocked(FsrBridgeState& b, const char*& outErr) noexcept {
 
     b.pfnCreateContext  = reinterpret_cast<FnFfxCreateContext>(GetProcAddress(b.hUpscalerDll, "ffxCreateContext"));
     b.pfnDestroyContext = reinterpret_cast<FnFfxDestroyContext>(GetProcAddress(b.hUpscalerDll, "ffxDestroyContext"));
-    b.pfnConfigure      = reinterpret_cast<FnFfxConfigure>(GetProcAddress(b.hUpscalerDll, "ffxConfigure"));
     b.pfnQuery          = reinterpret_cast<FnFfxQuery>(GetProcAddress(b.hUpscalerDll, "ffxQuery"));
     b.pfnDispatch       = reinterpret_cast<FnFfxDispatch>(GetProcAddress(b.hUpscalerDll, "ffxDispatch"));
 
     if (b.pfnCreateContext == nullptr ||
         b.pfnDestroyContext == nullptr ||
-        b.pfnConfigure == nullptr ||
         b.pfnQuery == nullptr ||
         b.pfnDispatch == nullptr) {
         b.pfnCreateContext  = nullptr;
         b.pfnDestroyContext = nullptr;
-        b.pfnConfigure      = nullptr;
         b.pfnQuery          = nullptr;
         b.pfnDispatch       = nullptr;
         outErr = "amd_fidelityfx_upscaler_dx12.dll missing required ffx* exports";
@@ -2011,7 +2007,6 @@ void ShutdownFsrDx12Bridge() noexcept {
     ReleaseAllDeviceObjectsLocked(*g_bridge);
     g_bridge->pfnCreateContext  = nullptr;
     g_bridge->pfnDestroyContext = nullptr;
-    g_bridge->pfnConfigure      = nullptr;
     g_bridge->pfnQuery          = nullptr;
     g_bridge->pfnDispatch       = nullptr;
     g_bridge->bridgeDead        = false;

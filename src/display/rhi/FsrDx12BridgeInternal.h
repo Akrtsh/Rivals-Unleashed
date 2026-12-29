@@ -36,7 +36,6 @@ using FnD3D12CreateDevice = HRESULT(WINAPI*)(
 
 using FnFfxCreateContext  = uint32_t(__cdecl*)(void** context, FfxApiHeader* desc, const void* memCb);
 using FnFfxDestroyContext = uint32_t(__cdecl*)(void** context, const void* memCb);
-using FnFfxConfigure      = uint32_t(__cdecl*)(void** context, const FfxApiHeader* desc);
 using FnFfxQuery          = uint32_t(__cdecl*)(void** context, FfxApiHeader* desc);
 using FnFfxDispatch       = uint32_t(__cdecl*)(void** context, const FfxApiHeader* desc);
 
@@ -104,7 +103,6 @@ struct FsrBridgeState {
     FnD3D12CreateDevice pfnD3d12Create      = nullptr;
     FnFfxCreateContext  pfnCreateContext    = nullptr;
     FnFfxDestroyContext pfnDestroyContext   = nullptr;
-    FnFfxConfigure      pfnConfigure        = nullptr;
     FnFfxQuery          pfnQuery            = nullptr;
     FnFfxDispatch       pfnDispatch         = nullptr;
 

@@ -95,6 +95,15 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
     }
 }
 
+} // namespace
+
+void ApplyEarlyDpiFix() {
+    // Safe to call from DllMain: never invokes LoadLibraryW.
+    ApplyDpiFixInternal(false);
+}
+
+namespace window_ctrl {
+namespace {
 
 constexpr uintptr_t kPrimaryWindowHwndGlobalPtr = ru::frostbite::kGlobalPrimaryWindowHwnd;
 constexpr uintptr_t kClassInfoDxDisplaySettings = 0x141F8A060ULL;
@@ -196,8 +205,9 @@ void ClaimInitialBootFocusOnOwnerThread(HWND hwnd) noexcept {
         g_nextInitialBootFocusTick.store(GetTickCount64() + 450ULL, std::memory_order_release);
     }
 }
+} // namespace
 
-void RequestInitialBootFocusIfNeededImpl(HWND hwnd) noexcept {
+void RequestInitialBootFocusIfNeeded(HWND hwnd) noexcept {
     if (g_initialBootFocusDone.load(std::memory_order_acquire) || !hwnd || !IsWindow(hwnd)) {
         return;
     }
@@ -236,6 +246,7 @@ void RequestInitialBootFocusIfNeededImpl(HWND hwnd) noexcept {
     }
 }
 
+namespace {
 
 bool IsWindowInCurrentProcess(HWND target) noexcept {
     if (!target) {
@@ -249,7 +260,7 @@ bool IsWindowInCurrentProcess(HWND target) noexcept {
 constexpr UINT kMsgApplyWindowPos = WM_APP + 0x52u;
 void ApplyPendingWindowPosOnOwnerThread(HWND expectedHwnd) noexcept;
 
-void ClearPendingAsyncWindowPosImpl() noexcept;
+} // namespace
 
 bool ComputeFullscreenTaskbarStyles(
     LONG_PTR curStyle,
@@ -277,6 +288,7 @@ bool ComputeFullscreenTaskbarStyles(
     outExStyle = desiredExStyle;
     return (curStyle != desiredStyle) || (curExStyle != desiredExStyle);
 }
+namespace {
 
 void EnsureFullscreenTaskbarStyleOnOwnerThread(HWND hwnd) noexcept {
     if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) ||
@@ -305,14 +317,16 @@ void EnsureFullscreenTaskbarStyleOnOwnerThread(HWND hwnd) noexcept {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
+} // namespace
 
-void RequestFullscreenTaskbarStyleOnOwnerThreadImpl(HWND hwnd) noexcept {
+void RequestFullscreenTaskbarStyleOnOwnerThread(HWND hwnd) noexcept {
     if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
         return;
     }
     g_pendingFullscreenTaskbarStyle.store(true, std::memory_order_release);
     PostMessageW(hwnd, WM_NULL, 0, 0);
 }
+namespace {
 
 LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto getOrigProc = [&](bool& outUnicode) noexcept -> WNDPROC {
@@ -368,7 +382,7 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 IsWindow(hwnd) &&
                 !IsIconic(hwnd) &&
                 !ru::state::IsGameWindowForeground()) {
-                ClearPendingAsyncWindowPosImpl();
+                ClearPendingAsyncWindowPos();
                 EnsureFullscreenTaskbarStyleOnOwnerThread(hwnd);
                 ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             }
@@ -458,8 +472,9 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
     return callOrigOrDef(msg, wParam, lParam);
 }
+} // namespace
 
-void EnsureGameWindowSubclassedImpl(HWND hwnd) noexcept {
+void EnsureGameWindowSubclassed(HWND hwnd) noexcept {
     if (!hwnd || !IsWindow(hwnd)) {
         return;
     }
@@ -507,7 +522,7 @@ HWND ReadPrimaryGameHwndSeh() noexcept {
     return nullptr;
 }
 
-HWND ResolveGameWindowHwndImpl() noexcept {
+HWND ResolveGameWindowHwnd() noexcept {
     const HWND cached = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed));
     if (cached != nullptr && IsWindow(cached)) {
         return cached;
@@ -515,7 +530,7 @@ HWND ResolveGameWindowHwndImpl() noexcept {
     return ReadPrimaryGameHwndSeh();
 }
 
-bool TryReadGstRenderResolutionSehImpl(uint32_t& outWidth, uint32_t& outHeight) noexcept {
+bool TryReadGstRenderResolutionSeh(uint32_t& outWidth, uint32_t& outHeight) noexcept {
     outWidth  = 0;
     outHeight = 0;
     float w = 0.0f;
@@ -532,7 +547,7 @@ bool TryReadGstRenderResolutionSehImpl(uint32_t& outWidth, uint32_t& outHeight) 
     return false;
 }
 
-bool SyncDxDisplaySettingsResolutionSehImpl(uint32_t& ioWidth, uint32_t& ioHeight, bool writeTarget) noexcept {
+bool SyncDxDisplaySettingsResolutionSeh(uint32_t& ioWidth, uint32_t& ioHeight, bool writeTarget) noexcept {
     if (!ru::mem::IsMainExecutableRivalsX64()) {
         return false;
     }
@@ -559,6 +574,7 @@ bool SyncDxDisplaySettingsResolutionSehImpl(uint32_t& ioWidth, uint32_t& ioHeigh
     }
     return false;
 }
+namespace {
 
 struct AsyncWindowPosParams {
     HWND hwnd;
@@ -578,13 +594,15 @@ AsyncWindowPosParams g_pendingWindowPos{};
 bool g_hasPendingWindowPos = false;
 
 std::atomic<bool> g_shuttingDownWindowWorker{false};
+} // namespace
 
-void ClearPendingAsyncWindowPosImpl() noexcept {
+void ClearPendingAsyncWindowPos() noexcept {
     AcquireSRWLockExclusive(&g_windowPosLock);
     g_hasPendingWindowPos = false;
     ReleaseSRWLockExclusive(&g_windowPosLock);
 }
 
+namespace {
 
 void ApplyPendingWindowPosOnOwnerThread(HWND expectedHwnd) noexcept {
     AsyncWindowPosParams p{};
@@ -641,7 +659,7 @@ void DispatchWindowStyleAndPos(
 
     const DWORD ownerTid = GetWindowThreadProcessId(hwnd, nullptr);
     if (ownerTid == GetCurrentThreadId()) {
-        ClearPendingAsyncWindowPosImpl();
+        ClearPendingAsyncWindowPos();
 
         if (skipIfExclusive && g_isSwapChainExclusive.load(std::memory_order_acquire)) {
             return;
@@ -686,15 +704,16 @@ void DispatchWindowStyleAndPos(
 
         if (shouldPost) {
             if (!PostMessageW(hwnd, kMsgApplyWindowPos, 0, 0)) {
-                ClearPendingAsyncWindowPosImpl();
+                ClearPendingAsyncWindowPos();
             }
         } else if (!g_shuttingDownWindowWorker.load(std::memory_order_acquire)) {
             SetWindowPos(hwnd, insertAfter, x, y, w, h, swpFlags | SWP_ASYNCWINDOWPOS);
         }
     }
 }
+} // namespace
 
-void GetMonitorBoundsForWindowImpl(HWND hwnd, IDXGIOutput* pTarget, RECT& outMonRect, RECT& outWorkRect) noexcept {
+void GetMonitorBoundsForWindow(HWND hwnd, IDXGIOutput* pTarget, RECT& outMonRect, RECT& outWorkRect) noexcept {
     bool haveRect = false;
 
     if (pTarget) {
@@ -723,20 +742,20 @@ void GetMonitorBoundsForWindowImpl(HWND hwnd, IDXGIOutput* pTarget, RECT& outMon
     }
 }
 
-void ApplyBorderlessWindowImpl(
+void ApplyBorderlessWindow(
     HWND hwnd,
     int width,
     int height,
     IDXGIOutput* pTarget,
-    bool forceApply = false,
-    bool allowActivate = false) {
+    bool forceApply,
+    bool allowActivate) noexcept {
     if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
         return;
     }
 
     RECT monRect{};
     RECT workRect{};
-    GetMonitorBoundsForWindowImpl(hwnd, pTarget, monRect, workRect);
+    GetMonitorBoundsForWindow(hwnd, pTarget, monRect, workRect);
 
     const int monW = monRect.right - monRect.left;
     const int monH = monRect.bottom - monRect.top;
@@ -795,6 +814,7 @@ void ApplyBorderlessWindowImpl(
         static_cast<unsigned long>(curExStyle), static_cast<unsigned long>(desiredExStyle),
         width, height);
 }
+namespace {
 
 void AdjustWindowRectForTargetMonitor(HWND hwnd, RECT& rect, DWORD style, DWORD exStyle) noexcept {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -847,20 +867,21 @@ void AdjustWindowRectForTargetMonitor(HWND hwnd, RECT& rect, DWORD style, DWORD 
 
     AdjustWindowRectEx(&rect, style, FALSE, exStyle);
 }
+} // namespace
 
-void ApplyWindowedModeImpl(
+void ApplyWindowedMode(
     HWND hwnd,
     int clientWidth,
     int clientHeight,
-    bool forceApply = false,
-    bool allowActivate = false) {
+    bool forceApply,
+    bool allowActivate) noexcept {
     if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
         return;
     }
 
     RECT monRect{};
     RECT workRect{};
-    GetMonitorBoundsForWindowImpl(hwnd, nullptr, monRect, workRect);
+    GetMonitorBoundsForWindow(hwnd, nullptr, monRect, workRect);
 
     const int monW = monRect.right - monRect.left;
     const int monH = monRect.bottom - monRect.top;
@@ -916,24 +937,25 @@ void ApplyWindowedModeImpl(
     ru::log::Info("DisplayHub: applied centered Windowed mode (%dx%d at %d,%d).",
                   reqW, reqH, posX, posY);
 }
+namespace {
 
 void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
     const Config cfg = ru::Config::Get();
     const WindowMode mode = cfg.windowMode;
-    const HWND hwnd = ResolveGameWindowHwndImpl();
+    const HWND hwnd = ResolveGameWindowHwnd();
 
     if (mode == WindowMode::Borderless) {
         // Prevent Display Apply / 15s Revert (0x14098976D -> 0x14098E650) from shrinking the
         // monitor-covering DirectFlip window to MoveWindow(0, 0, resW, resH) when FullscreenEnabled == 0.
         if (hwnd) {
-            ApplyBorderlessWindowImpl(hwnd, width, height, nullptr, false);
+            ApplyBorderlessWindow(hwnd, width, height, nullptr, false);
         }
         ru::log::Debug("DisplayHub: Blocked vanilla MoveWindow(%d, %d) in Borderless mode.", width, height);
         return;
     }
 
     if (mode == WindowMode::Windowed && hwnd) {
-        ApplyWindowedModeImpl(hwnd, width, height, true);
+        ApplyWindowedMode(hwnd, width, height, true);
         return;
     }
 
@@ -944,13 +966,6 @@ void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
 
 
 } // namespace
-
-void ApplyEarlyDpiFix() {
-    // Safe to call from DllMain: never invokes LoadLibraryW.
-    ApplyDpiFixInternal(false);
-}
-
-namespace window_ctrl {
 
 void InitWindowModeController() noexcept {
     g_shuttingDownWindowWorker.store(false, std::memory_order_release);
@@ -965,12 +980,9 @@ void InitWindowModeController() noexcept {
             0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C,
             0x24, 0x20, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83,
         };
-        if (ru::hooks::VerifyFunctionPdata(kAddrApplyWindowedMove, kAddrApplyWindowedMoveEnd, "ApplyWindowedMove", true) &&
-            ru::mem::IsMemoryReadable(kAddrApplyWindowedMove, sizeof(kSigApplyWindowedMove)) &&
-            std::memcmp(
-                reinterpret_cast<const void*>(kAddrApplyWindowedMove),
-                kSigApplyWindowedMove,
-                sizeof(kSigApplyWindowedMove)) == 0) {
+        if (ru::hooks::VerifyFunctionPdataAndPrologue(
+                kAddrApplyWindowedMove, kAddrApplyWindowedMoveEnd,
+                kSigApplyWindowedMove, sizeof(kSigApplyWindowedMove), "ApplyWindowedMove", true)) {
             if (ru::hooks::InstallInlineHook(
                     g_applyWindowedMoveHook,
                     kAddrApplyWindowedMove,
@@ -993,7 +1005,7 @@ void InitWindowModeController() noexcept {
 
 void ShutdownWindowModeController() noexcept {
     g_shuttingDownWindowWorker.store(true, std::memory_order_release);
-    ClearPendingAsyncWindowPosImpl();
+    ClearPendingAsyncWindowPos();
 }
 
 void SetDisplayHubInstalled(bool installed) noexcept {
@@ -1031,75 +1043,6 @@ void ClearPendingFullscreenFlags() noexcept {
 
 void ClearPendingFullscreenTaskbarStyle() noexcept {
     g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
-}
-
-void ClearPendingAsyncWindowPos() noexcept {
-    ClearPendingAsyncWindowPosImpl();
-}
-
-void EnsureGameWindowSubclassed(HWND hwnd) noexcept {
-    EnsureGameWindowSubclassedImpl(hwnd);
-}
-
-void RequestInitialBootFocusIfNeeded(HWND hwnd) noexcept {
-    RequestInitialBootFocusIfNeededImpl(hwnd);
-}
-
-void RequestFullscreenTaskbarStyleOnOwnerThread(HWND hwnd) noexcept {
-    RequestFullscreenTaskbarStyleOnOwnerThreadImpl(hwnd);
-}
-
-HWND ReadPrimaryGameHwndSeh() noexcept {
-    return ::ru::display::ReadPrimaryGameHwndSeh();
-}
-
-HWND ResolveGameWindowHwnd() noexcept {
-    return ResolveGameWindowHwndImpl();
-}
-
-bool ComputeFullscreenTaskbarStyles(
-    LONG_PTR curStyle,
-    LONG_PTR curExStyle,
-    bool stripTopmost,
-    LONG_PTR& outStyle,
-    LONG_PTR& outExStyle) noexcept {
-    return ::ru::display::ComputeFullscreenTaskbarStyles(
-        curStyle, curExStyle, stripTopmost, outStyle, outExStyle);
-}
-
-bool TryReadGstRenderResolutionSeh(uint32_t& outWidth, uint32_t& outHeight) noexcept {
-    return TryReadGstRenderResolutionSehImpl(outWidth, outHeight);
-}
-
-bool SyncDxDisplaySettingsResolutionSeh(uint32_t& ioWidth, uint32_t& ioHeight, bool writeTarget) noexcept {
-    return SyncDxDisplaySettingsResolutionSehImpl(ioWidth, ioHeight, writeTarget);
-}
-
-void GetMonitorBoundsForWindow(
-    HWND hwnd,
-    IDXGIOutput* pTarget,
-    RECT& outMonRect,
-    RECT& outWorkRect) noexcept {
-    GetMonitorBoundsForWindowImpl(hwnd, pTarget, outMonRect, outWorkRect);
-}
-
-void ApplyBorderlessWindow(
-    HWND hwnd,
-    int reqWidth,
-    int reqHeight,
-    IDXGIOutput* pTarget,
-    bool forceApply,
-    bool allowActivate) noexcept {
-    ApplyBorderlessWindowImpl(hwnd, reqWidth, reqHeight, pTarget, forceApply, allowActivate);
-}
-
-void ApplyWindowedMode(
-    HWND hwnd,
-    int reqWidth,
-    int reqHeight,
-    bool forceApply,
-    bool allowActivate) noexcept {
-    ApplyWindowedModeImpl(hwnd, reqWidth, reqHeight, forceApply, allowActivate);
 }
 
 } // namespace window_ctrl

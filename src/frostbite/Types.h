@@ -87,22 +87,6 @@ using Vec = __m128;
 __forceinline Vec operator+(const Vec& l, const Vec& r) { return _mm_add_ps(l, r); }
 
 __forceinline Vec vec(float v) { return _mm_set1_ps(v); }
-__forceinline Vec vec(float x_, float y_, float z_)
-{
-    Vec x = _mm_set_ss(x_);
-    Vec y = _mm_set_ss(y_);
-    Vec z = _mm_set_ss(z_);
-    return _mm_unpacklo_ps(_mm_unpacklo_ps(x, z), y);
-}
-__forceinline Vec vec(float x_, float y_, float z_, float w_)
-{
-    Vec x = _mm_set_ss(x_);
-    Vec y = _mm_set_ss(y_);
-    Vec z = _mm_set_ss(z_);
-    Vec w = _mm_set_ss(w_);
-    return _mm_unpacklo_ps(_mm_unpacklo_ps(x, z), _mm_unpacklo_ps(y, w));
-}
-
 __forceinline Vec vecOne()      { return _mm_set1_ps(1.0f); }
 __forceinline Vec vecUnitW()    { return _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f); }
 
@@ -478,18 +462,12 @@ __forceinline float SanitizeFinite(float v, float fallback = 0.0f) noexcept
 
 __forceinline Vec3 LerpVec3(const Vec3& a, const Vec3& b, float t) noexcept
 {
-    return Vec3(
-        a.x + (b.x - a.x) * t,
-        a.y + (b.y - a.y) * t,
-        a.z + (b.z - a.z) * t);
+    return Vec3(VecLerp(a, b, t));
 }
 
 __forceinline float DistanceSqVec3(const Vec3& a, const Vec3& b) noexcept
 {
-    const float dx = a.x - b.x;
-    const float dy = a.y - b.y;
-    const float dz = a.z - b.z;
-    return dx * dx + dy * dy + dz * dz;
+    return a.distanceSq(b);
 }
 
 __forceinline Vec3 invRotate(Vec3Ref u, const LinearTransform& T)
@@ -981,10 +959,6 @@ static_assert(sizeof(InterfaceDescriptorData) == 0x38, "Wrong InterfaceDescripto
 
 class DataBusData : public Asset
 {
-public:
-    Array<PropertyConnection>& propertyConnections() { return m_propertyConnections; }
-    const Array<PropertyConnection>& propertyConnections() const { return m_propertyConnections; }
-
 protected:
     Array<PropertyConnection> m_propertyConnections;
     Array<LinkConnection> m_linkConnections;
@@ -1471,18 +1445,6 @@ public:
     const Instances& getInstances() const
     {
         return *reinterpret_cast<const Instances*>(&m_instances);
-    }
-
-    void* preQueryUpdate(const UpdateInfo& info, UpdateQueryCollector&)
-    {
-        flushCommandBuffer();
-        InstanceType** it  = getInstances().mpBegin;
-        InstanceType** end = getInstances().mpEnd;
-        for (; it != end; ++it)
-        {
-            (*it)->update(info);
-        }
-        return nullptr;
     }
 
     void postQueryUpdate(const UpdateInfo& info, void*)

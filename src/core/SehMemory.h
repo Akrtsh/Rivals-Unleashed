@@ -63,11 +63,25 @@ bool SafeReadCStr(uintptr_t ptrAddr, const char*& outStr, size_t maxLen = 256u) 
 bool SafeReadCStrCopy(uintptr_t ptrAddr, char* dst, size_t dstSize) noexcept;
 bool SafeWriteU8(uintptr_t addr, uint8_t val) noexcept;
 
-// SEH-guarded scalar/POD read supporting unaligned addresses safely.
-template <typename T>
-bool ReadFieldSafe(uintptr_t fieldAddr, T& out) noexcept {
-    static_assert(std::is_trivially_copyable_v<T>, "ReadFieldSafe requires trivially copyable types");
-    return SafeReadBytes(fieldAddr, &out, sizeof(T));
+// SEH-guarded readable-range touch probe (reads first/last byte and each 4 KiB page boundary).
+__declspec(noinline) inline bool SafeTouchSpan(uintptr_t addr, size_t byteCount, FaultSite* fault = nullptr) noexcept {
+    if (byteCount == 0u) {
+        return true;
+    }
+    if (!IsPlausibleUserRange(addr, byteCount)) {
+        return false;
+    }
+    __try {
+        const volatile auto* p = reinterpret_cast<const volatile uint8_t*>(addr);
+        (void)p[0];
+        for (size_t off = 4096u; off < byteCount; off += 4096u) {
+            (void)p[off];
+        }
+        (void)p[byteCount - 1u];
+        return true;
+    } __except (fault ? RecordFaultFilter(*fault, GetExceptionCode()) : 1) {
+        return false;
+    }
 }
 
 // SEH-guarded scalar/POD read with optional per-site fault tracking.
@@ -175,16 +189,7 @@ __declspec(noinline) R TryCallResult(FaultSite* fault, R fallback, Fn&& fn) noex
 // Returns false on access violation so a bad pointer never corrupts read-only data or code.
 template <typename T>
 bool WriteFieldSafeNoProtect(uintptr_t fieldAddr, const T& value) noexcept {
-    static_assert(std::is_trivially_copyable_v<T>, "WriteFieldSafeNoProtect requires trivially copyable types");
-    if (!IsPlausibleUserRange(fieldAddr, sizeof(T))) {
-        return false;
-    }
-    __try {
-        *reinterpret_cast<T*>(fieldAddr) = value;
-        return true;
-    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
-        return false;
-    }
+    return SafeWrite<T>(fieldAddr, value);
 }
 
 // SEH-guarded scalar write for EBX / blueprint asset patching, with VirtualProtect fallback

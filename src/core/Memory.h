@@ -158,20 +158,10 @@ inline void* MemberFuncToPtr(FuncPtr f) {
     return u.p;
 }
 
-// Typed offset-field accessors (avoid repeating raw reinterpret_cast pointer arithmetic).
-template <typename T>
-inline T& FieldRef(uintptr_t base, size_t offset) noexcept {
-    return *reinterpret_cast<T*>(base + offset);
-}
-
+// Typed offset-field accessor (avoids repeating raw reinterpret_cast pointer arithmetic).
 template <typename T>
 inline const T& FieldConst(uintptr_t base, size_t offset) noexcept {
     return *reinterpret_cast<const T*>(base + offset);
-}
-
-template <typename T>
-inline T* FieldPtr(uintptr_t base, size_t offset) noexcept {
-    return reinterpret_cast<T*>(base + offset);
 }
 
 // Atomically patches an 8-byte vtable or IAT slot and optionally records the previous pointer.

@@ -40,7 +40,7 @@ namespace {
 
 constexpr uintptr_t kClassInfoGlobalPostProc     = 0x141F8D1F0ULL; // GlobalPostProcessSettings TI (size 0x220)
 constexpr uintptr_t kGlobalWorldRenderSettings   = ru::frostbite::kGlobalWorldRenderSettings; // WorldRenderSettings*
-constexpr uintptr_t kGlobalVemPtr                = 0x141D3BA10ULL; // VisualEnvironmentManager*
+constexpr uintptr_t kGlobalVemPtr                = ru::frostbite::kGlobalVisualEnvironmentManager;
 
 // Inline hook targets (.pdata verified against unpacked NFS14.exe v1.4.0.0):
 constexpr uintptr_t kAddrColorGradingUpdate        = 0x1406F3C10ULL;
@@ -274,13 +274,6 @@ struct GppsSnapshot {
     uint8_t data[kGppsSnapshotBytes]{};
 };
 
-struct GlobalSpriteDofSnapshot {
-    bool  captured            = false;
-    bool  loggedOnce          = false;
-    float origMinRadiusLayer1 = 33.0f;
-    float origMinRadiusLayer2 = 33.0f;
-};
-
 struct WrsSnapshot {
     bool    valid = false;
     uint8_t lensFlaresEnable = 1;
@@ -330,7 +323,6 @@ std::atomic<float> g_activeLutStrength{1.0f};
 
 // Protected by g_effectsLock:
 GppsSnapshot            g_gppsSnapshot{};
-GlobalSpriteDofSnapshot g_globalSpriteDofSnapshot{};
 WrsSnapshot             g_wrsSnapshot{};
 ActiveVemOverrides      g_vemOverrides{};
 TonemapBaseline         g_tonemapBaseline{};
@@ -393,116 +385,36 @@ uint8_t* TryGetVisualEnvironmentManagerSeh() noexcept {
         : nullptr;
 }
 
-bool TryApplyGlobalSpriteDofPerfFixSeh(
-    uint8_t* gpps,
-    bool* outDidWrite,
-    float* outPrevR1,
-    float* outPrevR2) noexcept {
-    if (outDidWrite != nullptr) {
-        *outDidWrite = false;
-    }
-    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps))) {
-        return false;
-    }
-    __try {
-        float curR1 = 33.0f;
-        float curR2 = 33.0f;
-        std::memcpy(&curR1, gpps + kOffGppsSpriteDofMinRadiusLayer1, sizeof(float));
-        std::memcpy(&curR2, gpps + kOffGppsSpriteDofMinRadiusLayer2, sizeof(float));
-        if (outPrevR1 != nullptr) {
-            *outPrevR1 = curR1;
-        }
-        if (outPrevR2 != nullptr) {
-            *outPrevR2 = curR2;
-        }
-        if (curR1 != kSpriteDofMinRadiusLayer1 ||
-            curR2 != kSpriteDofMinRadiusLayer2) {
-            const float r1 = kSpriteDofMinRadiusLayer1;
-            const float r2 = kSpriteDofMinRadiusLayer2;
-            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1, &r1, sizeof(float));
-            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2, &r2, sizeof(float));
-            if (outDidWrite != nullptr) {
-                *outDidWrite = true;
-            }
-        }
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
-        return false;
-    }
-}
-
-bool IsGlobalSpriteDofPerfFixActiveSeh(const uint8_t* gpps) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps))) {
-        return false;
-    }
-    __try {
-        float curR1 = 0.0f;
-        float curR2 = 0.0f;
-        std::memcpy(&curR1, gpps + kOffGppsSpriteDofMinRadiusLayer1, sizeof(float));
-        std::memcpy(&curR2, gpps + kOffGppsSpriteDofMinRadiusLayer2, sizeof(float));
-        return curR1 == kSpriteDofMinRadiusLayer1 &&
-               curR2 == kSpriteDofMinRadiusLayer2;
-    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
-        return false;
-    }
-}
-
 void ApplyGlobalSpriteDofPerfFix(bool forceRecheck = false) noexcept {
     uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
     if (gpps == nullptr) {
         return;
     }
-
     const uintptr_t gppsAddr = reinterpret_cast<uintptr_t>(gpps);
     if (!forceRecheck &&
         g_globalSpriteDofLogged.load(std::memory_order_acquire) &&
         g_lastAppliedSpriteDofGpps.load(std::memory_order_acquire) == gppsAddr) {
         return;
     }
-
-    // Lock-free read-only fast path once applied and logged for the current GPPS instance.
-    if (g_globalSpriteDofLogged.load(std::memory_order_acquire) &&
-        IsGlobalSpriteDofPerfFixActiveSeh(gpps)) {
-        g_lastAppliedSpriteDofGpps.store(gppsAddr, std::memory_order_release);
+    float curR1 = 0.0f;
+    float curR2 = 0.0f;
+    if (!ru::seh::SafeRead(gppsAddr + kOffGppsSpriteDofMinRadiusLayer1, curR1, &g_postProcessFault) ||
+        !ru::seh::SafeRead(gppsAddr + kOffGppsSpriteDofMinRadiusLayer2, curR2, &g_postProcessFault)) {
         return;
     }
-
-    // Slow path: serialize read-original, write, capture, and log-once under g_effectsLock
-    // so concurrent init/render/VEM calls can never snapshot already-mutated values.
-    bool  shouldLog = false;
-    float logOrigR1 = 33.0f;
-    float logOrigR2 = 33.0f;
-    {
-        ru::SrwExclusiveLock lock(g_effectsLock);
-        bool  didWrite = false;
-        float prevR1   = 33.0f;
-        float prevR2   = 33.0f;
-        if (TryApplyGlobalSpriteDofPerfFixSeh(gpps, &didWrite, &prevR1, &prevR2)) {
-            g_lastAppliedSpriteDofGpps.store(gppsAddr, std::memory_order_release);
-            if (!g_globalSpriteDofSnapshot.captured) {
-                g_globalSpriteDofSnapshot.origMinRadiusLayer1 = prevR1;
-                g_globalSpriteDofSnapshot.origMinRadiusLayer2 = prevR2;
-                g_globalSpriteDofSnapshot.captured            = true;
-            }
-            if (didWrite && !g_globalSpriteDofSnapshot.loggedOnce) {
-                g_globalSpriteDofSnapshot.loggedOnce = true;
-                g_globalSpriteDofLogged.store(true, std::memory_order_release);
-                shouldLog = true;
-                logOrigR1 = g_globalSpriteDofSnapshot.origMinRadiusLayer1;
-                logOrigR2 = g_globalSpriteDofSnapshot.origMinRadiusLayer2;
-            } else if (!didWrite && g_globalSpriteDofSnapshot.captured && !g_globalSpriteDofSnapshot.loggedOnce) {
-                g_globalSpriteDofSnapshot.loggedOnce = true;
-                g_globalSpriteDofLogged.store(true, std::memory_order_release);
-            }
+    if (curR1 != kSpriteDofMinRadiusLayer1 || curR2 != kSpriteDofMinRadiusLayer2) {
+        ru::seh::SafeWrite(gppsAddr + kOffGppsSpriteDofMinRadiusLayer1, kSpriteDofMinRadiusLayer1, &g_postProcessFault);
+        ru::seh::SafeWrite(gppsAddr + kOffGppsSpriteDofMinRadiusLayer2, kSpriteDofMinRadiusLayer2, &g_postProcessFault);
+        if (!g_globalSpriteDofLogged.exchange(true, std::memory_order_acq_rel)) {
+            ru::log::Debug(
+                "PhotoModeEffects: Applied global SpriteDof pyramid fix (MinR1=%.1f->%.1f, MinR2=%.1f->%.1f).",
+                curR1, kSpriteDofMinRadiusLayer1,
+                curR2, kSpriteDofMinRadiusLayer2);
         }
+    } else {
+        g_globalSpriteDofLogged.store(true, std::memory_order_release);
     }
-
-    if (shouldLog) {
-        ru::log::Debug(
-            "PhotoModeEffects: Applied global SpriteDof pyramid fix (MinR1=%.1f->%.1f, MinR2=%.1f->%.1f).",
-            logOrigR1, kSpriteDofMinRadiusLayer1,
-            logOrigR2, kSpriteDofMinRadiusLayer2);
-    }
+    g_lastAppliedSpriteDofGpps.store(gppsAddr, std::memory_order_release);
 }
 
 bool CopyGppsFieldsSeh(uint8_t* gpps, GppsSnapshot* snap, bool toSnapshot) noexcept {
