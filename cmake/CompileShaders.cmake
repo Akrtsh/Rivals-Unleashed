@@ -321,9 +321,9 @@ function(ru_register_all_shaders)
     ru_shader_add(PassShaders kAutoExposureReduce1Cs      passes/AutoExposureReduce1.hlsl  CS_LogLumaReduce1       cs_5_0)
     ru_shader_add(PassShaders kAutoExposureReduce2Cs      passes/AutoExposureReduce2.hlsl  CS_LogLumaReduce2       cs_5_0)
 
-    # DiaphragmDof (12 PS entries)
+    # DiaphragmDof (11 PS entries)
     set(_dof_entries
-        PS_Copy PS_Prefilter PS_Prefilter_FarOnly PS_DownsamplePyramid
+        PS_Prefilter PS_Prefilter_FarOnly PS_DownsamplePyramid
         PS_TileReduce PS_TileMaxH PS_TileMaxV PS_DiaphragmGatherFar
         PS_DiaphragmGatherNear PS_NearTentCleanup PS_Composite PS_SampleFocusMeter
     )
@@ -336,7 +336,7 @@ function(ru_register_all_shaders)
         math(EXPR _idx "${_idx} + 1")
     endforeach()
     string(JOIN ",\n" _dof_init ${_dof_items})
-    ru_shader_bundle_add_array(PassShaders kDofPs "[12]" "{\n${_dof_init}\n}")
+    ru_shader_bundle_add_array(PassShaders kDofPs "[11]" "{\n${_dof_init}\n}")
 
     # DynamicEnvmapOpt
     ru_shader_add(PassShaders kEnvOptReprojectPs          passes/DynamicEnvmapOpt.hlsl     PS_ReprojectEnvFace     ps_5_0)

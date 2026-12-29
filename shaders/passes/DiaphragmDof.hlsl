@@ -77,14 +77,6 @@ float2 ComputeCatsEyeOffset(float2 uv, float scale)
 }
 
 // ----------------------------------------------------------------------------
-// Pass 0: Fast Passthrough Copy (when frame is optically hyperfocal)
-// ----------------------------------------------------------------------------
-float4 PS_Copy(VSOut inp) : SV_Target0
-{
-    return gSrcHdr.SampleLevel(gPointClamp, inp.uv, 0);
-}
-
-// ----------------------------------------------------------------------------
 // Pass 1: Signed CoC + Bleed-Free Half-Res Near/Far Prefilter (W/2 x H/2)
 // ----------------------------------------------------------------------------
 struct PrefilterOut

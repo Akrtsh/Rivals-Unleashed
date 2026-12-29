@@ -377,25 +377,28 @@ void OnPrepareViewDecalVolRoDepthMid(SafetyHookContext& ctx) {
     }
 }
 
+bool ReadLiveGppsAddrSeh(uintptr_t worldRendererAddr, uintptr_t& outGppsAddr) noexcept {
+    outGppsAddr = 0u;
+    uintptr_t ppsAddr = 0u;
+    return ru::seh::IsPlausibleUserPtr(worldRendererAddr) &&
+           ru::seh::SafeRead(worldRendererAddr + kOffWorldRendererPostProcess, ppsAddr, &g_patchMemFault) &&
+           ru::seh::IsPlausibleUserPtr(ppsAddr) &&
+           ru::seh::SafeRead(ppsAddr + kOffPostProcessLiveGpps, outGppsAddr, &g_patchMemFault) &&
+           ru::seh::IsPlausibleUserPtr(outGppsAddr);
+}
+
 bool ShouldKeepLegacySsaoTargetsSeh(uintptr_t worldRendererAddr) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(worldRendererAddr)) {
+    uintptr_t gppsAddr = 0u;
+    if (!ReadLiveGppsAddrSeh(worldRendererAddr, gppsAddr)) {
         return true;
     }
-    __try {
-        const uintptr_t ppsAddr = *reinterpret_cast<const uintptr_t*>(worldRendererAddr + kOffWorldRendererPostProcess);
-        if (!ru::seh::IsPlausibleUserPtr(ppsAddr)) {
-            return true;
-        }
-        const uintptr_t gppsAddr = *reinterpret_cast<const uintptr_t*>(ppsAddr + kOffPostProcessLiveGpps);
-        if (!ru::seh::IsPlausibleUserPtr(gppsAddr)) {
-            return true;
-        }
-        const uint8_t aoEnable = *reinterpret_cast<const uint8_t*>(gppsAddr + kOffGppsDynamicAoEnable);
-        const int32_t aoMethod = *reinterpret_cast<const int32_t*>(gppsAddr + kOffGppsDynamicAoMethod);
-        return (aoEnable != 0u && aoMethod == 0);
-    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+    uint8_t aoEnable = 1u;
+    int32_t aoMethod = 0;
+    if (!ru::seh::SafeRead(gppsAddr + kOffGppsDynamicAoEnable, aoEnable, &g_patchMemFault) ||
+        !ru::seh::SafeRead(gppsAddr + kOffGppsDynamicAoMethod, aoMethod, &g_patchMemFault)) {
         return true;
     }
+    return (aoEnable != 0u && aoMethod == 0);
 }
 
 bool ReleaseViewTargetSlotSeh(uintptr_t viewAddr, size_t offset) noexcept {
@@ -451,26 +454,21 @@ void OnPrepareViewSsaoPingPongMid(SafetyHookContext& ctx) {
 }
 
 bool ShouldKeepHbaoHalfLinZTargetsSeh(uintptr_t worldRendererAddr) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(worldRendererAddr)) {
+    uintptr_t gppsAddr = 0u;
+    if (!ReadLiveGppsAddrSeh(worldRendererAddr, gppsAddr)) {
         return true;
     }
-    __try {
-        const uintptr_t ppsAddr = *reinterpret_cast<const uintptr_t*>(worldRendererAddr + kOffWorldRendererPostProcess);
-        if (!ru::seh::IsPlausibleUserPtr(ppsAddr)) {
-            return true;
-        }
-        const uintptr_t gppsAddr = *reinterpret_cast<const uintptr_t*>(ppsAddr + kOffPostProcessLiveGpps);
-        if (!ru::seh::IsPlausibleUserPtr(gppsAddr)) {
-            return true;
-        }
-        const uint8_t aoEnable = *reinterpret_cast<const uint8_t*>(gppsAddr + kOffGppsDynamicAoEnable);
-        const int32_t aoMethod = *reinterpret_cast<const int32_t*>(gppsAddr + kOffGppsDynamicAoMethod);
-        const uint8_t halfRes = *reinterpret_cast<const uint8_t*>(gppsAddr + kOffGppsHbaoHalfResEnable);
-        const uint8_t halfResDepth = *reinterpret_cast<const uint8_t*>(gppsAddr + kOffGppsHbaoHalfResDepthEnable);
-        return (aoEnable != 0u && aoMethod == 1 && halfRes != 0u && halfResDepth != 0u);
-    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+    uint8_t aoEnable = 1u;
+    int32_t aoMethod = 1;
+    uint8_t halfRes = 1u;
+    uint8_t halfResDepth = 1u;
+    if (!ru::seh::SafeRead(gppsAddr + kOffGppsDynamicAoEnable, aoEnable, &g_patchMemFault) ||
+        !ru::seh::SafeRead(gppsAddr + kOffGppsDynamicAoMethod, aoMethod, &g_patchMemFault) ||
+        !ru::seh::SafeRead(gppsAddr + kOffGppsHbaoHalfResEnable, halfRes, &g_patchMemFault) ||
+        !ru::seh::SafeRead(gppsAddr + kOffGppsHbaoHalfResDepthEnable, halfResDepth, &g_patchMemFault)) {
         return true;
     }
+    return (aoEnable != 0u && aoMethod == 1 && halfRes != 0u && halfResDepth != 0u);
 }
 
 void OnPrepareViewHbaoHalfLinZMid(SafetyHookContext& ctx) {

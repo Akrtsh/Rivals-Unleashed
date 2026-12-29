@@ -191,8 +191,7 @@ SRWLOCK g_d3dLock = SRWLOCK_INIT;
 ID3D11Device*             g_device        = nullptr;
 bool                      g_compileFailed = false;
 
-ID3D11VertexShader*       g_vsFullscreen    = nullptr;
-ID3D11PixelShader*        g_psCopy          = nullptr;
+ID3D11VertexShader*       g_vsFullscreen       = nullptr;
 ID3D11PixelShader*        g_psPrefilter        = nullptr;
 ID3D11PixelShader*        g_psPrefilterFarOnly = nullptr;
 ID3D11PixelShader*        g_psDownsamplePyr    = nullptr;
@@ -421,7 +420,6 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     ReleaseDeferredDofLocked();
     ReleaseTargetsLocked();
     SafeRelease(g_vsFullscreen);
-    SafeRelease(g_psCopy);
     SafeRelease(g_psPrefilter);
     SafeRelease(g_psPrefilterFarOnly);
     SafeRelease(g_psDownsamplePyr);
@@ -548,8 +546,7 @@ struct DofPsSpec {
     ID3D11PixelShader**  dst;
 };
 
-constexpr DofPsSpec kDofPsSpecs[12] = {
-    {"PS_Copy",                &g_psCopy},
+constexpr DofPsSpec kDofPsSpecs[11] = {
     {"PS_Prefilter",           &g_psPrefilter},
     {"PS_Prefilter_FarOnly",   &g_psPrefilterFarOnly},
     {"PS_DownsamplePyramid",   &g_psDownsamplePyr},
@@ -620,7 +617,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         return failCompile();
     }
 
-    log::Debug("DiaphragmDof: compiled bokeh shaders (vs_5_0 + 12x ps_5_0).");
+    log::Debug("DiaphragmDof: compiled bokeh shaders (vs_5_0 + 11x ps_5_0).");
     return true;
 }
 
@@ -1012,94 +1009,40 @@ void SetViewport(ID3D11DeviceContext* ctx, uint32_t w, uint32_t h) noexcept {
     ctx->RSSetViewports(1, &vp);
 }
 
-bool CopyHdrPassthroughLocked(
-    ID3D11DeviceContext*      d3dCtx,
-    ID3D11ShaderResourceView* srcSrv,
-    ID3D11RenderTargetView*   dstRtv,
-    uint32_t                  width,
-    uint32_t                  height) noexcept {
-    if (!d3dCtx || !srcSrv || !dstRtv) {
-        return false;
+void UpdateDiopterAfTargetLocked(
+    bool hasFreshMeter,
+    uint64_t freshMeterFrame,
+    float freshAfRawM,
+    float minValidM,
+    float zBracketMin,
+    float zBracketMax,
+    float clampMinM,
+    float clampMaxM,
+    float anchorDiopter) noexcept {
+    if (!hasFreshMeter) {
+        return;
     }
+    const bool postCutFrame = (!g_afSnapPending) || (freshMeterFrame >= g_afCutFrameIndex);
+    if (!postCutFrame) {
+        return;
+    }
+    if (freshAfRawM >= minValidM && freshAfRawM <= 500.0f) {
+        const float clampedM = (std::clamp)(freshAfRawM, zBracketMin, zBracketMax);
+        g_afTargetDiopter = 1.0f / (std::clamp)(clampedM, clampMinM, clampMaxM);
+    } else {
+        g_afTargetDiopter = anchorDiopter;
+    }
+    if (!g_afValid || g_afSnapPending) {
+        g_afSmoothedDiopter = g_afTargetDiopter;
+        g_afValid           = true;
+        g_afSnapPending     = false;
+    }
+}
 
-    ID3D11Resource* dstRes = nullptr;
-    ID3D11Resource* srcRes = nullptr;
-    dstRtv->GetResource(&dstRes);
-    srcSrv->GetResource(&srcRes);
-    if (!dstRes || !srcRes) {
-        if (srcRes) srcRes->Release();
-        if (dstRes) dstRes->Release();
-        return false;
-    }
-    if (dstRes == srcRes) {
-        srcRes->Release();
-        dstRes->Release();
-        return true;
-    }
-
-    uint32_t fullW = width;
-    uint32_t fullH = height;
-    bool canCopy = false;
-    D3D11_TEXTURE2D_DESC sd{};
-    D3D11_TEXTURE2D_DESC dd{};
-    if (QueryTexture2DDesc(srcRes, sd) && QueryTexture2DDesc(dstRes, dd)) {
-        if (dd.Width >= 64U && dd.Height >= 64U) {
-            fullW = dd.Width;
-            fullH = dd.Height;
-        }
-        canCopy =
-            (sd.Width == dd.Width && sd.Height == dd.Height &&
-             sd.Format == dd.Format && sd.MipLevels == dd.MipLevels &&
-             sd.ArraySize == dd.ArraySize &&
-             sd.SampleDesc.Count == dd.SampleDesc.Count &&
-             sd.SampleDesc.Quality == dd.SampleDesc.Quality);
-    }
-
-    if (canCopy) {
-        CopyResourceWithOmUnbind<3u>(d3dCtx, dstRes, srcRes);
-        srcRes->Release();
-        dstRes->Release();
-        return true;
-    }
-    srcRes->Release();
-    dstRes->Release();
-
-    ID3D11Device* device = nullptr;
-    d3dCtx->GetDevice(&device);
-    if (!device) {
-        return false;
-    }
-    const bool ready = EnsureShadersAndStatesLocked(device);
-    device->Release();
-    if (!ready || !g_vsFullscreen || !g_psCopy || !g_passStates.rs || !g_passStates.dss || !g_passStates.bs || !g_sampPoint) {
-        return false;
-    }
-
-    ScopedD3dState<SavedGraphicsState<3u, 1u, 2u, 0u, 0u, 0u, 0u, false, true, true, false, false>> stateGuard(d3dCtx);
-    ID3D11ShaderResourceView* const nullSrvs[1]{};
-    ID3D11RenderTargetView*   const nullRtvs[3]{};
-    ID3D11SamplerState*       const samplers[2] = {g_sampLinear, g_sampPoint};
-    const float zeroFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-    d3dCtx->PSSetShaderResources(0, 1, nullSrvs);
-    d3dCtx->IASetInputLayout(nullptr);
-    d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    d3dCtx->VSSetShader(g_vsFullscreen, nullptr, 0);
-    d3dCtx->GSSetShader(nullptr, nullptr, 0);
-    d3dCtx->HSSetShader(nullptr, nullptr, 0);
-    d3dCtx->DSSetShader(nullptr, nullptr, 0);
-    d3dCtx->RSSetState(g_passStates.rs);
-    d3dCtx->OMSetDepthStencilState(g_passStates.dss, 0);
-    d3dCtx->OMSetBlendState(g_passStates.bs, zeroFactor, 0xFFFFFFFFU);
-    d3dCtx->PSSetSamplers(0, 2, samplers);
-    d3dCtx->OMSetRenderTargets(1, &dstRtv, nullptr);
-    SetViewport(d3dCtx, fullW, fullH);
-    d3dCtx->PSSetShader(g_psCopy, nullptr, 0);
-    d3dCtx->PSSetShaderResources(0, 1, &srcSrv);
-    d3dCtx->Draw(3, 0);
-    d3dCtx->PSSetShaderResources(0, 1, nullSrvs);
-    d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-    return true;
+void StepDiopterAfMotorLocked(float afDtSec) noexcept {
+    constexpr float kAfTauSec = 0.045f;
+    const float afAlpha = 1.0f - std::exp(-afDtSec / kAfTauSec);
+    g_afSmoothedDiopter += (g_afTargetDiopter - g_afSmoothedDiopter) * afAlpha;
 }
 
 bool PrepareDeferredDofImpl(
@@ -1337,29 +1280,14 @@ bool PrepareDeferredDofImpl(
 
             const float anchorDiopter = 1.0f / (std::clamp)(anchorCarDist, 0.30f, 500.0f);
             if (!pm.captureBoost) {
-                if (hasFreshMeter) {
-                    const bool postCutFrame = (!g_afSnapPending) || (freshMeterFrame >= g_afCutFrameIndex);
-                    if (postCutFrame) {
-                        if (freshAfRawM >= 0.25f && freshAfRawM <= 500.0f) {
-                            const float clampedM = (std::clamp)(freshAfRawM, zBracketMin, zBracketMax);
-                            g_afTargetDiopter = 1.0f / (std::clamp)(clampedM, 0.30f, 500.0f);
-                        } else {
-                            g_afTargetDiopter = anchorDiopter;
-                        }
-                        if (!g_afValid || g_afSnapPending) {
-                            g_afSmoothedDiopter = g_afTargetDiopter;
-                            g_afValid           = true;
-                            g_afSnapPending     = false;
-                        }
-                    }
-                }
+                UpdateDiopterAfTargetLocked(
+                    hasFreshMeter, freshMeterFrame, freshAfRawM,
+                    0.25f, zBracketMin, zBracketMax, 0.30f, 500.0f, anchorDiopter);
             }
 
             if (g_afValid && !g_afSnapPending) {
                 if (!pm.captureBoost) {
-                    constexpr float kAfTauSec = 0.045f;
-                    const float afAlpha = 1.0f - std::exp(-afDtSec / kAfTauSec);
-                    g_afSmoothedDiopter += (g_afTargetDiopter - g_afSmoothedDiopter) * afAlpha;
+                    StepDiopterAfMotorLocked(afDtSec);
                 }
                 const float rawSmoothM = 1.0f / (std::max)(g_afSmoothedDiopter, 1.0f / 500.0f);
                 S = (std::clamp)(rawSmoothM, zBracketMin, zBracketMax);
@@ -1687,29 +1615,13 @@ bool PrepareDeferredDofImpl(
 
         // Update brisk car-surface AF motor (45ms tau in diopter space, instant cut snap, occluded fallback)
         const float anchorDiopter = 1.0f / (std::clamp)(anchorCarDist, 0.6f, 250.0f);
-        if (hasFreshMeter) {
-            const bool postCutFrame = (!g_afSnapPending) || (freshMeterFrame >= g_afCutFrameIndex);
-            if (postCutFrame) {
-                if (freshAfRawM >= 0.35f && freshAfRawM <= 500.0f) {
-                    const float clampedM = (std::clamp)(freshAfRawM, zBracketMin, zBracketMax);
-                    g_afTargetDiopter = 1.0f / (std::clamp)(clampedM, 0.6f, 250.0f);
-                } else {
-                    // Car temporarily occluded or not yet rendered: relax gently toward anchor car distance
-                    g_afTargetDiopter = anchorDiopter;
-                }
-                if (!g_afValid || g_afSnapPending) {
-                    g_afSmoothedDiopter = g_afTargetDiopter;
-                    g_afValid           = true;
-                    g_afSnapPending     = false;
-                }
-            }
-        }
+        UpdateDiopterAfTargetLocked(
+            hasFreshMeter, freshMeterFrame, freshAfRawM,
+            0.35f, zBracketMin, zBracketMax, 0.6f, 250.0f, anchorDiopter);
 
         float carSurfaceAfM = anchorCarDist;
         if (g_afValid && !g_afSnapPending) {
-            constexpr float kAfTauSec = 0.045f;
-            const float afAlpha = 1.0f - std::exp(-afDtSec / kAfTauSec);
-            g_afSmoothedDiopter += (g_afTargetDiopter - g_afSmoothedDiopter) * afAlpha;
+            StepDiopterAfMotorLocked(afDtSec);
             const float rawSmoothM = 1.0f / (std::max)(g_afSmoothedDiopter, 1.0f / 250.0f);
             // g_afTargetDiopter is already clamped to [zBracketMin, zBracketMax]; keeping the smoothed
             // output unclamped against per-vehicle brackets lets smooth sweep-back focus pulls glide
@@ -1987,56 +1899,49 @@ bool ExecuteDeferredDofImpl(
         ID3D11SamplerState*       const samplers[2] = {g_sampLinear, g_sampPoint};
         ID3D11Buffer*             const cbs[2]      = {g_cbFrame, g_cbKernel};
 
-        d3dCtx->IASetInputLayout(nullptr);
-        d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        d3dCtx->VSSetShader(g_vsFullscreen, nullptr, 0);
-        d3dCtx->GSSetShader(nullptr, nullptr, 0);
-        d3dCtx->HSSetShader(nullptr, nullptr, 0);
-        d3dCtx->DSSetShader(nullptr, nullptr, 0);
-        d3dCtx->RSSetState(g_passStates.rs);
-        d3dCtx->OMSetDepthStencilState(g_passStates.dss, 0);
-        const float zeroFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        d3dCtx->OMSetBlendState(g_passStates.bs, zeroFactor, 0xFFFFFFFFU);
+        BeginFullscreenPipeline(d3dCtx, g_vsFullscreen, g_passStates);
         d3dCtx->PSSetSamplers(0, 2, samplers);
         d3dCtx->PSSetConstantBuffers(0, 2, cbs);
 
+        auto runPass = [&](
+            ID3D11RenderTargetView* const* rtvs, UINT rtvCount,
+            uint32_t vpW, uint32_t vpH,
+            ID3D11PixelShader* ps,
+            UINT srvSlot, ID3D11ShaderResourceView* const* srvs, UINT srvCount) noexcept {
+            d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
+            d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
+            d3dCtx->OMSetRenderTargets(rtvCount, rtvs, nullptr);
+            SetViewport(d3dCtx, vpW, vpH);
+            d3dCtx->PSSetShader(ps, nullptr, 0);
+            d3dCtx->PSSetShaderResources(srvSlot, srvCount, srvs);
+            d3dCtx->Draw(3, 0);
+        };
+
         // Pass 1A: Signed CoC + Bleed-Free Half-Res Prefilter (Mip 0: W/2 x H/2)
-        d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-        SetViewport(d3dCtx, g_rtHalfW, g_rtHalfH);
+        ID3D11ShaderResourceView* p1Srvs[2] = {srcSrv, prep.depthSrv};
         if (skipNearField) {
             ID3D11RenderTargetView* p1FarRtvs[2] = {g_rtFarPyr.rtv0, g_rtCocHalf.rtv0};
-            d3dCtx->OMSetRenderTargets(2, p1FarRtvs, nullptr);
-            d3dCtx->PSSetShader(g_psPrefilterFarOnly, nullptr, 0);
+            runPass(p1FarRtvs, 2, g_rtHalfW, g_rtHalfH, g_psPrefilterFarOnly, 0, p1Srvs, 2);
         } else {
             ID3D11RenderTargetView* p1Rtvs[3] = {g_rtFarPyr.rtv0, g_rtNearPyr.rtv0, g_rtCocHalf.rtv0};
-            d3dCtx->OMSetRenderTargets(3, p1Rtvs, nullptr);
-            d3dCtx->PSSetShader(g_psPrefilter, nullptr, 0);
+            runPass(p1Rtvs, 3, g_rtHalfW, g_rtHalfH, g_psPrefilter, 0, p1Srvs, 2);
         }
-        ID3D11ShaderResourceView* p1Srvs[2] = {srcSrv, prep.depthSrv};
-        d3dCtx->PSSetShaderResources(0, 2, p1Srvs);
-        d3dCtx->Draw(3, 0);
 
         // Pass 1B: Bleed-Free Pyramid Downsample (Mips 1..maxMipNeeded) into separate scratch textures,
         // followed by CopySubresourceRegion into g_rtFarPyr/g_rtNearPyr/g_rtCocHalf AFTER unbinding all RTVs/SRVs.
         if (maxMipNeeded > 0U) {
-            d3dCtx->PSSetShader(g_psDownsamplePyr, nullptr, 0);
             for (uint32_t m = 1; m <= maxMipNeeded; ++m) {
-                d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-                d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
                 ID3D11RenderTargetView* mipRtvs[3] = {
                     g_rtFarPyr.scratch[m - 1].rtv,
                     skipNearField ? nullptr : g_rtNearPyr.scratch[m - 1].rtv,
                     g_rtCocHalf.scratch[m - 1].rtv
                 };
-                d3dCtx->OMSetRenderTargets(3, mipRtvs, nullptr);
-                SetViewport(d3dCtx, g_rtFarPyr.mipW[m], g_rtFarPyr.mipH[m]);
                 ID3D11ShaderResourceView* mipSrvs[3] = {
                     (m == 1) ? g_rtFarPyr.srvMip0  : g_rtFarPyr.scratch[m - 2].srv,
                     skipNearField ? nullptr : ((m == 1) ? g_rtNearPyr.srvMip0 : g_rtNearPyr.scratch[m - 2].srv),
                     (m == 1) ? g_rtCocHalf.srvMip0 : g_rtCocHalf.scratch[m - 2].srv
                 };
-                d3dCtx->PSSetShaderResources(2, 3, mipSrvs);
-                d3dCtx->Draw(3, 0);
+                runPass(mipRtvs, 3, g_rtFarPyr.mipW[m], g_rtFarPyr.mipH[m], g_psDownsamplePyr, 2, mipSrvs, 3);
             }
             d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
             d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
@@ -2050,76 +1955,29 @@ bool ExecuteDeferredDofImpl(
         }
 
         if (!skipNearField) {
-            // Pass 2A: TileMax Near CoC 4x4 Reduce ONCE (W/8 x H/8 -> g_rtTileMaxV)
-            d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-            d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-            d3dCtx->OMSetRenderTargets(1, &g_rtTileMaxV.rtv, nullptr);
-            SetViewport(d3dCtx, g_rtTileW, g_rtTileH);
-            d3dCtx->PSSetShader(g_psTileReduce, nullptr, 0);
+            // Pass 2A/2B/2C: TileMax Near CoC 4x4 Reduce + H/V Dilate (W/8 x H/8)
             ID3D11ShaderResourceView* p2aSrvs[2] = {g_rtNearPyr.srvMip0, g_rtCocHalf.srvMip0};
-            d3dCtx->PSSetShaderResources(3, 2, p2aSrvs);
-            d3dCtx->Draw(3, 0);
-
-            // Pass 2B: TileMax Near CoC Horizontal Dilate (W/8 x H/8: g_rtTileMaxV -> g_rtTileMaxH)
-            d3dCtx->OMSetRenderTargets(1, nullRtvs, nullptr);
-            d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-            d3dCtx->OMSetRenderTargets(1, &g_rtTileMaxH.rtv, nullptr);
-            d3dCtx->PSSetShader(g_psTileMaxH, nullptr, 0);
-            d3dCtx->PSSetShaderResources(5, 1, &g_rtTileMaxV.srv);
-            d3dCtx->Draw(3, 0);
-
-            // Pass 2C: TileMax Near CoC Vertical Dilate (W/8 x H/8: g_rtTileMaxH -> g_rtTileMaxV)
-            d3dCtx->OMSetRenderTargets(1, nullRtvs, nullptr);
-            d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-            d3dCtx->OMSetRenderTargets(1, &g_rtTileMaxV.rtv, nullptr);
-            d3dCtx->PSSetShader(g_psTileMaxV, nullptr, 0);
-            d3dCtx->PSSetShaderResources(5, 1, &g_rtTileMaxH.srv);
-            d3dCtx->Draw(3, 0);
+            runPass(&g_rtTileMaxV.rtv, 1, g_rtTileW, g_rtTileH, g_psTileReduce, 3, p2aSrvs, 2);
+            runPass(&g_rtTileMaxH.rtv, 1, g_rtTileW, g_rtTileH, g_psTileMaxH,   5, &g_rtTileMaxV.srv, 1);
+            runPass(&g_rtTileMaxV.rtv, 1, g_rtTileW, g_rtTileH, g_psTileMaxV,   5, &g_rtTileMaxH.srv, 1);
         }
 
         // Pass 3A: Far-field 7-blade diaphragm gather (W/2 x H/2 -> g_rtFarB)
-        d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-        d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-        d3dCtx->OMSetRenderTargets(1, &g_rtFarB.rtv, nullptr);
-        SetViewport(d3dCtx, g_rtHalfW, g_rtHalfH);
-        d3dCtx->PSSetShader(g_psGatherFar, nullptr, 0);
-        ID3D11ShaderResourceView* p3FarSrvs[3] = {
-            g_rtFarPyr.srvFull, nullptr, g_rtCocHalf.srvFull
-        };
-        d3dCtx->PSSetShaderResources(2, 3, p3FarSrvs);
-        d3dCtx->Draw(3, 0);
+        ID3D11ShaderResourceView* p3FarSrvs[3] = {g_rtFarPyr.srvFull, nullptr, g_rtCocHalf.srvFull};
+        runPass(&g_rtFarB.rtv, 1, g_rtHalfW, g_rtHalfH, g_psGatherFar, 2, p3FarSrvs, 3);
 
         // Pass 3B + Pass 4: Near-field soft gather & 3x3 tent cleanup (active when near field exists)
         if (!skipNearField) {
-            d3dCtx->OMSetRenderTargets(1, nullRtvs, nullptr);
-            d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-            d3dCtx->OMSetRenderTargets(1, &g_rtNearB.rtv, nullptr);
-            d3dCtx->PSSetShader(g_psGatherNear, nullptr, 0);
-            ID3D11ShaderResourceView* p3NearSrvs[3] = {
-                g_rtNearPyr.srvFull, g_rtCocHalf.srvFull, g_rtTileMaxV.srv
-            };
-            d3dCtx->PSSetShaderResources(3, 3, p3NearSrvs);
-            d3dCtx->Draw(3, 0);
-
-            d3dCtx->OMSetRenderTargets(1, nullRtvs, nullptr);
-            d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-            d3dCtx->OMSetRenderTargets(1, &g_rtNearClean.rtv, nullptr);
-            d3dCtx->PSSetShader(g_psNearTent, nullptr, 0);
-            d3dCtx->PSSetShaderResources(3, 1, &g_rtNearB.srv);
-            d3dCtx->Draw(3, 0);
+            ID3D11ShaderResourceView* p3NearSrvs[3] = {g_rtNearPyr.srvFull, g_rtCocHalf.srvFull, g_rtTileMaxV.srv};
+            runPass(&g_rtNearB.rtv,     1, g_rtHalfW, g_rtHalfH, g_psGatherNear, 3, p3NearSrvs, 3);
+            runPass(&g_rtNearClean.rtv, 1, g_rtHalfW, g_rtHalfH, g_psNearTent,   3, &g_rtNearB.srv, 1);
         }
 
         // Pass 5: Full-Res Composite (W x H -> dstRtv)
-        d3dCtx->OMSetRenderTargets(2, nullRtvs, nullptr);
-        d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-        d3dCtx->OMSetRenderTargets(1, &dstRtv, nullptr);
-        SetViewport(d3dCtx, g_rtFullW, g_rtFullH);
-        d3dCtx->PSSetShader(g_psComposite, nullptr, 0);
         ID3D11ShaderResourceView* p5Srvs[4] = {
             srcSrv, prep.depthSrv, g_rtFarB.srv, skipNearField ? nullptr : g_rtNearClean.srv
         };
-        d3dCtx->PSSetShaderResources(0, 4, p5Srvs);
-        d3dCtx->Draw(3, 0);
+        runPass(&dstRtv, 1, g_rtFullW, g_rtFullH, g_psComposite, 0, p5Srvs, 4);
 
         d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
         d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
@@ -2152,9 +2010,9 @@ void __fastcall Hooked_DrawSpriteDof(void* pps, void* renderCtx, const void* par
             const bool useStockDof =
                 !pm.active && (inputs.dofIsSprite == 0 || inputs.hasActiveVignetteOrAddBlur != 0);
             if (!useStockDof) {
-                AcquireSRWLockExclusive(&g_d3dLock);
-                const bool copied = CopyHdrPassthroughLocked(
+                const bool copied = BlitDisplayTexture(
                     inputs.d3dCtx, inputs.srcSrv, inputs.dstRtv, inputs.width, inputs.height);
+                AcquireSRWLockExclusive(&g_d3dLock);
                 if (copied) {
                     ReleasePendingDofLocked();
                     ReleasePreparedDofLocked();

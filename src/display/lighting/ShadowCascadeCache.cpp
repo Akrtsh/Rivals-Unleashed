@@ -738,6 +738,14 @@ bool CreateCachedTex2dSrvLocked(
     return true;
 }
 
+void EnsureCachedDeviceLocked(ID3D11Device* dev) noexcept {
+    if (dev != g_d3dDevice) {
+        ReleaseAllD3dResourcesLocked();
+        dev->AddRef();
+        g_d3dDevice = dev;
+    }
+}
+
 bool EnsureCachedDepthTargetLocked(
     ID3D11Device* dev,
     CachedSliceSlot& slot,
@@ -747,11 +755,7 @@ bool EnsureCachedDepthTargetLocked(
     const D3D11_DEPTH_STENCIL_VIEW_DESC* shadowDsvDesc,
     bool needSeparateTransDsv,
     const D3D11_DEPTH_STENCIL_VIEW_DESC* transDsvDesc) noexcept {
-    if (dev != g_d3dDevice) {
-        ReleaseAllD3dResourcesLocked();
-        dev->AddRef();
-        g_d3dDevice = dev;
-    }
+    EnsureCachedDeviceLocked(dev);
 
     const bool baseMatch =
         slot.depthTex != nullptr && slot.depthSrv != nullptr &&
@@ -858,11 +862,7 @@ bool EnsureCachedTransTargetLocked(
     const D3D11_SHADER_RESOURCE_VIEW_DESC& srcSrvDesc,
     bool wantDirectRender,
     const D3D11_RENDER_TARGET_VIEW_DESC* transRtvDesc) noexcept {
-    if (dev != g_d3dDevice) {
-        ReleaseAllD3dResourcesLocked();
-        dev->AddRef();
-        g_d3dDevice = dev;
-    }
+    EnsureCachedDeviceLocked(dev);
 
     const bool baseMatch =
         slot.transTex != nullptr && slot.transSrv != nullptr &&

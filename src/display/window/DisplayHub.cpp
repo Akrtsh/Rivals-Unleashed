@@ -10,6 +10,7 @@
 #include "core/Config.h"
 #include "core/HangDebugger.h"
 #include "core/HookTransaction.h"
+#include "core/Locks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/RendererLayout.h"
@@ -120,12 +121,6 @@ std::atomic<bool> g_pendingWindowApplyAfterFsExit{false};
 std::atomic<uint32_t> g_fsExitGuardFrames{0};
 
 SRWLOCK g_dxgiHookLock = SRWLOCK_INIT;
-struct ScopedDxgiHookLock {
-    ScopedDxgiHookLock() noexcept { AcquireSRWLockExclusive(&g_dxgiHookLock); }
-    ~ScopedDxgiHookLock() noexcept { ReleaseSRWLockExclusive(&g_dxgiHookLock); }
-    ScopedDxgiHookLock(const ScopedDxgiHookLock&) = delete;
-    ScopedDxgiHookLock& operator=(const ScopedDxgiHookLock&) = delete;
-};
 bool g_factoryVtableHooked = false;
 bool g_swapChainVtableHooked = false;
 
@@ -674,7 +669,7 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
         return;
     }
 
-    ScopedDxgiHookLock lock;
+    ru::SrwExclusiveLock lock(g_dxgiHookLock);
     if (g_swapChainVtableHooked || !g_installed.load(std::memory_order_acquire)) {
         return;
     }
@@ -923,7 +918,7 @@ void HookFactoryVtable(void* pFactory) {
     if (!pFactory) {
         return;
     }
-    ScopedDxgiHookLock lock;
+    ru::SrwExclusiveLock lock(g_dxgiHookLock);
     if (g_factoryVtableHooked || !g_installed.load(std::memory_order_acquire)) {
         return;
     }
@@ -1020,36 +1015,23 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
 
     const bool wasExclusive = window_ctrl::IsSwapChainExclusive();
 
-    if (cfg.windowMode == WindowMode::Windowed) {
+    if (cfg.windowMode == WindowMode::Windowed || cfg.windowMode == WindowMode::Borderless) {
         window_ctrl::ClearPendingFullscreenFlags();
         ru::frostbite::RequestImmediateSettingsSync();
         if (wasExclusive) {
             // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
             // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState / Hooked_ResizeTarget
-            // immediately apply window_ctrl::ApplyWindowedMode(hwnd, resW, resH, true).
+            // immediately apply the target window mode.
             g_fsExitGuardFrames.store(2u, std::memory_order_release);
             g_pendingWindowApplyAfterFsExit.store(true, std::memory_order_release);
         } else {
             g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
             g_fsExitGuardFrames.store(0u, std::memory_order_release);
-            window_ctrl::ApplyWindowedMode(hwnd, static_cast<int>(resW), static_cast<int>(resH), true);
-        }
-        return;
-    }
-
-    if (cfg.windowMode == WindowMode::Borderless) {
-        window_ctrl::ClearPendingFullscreenFlags();
-        ru::frostbite::RequestImmediateSettingsSync();
-        if (wasExclusive) {
-            // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
-            // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState immediately applies
-            // window_ctrl::ApplyBorderlessWindow(hwnd, resW, resH, nullptr, true).
-            g_fsExitGuardFrames.store(2u, std::memory_order_release);
-            g_pendingWindowApplyAfterFsExit.store(true, std::memory_order_release);
-        } else {
-            g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
-            g_fsExitGuardFrames.store(0u, std::memory_order_release);
-            window_ctrl::ApplyBorderlessWindow(hwnd, static_cast<int>(resW), static_cast<int>(resH), nullptr, true);
+            if (cfg.windowMode == WindowMode::Windowed) {
+                window_ctrl::ApplyWindowedMode(hwnd, static_cast<int>(resW), static_cast<int>(resH), true);
+            } else {
+                window_ctrl::ApplyBorderlessWindow(hwnd, static_cast<int>(resW), static_cast<int>(resH), nullptr, true);
+            }
         }
         return;
     }
@@ -1145,12 +1127,9 @@ void InstallDisplayHub() {
             0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41,
             0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x60,
         };
-        if (ru::hooks::VerifyFunctionPdata(kAddrDxRendererDriverError, kAddrDxRendererDriverErrorEnd, "DxRenderer::driverError", true) &&
-            ru::mem::IsMemoryReadable(kAddrDxRendererDriverError, sizeof(kSigDriverError)) &&
-            std::memcmp(
-                reinterpret_cast<const void*>(kAddrDxRendererDriverError),
-                kSigDriverError,
-                sizeof(kSigDriverError)) == 0) {
+        if (ru::hooks::VerifyFunctionPdataAndPrologue(
+                kAddrDxRendererDriverError, kAddrDxRendererDriverErrorEnd,
+                kSigDriverError, sizeof(kSigDriverError), "DxRenderer::driverError", true)) {
             if (InstallDisplayHubInlineHook(
                     reinterpret_cast<void*>(kAddrDxRendererDriverError),
                     reinterpret_cast<void*>(&Hooked_DxRendererDriverError),
@@ -1183,12 +1162,10 @@ void InstallDisplayHub() {
             ru::hooks::VerifyFunctionPdata(kAddrPresentScreens, kAddrPresentScreensEnd, "presentScreens", true) &&
             ru::hooks::VerifyFunctionPdata(
                 kAddrRebuildDefaultRenderTarget, kAddrRebuildDefaultRenderTargetEnd, "rebuildDefaultRenderTarget", true);
-        const bool sig1Ok =
-            ru::mem::IsMemoryReadable(kAddrPostEnterFsCheck, sizeof(kSigPostEnterFs)) &&
-            std::memcmp(reinterpret_cast<const void*>(kAddrPostEnterFsCheck), kSigPostEnterFs, sizeof(kSigPostEnterFs)) == 0;
-        const bool sig2Ok =
-            ru::mem::IsMemoryReadable(kAddrPostMonitorSwitchFsCheck, sizeof(kSigPostMonitorSwitchFs)) &&
-            std::memcmp(reinterpret_cast<const void*>(kAddrPostMonitorSwitchFsCheck), kSigPostMonitorSwitchFs, sizeof(kSigPostMonitorSwitchFs)) == 0;
+        const bool sig1Ok = ru::hooks::VerifyPrologueBytes(
+            kAddrPostEnterFsCheck, kSigPostEnterFs, sizeof(kSigPostEnterFs), "presentScreens(postEnterFs)");
+        const bool sig2Ok = ru::hooks::VerifyPrologueBytes(
+            kAddrPostMonitorSwitchFsCheck, kSigPostMonitorSwitchFs, sizeof(kSigPostMonitorSwitchFs), "presentScreens(postMonitorSwitchFs)");
         if (pdataOk && sig1Ok) {
             const bool ok = ru::hooks::InstallMidHook(
                 g_postEnterFsMidHook,

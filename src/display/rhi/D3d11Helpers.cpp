@@ -216,9 +216,116 @@ bool QueryViewTexture2DDesc(ID3D11View* view, D3D11_TEXTURE2D_DESC& outDesc) noe
     return ok;
 }
 
-bool CreateClampSampler(
+bool CreateStructuredBuffer(
+    ID3D11Device* dev,
+    uint32_t elemStride,
+    uint32_t elemCount,
+    bool withUav,
+    bool withSrv,
+    ID3D11Buffer*& outBuf,
+    ID3D11UnorderedAccessView** outUav,
+    ID3D11ShaderResourceView** outSrv) noexcept {
+    outBuf = nullptr;
+    if (outUav != nullptr) {
+        *outUav = nullptr;
+    }
+    if (outSrv != nullptr) {
+        *outSrv = nullptr;
+    }
+    if (dev == nullptr || elemStride == 0u || elemCount == 0u) {
+        return false;
+    }
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth           = elemStride * elemCount;
+    bd.Usage               = D3D11_USAGE_DEFAULT;
+    bd.BindFlags           = (withSrv ? D3D11_BIND_SHADER_RESOURCE : 0u) |
+                             (withUav ? D3D11_BIND_UNORDERED_ACCESS : 0u);
+    bd.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    bd.StructureByteStride = elemStride;
+    if (FAILED(dev->CreateBuffer(&bd, nullptr, &outBuf)) || outBuf == nullptr) {
+        return false;
+    }
+    if (withUav && outUav != nullptr) {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format              = DXGI_FORMAT_UNKNOWN;
+        ud.ViewDimension       = D3D11_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements  = elemCount;
+        if (FAILED(dev->CreateUnorderedAccessView(outBuf, &ud, outUav)) || *outUav == nullptr) {
+            SafeRelease(outBuf);
+            return false;
+        }
+    }
+    if (withSrv && outSrv != nullptr) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format              = DXGI_FORMAT_UNKNOWN;
+        sd.ViewDimension       = D3D11_SRV_DIMENSION_BUFFER;
+        sd.Buffer.NumElements  = elemCount;
+        if (FAILED(dev->CreateShaderResourceView(outBuf, &sd, outSrv)) || *outSrv == nullptr) {
+            if (outUav != nullptr) {
+                SafeRelease(*outUav);
+            }
+            SafeRelease(outBuf);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CreateIndirectArgsBuffer(
+    ID3D11Device* dev,
+    uint32_t uintCount,
+    const uint32_t* initialData,
+    ID3D11Buffer*& outBuf,
+    ID3D11UnorderedAccessView** outUav) noexcept {
+    outBuf = nullptr;
+    if (outUav != nullptr) {
+        *outUav = nullptr;
+    }
+    if (dev == nullptr || uintCount == 0u) {
+        return false;
+    }
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = uintCount * sizeof(uint32_t);
+    bd.Usage     = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = (outUav != nullptr) ? D3D11_BIND_UNORDERED_ACCESS : 0u;
+    bd.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = initialData;
+    if (FAILED(dev->CreateBuffer(&bd, initialData ? &init : nullptr, &outBuf)) || outBuf == nullptr) {
+        return false;
+    }
+    if (outUav != nullptr) {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format             = DXGI_FORMAT_R32_UINT;
+        ud.ViewDimension      = D3D11_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements = uintCount;
+        if (FAILED(dev->CreateUnorderedAccessView(outBuf, &ud, outUav)) || *outUav == nullptr) {
+            SafeRelease(outBuf);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CreateStagingBuffer(
+    ID3D11Device* dev,
+    uint32_t byteWidth,
+    ID3D11Buffer*& outBuf) noexcept {
+    outBuf = nullptr;
+    if (dev == nullptr || byteWidth == 0u) {
+        return false;
+    }
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth      = byteWidth;
+    bd.Usage          = D3D11_USAGE_STAGING;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    return SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &outBuf)) && (outBuf != nullptr);
+}
+
+bool CreateSampler(
     ID3D11Device* dev,
     bool linear,
+    D3D11_TEXTURE_ADDRESS_MODE addressMode,
     ID3D11SamplerState*& outSamp) noexcept {
     outSamp = nullptr;
     if (dev == nullptr) {
@@ -226,12 +333,19 @@ bool CreateClampSampler(
     }
     D3D11_SAMPLER_DESC sd{};
     sd.Filter         = linear ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
-    sd.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressU       = addressMode;
+    sd.AddressV       = addressMode;
+    sd.AddressW       = addressMode;
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
     sd.MaxLOD         = D3D11_FLOAT32_MAX;
     return SUCCEEDED(dev->CreateSamplerState(&sd, &outSamp)) && (outSamp != nullptr);
+}
+
+bool CreateClampSampler(
+    ID3D11Device* dev,
+    bool linear,
+    ID3D11SamplerState*& outSamp) noexcept {
+    return CreateSampler(dev, linear, D3D11_TEXTURE_ADDRESS_CLAMP, outSamp);
 }
 
 bool CreateDepthStencilState(
@@ -507,14 +621,8 @@ bool BlitDisplayTexture(
     const bool gotSrc2d = QueryTexture2DDesc(srcRes, srcDesc);
     const bool gotDst2d = QueryTexture2DDesc(dstRes, dstDesc);
 
-    if (gotSrc2d && gotDst2d &&
-        srcDesc.Width == dstDesc.Width &&
-        srcDesc.Height == dstDesc.Height &&
-        srcDesc.Format == dstDesc.Format &&
-        srcDesc.SampleDesc.Count == dstDesc.SampleDesc.Count &&
-        srcDesc.MipLevels == dstDesc.MipLevels &&
-        srcDesc.ArraySize == dstDesc.ArraySize) {
-        d3dCtx->CopyResource(dstRes, srcRes);
+    if (gotSrc2d && gotDst2d && CanCopyTexture2D(srcDesc, dstDesc)) {
+        CopyResourceWithOmUnbind<3u>(d3dCtx, dstRes, srcRes);
         SafeRelease(srcRes);
         SafeRelease(dstRes);
         return true;
@@ -571,18 +679,9 @@ bool BlitDisplayTexture(
     ID3D11ShaderResourceView* nullSrv = nullptr;
     d3dCtx->PSSetShaderResources(0u, 1u, &nullSrv);
 
-    const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     d3dCtx->OMSetRenderTargets(1u, &dstRtv, nullptr);
     d3dCtx->RSSetViewports(1u, &vp);
-    d3dCtx->RSSetState(rs);
-    d3dCtx->OMSetDepthStencilState(dss, 0u);
-    d3dCtx->OMSetBlendState(bs, blendFactor, 0xFFFFFFFFu);
-    d3dCtx->IASetInputLayout(nullptr);
-    d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    d3dCtx->GSSetShader(nullptr, nullptr, 0u);
-    d3dCtx->HSSetShader(nullptr, nullptr, 0u);
-    d3dCtx->DSSetShader(nullptr, nullptr, 0u);
-    d3dCtx->VSSetShader(vs, nullptr, 0u);
+    BeginFullscreenPipeline(d3dCtx, vs, rs, dss, bs);
     d3dCtx->PSSetShader(ps, nullptr, 0u);
     d3dCtx->PSSetSamplers(0u, 1u, &sampLin);
     d3dCtx->PSSetShaderResources(0u, 1u, &srcSrv);

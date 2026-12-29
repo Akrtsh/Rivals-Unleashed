@@ -449,14 +449,13 @@ void OnCaptureSmaaT2xViewMid(SafetyHookContext& ctx) {
 }
 
 struct PausedFreezeState {
-    ID3D11Device*    dev           = nullptr;
-    ID3D11Texture2D* frozenOutTex  = nullptr;
-    uint32_t         width         = 0u;
-    uint32_t         height        = 0u;
-    DXGI_FORMAT      format        = DXGI_FORMAT_UNKNOWN;
-    uint32_t         staticFrames  = 0u;
-    uint64_t         lastRev       = 0ULL;
-    bool             snapshotValid = false;
+    ID3D11Device*       dev           = nullptr;
+    ID3D11Texture2D*    frozenOutTex  = nullptr;
+    uint32_t            width         = 0u;
+    uint32_t            height        = 0u;
+    DXGI_FORMAT         format        = DXGI_FORMAT_UNKNOWN;
+    PausedFreezeTracker tracker{};
+    bool                snapshotValid = false;
 };
 
 PausedFreezeState g_pausedFreeze{};
@@ -467,9 +466,17 @@ void ReleasePausedFreezeLocked(PausedFreezeState& pf) noexcept {
     pf.width         = 0u;
     pf.height        = 0u;
     pf.format        = DXGI_FORMAT_UNKNOWN;
-    pf.staticFrames  = 0u;
-    pf.lastRev       = 0ULL;
+    pf.tracker       = PausedFreezeTracker{};
     pf.snapshotValid = false;
+}
+
+void RecordViewContinuity(uint32_t slot, const PendingT2xFrame& frame, bool wasCameraCut) noexcept {
+    ru::SrwExclusiveLock lock(g_frameLock);
+    g_viewContinuity[slot].lastWidth        = frame.width;
+    g_viewContinuity[slot].lastHeight       = frame.height;
+    g_viewContinuity[slot].lastFrameCount   = frame.frameCount;
+    g_viewContinuity[slot].lastWasCameraCut = wasCameraCut;
+    g_viewContinuity[slot].hasPrevFrame     = true;
 }
 
 bool TryGetBoundOmRt0TexSeh(
@@ -1111,46 +1118,40 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
         const bool gotRt = TryGetBoundOmRt0TexSeh(ppDrawCtx, rtCtx, rtDev, rtTex, rtDesc);
 
         bool reusedFrozen = false;
-        AcquireSRWLockExclusive(&g_d3dLock);
-        PausedFreezeState& pf = g_pausedFreeze;
-        if (!gotRt ||
-            pf.lastRev != curRev ||
-            pf.dev != rtDev ||
-            pf.width != rtDesc.Width ||
-            pf.height != rtDesc.Height ||
-            pf.format != rtDesc.Format) {
-            pf.staticFrames  = 0u;
-            pf.snapshotValid = false;
-            pf.lastRev       = curRev;
-            SetPausedTemporalFrozen(false);
-        } else if (pf.staticFrames >= 4u && pf.snapshotValid && pf.frozenOutTex != nullptr &&
-                   rtDesc.SampleDesc.Count == 1u) {
-            SetPausedTemporalFrozen(true);
-            CopyResourceWithOmUnbind<1u>(rtCtx, rtTex, pf.frozenOutTex);
-            reusedFrozen = true;
+        {
+            ru::SrwExclusiveLock lock(g_d3dLock);
+            PausedFreezeState& pf = g_pausedFreeze;
+            const bool targetMismatch = !gotRt || pf.dev != rtDev || pf.format != rtDesc.Format;
+            const bool readyToFreeze = pf.tracker.Evaluate(
+                true, targetMismatch, curRev, AntiAliasingMode::SmaaT2x, 0.0f,
+                rtDesc.Width, rtDesc.Height, rtDesc.Width, rtDesc.Height, 4u);
+            if (targetMismatch || pf.tracker.staticFrames == 0u) {
+                pf.snapshotValid = false;
+                SetPausedTemporalFrozen(false);
+            } else if (readyToFreeze && pf.snapshotValid && pf.frozenOutTex != nullptr &&
+                       rtDesc.SampleDesc.Count == 1u) {
+                SetPausedTemporalFrozen(true);
+                CopyResourceWithOmUnbind<1u>(rtCtx, rtTex, pf.frozenOutTex);
+                reusedFrozen = true;
+            }
         }
-        ReleaseSRWLockExclusive(&g_d3dLock);
 
         SafeRelease(rtTex);
         SafeRelease(rtDev);
 
         if (reusedFrozen) {
-            AcquireSRWLockExclusive(&g_frameLock);
-            g_viewContinuity[slot].lastWidth        = frame.width;
-            g_viewContinuity[slot].lastHeight       = frame.height;
-            g_viewContinuity[slot].lastFrameCount   = frame.frameCount;
-            g_viewContinuity[slot].lastWasCameraCut = false;
-            g_viewContinuity[slot].hasPrevFrame     = true;
-            ReleaseSRWLockExclusive(&g_frameLock);
+            RecordViewContinuity(slot, frame, false);
             return;
         }
     } else if (slot == 0U) {
-        AcquireSRWLockExclusive(&g_d3dLock);
-        PausedFreezeState& pf = g_pausedFreeze;
-        const bool wasActive = (pf.staticFrames > 0u || pf.snapshotValid);
-        pf.staticFrames  = 0u;
-        pf.snapshotValid = false;
-        ReleaseSRWLockExclusive(&g_d3dLock);
+        bool wasActive = false;
+        {
+            ru::SrwExclusiveLock lock(g_d3dLock);
+            PausedFreezeState& pf = g_pausedFreeze;
+            wasActive = (pf.tracker.staticFrames > 0u || pf.snapshotValid);
+            pf.tracker.Reset();
+            pf.snapshotValid = false;
+        }
         if (wasActive && GetActiveTemporalAaKind() == TemporalAaKind::SmaaT2x) {
             SetPausedTemporalFrozen(false);
         }
@@ -1163,13 +1164,7 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
                            prevTex,
                            frame,
                            effectiveCameraCut)) {
-        AcquireSRWLockExclusive(&g_frameLock);
-        g_viewContinuity[slot].lastWidth        = frame.width;
-        g_viewContinuity[slot].lastHeight       = frame.height;
-        g_viewContinuity[slot].lastFrameCount   = frame.frameCount;
-        g_viewContinuity[slot].lastWasCameraCut = effectiveCameraCut;
-        g_viewContinuity[slot].hasPrevFrame     = true;
-        ReleaseSRWLockExclusive(&g_frameLock);
+        RecordViewContinuity(slot, frame, effectiveCameraCut);
 
         if (pausedStaticBase && !effectiveCameraCut) {
             ID3D11DeviceContext* rtCtx = nullptr;
@@ -1178,39 +1173,41 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
             D3D11_TEXTURE2D_DESC rtDesc{};
             if (TryGetBoundOmRt0TexSeh(ppDrawCtx, rtCtx, rtDev, rtTex, rtDesc) &&
                 rtDesc.SampleDesc.Count == 1u) {
-                AcquireSRWLockExclusive(&g_d3dLock);
-                PausedFreezeState& pf = g_pausedFreeze;
-                if (pf.lastRev != curRev || pf.dev != rtDev ||
-                    pf.width != rtDesc.Width || pf.height != rtDesc.Height ||
-                    pf.format != rtDesc.Format) {
-                    ReleasePausedFreezeLocked(pf);
-                    rtDev->AddRef();
-                    pf.dev     = rtDev;
-                    pf.width   = rtDesc.Width;
-                    pf.height  = rtDesc.Height;
-                    pf.format  = rtDesc.Format;
-                    pf.lastRev = curRev;
-                }
-                pf.staticFrames = (std::min)(pf.staticFrames + 1u, 1000u);
-                if (pf.staticFrames == 4u) {
-                    if (pf.frozenOutTex == nullptr) {
-                        D3D11_TEXTURE2D_DESC sd = rtDesc;
-                        sd.Usage          = D3D11_USAGE_DEFAULT;
-                        sd.BindFlags      = 0u;
-                        sd.CPUAccessFlags = 0u;
-                        sd.MiscFlags      = 0u;
-                        sd.MipLevels      = 1u;
-                        sd.ArraySize      = 1u;
-                        if (FAILED(rtDev->CreateTexture2D(&sd, nullptr, &pf.frozenOutTex))) {
-                            SafeRelease(pf.frozenOutTex);
+                {
+                    ru::SrwExclusiveLock lock(g_d3dLock);
+                    PausedFreezeState& pf = g_pausedFreeze;
+                    if (pf.dev != rtDev || pf.width != rtDesc.Width || pf.height != rtDesc.Height ||
+                        pf.format != rtDesc.Format) {
+                        ReleasePausedFreezeLocked(pf);
+                        rtDev->AddRef();
+                        pf.dev    = rtDev;
+                        pf.width  = rtDesc.Width;
+                        pf.height = rtDesc.Height;
+                        pf.format = rtDesc.Format;
+                        (void)pf.tracker.Evaluate(
+                            true, true, curRev, AntiAliasingMode::SmaaT2x, 0.0f,
+                            rtDesc.Width, rtDesc.Height, rtDesc.Width, rtDesc.Height, 4u);
+                    }
+                    pf.tracker.NoteAccumulatedFrame();
+                    if (pf.tracker.staticFrames == 4u) {
+                        if (pf.frozenOutTex == nullptr) {
+                            D3D11_TEXTURE2D_DESC sd = rtDesc;
+                            sd.Usage          = D3D11_USAGE_DEFAULT;
+                            sd.BindFlags      = 0u;
+                            sd.CPUAccessFlags = 0u;
+                            sd.MiscFlags      = 0u;
+                            sd.MipLevels      = 1u;
+                            sd.ArraySize      = 1u;
+                            if (FAILED(rtDev->CreateTexture2D(&sd, nullptr, &pf.frozenOutTex))) {
+                                SafeRelease(pf.frozenOutTex);
+                            }
+                        }
+                        if (pf.frozenOutTex != nullptr) {
+                            CopyResourceWithOmUnbind<1u>(rtCtx, pf.frozenOutTex, rtTex);
+                            pf.snapshotValid = true;
                         }
                     }
-                    if (pf.frozenOutTex != nullptr) {
-                        CopyResourceWithOmUnbind<1u>(rtCtx, pf.frozenOutTex, rtTex);
-                        pf.snapshotValid = true;
-                    }
                 }
-                ReleaseSRWLockExclusive(&g_d3dLock);
                 SafeRelease(rtTex);
                 SafeRelease(rtDev);
             }

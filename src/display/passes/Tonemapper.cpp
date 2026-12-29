@@ -258,18 +258,6 @@ bool TryCreateFusedLut3D(ID3D11Device* device, DXGI_FORMAT fmt, TonemapPipeline&
     return true;
 }
 
-bool CreateWrapSampler(ID3D11Device* device, bool linear, ID3D11SamplerState*& out) noexcept {
-    D3D11_SAMPLER_DESC sd{};
-    sd.Filter         = linear ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
-    sd.AddressU       = D3D11_TEXTURE_ADDRESS_WRAP;
-    sd.AddressV       = D3D11_TEXTURE_ADDRESS_WRAP;
-    sd.AddressW       = D3D11_TEXTURE_ADDRESS_WRAP;
-    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sd.MinLOD         = 0.0f;
-    sd.MaxLOD         = D3D11_FLOAT32_MAX;
-    return SUCCEEDED(device->CreateSamplerState(&sd, &out)) && out != nullptr;
-}
-
 std::shared_ptr<const TonemapPipeline> AcquirePipelineSnapshot(
     ID3D11Device* device,
     TonemapperMode mode,
@@ -311,8 +299,8 @@ std::shared_ptr<const TonemapPipeline> AcquirePipelineSnapshot(
              TryCreateFusedLut3D(device, DXGI_FORMAT_R8G8B8A8_UNORM, *p)) &&
             CreateClampSampler(device, false, p->pointClamp) &&
             CreateClampSampler(device, true, p->linearClamp) &&
-            CreateWrapSampler(device, false, p->pointWrap) &&
-            CreateWrapSampler(device, true, p->linearWrap) &&
+            CreateSampler(device, false, D3D11_TEXTURE_ADDRESS_WRAP, p->pointWrap) &&
+            CreateSampler(device, true, D3D11_TEXTURE_ADDRESS_WRAP, p->linearWrap) &&
             p->passStates.Create(device, false);
 
         if (!ok) {
@@ -674,19 +662,10 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
     vp.MaxDepth = 1.0f;
     in.d3dCtx->RSSetViewports(1, &vp);
 
-    in.d3dCtx->GSSetShader(nullptr, nullptr, 0);
-    in.d3dCtx->HSSetShader(nullptr, nullptr, 0);
-    in.d3dCtx->DSSetShader(nullptr, nullptr, 0);
-    in.d3dCtx->IASetInputLayout(nullptr);
-    in.d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    in.d3dCtx->RSSetState(snap->passStates.rs);
-    in.d3dCtx->OMSetDepthStencilState(snap->passStates.dss, 0);
-    constexpr float kBlendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    in.d3dCtx->OMSetBlendState(snap->passStates.bs, kBlendFactor, 0xFFFFFFFFU);
+    BeginFullscreenPipeline(in.d3dCtx, snap->vs, snap->passStates);
 
     // Color grading is already fused into snap->fusedLutSrv, so 0x05 and 0x07 both take the zero-branch fast path.
     const bool useFast07 = ((flags & ~kFlagColorGrading) == (kFlagBloom | kFlagFilmGrain));
-    in.d3dCtx->VSSetShader(snap->vs, nullptr, 0);
     in.d3dCtx->PSSetShader(useFast07 ? snap->psFusedFast07 : snap->psFusedUber, nullptr, 0);
     in.d3dCtx->PSSetConstantBuffers(0, 1, &snap->cb0);
 

@@ -170,13 +170,8 @@ SRWLOCK                                                g_planarLock = SRWLOCK_IN
 std::array<PlanarViewSlot, kMaxTrackedPlanarViews>     g_planarSlots{};
 
 bool CallFbAddRef(uintptr_t objAddr) noexcept {
-    uintptr_t vtbl = 0u;
     uintptr_t fnAddr = 0u;
-    if (!ru::seh::IsPlausibleUserPtr(objAddr) ||
-        !ru::seh::SafeReadPtr(objAddr, vtbl) ||
-        !ru::seh::IsPlausibleUserPtr(vtbl) ||
-        !ru::seh::SafeReadPtr(vtbl + 0x08ULL, fnAddr) ||
-        !ru::seh::IsPlausibleUserPtr(fnAddr)) {
+    if (!ru::seh::SafeReadVtableSlot(objAddr, 0x08ULL, fnAddr)) {
         return false;
     }
     reinterpret_cast<FnFbRefOp>(fnAddr)(reinterpret_cast<void*>(objAddr));
@@ -184,27 +179,16 @@ bool CallFbAddRef(uintptr_t objAddr) noexcept {
 }
 
 void CallFbRelease(uintptr_t objAddr) noexcept {
-    uintptr_t vtbl = 0u;
     uintptr_t fnAddr = 0u;
-    if (!ru::seh::IsPlausibleUserPtr(objAddr) ||
-        !ru::seh::SafeReadPtr(objAddr, vtbl) ||
-        !ru::seh::IsPlausibleUserPtr(vtbl) ||
-        !ru::seh::SafeReadPtr(vtbl + 0x10ULL, fnAddr) ||
-        !ru::seh::IsPlausibleUserPtr(fnAddr)) {
-        return;
+    if (ru::seh::SafeReadVtableSlot(objAddr, 0x10ULL, fnAddr)) {
+        reinterpret_cast<FnFbRefOp>(fnAddr)(reinterpret_cast<void*>(objAddr));
     }
-    reinterpret_cast<FnFbRefOp>(fnAddr)(reinterpret_cast<void*>(objAddr));
 }
 
 bool QueryFbTexU32(uintptr_t texAddr, uintptr_t vtblOffset, uint32_t& outVal) noexcept {
     outVal = 0u;
-    uintptr_t vtbl = 0u;
     uintptr_t fnAddr = 0u;
-    if (!ru::seh::IsPlausibleUserPtr(texAddr) ||
-        !ru::seh::SafeReadPtr(texAddr, vtbl) ||
-        !ru::seh::IsPlausibleUserPtr(vtbl) ||
-        !ru::seh::SafeReadPtr(vtbl + vtblOffset, fnAddr) ||
-        !ru::seh::IsPlausibleUserPtr(fnAddr)) {
+    if (!ru::seh::SafeReadVtableSlot(texAddr, vtblOffset, fnAddr)) {
         return false;
     }
     outVal = reinterpret_cast<FnFbTexQueryU32>(fnAddr)(reinterpret_cast<void*>(texAddr));

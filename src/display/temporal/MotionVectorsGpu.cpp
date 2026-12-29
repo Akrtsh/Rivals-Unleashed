@@ -2340,20 +2340,16 @@ void DrawFullscreenPsPass(
     ID3D11SamplerState*             samp,
     ID3D11BlendState*               bs,
     ID3D11VertexShader*             vsOverride) noexcept {
-    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const D3D11_VIEWPORT vp = MakeViewport(width, height);
     ctx->OMSetRenderTargets(rtvCount, rtvs, nullptr);
     ctx->RSSetViewports(1u, &vp);
-    ctx->RSSetState(g_shaders->rsCullNone);
-    ctx->OMSetDepthStencilState(g_shaders->dssDisabled, 0u);
-    ctx->OMSetBlendState(bs, blendFactor, 0xFFFFFFFFu);
-    ctx->IASetInputLayout(nullptr);
-    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx->VSSetShader(vsOverride != nullptr ? vsOverride : g_shaders->vsFullscreen, nullptr, 0u);
+    BeginFullscreenPipeline(
+        ctx,
+        vsOverride != nullptr ? vsOverride : g_shaders->vsFullscreen,
+        g_shaders->rsCullNone,
+        g_shaders->dssDisabled,
+        bs);
     ctx->PSSetShader(ps, nullptr, 0u);
-    ctx->GSSetShader(nullptr, nullptr, 0u);
-    ctx->HSSetShader(nullptr, nullptr, 0u);
-    ctx->DSSetShader(nullptr, nullptr, 0u);
     if (vsOverride != nullptr) {
         ctx->VSSetConstantBuffers(0u, 1u, &cb);
     }

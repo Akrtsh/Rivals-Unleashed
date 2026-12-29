@@ -458,19 +458,6 @@ using ScopedD3D11State = ScopedD3dState<SavedCombinedD3dState<
 // SEH Input Extraction from WorldRendererView & HbaoDrawParams
 // ============================================================================
 
-ID3D11ShaderResourceView* ReadTextureSrvSeh(const void* dx11Tex) noexcept {
-    const auto addr = reinterpret_cast<uintptr_t>(dx11Tex);
-    if (!ru::seh::IsPlausibleUserPtr(addr)) {
-        return nullptr;
-    }
-    __try {
-        auto* srv = *reinterpret_cast<ID3D11ShaderResourceView* const*>(addr + kOffDx11TextureSrv);
-        return ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(srv)) ? srv : nullptr;
-    } __except (ru::seh::RecordFaultFilter(g_gtaoSehFault, GetExceptionCode())) {
-        return nullptr;
-    }
-}
-
 bool CaptureViewGBuffersSeh(uintptr_t viewAddr, CapturedViewGBuffer& out) noexcept {
     out = {};
     if (!ru::seh::IsPlausibleUserPtr(viewAddr)) {
@@ -529,8 +516,8 @@ bool ExtractGtaoInputsSeh(
             return false;
         }
 
-        auto* depthSrv = ReadTextureSrvSeh(depthTex);
-        auto* gb0Srv   = ReadTextureSrvSeh(captured.gb0Tex);
+        auto* depthSrv = ru::frostbite::render::ReadDx11TextureSrv(reinterpret_cast<uintptr_t>(depthTex));
+        auto* gb0Srv   = ru::frostbite::render::ReadDx11TextureSrv(reinterpret_cast<uintptr_t>(captured.gb0Tex));
         if (!depthSrv || !gb0Srv) {
             return false;
         }
@@ -540,7 +527,7 @@ bool ExtractGtaoInputsSeh(
         out.dstRtv        = dstRtv;
         out.depthSrv      = depthSrv;
         out.gb0Srv        = gb0Srv;
-        out.gb1Srv        = ReadTextureSrvSeh(captured.gb1Tex);
+        out.gb1Srv        = ru::frostbite::render::ReadDx11TextureSrv(reinterpret_cast<uintptr_t>(captured.gb1Tex));
         std::memcpy(out.viewMat, reinterpret_cast<const void*>(paramsAddr + kOffHbaoViewMatrix), sizeof(out.viewMat));
         out.fovY          = *reinterpret_cast<const float*>(paramsAddr + kOffHbaoFovY);
         out.multiplyBlend = (*reinterpret_cast<const uint8_t*>(paramsAddr + kOffHbaoMultiplyBlend) != 0U);
@@ -872,16 +859,12 @@ bool RenderGtao(const GtaoDrawInputs& in) noexcept {
     in.d3dCtx->RSSetViewports(1, &vp);
 
     in.d3dCtx->GSSetShader(nullptr, nullptr, 0);
-    in.d3dCtx->HSSetShader(nullptr, nullptr, 0);
-    in.d3dCtx->DSSetShader(nullptr, nullptr, 0);
-    in.d3dCtx->IASetInputLayout(nullptr);
-    in.d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    in.d3dCtx->RSSetState(stat->passStates.rs);
-    in.d3dCtx->OMSetDepthStencilState(stat->passStates.dss, 0);
-    constexpr float kBlendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    in.d3dCtx->OMSetBlendState(in.multiplyBlend ? stat->bsMultiply : stat->passStates.bs, kBlendFactor, 0xFFFFFFFFU);
-
-    in.d3dCtx->VSSetShader(stat->vs, nullptr, 0);
+    BeginFullscreenPipeline(
+        in.d3dCtx,
+        stat->vs,
+        stat->passStates.rs,
+        stat->passStates.dss,
+        in.multiplyBlend ? stat->bsMultiply : stat->passStates.bs);
     in.d3dCtx->PSSetShader(stat->psComposite, nullptr, 0);
     in.d3dCtx->PSSetConstantBuffers(0, 1, &stat->cbGtao);
     ID3D11ShaderResourceView* upsSrvs[kUpsampleSrvCount] = {

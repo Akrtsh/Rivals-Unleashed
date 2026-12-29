@@ -135,13 +135,9 @@ ru::NoDestruct<SafetyHookMid>    g_uiBillboardRightNormHook{};
 std::atomic<bool>              g_canCallRenderViewUpdateMatrices{false};
 std::atomic<bool>              g_canCallRenderViewSetJitterOffset{false};
 
-SRWLOCK                                                     g_arDepthD3dLock    = SRWLOCK_INIT;
-ID3D11Device*                                               g_arDepthDevice     = nullptr;
-ru::NoDestruct<std::shared_ptr<const ArDepthResampleResources>> g_arDepthRes{};
-bool                                                        g_arDepthInitFailed = false;
+ru::NoDestruct<DeviceResourceCache<ArDepthResampleResources>> g_arDepthCache{};
 std::atomic<uint32_t>          g_activeArOverlayHookCalls{0};
 std::atomic<bool>              g_installed{false};
-std::atomic<bool>              g_shuttingDownArOverlay{false};
 std::atomic<bool>              g_loggedFirstArDepthResample{false};
 
 ru::seh::FaultSite g_syncViewportFault{"ArOverlayFix::SyncViewport"};
@@ -280,50 +276,21 @@ bool ExtractArDepthResampleTargetsSeh(
 }
 
 std::shared_ptr<const ArDepthResampleResources> AcquireArDepthResampleResources(ID3D11Device* device) noexcept {
-    if (!device || g_shuttingDownArOverlay.load(std::memory_order_acquire)) {
-        return nullptr;
-    }
-
-    {
-        ru::SrwSharedLock lock(g_arDepthD3dLock);
-        if (g_arDepthDevice == device) {
-            return *g_arDepthRes;
+    return g_arDepthCache->Acquire(device, [](ID3D11Device* dev) -> std::shared_ptr<const ArDepthResampleResources> {
+        auto res = std::make_shared<ArDepthResampleResources>();
+        res->device = dev;
+        const bool ok =
+            CreateVertexShader(dev, "ArOverlayFix", "VS_FullscreenTriangle", shaders::kFullscreenTriangleVs, res->vs) &&
+            CreatePixelShader(dev, "ArOverlayFix", "ArDepthResamplePS", shaders::kArDepthResamplePs, res->ps) &&
+            CreateDynamicConstantBuffer(dev, sizeof(ArDepthResampleCb), res->cb) &&
+            CreateDepthStencilState(dev, true, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_ALWAYS, res->dsState) &&
+            CreateCullNoneRasterizerState(dev, true, res->rsState);
+        if (!ok) {
+            return nullptr;
         }
-    }
-
-    std::shared_ptr<const ArDepthResampleResources> stale;
-    ru::SrwExclusiveLock lock(g_arDepthD3dLock);
-    if (g_shuttingDownArOverlay.load(std::memory_order_acquire)) {
-        return nullptr;
-    }
-    if (g_arDepthDevice == device && *g_arDepthRes) {
-        return *g_arDepthRes;
-    }
-    if (g_arDepthInitFailed && g_arDepthDevice == device) {
-        return nullptr;
-    }
-
-    stale = std::move(*g_arDepthRes);
-    g_arDepthDevice     = device;
-    g_arDepthInitFailed = false;
-
-    auto res = std::make_shared<ArDepthResampleResources>();
-    res->device = device;
-    const bool ok =
-        CreateVertexShader(device, "ArOverlayFix", "VS_FullscreenTriangle", shaders::kFullscreenTriangleVs, res->vs) &&
-        CreatePixelShader(device, "ArOverlayFix", "ArDepthResamplePS", shaders::kArDepthResamplePs, res->ps) &&
-        CreateDynamicConstantBuffer(device, sizeof(ArDepthResampleCb), res->cb) &&
-        CreateDepthStencilState(device, true, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_ALWAYS, res->dsState) &&
-        CreateCullNoneRasterizerState(device, true, res->rsState);
-
-    if (!ok) {
-        g_arDepthInitFailed = true;
-        return nullptr;
-    }
-
-    *g_arDepthRes = res;
-    log::Debug("ArOverlayFix: compiled on-demand de-jittered AR SV_Depth resample shaders (vs_5_0 + ps_5_0).");
-    return res;
+        log::Debug("ArOverlayFix: compiled on-demand de-jittered AR SV_Depth resample shaders (vs_5_0 + ps_5_0).");
+        return res;
+    });
 }
 
 void ResampleArDepthBuffer(
@@ -331,7 +298,7 @@ void ResampleArDepthBuffer(
     void* depthTexture,
     const SavedArOverlayJitter& savedJitter,
     bool allowSameSizeJitterResample) noexcept {
-    if (g_shuttingDownArOverlay.load(std::memory_order_acquire)) {
+    if (g_arDepthCache->shuttingDown.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -462,63 +429,50 @@ void ReadArOverlayJitterSeh(void* renderView, SavedArOverlayJitter* outSaved) no
     }
 }
 
+void ApplyRenderViewJitterUnchecked(void* renderView, uintptr_t rvAddr, float jx, float jy) noexcept {
+    const float jitter[2] = {jx, jy};
+    if (g_canCallRenderViewSetJitterOffset.load(std::memory_order_acquire)) {
+        reinterpret_cast<FnRenderViewSetJitterOffset>(kAddrRenderViewSetJitterOffset)(renderView, jitter);
+    } else {
+        *reinterpret_cast<float*>(rvAddr + kOffRenderViewJitterOffset)                 = jx;
+        *reinterpret_cast<float*>(rvAddr + kOffRenderViewJitterOffset + sizeof(float)) = jy;
+        *reinterpret_cast<uint32_t*>(rvAddr + kOffRenderViewDirtyFlags) |= 9U;
+    }
+    reinterpret_cast<FnRenderViewUpdateMatrices>(kAddrRenderViewUpdateMatrices)(renderView);
+}
+
 void ClearArOverlayJitterSeh(void* renderView, SavedArOverlayJitter* outSaved) noexcept {
     outSaved->modified = false;
     outSaved->x        = 0.0f;
     outSaved->y        = 0.0f;
-
-    if (!g_canCallRenderViewUpdateMatrices.load(std::memory_order_acquire)) {
-        return;
-    }
     const auto rvAddr = reinterpret_cast<uintptr_t>(renderView);
-    if (!ru::seh::IsPlausibleUserPtr(rvAddr)) {
+    if (!g_canCallRenderViewUpdateMatrices.load(std::memory_order_acquire) ||
+        !ru::seh::IsPlausibleUserPtr(rvAddr)) {
         return;
     }
-
     __try {
         const float savedX = *reinterpret_cast<const float*>(rvAddr + kOffRenderViewJitterOffset);
         const float savedY = *reinterpret_cast<const float*>(rvAddr + kOffRenderViewJitterOffset + sizeof(float));
         if (savedX == 0.0f && savedY == 0.0f) {
             return;
         }
-
         outSaved->x = savedX;
         outSaved->y = savedY;
-
-        const float zeroJitter[2] = {0.0f, 0.0f};
-        if (g_canCallRenderViewSetJitterOffset.load(std::memory_order_acquire)) {
-            reinterpret_cast<FnRenderViewSetJitterOffset>(kAddrRenderViewSetJitterOffset)(renderView, zeroJitter);
-        } else {
-            *reinterpret_cast<float*>(rvAddr + kOffRenderViewJitterOffset)                 = 0.0f;
-            *reinterpret_cast<float*>(rvAddr + kOffRenderViewJitterOffset + sizeof(float)) = 0.0f;
-            *reinterpret_cast<uint32_t*>(rvAddr + kOffRenderViewDirtyFlags) |= 9U;
-        }
-        reinterpret_cast<FnRenderViewUpdateMatrices>(kAddrRenderViewUpdateMatrices)(renderView);
+        ApplyRenderViewJitterUnchecked(renderView, rvAddr, 0.0f, 0.0f);
         outSaved->modified = true;
     } __except (ru::seh::RecordFaultFilter(g_clearJitterFault, GetExceptionCode())) {
     }
 }
 
 void RestoreArOverlayJitterSeh(void* renderView, const SavedArOverlayJitter* saved) noexcept {
-    if (!saved || !saved->modified ||
-        !g_canCallRenderViewUpdateMatrices.load(std::memory_order_acquire)) {
-        return;
-    }
     const auto rvAddr = reinterpret_cast<uintptr_t>(renderView);
-    if (!ru::seh::IsPlausibleUserPtr(rvAddr)) {
+    if (!saved || !saved->modified ||
+        !g_canCallRenderViewUpdateMatrices.load(std::memory_order_acquire) ||
+        !ru::seh::IsPlausibleUserPtr(rvAddr)) {
         return;
     }
-
     __try {
-        const float origJitter[2] = {saved->x, saved->y};
-        if (g_canCallRenderViewSetJitterOffset.load(std::memory_order_acquire)) {
-            reinterpret_cast<FnRenderViewSetJitterOffset>(kAddrRenderViewSetJitterOffset)(renderView, origJitter);
-        } else {
-            *reinterpret_cast<float*>(rvAddr + kOffRenderViewJitterOffset)                 = saved->x;
-            *reinterpret_cast<float*>(rvAddr + kOffRenderViewJitterOffset + sizeof(float)) = saved->y;
-            *reinterpret_cast<uint32_t*>(rvAddr + kOffRenderViewDirtyFlags) |= 9U;
-        }
-        reinterpret_cast<FnRenderViewUpdateMatrices>(kAddrRenderViewUpdateMatrices)(renderView);
+        ApplyRenderViewJitterUnchecked(renderView, rvAddr, saved->x, saved->y);
     } __except (ru::seh::RecordFaultFilter(g_restoreJitterFault, GetExceptionCode())) {
     }
 }
@@ -645,20 +599,14 @@ void InstallUiBillboardNanGuard() {
 }
 
 void ShutdownArOverlayFix() noexcept {
-    if (g_shuttingDownArOverlay.exchange(true, std::memory_order_acq_rel)) {
+    if (g_arDepthCache->shuttingDown.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
     if (!ru::hooks::DrainActiveCalls(g_activeArOverlayHookCalls, 200)) {
         log::Warn("ArOverlayFix: active hook calls did not drain within 200 ms; retaining D3D11 resources.");
         return;
     }
-    std::shared_ptr<const ArDepthResampleResources> stale;
-    {
-        ru::SrwExclusiveLock lock(g_arDepthD3dLock);
-        stale = std::move(*g_arDepthRes);
-        g_arDepthDevice     = nullptr;
-        g_arDepthInitFailed = false;
-    }
+    g_arDepthCache->Shutdown();
 }
 
 } // namespace
@@ -721,7 +669,7 @@ void InstallArOverlayFix() {
         return;
     }
 
-    g_shuttingDownArOverlay.store(false, std::memory_order_release);
+    g_arDepthCache->shuttingDown.store(false, std::memory_order_release);
     if (!ru::hooks::InstallInlineHook(
             g_drawArOverlaysHook,
             kAddrRacingFeaturesDrawArOverlays,

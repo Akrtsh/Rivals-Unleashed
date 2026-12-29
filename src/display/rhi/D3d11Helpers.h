@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "core/Locks.h"
 #include "core/Memory.h"
 
 #include <d3d11_1.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <type_traits>
 
 namespace ru::display {
@@ -333,7 +336,46 @@ static_assert(std::is_trivially_destructible_v<Tex2dSrv>);
 bool QueryTexture2DDesc(ID3D11Resource* res, D3D11_TEXTURE2D_DESC& outDesc) noexcept;
 bool QueryViewTexture2DDesc(ID3D11View* view, D3D11_TEXTURE2D_DESC& outDesc) noexcept;
 
+inline bool CanCopyTexture2D(const D3D11_TEXTURE2D_DESC& a, const D3D11_TEXTURE2D_DESC& b) noexcept {
+    return a.Width == b.Width &&
+           a.Height == b.Height &&
+           a.Format == b.Format &&
+           a.SampleDesc.Count == b.SampleDesc.Count &&
+           a.SampleDesc.Quality == b.SampleDesc.Quality &&
+           a.MipLevels == b.MipLevels &&
+           a.ArraySize == b.ArraySize;
+}
+
+// Structured / indirect-args / staging buffer helpers.
+bool CreateStructuredBuffer(
+    ID3D11Device* dev,
+    uint32_t elemStride,
+    uint32_t elemCount,
+    bool withUav,
+    bool withSrv,
+    ID3D11Buffer*& outBuf,
+    ID3D11UnorderedAccessView** outUav = nullptr,
+    ID3D11ShaderResourceView** outSrv = nullptr) noexcept;
+
+bool CreateIndirectArgsBuffer(
+    ID3D11Device* dev,
+    uint32_t uintCount,
+    const uint32_t* initialData,
+    ID3D11Buffer*& outBuf,
+    ID3D11UnorderedAccessView** outUav = nullptr) noexcept;
+
+bool CreateStagingBuffer(
+    ID3D11Device* dev,
+    uint32_t byteWidth,
+    ID3D11Buffer*& outBuf) noexcept;
+
 // Common fixed-function state creators.
+bool CreateSampler(
+    ID3D11Device* dev,
+    bool linear,
+    D3D11_TEXTURE_ADDRESS_MODE addressMode,
+    ID3D11SamplerState*& outSamp) noexcept;
+
 bool CreateClampSampler(
     ID3D11Device* dev,
     bool linear,
@@ -368,6 +410,107 @@ struct FullscreenPassStates {
     void Release() noexcept;
 };
 static_assert(std::is_trivially_destructible_v<FullscreenPassStates>);
+
+// Configures IA + VS/GS/HS/DS + RS/DSS/BS for fullscreen-triangle pixel shader passes.
+inline void BeginFullscreenPipeline(
+    ID3D11DeviceContext* ctx,
+    ID3D11VertexShader* vs,
+    ID3D11RasterizerState* rs,
+    ID3D11DepthStencilState* dss,
+    ID3D11BlendState* bs) noexcept {
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ctx->IASetInputLayout(nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(vs, nullptr, 0u);
+    ctx->GSSetShader(nullptr, nullptr, 0u);
+    ctx->HSSetShader(nullptr, nullptr, 0u);
+    ctx->DSSetShader(nullptr, nullptr, 0u);
+    ctx->RSSetState(rs);
+    ctx->OMSetDepthStencilState(dss, 0u);
+    ctx->OMSetBlendState(bs, blendFactor, 0xFFFFFFFFu);
+}
+
+inline void BeginFullscreenPipeline(
+    ID3D11DeviceContext* ctx,
+    ID3D11VertexShader* vs,
+    const FullscreenPassStates& states) noexcept {
+    BeginFullscreenPipeline(ctx, vs, states.rs, states.dss, states.bs);
+}
+
+// Device-keyed shared_ptr resource cache with lock-free shutdown check, sticky per-device
+// build-failure tracking, and stale COM release strictly outside the SRWLOCK.
+// Wrap file-scope instances in ru::NoDestruct<DeviceResourceCache<T>>.
+template <typename T>
+struct DeviceResourceCache {
+    SRWLOCK                  lock          = SRWLOCK_INIT;
+    ID3D11Device*            device        = nullptr;
+    std::shared_ptr<const T> res{};
+    bool                     compileFailed = false;
+    std::atomic<bool>        shuttingDown{false};
+
+    template <typename CreateFn>
+    std::shared_ptr<const T> Acquire(
+        ID3D11Device* dev,
+        CreateFn&& createFn,
+        bool* outDeviceChanged = nullptr) noexcept {
+        if (outDeviceChanged != nullptr) {
+            *outDeviceChanged = false;
+        }
+        if (dev == nullptr || shuttingDown.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        {
+            ru::SrwSharedLock guard(lock);
+            if (device == dev) {
+                return res;
+            }
+        }
+        std::shared_ptr<const T> stale;
+        {
+            ru::SrwExclusiveLock guard(lock);
+            if (shuttingDown.load(std::memory_order_acquire)) {
+                return nullptr;
+            }
+            if (device == dev) {
+                return res;
+            }
+            if (outDeviceChanged != nullptr && device != nullptr) {
+                *outDeviceChanged = true;
+            }
+            stale         = std::move(res);
+            device        = dev;
+            compileFailed = false;
+            auto created  = createFn(dev);
+            if (!created) {
+                compileFailed = true;
+                return nullptr;
+            }
+            res = std::move(created);
+            return res;
+        }
+    }
+
+    void Shutdown() noexcept {
+        shuttingDown.store(true, std::memory_order_release);
+        std::shared_ptr<const T> stale;
+        {
+            ru::SrwExclusiveLock guard(lock);
+            stale         = std::move(res);
+            device        = nullptr;
+            compileFailed = false;
+        }
+    }
+
+    void ResetForDeviceChange() noexcept {
+        std::shared_ptr<const T> stale;
+        {
+            ru::SrwExclusiveLock guard(lock);
+            stale         = std::move(res);
+            device        = nullptr;
+            compileFailed = false;
+        }
+    }
+};
 
 // Unbinds CS SRVs and UAVs to prevent D3D11 resource hazards.
 inline void UnbindCsResources(ID3D11DeviceContext* ctx, UINT srvCount, UINT uavCount) noexcept {

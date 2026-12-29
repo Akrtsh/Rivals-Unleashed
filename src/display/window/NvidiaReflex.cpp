@@ -940,6 +940,19 @@ bool StepNvidiaReflexBeforeInput() noexcept {
         g_loggedUserMode != userMode ||
         g_loggedUserMinIntervalUs != userMinIntervalUs;
 
+    auto disableReflexOnError = [&](bool callSetSleepOff) noexcept {
+        g_available.store(false, std::memory_order_release);
+        ru::state::SetNvidiaReflexAvailable(false);
+        g_mainFrameId.store(0u, std::memory_order_release);
+        ClearRenderFrameFifo();
+        ID3D11Device* storedDev = DetachActiveDevice();
+        DisableAndReleaseDevice(dev, callSetSleepOff);
+        if (storedDev) {
+            SafeReleaseDeviceSeh(storedDev);
+        }
+        ru::frostbite::RequestImmediateSettingsSync();
+    };
+
     if (!g_appliedStateValid ||
         g_appliedMode != wantMode ||
         g_appliedMinIntervalUs != wantMinIntervalUs) {
@@ -987,16 +1000,7 @@ bool StepNvidiaReflexBeforeInput() noexcept {
             ru::log::Warn(
                 "NvidiaReflex: NvAPI_D3D_SetSleepMode failed (status=%d); disabling NVIDIA Reflex.",
                 status);
-            g_available.store(false, std::memory_order_release);
-            ru::state::SetNvidiaReflexAvailable(false);
-            g_mainFrameId.store(0u, std::memory_order_release);
-            ClearRenderFrameFifo();
-            ID3D11Device* storedDev = DetachActiveDevice();
-            DisableAndReleaseDevice(dev, false);
-            if (storedDev) {
-                SafeReleaseDeviceSeh(storedDev);
-            }
-            ru::frostbite::RequestImmediateSettingsSync();
+            disableReflexOnError(false);
             return false;
         }
     }
@@ -1047,16 +1051,7 @@ bool StepNvidiaReflexBeforeInput() noexcept {
                 "NvidiaReflex: NvAPI_D3D_Sleep failed %u consecutive times (status=%d); disabling NVIDIA Reflex.",
                 errCount,
                 sleepStatus);
-            g_available.store(false, std::memory_order_release);
-            ru::state::SetNvidiaReflexAvailable(false);
-            g_mainFrameId.store(0u, std::memory_order_release);
-            ClearRenderFrameFifo();
-            ID3D11Device* storedDev = DetachActiveDevice();
-            DisableAndReleaseDevice(dev, true);
-            if (storedDev) {
-                SafeReleaseDeviceSeh(storedDev);
-            }
-            ru::frostbite::RequestImmediateSettingsSync();
+            disableReflexOnError(true);
             return false;
         }
     }
@@ -1130,55 +1125,46 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
         return g_available.load(std::memory_order_acquire);
     }
 
+    auto failInit = [&]() noexcept -> bool {
+        g_initAttempted.store(true, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_initLock);
+        SafeReleaseDeviceSeh(candidateDev);
+        return false;
+    };
+
     unsigned int vendorId = 0u;
     unsigned int deviceId = 0u;
     char adapterName[128]{};
     if (!QueryDxgiAdapterInfoSeh(pDevice, vendorId, deviceId, adapterName)) {
-        g_initAttempted.store(true, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_initLock);
-        SafeReleaseDeviceSeh(candidateDev);
         ru::log::Debug("NvidiaReflex: failed to query active DXGI adapter from D3D11 device; Reflex disabled.");
-        return false;
+        return failInit();
     }
 
     if (vendorId != kPciVendorNvidia) {
-        g_initAttempted.store(true, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_initLock);
-        SafeReleaseDeviceSeh(candidateDev);
         ru::log::Debug(
             "NvidiaReflex: active DXGI adapter is non-NVIDIA (vendor=0x%04X, device=0x%04X, '%s'); NVIDIA Reflex disabled.",
-            vendorId,
-            deviceId,
-            adapterName);
-        return false;
+            vendorId, deviceId, adapterName);
+        return failInit();
     }
 
     if (!g_nvapiModule) {
         HMODULE mod = GetModuleHandleW(L"nvapi64.dll");
-        if (mod) {
-            g_nvapiModule = mod;
-        } else {
+        if (!mod) {
             mod = LoadLibraryW(L"nvapi64.dll");
-            if (!mod) {
-                g_initAttempted.store(true, std::memory_order_release);
-                ReleaseSRWLockExclusive(&g_initLock);
-                SafeReleaseDeviceSeh(candidateDev);
-                ru::log::Debug("NvidiaReflex: nvapi64.dll not present; NVIDIA Reflex unavailable.");
-                return false;
-            }
-            g_nvapiModule = mod;
         }
+        if (!mod) {
+            ru::log::Debug("NvidiaReflex: nvapi64.dll not present; NVIDIA Reflex unavailable.");
+            return failInit();
+        }
+        g_nvapiModule = mod;
     }
 
     if (!g_setSleepMode || !g_d3dSleep) {
         const auto qi = reinterpret_cast<PfnNvApiQueryInterface>(
             GetProcAddress(g_nvapiModule, "nvapi_QueryInterface"));
         if (!qi) {
-            g_initAttempted.store(true, std::memory_order_release);
-            ReleaseSRWLockExclusive(&g_initLock);
-            SafeReleaseDeviceSeh(candidateDev);
             ru::log::Debug("NvidiaReflex: nvapi64.dll!nvapi_QueryInterface export missing; Reflex unavailable.");
-            return false;
+            return failInit();
         }
 
         const auto nvInit = reinterpret_cast<PfnNvApiInitialize>(QueryNvApiFnSeh(qi, kNvApiIdInitialize));
@@ -1189,23 +1175,17 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
             QueryNvApiFnSeh(qi, kNvApiIdD3dSetLatencyMarker));
 
         if (!nvInit || !setSleep || !d3dSleep) {
-            g_initAttempted.store(true, std::memory_order_release);
-            ReleaseSRWLockExclusive(&g_initLock);
-            SafeReleaseDeviceSeh(candidateDev);
             ru::log::Debug("NvidiaReflex: required NVAPI Reflex entry points unavailable in nvapi64.dll.");
-            return false;
+            return failInit();
         }
 
         if (!g_nvapiInitialized) {
             const int32_t initStatus = CallNvApiNoArgSeh(nvInit);
             if (initStatus != kNvApiOk) {
-                g_initAttempted.store(true, std::memory_order_release);
-                ReleaseSRWLockExclusive(&g_initLock);
-                SafeReleaseDeviceSeh(candidateDev);
                 ru::log::Debug(
                     "NvidiaReflex: NvAPI_Initialize failed (status=%d); NVIDIA Reflex unavailable.",
                     initStatus);
-                return false;
+                return failInit();
             }
             g_nvapiInitialized = true;
         }
@@ -1220,16 +1200,10 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
     if (probeStatus != kNvApiOk) {
         g_available.store(false, std::memory_order_release);
         ru::state::SetNvidiaReflexAvailable(false);
-        g_initAttempted.store(true, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_initLock);
-        SafeReleaseDeviceSeh(candidateDev);
         ru::log::Debug(
             "NvidiaReflex: GPU/driver does not support Reflex DX11 (vendor=0x%04X, device=0x%04X, '%s', status=%d); feature hidden.",
-            vendorId,
-            deviceId,
-            adapterName,
-            probeStatus);
-        return false;
+            vendorId, deviceId, adapterName, probeStatus);
+        return failInit();
     }
 
     ID3D11Device* prevDev = nullptr;

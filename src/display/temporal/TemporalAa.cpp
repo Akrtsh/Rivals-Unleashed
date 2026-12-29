@@ -1297,31 +1297,33 @@ bool ExecutePreFinalPostHdrMbAndDofInternal(
         SafeRelease(aSrv);
         SafeRelease(aRtv);
 
-        if (!ranMb) {
-            ID3D11Texture2D*          copyTex = nullptr;
-            ID3D11RenderTargetView*   copyRtv = nullptr;
-            ID3D11ShaderResourceView* copySrv = nullptr;
+        auto copyHdrSrc = [&](ID3D11Texture2D*& outTex, ID3D11RenderTargetView*& outRtv, ID3D11ShaderResourceView*& outSrv) noexcept -> bool {
             AcquireSRWLockExclusive(&g_state->lock);
             const bool okCopy = EnsurePostAaColorTargetLocked(
                 g_state->hdrSrcCopy, dev, in.width, in.height, hdrDesc.Format, !canCopyHdr, true);
             if (okCopy) {
-                copyTex = g_state->hdrSrcCopy.tex; copyTex->AddRef();
-                copySrv = g_state->hdrSrcCopy.srv; copySrv->AddRef();
+                outTex = g_state->hdrSrcCopy.tex; outTex->AddRef();
+                outSrv = g_state->hdrSrcCopy.srv; outSrv->AddRef();
                 if (!canCopyHdr && g_state->hdrSrcCopy.rtv != nullptr) {
-                    copyRtv = g_state->hdrSrcCopy.rtv; copyRtv->AddRef();
+                    outRtv = g_state->hdrSrcCopy.rtv; outRtv->AddRef();
                 }
             }
             ReleaseSRWLockExclusive(&g_state->lock);
-            bool copied = false;
-            if (okCopy) {
-                if (canCopyHdr) {
-                    CopyResourceWithOmUnbind<1u>(in.d3dCtx, copyTex, in.hdrTex);
-                    copied = true;
-                } else if (copyRtv != nullptr) {
-                    copied = BlitDisplayTexture(in.d3dCtx, in.hdrSrv, copyRtv, in.width, in.height);
-                }
+            if (!okCopy) {
+                return false;
             }
-            if (copied) {
+            if (canCopyHdr) {
+                CopyResourceWithOmUnbind<1u>(in.d3dCtx, outTex, in.hdrTex);
+                return true;
+            }
+            return outRtv != nullptr && BlitDisplayTexture(in.d3dCtx, in.hdrSrv, outRtv, in.width, in.height);
+        };
+
+        if (!ranMb) {
+            ID3D11Texture2D*          copyTex = nullptr;
+            ID3D11RenderTargetView*   copyRtv = nullptr;
+            ID3D11ShaderResourceView* copySrv = nullptr;
+            if (copyHdrSrc(copyTex, copyRtv, copySrv)) {
                 ranDof = ExecuteDeferredDof(in.d3dCtx, copySrv, in.hdrRtv);
             }
             SafeRelease(copyRtv);
@@ -1343,16 +1345,9 @@ bool ExecutePreFinalPostHdrMbAndDofInternal(
             }
         }
         ReleaseSRWLockExclusive(&g_state->lock);
-
-        bool copied = false;
-        if (okCopy) {
-            if (canCopyHdr) {
-                CopyResourceWithOmUnbind<1u>(in.d3dCtx, copyTex, in.hdrTex);
-                copied = true;
-            } else if (copyRtv != nullptr) {
-                copied = BlitDisplayTexture(in.d3dCtx, in.hdrSrv, copyRtv, in.width, in.height);
-            }
-        }
+        const bool copied = okCopy && (canCopyHdr
+            ? (CopyResourceWithOmUnbind<1u>(in.d3dCtx, copyTex, in.hdrTex), true)
+            : (copyRtv != nullptr && BlitDisplayTexture(in.d3dCtx, in.hdrSrv, copyRtv, in.width, in.height)));
         if (copied) {
             if (wantMb) {
                 ranMb = ExecuteDeferredMotionBlur(in.d3dCtx, 0u, copySrv, in.hdrRtv, in.width, in.height, false);
@@ -1745,6 +1740,60 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
             g_state->bypassedForOpaqueLoading = false;
             ReleaseSRWLockExclusive(&g_state->lock);
         }
+
+        auto finishWithDisplayLdr = [&](
+            ID3D11Resource*           srcHdrRes,
+            ID3D11ShaderResourceView* srcHdrSrv,
+            auto&&                    onProxiesReadyLocked) noexcept -> bool {
+            if (!CanBuildDisplayLdrProxies(fpIn)) {
+                return false;
+            }
+            AcquireSRWLockExclusive(&g_state->lock);
+            const bool dispTargetReady = EnsureDisplayLdrTargetsLocked(
+                g_state->dispLdr, dev, dspW, dspH, fpIn.origDstDsv != nullptr);
+            ReleaseSRWLockExclusive(&g_state->lock);
+            if (!dispTargetReady) {
+                return false;
+            }
+
+            ID3D11Resource*           finalRes   = srcHdrRes;
+            ID3D11ShaderResourceView* finalSrv   = srcHdrSrv;
+            ID3D11RenderTargetView*   finalRtv   = nullptr;
+            bool                      finalOwned = false;
+            const bool fsrDebugView = (del->isDebugViewActive != nullptr) && del->isDebugViewActive();
+            if (!fsrDebugView && srcHdrRes != nullptr) {
+                (void)RunPostAaDofAndMotionBlurHdr(
+                    dev, fpIn.d3dCtx, srcHdrRes, srcHdrSrv, dspW, dspH,
+                    finalRes, finalSrv, finalRtv, finalOwned);
+                ReplayDeferredFgTransparentOnHdr(
+                    dev, fpIn, dx11RenderCtx, fpIn.srcWidth, fpIn.srcHeight, dspW, dspH,
+                    finalRes, finalSrv, finalRtv, finalOwned);
+            } else {
+                ResetDeferredDof(0u);
+                ResetDeferredMotionBlur(0u);
+                FlushOrDiscardDeferredFgFallback(fpIn.d3dCtx, dx11RenderCtx, false);
+            }
+
+            AcquireSRWLockExclusive(&g_state->lock);
+            const bool proxiesReady = BuildDisplayLdrProxiesLocked(
+                dev, fpIn, dspW, dspH, finalRes, finalSrv);
+            if (proxiesReady) {
+                onProxiesReadyLocked();
+            }
+            ReleaseSRWLockExclusive(&g_state->lock);
+
+            if (proxiesReady) {
+                RunFinalPostWithDisplayLdrProxies(
+                    ppSystem, dx11RenderCtx, finalPostParams, paramsAddr, fpIn, dspW, dspH);
+            }
+            if (finalOwned) {
+                SafeRelease(finalRtv);
+                SafeRelease(finalSrv);
+                SafeRelease(finalRes);
+            }
+            return proxiesReady;
+        };
+
         if (wantPausedFreeze) {
             ID3D11Texture2D*          cleanTex = nullptr;
             ID3D11ShaderResourceView* cleanSrv = nullptr;
@@ -1754,69 +1803,23 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
                 g_state->dispLdr.activeUpHdrTex != nullptr &&
                 g_state->dispLdr.width == dspW &&
                 g_state->dispLdr.height == dspH) {
-                cleanTex = g_state->dispLdr.activeUpHdrTex;
-                cleanSrv = g_state->dispLdr.activeUpHdrSrv;
-                cleanTex->AddRef();
-                cleanSrv->AddRef();
+                cleanTex = g_state->dispLdr.activeUpHdrTex; cleanTex->AddRef();
+                cleanSrv = g_state->dispLdr.activeUpHdrSrv; cleanSrv->AddRef();
             }
             ReleaseSRWLockShared(&g_state->lock);
 
-            if (cleanTex != nullptr && cleanSrv != nullptr && CanBuildDisplayLdrProxies(fpIn)) {
-                AcquireSRWLockExclusive(&g_state->lock);
-                const bool dispTargetReady = EnsureDisplayLdrTargetsLocked(
-                    g_state->dispLdr, dev, dspW, dspH, fpIn.origDstDsv != nullptr);
-                ReleaseSRWLockExclusive(&g_state->lock);
-
-                if (dispTargetReady) {
-                    ID3D11Resource*           finalRes   = cleanTex;
-                    ID3D11ShaderResourceView* finalSrv   = cleanSrv;
-                    ID3D11RenderTargetView*   finalRtv   = nullptr;
-                    bool                      finalOwned = false;
-                    const bool fsrDebugView = (del->isDebugViewActive != nullptr) && del->isDebugViewActive();
-                    if (!fsrDebugView) {
-                        (void)RunPostAaDofAndMotionBlurHdr(
-                            dev, fpIn.d3dCtx, cleanTex, cleanSrv, dspW, dspH,
-                            finalRes, finalSrv, finalRtv, finalOwned);
-                        ReplayDeferredFgTransparentOnHdr(
-                            dev, fpIn, dx11RenderCtx, fpIn.srcWidth, fpIn.srcHeight, dspW, dspH,
-                            finalRes, finalSrv, finalRtv, finalOwned);
-                    } else {
-                        ResetDeferredDof(0u);
-                        ResetDeferredMotionBlur(0u);
-                        FlushOrDiscardDeferredFgFallback(fpIn.d3dCtx, dx11RenderCtx, false);
-                    }
-
-                    AcquireSRWLockExclusive(&g_state->lock);
-                    const bool proxiesReady = BuildDisplayLdrProxiesLocked(
-                        dev, fpIn, dspW, dspH, finalRes, finalSrv);
-                    if (proxiesReady) {
-                        SetPausedTemporalFrozen(true);
-                    }
-                    ReleaseSRWLockExclusive(&g_state->lock);
-
-                    if (proxiesReady) {
-                        RunFinalPostWithDisplayLdrProxies(
-                            ppSystem, dx11RenderCtx, finalPostParams, paramsAddr, fpIn, dspW, dspH);
-                        if (finalOwned) {
-                            SafeRelease(finalRtv);
-                            SafeRelease(finalSrv);
-                            SafeRelease(finalRes);
-                        }
-                        SafeRelease(cleanSrv);
-                        SafeRelease(cleanTex);
-                        SafeRelease(dev);
-                        return;
-                    }
-                    if (finalOwned) {
-                        SafeRelease(finalRtv);
-                        SafeRelease(finalSrv);
-                        SafeRelease(finalRes);
-                    }
-                }
-            }
+            const bool doneFrozen = (cleanTex != nullptr && cleanSrv != nullptr) &&
+                finishWithDisplayLdr(cleanTex, cleanSrv, []() noexcept {
+                    SetPausedTemporalFrozen(true);
+                });
             SafeRelease(cleanSrv);
             SafeRelease(cleanTex);
+            if (doneFrozen) {
+                SafeRelease(dev);
+                return;
+            }
         }
+
         UpscalerFinalPostInput upIn{};
         upIn.d3dDev                 = dev;
         upIn.d3dCtx                 = fpIn.d3dCtx;
@@ -1846,87 +1849,41 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
         const bool handled = del->tryRunTemporalUpscale(upIn, upOut);
 
         if (handled && upOut.upscaledHdrSrv != nullptr) {
-            ID3D11Resource* upRes = nullptr;
+            ID3D11Resource*  upRes = nullptr;
             ID3D11Texture2D* upTex = nullptr;
             upOut.upscaledHdrSrv->GetResource(&upRes);
             if (upRes != nullptr) {
                 (void)upRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&upTex));
             }
 
-            bool dispTargetReady = false;
-            if (CanBuildDisplayLdrProxies(fpIn)) {
-                AcquireSRWLockExclusive(&g_state->lock);
-                dispTargetReady = EnsureDisplayLdrTargetsLocked(
-                    g_state->dispLdr, dev, dspW, dspH, fpIn.origDstDsv != nullptr);
-                ReleaseSRWLockExclusive(&g_state->lock);
-            }
+            const bool committed = finishWithDisplayLdr(upRes, upOut.upscaledHdrSrv, [&]() noexcept {
+                SafeRelease(g_state->dispLdr.activeUpHdrSrv);
+                SafeRelease(g_state->dispLdr.activeUpHdrTex);
+                g_state->dispLdr.activeUpHdrSrv = upOut.upscaledHdrSrv;
+                g_state->dispLdr.activeUpHdrTex = upTex;
+                upOut.upscaledHdrSrv = nullptr;
+                upTex = nullptr;
+                g_state->dispLdr.valid = true;
 
-            if (dispTargetReady) {
-                ID3D11Resource*           finalRes   = upRes;
-                ID3D11ShaderResourceView* finalSrv   = upOut.upscaledHdrSrv;
-                ID3D11RenderTargetView*   finalRtv   = nullptr;
-                bool                      finalOwned = false;
-                const bool fsrDebugView = (del->isDebugViewActive != nullptr) && del->isDebugViewActive();
-                if (!fsrDebugView && upRes != nullptr) {
-                    (void)RunPostAaDofAndMotionBlurHdr(
-                        dev, fpIn.d3dCtx, upRes, upOut.upscaledHdrSrv, dspW, dspH,
-                        finalRes, finalSrv, finalRtv, finalOwned);
-                    ReplayDeferredFgTransparentOnHdr(
-                        dev, fpIn, dx11RenderCtx, fpIn.srcWidth, fpIn.srcHeight, dspW, dspH,
-                        finalRes, finalSrv, finalRtv, finalOwned);
+                if (g_state->lastTaaKind != TemporalAaKind::Fsr || upIn.historyReset) {
+                    UpdateTemporalSettledHistory(true, 0u);
                 } else {
-                    ResetDeferredDof(0u);
-                    ResetDeferredMotionBlur(0u);
-                    FlushOrDiscardDeferredFgFallback(fpIn.d3dCtx, dx11RenderCtx, false);
+                    IncrementTemporalSettledFrames(true);
                 }
-
-                AcquireSRWLockExclusive(&g_state->lock);
-                const bool proxiesReady = BuildDisplayLdrProxiesLocked(
-                    dev, fpIn, dspW, dspH, finalRes, finalSrv);
-                if (proxiesReady) {
-                    SafeRelease(g_state->dispLdr.activeUpHdrSrv);
-                    SafeRelease(g_state->dispLdr.activeUpHdrTex);
-                    g_state->dispLdr.activeUpHdrSrv = upOut.upscaledHdrSrv;
-                    g_state->dispLdr.activeUpHdrTex = upTex;
-                    g_state->dispLdr.valid = true;
-
-                    if (g_state->lastTaaKind != TemporalAaKind::Fsr || upIn.historyReset) {
-                        UpdateTemporalSettledHistory(true, 0u);
-                    } else {
-                        IncrementTemporalSettledFrames(true);
-                    }
-                    g_state->lastTaaKind = TemporalAaKind::Fsr;
-                    SetLastRenderedJitterPx(true, frameJxPx, frameJyPx);
-                    if (pausedStaticBase) {
-                        g_state->pausedFreeze.NoteAccumulatedFrame();
-                    }
-                    AdvanceTemporalFrameIndex();
+                g_state->lastTaaKind = TemporalAaKind::Fsr;
+                SetLastRenderedJitterPx(true, frameJxPx, frameJyPx);
+                if (pausedStaticBase) {
+                    g_state->pausedFreeze.NoteAccumulatedFrame();
                 }
-                ReleaseSRWLockExclusive(&g_state->lock);
-                SafeRelease(upRes);
-
-                if (proxiesReady) {
-                    RunFinalPostWithDisplayLdrProxies(
-                        ppSystem, dx11RenderCtx, finalPostParams, paramsAddr, fpIn, dspW, dspH);
-                    if (finalOwned) {
-                        SafeRelease(finalRtv);
-                        SafeRelease(finalSrv);
-                        SafeRelease(finalRes);
-                    }
-                    SafeRelease(dev);
-                    return;
-                }
-
-                if (finalOwned) {
-                    SafeRelease(finalRtv);
-                    SafeRelease(finalSrv);
-                    SafeRelease(finalRes);
-                }
-            } else {
-                SafeRelease(upRes);
-            }
+                AdvanceTemporalFrameIndex();
+            });
+            SafeRelease(upRes);
             SafeRelease(upTex);
             SafeRelease(upOut.upscaledHdrSrv);
+            if (committed) {
+                SafeRelease(dev);
+                return;
+            }
         } else {
             SafeRelease(upOut.upscaledHdrSrv);
         }
