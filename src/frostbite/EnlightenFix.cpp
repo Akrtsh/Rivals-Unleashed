@@ -773,7 +773,7 @@ void RecordDirtyEnlightenEntity(uintptr_t runtimeAddr, uintptr_t entityAddr) noe
 }
 
 template <typename Pred>
-void EraseDirtyEnlightenLocked(Pred&& pred) noexcept {
+void EraseDirtyEnlightenLocked(Pred&& pred, bool clearOverflowOnEmpty) noexcept {
     for (size_t i = 0u; i < g_dirtyEnlightenCount;) {
         if (pred(g_dirtyEnlightenEntries[i])) {
             g_dirtyEnlightenEntries[i] = g_dirtyEnlightenEntries[--g_dirtyEnlightenCount];
@@ -781,7 +781,7 @@ void EraseDirtyEnlightenLocked(Pred&& pred) noexcept {
             ++i;
         }
     }
-    if (g_dirtyEnlightenCount == 0u) {
+    if (clearOverflowOnEmpty && g_dirtyEnlightenCount == 0u) {
         g_dirtyEnlightenOverflow = false;
     }
 }
@@ -790,14 +790,14 @@ void RemoveDirtyEnlightenEntity(uintptr_t runtimeAddr, uintptr_t entityAddr) noe
     ru::SrwExclusiveLock lock(g_dirtyEnlightenLock);
     EraseDirtyEnlightenLocked([&](const DirtyEnlightenEntry& e) noexcept {
         return e.runtime == runtimeAddr && e.entity == entityAddr;
-    });
+    }, false);
 }
 
 void RemoveAllDirtyEnlightenForRuntime(uintptr_t runtimeAddr) noexcept {
     ru::SrwExclusiveLock lock(g_dirtyEnlightenLock);
     EraseDirtyEnlightenLocked([&](const DirtyEnlightenEntry& e) noexcept {
         return e.runtime == runtimeAddr;
-    });
+    }, true);
 }
 
 size_t PopDirtyEnlightenForRuntime(
@@ -817,7 +817,7 @@ size_t PopDirtyEnlightenForRuntime(
             outOverflow = true;
         }
         return true;
-    });
+    }, true);
     return popped;
 }
 

@@ -1783,7 +1783,7 @@ void SyncTierBeforeSave(
     EnumT extendedValue,
     EnumT defaultValue,
     bool& outClamped) noexcept {
-    outClamped = (curIdx == extendedIdx);
+    outClamped = (curIdx >= 0 && curIdx == extendedIdx);
     if (outClamped) {
         Config cfg = Config::Get();
         if (cfg.*cfgField != extendedValue) {

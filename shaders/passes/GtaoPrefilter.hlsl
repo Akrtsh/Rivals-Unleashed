@@ -1,3 +1,4 @@
+#define RU_GTAO_NO_MAIN_CB
 #include "passes/GtaoCommon.hlsli"
 
 cbuffer PrefilterCB : register(b0) {

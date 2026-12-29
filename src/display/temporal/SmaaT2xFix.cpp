@@ -1121,7 +1121,9 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
         {
             ru::SrwExclusiveLock lock(g_d3dLock);
             PausedFreezeState& pf = g_pausedFreeze;
-            const bool targetMismatch = !gotRt || pf.dev != rtDev || pf.format != rtDesc.Format;
+            const bool targetMismatch =
+                !gotRt || pf.dev != rtDev || pf.width != rtDesc.Width || pf.height != rtDesc.Height ||
+                pf.format != rtDesc.Format;
             const bool readyToFreeze = pf.tracker.Evaluate(
                 true, targetMismatch, curRev, AntiAliasingMode::SmaaT2x, 0.0f,
                 rtDesc.Width, rtDesc.Height, rtDesc.Width, rtDesc.Height, 4u);

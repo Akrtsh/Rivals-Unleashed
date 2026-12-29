@@ -462,7 +462,7 @@ __forceinline float SanitizeFinite(float v, float fallback = 0.0f) noexcept
 
 __forceinline Vec3 LerpVec3(const Vec3& a, const Vec3& b, float t) noexcept
 {
-    return Vec3(VecLerp(a, b, t));
+    return Vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t);
 }
 
 __forceinline float DistanceSqVec3(const Vec3& a, const Vec3& b) noexcept

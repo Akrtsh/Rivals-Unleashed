@@ -320,7 +320,7 @@ bool SafeReadAssetNameSeh(uintptr_t busAddr, char (&outRaw)[192]) noexcept {
 
 template <typename T>
 void WriteFieldSafe(T* target, T newValue) {
-    if (ru::seh::SafeWrite<T>(reinterpret_cast<uintptr_t>(target), newValue, &g_memFault)) {
+    if (ru::seh::SafeWrite<T>(reinterpret_cast<uintptr_t>(target), newValue, nullptr)) {
         return;
     }
     mem::PatchBytes(reinterpret_cast<uintptr_t>(target), &newValue, sizeof(newValue));

@@ -595,8 +595,7 @@ bool BlitDisplayTexture(
     uint32_t width,
     uint32_t height) noexcept {
     if (g_sharedBlitShuttingDown.load(std::memory_order_acquire) ||
-        d3dCtx == nullptr || srcSrv == nullptr || dstRtv == nullptr ||
-        width < 16u || height < 16u) {
+        d3dCtx == nullptr || srcSrv == nullptr || dstRtv == nullptr) {
         return false;
     }
 
@@ -626,6 +625,14 @@ bool BlitDisplayTexture(
         SafeRelease(srcRes);
         SafeRelease(dstRes);
         return true;
+    }
+
+    const uint32_t vpW = (gotDst2d && dstDesc.Width >= 16u && dstDesc.Height >= 16u) ? dstDesc.Width : width;
+    const uint32_t vpH = (gotDst2d && dstDesc.Width >= 16u && dstDesc.Height >= 16u) ? dstDesc.Height : height;
+    if (vpW < 16u || vpH < 16u) {
+        SafeRelease(srcRes);
+        SafeRelease(dstRes);
+        return false;
     }
 
     ID3D11Device* dev = nullptr;
@@ -672,11 +679,13 @@ bool BlitDisplayTexture(
         return false;
     }
 
-    SavedGraphicsState<1u, 1u, 1u, 0u> saved{};
+    SavedGraphicsState<3u, 1u, 1u, 0u> saved{};
     saved.Save(d3dCtx);
 
-    const D3D11_VIEWPORT vp = MakeViewport(width, height);
+    const D3D11_VIEWPORT vp = MakeViewport(vpW, vpH);
+    ID3D11RenderTargetView* const nullRtvs[3]{};
     ID3D11ShaderResourceView* nullSrv = nullptr;
+    d3dCtx->OMSetRenderTargets(3u, nullRtvs, nullptr);
     d3dCtx->PSSetShaderResources(0u, 1u, &nullSrv);
 
     d3dCtx->OMSetRenderTargets(1u, &dstRtv, nullptr);
@@ -686,6 +695,8 @@ bool BlitDisplayTexture(
     d3dCtx->PSSetSamplers(0u, 1u, &sampLin);
     d3dCtx->PSSetShaderResources(0u, 1u, &srcSrv);
     d3dCtx->Draw(3u, 0u);
+    d3dCtx->PSSetShaderResources(0u, 1u, &nullSrv);
+    d3dCtx->OMSetRenderTargets(3u, nullRtvs, nullptr);
 
     saved.Restore(d3dCtx);
 

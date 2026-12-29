@@ -511,7 +511,7 @@ void InspectBundleDbObject(
     std::vector<MatchedRes> matchedRes;
     std::vector<BundleChunkEntry> chunks;
 
-    (void)ForEachDbObjectField(c, [&](const DbFieldHeader& fld, ByteCursor& cur) -> bool {
+    if (!ForEachDbObjectField(c, [&](const DbFieldHeader& fld, ByteCursor& cur) -> bool {
         if (fld.tag == 1u && fld.name == "res") {
             return ForEachDbListObject(cur, [&](ByteCursor& ic) -> bool {
                 std::string_view resName;
@@ -550,7 +550,9 @@ void InspectBundleDbObject(
             });
         }
         return false;
-    });
+    })) {
+        return;
+    }
 
     for (const MatchedRes& m : matchedRes) {
         auto& rec = records[static_cast<size_t>(m.lutIdx)];

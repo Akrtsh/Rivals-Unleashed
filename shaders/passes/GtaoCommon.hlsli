@@ -1,3 +1,4 @@
+#ifndef RU_GTAO_NO_MAIN_CB
 cbuffer GtaoCB : register(b0) {
     float2 g_focalLen;
     float2 g_invFocalLen;
@@ -21,6 +22,7 @@ cbuffer GtaoCB : register(b0) {
     uint   g_temporalFrameIndex;
     uint   g_temporalReset;
 };
+#endif
 
 float ClampDepth(float d) {
     return (d > 0.001 && d < 65000.0) ? d : 65000.0;

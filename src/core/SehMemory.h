@@ -66,7 +66,7 @@ bool SafeWriteU8(uintptr_t addr, uint8_t val) noexcept;
 // SEH-guarded readable-range touch probe (reads first/last byte and each 4 KiB page boundary).
 __declspec(noinline) inline bool SafeTouchSpan(uintptr_t addr, size_t byteCount, FaultSite* fault = nullptr) noexcept {
     if (byteCount == 0u) {
-        return true;
+        return IsPlausibleUserPtr(addr);
     }
     if (!IsPlausibleUserRange(addr, byteCount)) {
         return false;

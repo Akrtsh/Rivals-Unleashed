@@ -113,8 +113,9 @@ public:
         const size_t victimIdx =
             static_cast<size_t>(m_victimCursor.fetch_add(1u, std::memory_order_relaxed)) & kMask;
         SlotT& victim = m_slots[victimIdx];
-        if (victim.tid.exchange(tid, std::memory_order_acq_rel) == 0u) {
-            m_activeCount.fetch_add(1u, std::memory_order_acq_rel);
+        m_activeCount.fetch_add(1u, std::memory_order_acq_rel);
+        if (victim.tid.exchange(tid, std::memory_order_acq_rel) != 0u) {
+            m_activeCount.fetch_sub(1u, std::memory_order_acq_rel);
         }
         return &victim;
     }

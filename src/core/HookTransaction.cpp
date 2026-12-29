@@ -4,6 +4,7 @@
 #include "core/Callbacks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/SehMemory.h"
 
 #include <windows.h>
 
@@ -444,14 +445,23 @@ bool HookTransaction::AddVtablePatchVerified(
     if (!CheckCapacity(label) || slotAddr == 0 || newFunc == nullptr) {
         return false;
     }
-    // Pre-publish expected original pointer before the atomic vtable swap so concurrent
+    // Pre-publish original pointer before the atomic vtable swap so concurrent
     // threads entering the detour immediately observe a valid chain target.
     void* prevAtomicVal = nullptr;
-    const bool preStoredAtomic = (outOrigAtomic != nullptr && expectedFunc != 0u);
+    uintptr_t prePublishTarget = expectedFunc;
+    if (outOrigAtomic != nullptr && prePublishTarget == 0u) {
+        uintptr_t currentSlot = 0u;
+        if (ru::seh::SafeReadPtr(slotAddr, currentSlot) &&
+            currentSlot != 0u &&
+            reinterpret_cast<void*>(currentSlot) != newFunc) {
+            prePublishTarget = currentSlot;
+        }
+    }
+    const bool preStoredAtomic = (outOrigAtomic != nullptr && prePublishTarget != 0u);
     if (preStoredAtomic) {
         prevAtomicVal = outOrigAtomic->load(std::memory_order_acquire);
         if (prevAtomicVal == nullptr) {
-            outOrigAtomic->store(reinterpret_cast<void*>(expectedFunc), std::memory_order_release);
+            outOrigAtomic->store(reinterpret_cast<void*>(prePublishTarget), std::memory_order_release);
         }
     }
     void* prev = nullptr;

@@ -1843,12 +1843,16 @@ bool IsPhotoModeScreenEntitySeh(const void* screenRenderEnt) noexcept {
 }
 
 void DetachPhotoScreenEntity(void* ent, bool clearPersistentPtr) noexcept {
-    const bool isPersistent = (ent == g_persistentPhotoEntity.load(std::memory_order_acquire));
+    if (!ent) {
+        return;
+    }
     LockScreenState();
-    bool cleared = isPersistent;
+    bool cleared = false;
     if (clearPersistentPtr) {
         void* expectedPers = ent;
         cleared |= g_persistentPhotoEntity.compare_exchange_strong(expectedPers, nullptr, std::memory_order_acq_rel);
+    } else {
+        cleared |= (ent == g_persistentPhotoEntity.load(std::memory_order_acquire));
     }
     void* expectedActive = ent;
     cleared |= g_photoModeScreenEntity.compare_exchange_strong(expectedActive, nullptr, std::memory_order_acq_rel);
