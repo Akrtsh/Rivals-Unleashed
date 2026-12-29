@@ -1077,62 +1077,34 @@ void RegisterEntitySlotLocked(
 }
 
 void InvokeSelectorArrowsRefreshSeh(void* widget) noexcept {
-    if (!widget) {
-        return;
-    }
-    __try {
-        const auto syncArrowsFn = reinterpret_cast<FnWidgetAction>(kAddrSelectorRefreshArrows);
-        syncArrowsFn(widget);
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-        return;
+    if (widget) {
+        (void)ru::seh::TryCall(&g_uiMemFault, [&]() { reinterpret_cast<FnWidgetAction>(kAddrSelectorRefreshArrows)(widget); });
     }
 }
 
 void InvokeProfileEntitySyncSeh(void* entity, uintptr_t syncFnAddr) noexcept {
-    if (!entity || syncFnAddr == 0) {
-        return;
-    }
-    __try {
-        const auto fn = reinterpret_cast<FnWidgetAction>(syncFnAddr);
-        fn(entity);
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-        return;
+    if (entity && syncFnAddr != 0) {
+        (void)ru::seh::TryCall(&g_uiMemFault, [&]() { reinterpret_cast<FnWidgetAction>(syncFnAddr)(entity); });
     }
 }
 
 void InvokeSelectorWidgetRefreshSeh(void* widget) noexcept {
-    __try {
-        const auto syncTextFn = reinterpret_cast<FnWidgetAction>(kAddrSelectorSyncValueText);
-        const auto syncArrowsFn = reinterpret_cast<FnWidgetAction>(kAddrSelectorRefreshArrows);
-        syncTextFn(widget);
-        syncArrowsFn(widget);
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-        return;
-    }
+    (void)ru::seh::TryCall(&g_uiMemFault, [&]() {
+        reinterpret_cast<FnWidgetAction>(kAddrSelectorSyncValueText)(widget);
+        reinterpret_cast<FnWidgetAction>(kAddrSelectorRefreshArrows)(widget);
+    });
 }
 
 void InvokeSubMenuUpdateScrollSeh(void* subMenu, uint64_t firstVisible) noexcept {
-    __try {
-        const auto fn = reinterpret_cast<FnSubMenuIndexAction>(kAddrSubMenuStaticUpdateScroll);
-        fn(subMenu, firstVisible);
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-    }
+    (void)ru::seh::TryCall(&g_uiMemFault, [&]() { reinterpret_cast<FnSubMenuIndexAction>(kAddrSubMenuStaticUpdateScroll)(subMenu, firstVisible); });
 }
 
 void InvokeSubMenuSelectItemSeh(void* subMenu, uint64_t index) noexcept {
-    __try {
-        const auto fn = reinterpret_cast<FnSubMenuIndexAction>(kAddrSubMenuStaticSelectItem);
-        fn(subMenu, index);
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-    }
+    (void)ru::seh::TryCall(&g_uiMemFault, [&]() { reinterpret_cast<FnSubMenuIndexAction>(kAddrSubMenuStaticSelectItem)(subMenu, index); });
 }
 
 void InvokeMenuItemSetSelectedSeh(void* item, int8_t selected) noexcept {
-    __try {
-        const auto fn = reinterpret_cast<FnMenuItemSetSelected>(kAddrMenuItemSetSelected);
-        fn(item, selected);
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-    }
+    (void)ru::seh::TryCall(&g_uiMemFault, [&]() { reinterpret_cast<FnMenuItemSetSelected>(kAddrMenuItemSetSelected)(item, selected); });
 }
 
 void ApplyMenuItemVisibilitySeh(void* itemWidget, bool visible) noexcept {

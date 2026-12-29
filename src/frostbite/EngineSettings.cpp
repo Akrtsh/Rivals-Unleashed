@@ -863,6 +863,31 @@ bool ClampMinField(uint8_t* bytes, size_t off, T minVal) noexcept {
     return false;
 }
 
+template <typename T>
+bool ClampMaxField(uint8_t* bytes, size_t off, T maxVal) noexcept {
+    if (off == 0) {
+        return false;
+    }
+    auto* p = reinterpret_cast<T*>(bytes + off);
+    if (*p > maxVal) {
+        *p = maxVal;
+        return true;
+    }
+    return false;
+}
+
+bool SetFloatIfChanged(uint8_t* bytes, size_t off, float value, float eps = 0.0005f) noexcept {
+    if (off == 0) {
+        return false;
+    }
+    auto* p = reinterpret_cast<float*>(bytes + off);
+    if (!std::isfinite(*p) || std::fabs(*p - value) > eps) {
+        *p = value;
+        return true;
+    }
+    return false;
+}
+
 void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const char* sourceTag) {
     bool changed = false;
 
@@ -1129,12 +1154,9 @@ void ApplySettingsToContainer(
                 log::Warn("EngineSettings: reset GameTimeSettings.ForceSimRate: %u -> 0", prev);
             }
         }
-        if (g_settingsMeta.offDoubleNoTickWait != 0) {
-            auto* dntPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDoubleNoTickWait);
-            if (*dntPtr != 0u) {
-                *dntPtr = 0u;
-                log::Debug("EngineSettings: set GameTimeSettings.DoubleNoTickWait=0");
-            }
+        if (g_settingsMeta.offDoubleNoTickWait != 0 &&
+            SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offDoubleNoTickWait, 0u)) {
+            log::Debug("EngineSettings: set GameTimeSettings.DoubleNoTickWait=0");
         }
         return;
     }
@@ -1168,30 +1190,14 @@ void ApplySettingsToContainer(
                     curDzA);
                 g_loggedClientSettingsBaseline = true;
             }
-            if (g_settingsMeta.offVisualFrameInterp != 0) {
-                auto* vfiPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offVisualFrameInterp);
-                if (*vfiPtr != 1) {
-                    *vfiPtr = 1;
-                    log::Debug("EngineSettings: enabled ClientSettings.VisualFrameInterpolation=1");
-                }
+            if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offVisualFrameInterp, 1u)) {
+                log::Debug("EngineSettings: enabled ClientSettings.VisualFrameInterpolation=1");
             }
             // ClientSettings.VsyncEnable (+0xC9) has zero runtime readers in NFS14.exe;
             // live VSync is controlled by DxDisplaySettings.VSyncEnable (+0x72) and
             // GameRenderSettings.ForceVSyncEnable (+0x95).
-            if (g_settingsMeta.offPcGamepadDeadZoneCenter != 0) {
-                auto* dzCPtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneCenter);
-                if (std::fabs(*dzCPtr - wantDeadzoneCenter) > 0.0005f) {
-                    *dzCPtr = wantDeadzoneCenter;
-                    deadzoneChanged = true;
-                }
-            }
-            if (g_settingsMeta.offPcGamepadDeadZoneAxis != 0) {
-                auto* dzAPtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneAxis);
-                if (std::fabs(*dzAPtr - wantDeadzoneAxis) > 0.0005f) {
-                    *dzAPtr = wantDeadzoneAxis;
-                    deadzoneChanged = true;
-                }
-            }
+            deadzoneChanged |= SetFloatIfChanged(bytes, g_settingsMeta.offPcGamepadDeadZoneCenter, wantDeadzoneCenter);
+            deadzoneChanged |= SetFloatIfChanged(bytes, g_settingsMeta.offPcGamepadDeadZoneAxis, wantDeadzoneAxis);
             if (deadzoneChanged) {
                 log::Debug(
                     "EngineSettings: set ClientSettings stick deadzone (Center=%.2f, Axis=%.3f, %d%%)",
@@ -1317,27 +1323,17 @@ void ApplySettingsToContainer(
                           isTempOverride ? " (temporary override)" : "");
             }
         }
-        if (g_settingsMeta.offRenderFullscreen != 0) {
-            if (cfg.windowMode != WindowMode::Fullscreen) {
-                auto* rfsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderFullscreen);
-                if (*rfsPtr != 0) {
-                    *rfsPtr = 0;
-                    log::Debug("EngineSettings: set GameRenderSettings.Fullscreen=0");
-                }
-            } else if (enforceFullscreenFlags) {
-                auto* rfsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderFullscreen);
-                if (*rfsPtr != 1u) {
-                    *rfsPtr = 1u;
-                    log::Debug("EngineSettings: set GameRenderSettings.Fullscreen=1");
-                }
+        if (cfg.windowMode != WindowMode::Fullscreen) {
+            if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offRenderFullscreen, 0u)) {
+                log::Debug("EngineSettings: set GameRenderSettings.Fullscreen=0");
+            }
+        } else if (enforceFullscreenFlags) {
+            if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offRenderFullscreen, 1u)) {
+                log::Debug("EngineSettings: set GameRenderSettings.Fullscreen=1");
             }
         }
-        if (!cfg.vsync && g_settingsMeta.offForceVsyncEnable != 0) {
-            auto* fvsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offForceVsyncEnable);
-            if (*fvsPtr != 0) {
-                *fvsPtr = 0;
-                log::Debug("EngineSettings: cleared GameRenderSettings.ForceVSyncEnable=0");
-            }
+        if (!cfg.vsync && SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offForceVsyncEnable, 0u)) {
+            log::Debug("EngineSettings: cleared GameRenderSettings.ForceVSyncEnable=0");
         }
         return;
     }
@@ -1390,72 +1386,31 @@ void ApplySettingsToContainer(
                 }
             }
         }
-        if (g_settingsMeta.offWrHalfResLensFlaresEnable != 0) {
+        if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrHalfResLensFlaresEnable, 0u)) {
             // Route all lens flares and lens dirt through full-res worldFgTransparent so they render
             // cleanly at full resolution and can be deferred past post-AA motion blur and DoF.
-            auto* halfResFlaresPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offWrHalfResLensFlaresEnable);
-            if (*halfResFlaresPtr != 0u) {
-                *halfResFlaresPtr = 0u;
-                if (!g_loggedFullResLensFlares) {
-                    g_loggedFullResLensFlares = true;
-                    log::Debug("EngineSettings: disabled WorldRenderSettingsBase.HalfResLensFlaresEnable (routing flares to full-res foreground pass).");
-                }
+            if (!g_loggedFullResLensFlares) {
+                g_loggedFullResLensFlares = true;
+                log::Debug("EngineSettings: disabled WorldRenderSettingsBase.HalfResLensFlaresEnable (routing flares to full-res foreground pass).");
             }
         }
         if (wantUnleashedShadows) {
-            bool shadowChanged = false;
-            auto setU32 = [&](size_t off, uint32_t val) {
-                if (off != 0) {
-                    auto* p = reinterpret_cast<uint32_t*>(bytes + off);
-                    if (*p != val) {
-                        *p = val;
-                        shadowChanged = true;
-                    }
-                }
-            };
-            auto setI32 = [&](size_t off, int32_t val) {
-                if (off != 0) {
-                    auto* p = reinterpret_cast<int32_t*>(bytes + off);
-                    if (*p != val) {
-                        *p = val;
-                        shadowChanged = true;
-                    }
-                }
-            };
-            auto setF32 = [&](size_t off, float val) {
-                if (off != 0) {
-                    auto* p = reinterpret_cast<float*>(bytes + off);
-                    if (!std::isfinite(*p) || std::fabs(*p - val) > 0.0005f) {
-                        *p = val;
-                        shadowChanged = true;
-                    }
-                }
-            };
-            auto setU8 = [&](size_t off, uint8_t val) {
-                if (off != 0) {
-                    auto* p = reinterpret_cast<uint8_t*>(bytes + off);
-                    if (*p != val) {
-                        *p = val;
-                        shadowChanged = true;
-                    }
-                }
-            };
-
             // Graphics.lua only defines ShadowQuality tiers 0..3 (Low..Ultra); tier 4 (Unleashed)
             // upgrades sun CSM to 3072 D24S8 with 350m reach & wider C0 (0.32x) and spot shadows
             // to 1024 D24S8, triggering live target reallocation in WorldRenderer::validateSettings.
-            setU32(g_settingsMeta.offWrShadowmapResolution, kUnleashedSunShadowResolution);
-            setU32(g_settingsMeta.offWrShadowmapQuality, 1u);
-            setU32(g_settingsMeta.offWrShadowmapSliceCount, 4u);
-            setF32(g_settingsMeta.offWrShadowmapFirstSliceScale, kUnleashedShadowFirstSliceScale);
-            setF32(g_settingsMeta.offWrShadowmapViewDistance, kUnleashedShadowViewDistance);
-            setU8(g_settingsMeta.offWrShadowmapsEnable, 1u);
-            setU8(g_settingsMeta.offWrTransShadowmapsEnable, 1u);
-            setU8(g_settingsMeta.offWrShadowmapTransBlendEnable, 1u);
-            setU8(g_settingsMeta.offWrDxShadowmap16BitEnable, 0u);
-            setU8(g_settingsMeta.offWrDxSpotShadowmap16BitEnable, 0u);
-            setU32(g_settingsMeta.offWrSpotShadowmapResolution, kUnleashedSpotShadowResolution);
-            setI32(g_settingsMeta.offWrSpotShadowmapLevel, 3);
+            bool shadowChanged = false;
+            shadowChanged |= SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offWrShadowmapResolution, kUnleashedSunShadowResolution);
+            shadowChanged |= SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offWrShadowmapQuality, 1u);
+            shadowChanged |= SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offWrShadowmapSliceCount, 4u);
+            shadowChanged |= SetFloatIfChanged(bytes, g_settingsMeta.offWrShadowmapFirstSliceScale, kUnleashedShadowFirstSliceScale);
+            shadowChanged |= SetFloatIfChanged(bytes, g_settingsMeta.offWrShadowmapViewDistance, kUnleashedShadowViewDistance);
+            shadowChanged |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrShadowmapsEnable, 1u);
+            shadowChanged |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrTransShadowmapsEnable, 1u);
+            shadowChanged |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrShadowmapTransBlendEnable, 1u);
+            shadowChanged |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrDxShadowmap16BitEnable, 0u);
+            shadowChanged |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrDxSpotShadowmap16BitEnable, 0u);
+            shadowChanged |= SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offWrSpotShadowmapResolution, kUnleashedSpotShadowResolution);
+            shadowChanged |= SetFieldIfChanged<int32_t>(bytes, g_settingsMeta.offWrSpotShadowmapLevel, 3);
 
             if (shadowChanged) {
                 shadowTargetsChanged = true;
@@ -1476,41 +1431,11 @@ void ApplySettingsToContainer(
             g_prevShadowOverrideApplied = true;
         } else if (g_prevShadowOverrideApplied) {
             bool restoredAny = false;
-            if (g_settingsMeta.offWrShadowmapFirstSliceScale != 0) {
-                auto* p = reinterpret_cast<float*>(bytes + g_settingsMeta.offWrShadowmapFirstSliceScale);
-                if (!std::isfinite(*p) || std::fabs(*p - kStockShadowFirstSliceScale) > 0.0005f) {
-                    *p = kStockShadowFirstSliceScale;
-                    restoredAny = true;
-                }
-            }
-            if (g_settingsMeta.offWrDxShadowmap16BitEnable != 0) {
-                auto* p = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offWrDxShadowmap16BitEnable);
-                if (*p != 1u) {
-                    *p = 1u;
-                    restoredAny = true;
-                }
-            }
-            if (g_settingsMeta.offWrDxSpotShadowmap16BitEnable != 0) {
-                auto* p = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offWrDxSpotShadowmap16BitEnable);
-                if (*p != 1u) {
-                    *p = 1u;
-                    restoredAny = true;
-                }
-            }
-            if (g_settingsMeta.offWrSpotShadowmapResolution != 0) {
-                auto* p = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offWrSpotShadowmapResolution);
-                if (*p != kStockSpotShadowResolution) {
-                    *p = kStockSpotShadowResolution;
-                    restoredAny = true;
-                }
-            }
-            if (g_settingsMeta.offWrShadowmapResolution != 0) {
-                auto* p = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offWrShadowmapResolution);
-                if (*p > kStockMaxSunShadowResolution) {
-                    *p = kStockMaxSunShadowResolution;
-                    restoredAny = true;
-                }
-            }
+            restoredAny |= SetFloatIfChanged(bytes, g_settingsMeta.offWrShadowmapFirstSliceScale, kStockShadowFirstSliceScale);
+            restoredAny |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrDxShadowmap16BitEnable, 1u);
+            restoredAny |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrDxSpotShadowmap16BitEnable, 1u);
+            restoredAny |= SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offWrSpotShadowmapResolution, kStockSpotShadowResolution);
+            restoredAny |= ClampMaxField<uint32_t>(bytes, g_settingsMeta.offWrShadowmapResolution, kStockMaxSunShadowResolution);
             if (g_settingsMeta.offWrShadowmapViewDistance != 0) {
                 auto* p = reinterpret_cast<float*>(bytes + g_settingsMeta.offWrShadowmapViewDistance);
                 if (!std::isfinite(*p) || *p > kStockMaxShadowViewDistance) {
@@ -1551,49 +1476,21 @@ void ApplySettingsToContainer(
             }
         }
         if (wantUnleashedReflections) {
-            bool reflChanged = false;
-            auto setU32 = [&](size_t off, uint32_t val) {
-                if (off != 0) {
-                    auto* p = reinterpret_cast<uint32_t*>(bytes + off);
-                    if (*p != val) {
-                        *p = val;
-                        reflChanged = true;
-                    }
-                }
-            };
-            auto setF32 = [&](size_t off, float val) {
-                if (off != 0) {
-                    auto* p = reinterpret_cast<float*>(bytes + off);
-                    if (!std::isfinite(*p) || std::fabs(*p - val) > 0.0005f) {
-                        *p = val;
-                        reflChanged = true;
-                    }
-                }
-            };
-            auto setU8 = [&](size_t off, uint8_t val) {
-                if (off != 0) {
-                    auto* p = reinterpret_cast<uint8_t*>(bytes + off);
-                    if (*p != val) {
-                        *p = val;
-                        reflChanged = true;
-                    }
-                }
-            };
-
             // Graphics.lua only defines ReflectionQuality tiers 0..3 (Low..Ultra, with High == Ultra
             // at 512px envmap / 256px envmap shadow, downgrading Game.cfg:608's 512px shadow).
             // Tier 4 (Unleashed) upgrades DynamicEnvmap to 1024x1024 (10 mips, live-reallocated by
             // WorldRenderer::validateSettings @ 0x1406F5B9C) and restores Game.cfg:608's 512px
             // DynamicEnvmapShadowResolution while maintaining Ultra parity on the remaining flags.
-            setU8(g_settingsMeta.offWrPlanarReflectionEnable, 1u);
-            setU8(g_settingsMeta.offWrPlanarReflectionBlur, 1u);
-            setF32(g_settingsMeta.offWrPlanarReflectionViewScale, kStockUltraPlanarReflectionViewScale);
-            setU8(g_settingsMeta.offWrDynamicEnvmapEnable, 1u);
-            setU8(g_settingsMeta.offWrDynamicEnvmapShadowEnable, 1u);
-            setU8(g_settingsMeta.offWrDynamicEnvmapLightingEnable, 1u);
-            setU8(g_settingsMeta.offWrDynamicEnvmapSkyCloudEnable, 1u);
-            setU32(g_settingsMeta.offWrDynamicEnvmapResolution, kUnleashedDynamicEnvmapResolution);
-            setU32(g_settingsMeta.offWrDynamicEnvmapShadowRes, kRestoredDynamicEnvmapShadowResolution);
+            bool reflChanged = false;
+            reflChanged |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrPlanarReflectionEnable, 1u);
+            reflChanged |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrPlanarReflectionBlur, 1u);
+            reflChanged |= SetFloatIfChanged(bytes, g_settingsMeta.offWrPlanarReflectionViewScale, kStockUltraPlanarReflectionViewScale);
+            reflChanged |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrDynamicEnvmapEnable, 1u);
+            reflChanged |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrDynamicEnvmapShadowEnable, 1u);
+            reflChanged |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrDynamicEnvmapLightingEnable, 1u);
+            reflChanged |= SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offWrDynamicEnvmapSkyCloudEnable, 1u);
+            reflChanged |= SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offWrDynamicEnvmapResolution, kUnleashedDynamicEnvmapResolution);
+            reflChanged |= SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offWrDynamicEnvmapShadowRes, kRestoredDynamicEnvmapShadowResolution);
 
             if (reflChanged) {
                 envmapTargetsChanged = true;
@@ -1611,15 +1508,7 @@ void ApplySettingsToContainer(
             }
             g_prevReflectionOverrideApplied = true;
         } else if (g_prevReflectionOverrideApplied) {
-            bool restoredAny = false;
-            if (g_settingsMeta.offWrDynamicEnvmapResolution != 0) {
-                auto* p = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offWrDynamicEnvmapResolution);
-                if (*p > kStockMaxDynamicEnvmapResolution) {
-                    *p = kStockMaxDynamicEnvmapResolution;
-                    restoredAny = true;
-                }
-            }
-            if (restoredAny) {
+            if (ClampMaxField<uint32_t>(bytes, g_settingsMeta.offWrDynamicEnvmapResolution, kStockMaxDynamicEnvmapResolution)) {
                 envmapTargetsChanged = true;
                 const bool modeChanged = (g_lastLoggedReflectionMode != 0);
                 g_lastLoggedReflectionMode = 0;
@@ -1677,28 +1566,14 @@ void ApplySettingsToContainer(
                 }
                 g_savedResampleValid = true;
             }
-            if (g_settingsMeta.offRenderScaleResampleEnable != 0) {
-                auto* enPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderScaleResampleEnable);
-                if (*enPtr != 1u) {
-                    *enPtr = 1u;
-                }
-            }
-            if (g_settingsMeta.offRenderScaleResampleMode != 0) {
-                auto* modePtr = reinterpret_cast<int32_t*>(bytes + g_settingsMeta.offRenderScaleResampleMode);
-                // Force ScaleResampleMode_Lanczos (2) for all scaled resolutions so ResampleFix's
-                // 1-pass same-sign bilinear scaled windowed-sinc hook handles both upscaling
-                // (3x3) and downscaling (4x4, with stock 16-tap Lanczos2 LUT as fallback).
-                if (*modePtr != 2) {
-                    *modePtr = 2;
-                }
-            }
+            (void)SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offRenderScaleResampleEnable, 1u);
+            // Force ScaleResampleMode_Lanczos (2) for all scaled resolutions so ResampleFix's
+            // 1-pass same-sign bilinear scaled windowed-sinc hook handles both upscaling
+            // (3x3) and downscaling (4x4, with stock 16-tap Lanczos2 LUT as fallback).
+            (void)SetFieldIfChanged<int32_t>(bytes, g_settingsMeta.offRenderScaleResampleMode, 2);
         } else if (!isTempOverride && g_pendingResampleRestore.load(std::memory_order_acquire) && g_savedResampleValid) {
-            if (g_settingsMeta.offRenderScaleResampleEnable != 0) {
-                *reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderScaleResampleEnable) = g_savedResampleEnable;
-            }
-            if (g_settingsMeta.offRenderScaleResampleMode != 0) {
-                *reinterpret_cast<int32_t*>(bytes + g_settingsMeta.offRenderScaleResampleMode) = g_savedResampleMode;
-            }
+            (void)SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offRenderScaleResampleEnable, g_savedResampleEnable);
+            (void)SetFieldIfChanged<int32_t>(bytes, g_settingsMeta.offRenderScaleResampleMode, g_savedResampleMode);
             if (outRestoredResample) {
                 *outRestoredResample = true;
             }

@@ -1440,14 +1440,14 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         g_stickDeadzoneIfaceData.store(stickDzIface, std::memory_order_release);
     }
 
-    void* impulseRef   = selectorRefs[0];
-    void* impulseIface = selectorIfaces[0];
-    void* skipIntroRef = selectorRefs[1];
-    void* skipIntroIface = selectorIfaces[1];
-    void* spPauseRef   = selectorRefs[2];
-    void* spPauseIface = selectorIfaces[2];
-    void* discordRpRef = selectorRefs[3];
-    void* discordRpIface = selectorIfaces[3];
+    // Build ordered list of added custom rows (Stick Deadzone sits right after Impulse Triggers)
+    std::pair<void*, void*> addedRows[5]{
+        {selectorRefs[0], selectorIfaces[0]},
+        {stickDzRef,      stickDzIface},
+        {selectorRefs[1], selectorIfaces[1]},
+        {selectorRefs[2], selectorIfaces[2]},
+        {selectorRefs[3], selectorIfaces[3]},
+    };
 
     // Insert custom rows immediately before reset_to_default
     auto insertPos = menuItemLinks.end();
@@ -1459,13 +1459,11 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     }
     std::vector<fb::LinkConnection> customMenuLinks;
     customMenuLinks.reserve(5);
-    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(impulseRef),   kLink_MenuItems, 0});
-    if (stickDzRef && stickDzIface) {
-        customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(stickDzRef), kLink_MenuItems, 0});
+    for (auto [ref, iface] : addedRows) {
+        if (ref && iface) {
+            customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(ref), kLink_MenuItems, 0});
+        }
     }
-    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(skipIntroRef), kLink_MenuItems, 0});
-    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(spPauseRef),   kLink_MenuItems, 0});
-    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(discordRpRef), kLink_MenuItems, 0});
     menuItemLinks.insert(insertPos, customMenuLinks.begin(), customMenuLinks.end());
 
     // Repack OffsetY = 4.0f + 72.0f * i across all Gameplay rows (scrollable > 9 rows)
@@ -1480,31 +1478,15 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     builder.links.reserve(menuItemLinks.size() + otherLinks.size() + 5);
     builder.links.insert(builder.links.end(), menuItemLinks.begin(), menuItemLinks.end());
     builder.links.insert(builder.links.end(), otherLinks.begin(), otherLinks.end());
-    builder.AddInterfaceLink(impulseRef, impulseIface);
-    if (stickDzRef && stickDzIface) {
-        builder.AddInterfaceLink(stickDzRef, stickDzIface);
-    }
-    builder.AddInterfaceLink(skipIntroRef, skipIntroIface);
-    builder.AddInterfaceLink(spPauseRef, spPauseIface);
-    builder.AddInterfaceLink(discordRpRef, discordRpIface);
-
     builder.elems.assign(layerElems, layerElems + elemCount);
-    builder.elems.push_back(impulseRef);
-    if (stickDzRef && stickDzIface) {
-        builder.elems.push_back(stickDzRef);
-    }
-    builder.elems.push_back(skipIntroRef);
-    builder.elems.push_back(spPauseRef);
-    builder.elems.push_back(discordRpRef);
-
     builder.comps.assign(comps, comps + compCount);
-    builder.comps.push_back(impulseIface);
-    if (stickDzRef && stickDzIface) {
-        builder.comps.push_back(stickDzIface);
+    for (auto [ref, iface] : addedRows) {
+        if (ref && iface) {
+            builder.AddInterfaceLink(ref, iface);
+            builder.elems.push_back(ref);
+            builder.comps.push_back(iface);
+        }
     }
-    builder.comps.push_back(skipIntroIface);
-    builder.comps.push_back(spPauseIface);
-    builder.comps.push_back(discordRpIface);
 
     builder.props.reserve(propCount + menuItemLinks.size() * 2);
     for (size_t i = 0; i < propCount; ++i) {
@@ -1727,51 +1709,40 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     void* windowModeIface = CreateSelectorListInterfaceData(
         templateListIface, 0x0A000000U, "ID_RU_WINDOW_MODE", "ID_RU_WINDOW_MODE_HELP");
 
-    void* vsyncRef   = CloneWidgetRef(rowShadowLevel, "ru_vsync");
-    void* vsyncIface = CreateSelectorListInterfaceData(
-        templateListIface, 0x0A000000U, "ID_RU_VSYNC", "ID_RU_VSYNC_HELP");
-
-    void* fpsRef   = CloneWidgetRef(rowShadowLevel, "ru_limit_fps");
-    void* fpsIface = CreateSelectorListInterfaceData(
-        templateListIface, 0x0A000000U, "ID_RU_LIMIT_FPS", "ID_RU_LIMIT_FPS_HELP");
-
-    auto createOptionalDriverRow = [&](bool available,
-                                       const char* instName,
-                                       const char* labelSid,
-                                       const char* helpSid,
-                                       void*& outRef,
-                                       void*& outIface) {
-        outRef   = nullptr;
-        outIface = nullptr;
-        if (!available) {
-            return;
-        }
-        outRef   = CloneWidgetRef(rowShadowLevel, instName);
-        outIface = CreateSelectorListInterfaceData(templateListIface, 0x0A000000U, labelSid, helpSid);
-        if (!outRef || !outIface) {
-            outRef   = nullptr;
-            outIface = nullptr;
-        }
+    struct DisplaySelectorSpec {
+        CustomSelectorKind kind;
+        const char* instName;
+        const char* labelSid;
+        const char* helpSid;
+        bool        optional;
+        bool        available;
     };
-
-    void* antiLag2Ref     = nullptr;
-    void* antiLag2Iface   = nullptr;
-    void* nvidiaReflexRef = nullptr;
-    void* nvidiaReflexIface = nullptr;
-    createOptionalDriverRow(
-        ru::state::IsAntiLag2Available(),
-        "ru_antilag2",
-        "ID_RU_ANTILAG2",
-        "ID_RU_ANTILAG2_HELP",
-        antiLag2Ref,
-        antiLag2Iface);
-    createOptionalDriverRow(
-        ru::state::IsNvidiaReflexAvailable(),
-        "ru_nvidia_reflex",
-        "ID_RU_NVIDIA_REFLEX",
-        "ID_RU_NVIDIA_REFLEX_HELP",
-        nvidiaReflexRef,
-        nvidiaReflexIface);
+    const DisplaySelectorSpec kDisplaySelectors[8] = {
+        {CustomSelectorKind::VSync,          "ru_vsync",           "ID_RU_VSYNC",           "ID_RU_VSYNC_HELP",           false, true},
+        {CustomSelectorKind::LimitFps,       "ru_limit_fps",       "ID_RU_LIMIT_FPS",       "ID_RU_LIMIT_FPS_HELP",       false, true},
+        {CustomSelectorKind::AntiLag2,       "ru_antilag2",        "ID_RU_ANTILAG2",        "ID_RU_ANTILAG2_HELP",        true,  ru::state::IsAntiLag2Available()},
+        {CustomSelectorKind::NvidiaReflex,   "ru_nvidia_reflex",   "ID_RU_NVIDIA_REFLEX",   "ID_RU_NVIDIA_REFLEX_HELP",   true,  ru::state::IsNvidiaReflexAvailable()},
+        {CustomSelectorKind::UpscalerPreset, "ru_upscaler_preset", "ID_RU_UPSCALER_PRESET", "ID_RU_UPSCALER_PRESET_HELP", false, true},
+        {CustomSelectorKind::GraphicsPreset, "ru_graphics_preset", "ID_RU_GRAPHICS_PRESET", "ID_RU_GRAPHICS_PRESET_HELP", false, true},
+        {CustomSelectorKind::AntiAliasing,   "ru_antialiasing",    "ID_RU_ANTIALIASING",    "ID_RU_ANTIALIASING_HELP",    false, true},
+        {CustomSelectorKind::Tonemapper,     "ru_tonemapper",      "ID_RU_TONEMAPPER",      "ID_RU_TONEMAPPER_HELP",      false, true},
+    };
+    void* dispSelRefs[8]{};
+    void* dispSelIfaces[8]{};
+    for (size_t i = 0; i < 8; ++i) {
+        if (!kDisplaySelectors[i].available) {
+            continue;
+        }
+        dispSelRefs[i]   = CloneWidgetRef(rowShadowLevel, kDisplaySelectors[i].instName);
+        dispSelIfaces[i] = CreateSelectorListInterfaceData(
+            templateListIface, 0x0A000000U, kDisplaySelectors[i].labelSid, kDisplaySelectors[i].helpSid);
+        if (!dispSelRefs[i] || !dispSelIfaces[i]) {
+            dispSelRefs[i] = dispSelIfaces[i] = nullptr;
+            if (!kDisplaySelectors[i].optional) {
+                return;
+            }
+        }
+    }
 
     uintptr_t origSliderBp = 0;
     (void)SafeReadPtr(reinterpret_cast<uintptr_t>(rowGamma) + 0x18, origSliderBp);
@@ -1794,58 +1765,29 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         "ID_RU_SHARPNESS_HELP",
         SharpnessToSliderNorm(Config::Get().upscalerSharpness));
 
-    void* upscalerPresetRef = CloneWidgetRef(rowShadowLevel, "ru_upscaler_preset");
-    void* upscalerPresetIface = CreateSelectorListInterfaceData(
-        templateListIface, 0x0A000000U, "ID_RU_UPSCALER_PRESET", "ID_RU_UPSCALER_PRESET_HELP");
-
-    void* presetRef   = CloneWidgetRef(rowShadowLevel, "ru_graphics_preset");
-    void* presetIface = CreateSelectorListInterfaceData(
-        templateListIface, 0x0A000000U, "ID_RU_GRAPHICS_PRESET", "ID_RU_GRAPHICS_PRESET_HELP");
-
-    void* aaRef   = CloneWidgetRef(rowShadowLevel, "ru_antialiasing");
-    void* aaIface = CreateSelectorListInterfaceData(
-        templateListIface, 0x0A000000U, "ID_RU_ANTIALIASING", "ID_RU_ANTIALIASING_HELP");
-
-    void* tonemapRef   = CloneWidgetRef(rowShadowLevel, "ru_tonemapper");
-    void* tonemapIface = CreateSelectorListInterfaceData(
-        templateListIface, 0x0A000000U, "ID_RU_TONEMAPPER", "ID_RU_TONEMAPPER_HELP");
-
-    if (!windowModeIface || !vsyncRef || !vsyncIface || !fpsRef || !fpsIface ||
-        !upscalerPresetRef || !upscalerPresetIface ||
-        !resScaleRef || !resScaleIface || !presetRef || !presetIface || !aaRef || !aaIface ||
-        !sharpnessRef || !sharpnessIface || !tonemapRef || !tonemapIface) {
+    if (!windowModeIface || !resScaleRef || !resScaleIface || !sharpnessRef || !sharpnessIface) {
         return;
     }
 
     {
         ru::SrwExclusiveLock lock(g_uiLock);
-        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::WindowMode)]      = windowModeIface;
-        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::VSync)]           = vsyncIface;
-        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::LimitFps)]        = fpsIface;
-        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiLag2)]        = antiLag2Iface;
-        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::NvidiaReflex)]    = nvidiaReflexIface;
-        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::UpscalerPreset)]  = upscalerPresetIface;
-        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::GraphicsPreset)]  = presetIface;
-        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiAliasing)]    = aaIface;
-        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::Tonemapper)]      = tonemapIface;
+        g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::WindowMode)] = windowModeIface;
+        for (size_t i = 0; i < 8; ++i) {
+            g_selectorIfaceDataPtrs[static_cast<size_t>(kDisplaySelectors[i].kind)] = dispSelIfaces[i];
+        }
     }
     g_resScaleIfaceData.store(resScaleIface, std::memory_order_release);
     g_sharpnessIfaceData.store(sharpnessIface, std::memory_order_release);
 
     SyncStagedStateFromLiveConfig();
 
-    std::vector<void*> addedElemRefs{
-        vsyncRef, fpsRef, upscalerPresetRef, resScaleRef, presetRef, aaRef, sharpnessRef, tonemapRef};
-    std::vector<void*> addedComps{
-        windowModeIface, vsyncIface, fpsIface, upscalerPresetIface,
-        resScaleIface, presetIface, aaIface, sharpnessIface, tonemapIface};
-    if (antiLag2Ref && antiLag2Iface) {
-        addedElemRefs.push_back(antiLag2Ref);
-        addedComps.push_back(antiLag2Iface);
-    }
-    if (nvidiaReflexRef && nvidiaReflexIface) {
-        addedElemRefs.push_back(nvidiaReflexRef);
-        addedComps.push_back(nvidiaReflexIface);
+    std::vector<void*> addedElemRefs{resScaleRef, sharpnessRef};
+    std::vector<void*> addedComps{windowModeIface, resScaleIface, sharpnessIface};
+    for (size_t i = 0; i < 8; ++i) {
+        if (dispSelRefs[i] && dispSelIfaces[i]) {
+            addedElemRefs.push_back(dispSelRefs[i]);
+            addedComps.push_back(dispSelIfaces[i]);
+        }
     }
 
     SubMenuPatchBuilder builder;
@@ -1938,16 +1880,9 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     // Wire custom rows
     wireSelectorModifiedEvents(windowModeIface);
 
-    for (auto [rowRef, listIface] : {
-             std::pair{vsyncRef, vsyncIface},
-             std::pair{fpsRef, fpsIface},
-             std::pair{antiLag2Ref, antiLag2Iface},
-             std::pair{nvidiaReflexRef, nvidiaReflexIface},
-             std::pair{upscalerPresetRef, upscalerPresetIface},
-             std::pair{presetRef, presetIface},
-             std::pair{aaRef, aaIface},
-             std::pair{tonemapRef, tonemapIface},
-         }) {
+    for (size_t i = 0; i < 8; ++i) {
+        void* rowRef = dispSelRefs[i];
+        void* listIface = dispSelIfaces[i];
         if (!rowRef || !listIface) {
             continue;
         }
@@ -2039,25 +1974,17 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
             kEventTargetClient,
         });
 
-        for (fb::DataContainer* sp : snapshotSplitters) {
-            newEvents.push_back(EventConnection{
-                sp, static_cast<fb::DataContainer*>(enumEnt),
-                EventSpec{kEvent_SplitterOut}, EventSpec{kEvent_Snapshot}, kEventTargetClient});
-        }
-        for (fb::DataContainer* sp : applySplitters) {
-            newEvents.push_back(EventConnection{
-                sp, static_cast<fb::DataContainer*>(enumEnt),
-                EventSpec{kEvent_SplitterOut}, EventSpec{kEvent_Apply}, kEventTargetClient});
-        }
-        for (fb::DataContainer* sp : revertSplitters) {
-            newEvents.push_back(EventConnection{
-                sp, static_cast<fb::DataContainer*>(enumEnt),
-                EventSpec{kEvent_SplitterOut}, EventSpec{kEvent_Revert}, kEventTargetClient});
-        }
-        for (fb::DataContainer* sp : restoreSplitters) {
-            newEvents.push_back(EventConnection{
-                sp, static_cast<fb::DataContainer*>(enumEnt),
-                EventSpec{kEvent_SplitterOut}, EventSpec{kEvent_RestoreDefault}, kEventTargetClient});
+        for (const auto& [splitters, targetEventId] : {
+                 std::pair{&snapshotSplitters, kEvent_Snapshot},
+                 std::pair{&applySplitters,    kEvent_Apply},
+                 std::pair{&revertSplitters,   kEvent_Revert},
+                 std::pair{&restoreSplitters,  kEvent_RestoreDefault},
+             }) {
+            for (fb::DataContainer* sp : *splitters) {
+                newEvents.push_back(EventConnection{
+                    sp, static_cast<fb::DataContainer*>(enumEnt),
+                    EventSpec{kEvent_SplitterOut}, EventSpec{targetEventId}, kEventTargetClient});
+            }
         }
 
         return static_cast<fb::DataContainer*>(rowRef);
@@ -2072,16 +1999,18 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     fb::DataContainer* rowUndergrowthQuality = buildUnlockedQualityRow(
         "ru_undergrowth_quality", "ID_RU_UNDERGROWTH_QUALITY", "ID_RU_UNDERGROWTH_QUALITY_HELP", undergrowthOpt);
 
+    void* const upscalerPresetRef = dispSelRefs[4];
+
     // Ordered PC-first layout (AMD Anti-Lag 2 / NVIDIA Reflex row is inserted only when detected on this system)
     fb::DataContainer* const desiredRows[] = {
         rowScreenRes,                                        // 1. Screen Resolution
         rowFullScreen,                                       // 2. Window Mode
-        static_cast<fb::DataContainer*>(vsyncRef),           // 3. VSync
-        static_cast<fb::DataContainer*>(fpsRef),             // 4. Limit FPS
-        static_cast<fb::DataContainer*>(antiLag2Ref),        // 5a. AMD Anti-Lag 2 (optional, detected-only)
-        static_cast<fb::DataContainer*>(nvidiaReflexRef),    // 5b. NVIDIA Reflex (optional, detected-only)
-        static_cast<fb::DataContainer*>(presetRef),          // 6. Graphics Preset
-        static_cast<fb::DataContainer*>(aaRef),              // 7. Anti-Aliasing
+        static_cast<fb::DataContainer*>(dispSelRefs[0]),     // 3. VSync
+        static_cast<fb::DataContainer*>(dispSelRefs[1]),     // 4. Limit FPS
+        static_cast<fb::DataContainer*>(dispSelRefs[2]),     // 5a. AMD Anti-Lag 2 (optional, detected-only)
+        static_cast<fb::DataContainer*>(dispSelRefs[3]),     // 5b. NVIDIA Reflex (optional, detected-only)
+        static_cast<fb::DataContainer*>(dispSelRefs[5]),     // 6. Graphics Preset
+        static_cast<fb::DataContainer*>(dispSelRefs[6]),     // 7. Anti-Aliasing
         static_cast<fb::DataContainer*>(upscalerPresetRef),  // 8. Upscaler Quality
         static_cast<fb::DataContainer*>(resScaleRef),        // 9. Resolution Scale
         static_cast<fb::DataContainer*>(sharpnessRef),       // 10. Sharpness
@@ -2095,7 +2024,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         rowUndergrowthQuality,                               // 18. Undergrowth Quality
         rowAmbientOcc,                                       // 19. Ambient Occlusion
         rowMotionBlur,                                       // 20. Motion Blur
-        static_cast<fb::DataContainer*>(tonemapRef),         // 21. Tonemapper
+        static_cast<fb::DataContainer*>(dispSelRefs[7]),     // 21. Tonemapper
         rowReset,                                            // 22. Reset to Default
     };
 
