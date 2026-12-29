@@ -429,17 +429,18 @@ endif()
 
 # Standalone profiler plugin -> build/<Config>/Scripts/RivalsProfiler.asi
 add_library(rivals_profiler_asi SHARED EXCLUDE_FROM_ALL
-    src/profiler/ProfilerEntry.cpp
-    src/profiler/BootLoadProfiler.cpp
-    src/profiler/BufferViewer.cpp
-    src/profiler/HookProfiler.cpp
-    src/profiler/ProfilerCore.cpp
-    src/profiler/EngineProbes.cpp
-    src/profiler/GpuProfiler.cpp
-    src/profiler/HudOverlay.cpp
+    tools/profiler/ProfilerEntry.cpp
+    tools/profiler/BootLoadProfiler.cpp
+    tools/profiler/BufferViewer.cpp
+    tools/profiler/HookProfiler.cpp
+    tools/profiler/ProfilerCore.cpp
+    tools/profiler/EngineProbes.cpp
+    tools/profiler/GpuProfiler.cpp
+    tools/profiler/HudOverlay.cpp
     src/loader/Version.rc
 )
 target_include_directories(rivals_profiler_asi PRIVATE
+    ${CMAKE_SOURCE_DIR}/tools
     ${CMAKE_SOURCE_DIR}/external/tracy/public
 )
 target_compile_definitions(rivals_profiler_asi PRIVATE

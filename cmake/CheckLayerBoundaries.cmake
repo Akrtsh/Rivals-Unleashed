@@ -59,8 +59,6 @@ set(TMAP_ui_SettingsMenuInternal.h "ru_ui")
 set(TMAP_interpolation_InterpCommon.h "ru_interpolation")
 set(TMAP_photomode_PhotoModeUiInternal.h "ru_photomode")
 set(TMAP_photomode_PhotoModeWorldInternal.h "ru_photomode")
-set(TMAP_profiler_ProfilerHostClient.h "rivals_profiler_asi")
-set(TMAP_profiler_ProfilerCommon.h "rivals_profiler_asi")
 set(TMAP_audio_HeadphoneBinauralHrir.h "ru_audio")
 
 # Allowed target dependencies (DAG).
@@ -79,7 +77,6 @@ set(ALLOWED_ru_render_passes "ru_core_base;ru_core;ru_frostbite;ru_d3d11_util;ru
 set(ALLOWED_ru_ui "ru_core_base;ru_core;ru_frostbite;ru_ui")
 set(ALLOWED_ru_photomode "ru_core_base;ru_core;ru_frostbite;ru_d3d11_util;ru_rhi;ru_render_core;ru_render_passes;ru_gameplay;ru_input;ru_interpolation;ru_photomode")
 set(ALLOWED_dinput8 "ru_core_base;dinput8")
-set(ALLOWED_rivals_profiler_asi "ru_core_base;ru_d3d11_util;rivals_profiler_asi")
 
 file(GLOB_RECURSE all_src RELATIVE "${SRC_DIR}" "${SRC_DIR}/*.h" "${SRC_DIR}/*.cpp")
 list(SORT all_src)

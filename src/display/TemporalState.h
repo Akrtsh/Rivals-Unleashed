@@ -106,7 +106,7 @@ void SetLastRenderedJitterPx(bool valid, float jx, float jy) noexcept;
 // Returns the frame-paired jitter consumed on the render thread.
 void GetLastRenderedJitterPx(float& outJx, float& outJy) noexcept;
 
-// Profiler debug SRV capture controls (debug visualization remains strictly inside src/profiler/).
+// Profiler debug SRV capture controls (debug visualization remains strictly inside tools/profiler/).
 void SetTemporalDebugSrvsCaptureActive(bool active) noexcept;
 bool IsTemporalDebugSrvsCaptureActive() noexcept;
 
