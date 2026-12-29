@@ -145,11 +145,11 @@ using ReplicationWorldTransformFn = fb::LinearTransform*(__fastcall*)(
 using OwnerTransformChangedFn = void(__fastcall*)(void* component);
 
 ru::NoDestruct<SafetyHookInline>         g_ctorHook{};
-std::atomic<OnDeinitFn>                  g_origOnDeinit{nullptr};
-std::atomic<DeletingDtorFn>              g_origDeletingDtor{nullptr};
+std::atomic<void*>                       g_origOnDeinit{nullptr};
+std::atomic<void*>                       g_origDeletingDtor{nullptr};
 ru::NoDestruct<SafetyHookInline>         g_postPhysicsHook{};
 ru::NoDestruct<SafetyHookInline>         g_frameInterpHook{};
-std::atomic<ReplicationWorldTransformFn> g_origRepWorldTransform{nullptr};
+std::atomic<void*>                       g_origRepWorldTransform{nullptr};
 std::atomic<OwnerTransformChangedFn>     g_ownerTransformChangedFn{nullptr};
 
 bool IsReplicationController(const void* controller) noexcept {
@@ -335,7 +335,7 @@ void __fastcall hkOnDeinit(ClientRaceVehicleComponentLayout* self) {
         extra.lastInterpFactor = -1.0f;
         extra.postPhysicsSeenSinceWrap = false;
     });
-    if (const OnDeinitFn orig = g_origOnDeinit.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrigFn<OnDeinitFn>(g_origOnDeinit)) {
         orig(self);
     }
 }
@@ -578,7 +578,7 @@ fb::LinearTransform* __fastcall hkReplicationWorldTransform(
             }
         }
     }
-    const auto orig = g_origRepWorldTransform.load(std::memory_order_acquire);
+    const auto orig = LoadOrigFn<ReplicationWorldTransformFn>(g_origRepWorldTransform);
     return orig ? orig(repSelf, outTransform) : outTransform;
 }
 
@@ -1562,46 +1562,25 @@ void InstallVehicleInterpolation() {
     constexpr uintptr_t kExpectedVehicleSub70    = 0x14081A840ULL;
     constexpr uintptr_t kExpectedVehicleSub2F0   = 0x14081A834ULL;
 
-    if (!ru::mem::IsMemoryReadable(kAddrVehicleSlotOnDeinit, 2 * sizeof(uintptr_t)) ||
-        !ru::mem::IsMemoryReadable(kAddrVehicleSlotSub70, sizeof(uintptr_t)) ||
-        !ru::mem::IsMemoryReadable(kAddrVehicleSlotSub2F0, sizeof(uintptr_t)) ||
-        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotOnDeinit) != kExpectedVehicleOnDeinit ||
-        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotDtor) != kExpectedVehicleDtor ||
-        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub70) != kExpectedVehicleSub70 ||
-        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub2F0) != kExpectedVehicleSub2F0) {
-        tx.Rollback();
-        ru::log::Error("VehicleInterpolation: ClientRaceVehicleComponent primary/MI vtable slots did not match expected values; rolled back.");
-        return;
-    }
-
-    void* origDeinit = reinterpret_cast<void*>(kExpectedVehicleOnDeinit);
-    void* origDtor   = reinterpret_cast<void*>(kExpectedVehicleDtor);
-    g_origOnDeinit.store(reinterpret_cast<OnDeinitFn>(origDeinit), std::memory_order_release);
-    VehicleDtorBridge::StoreOrig(origDtor);
-
     const ru::hooks::InlineHookSpec kVehInlineSpecs[] = {
         {&g_ctorHook, 0x1408184B0ULL, 0x140819995ULL, nullptr, 0u, reinterpret_cast<void*>(&hkCtor), "ClientRaceVehicleComponent::ctor", true},
         {&g_postPhysicsHook, 0x140822400ULL, 0x1408225ECULL, nullptr, 0u, reinterpret_cast<void*>(&hkOnPostPhysicsUpdateSync), "ClientRaceVehicleComponent::onPostPhysicsUpdateSync", true},
         {&g_frameInterpHook, 0x1408202E0ULL, 0x140820341ULL, nullptr, 0u, reinterpret_cast<void*>(&hkOnFrameInterpolationUpdate), "ClientRaceVehicleComponent::onFrameInterpolationUpdate", true},
     };
     const ru::hooks::VtablePatchSpec kVehVtSpecs[] = {
-        {kAddrVehicleSlotOnDeinit, kExpectedVehicleOnDeinit, reinterpret_cast<void*>(&hkOnDeinit), &origDeinit, "ClientRaceVehicleComponent::onDeinit"},
-        {kAddrVehicleSlotDtor, kExpectedVehicleDtor, reinterpret_cast<void*>(&VehicleDtorBridge::Primary), &origDtor, "ClientRaceVehicleComponent::dtor"},
-        {kAddrVehicleSlotSub70, kExpectedVehicleSub70, reinterpret_cast<void*>(&VehicleDtorBridge::SubDtor<0x70>), nullptr, "ClientRaceVehicleComponent::sub70_dtor"},
-        {kAddrVehicleSlotSub2F0, kExpectedVehicleSub2F0, reinterpret_cast<void*>(&VehicleDtorBridge::SubDtor<0x2F0>), nullptr, "ClientRaceVehicleComponent::sub2F0_dtor"},
+        {kAddrVehicleSlotOnDeinit, kExpectedVehicleOnDeinit, reinterpret_cast<void*>(&hkOnDeinit),                        nullptr, "ClientRaceVehicleComponent::onDeinit",    &g_origOnDeinit},
+        {kAddrVehicleSlotDtor,     kExpectedVehicleDtor,     reinterpret_cast<void*>(&VehicleDtorBridge::Primary),        nullptr, "ClientRaceVehicleComponent::dtor",        &g_origDeletingDtor},
+        {kAddrVehicleSlotSub70,    kExpectedVehicleSub70,    reinterpret_cast<void*>(&VehicleDtorBridge::SubDtor<0x70>),  nullptr, "ClientRaceVehicleComponent::sub70_dtor",  nullptr},
+        {kAddrVehicleSlotSub2F0,   kExpectedVehicleSub2F0,   reinterpret_cast<void*>(&VehicleDtorBridge::SubDtor<0x2F0>), nullptr, "ClientRaceVehicleComponent::sub2F0_dtor", nullptr},
     };
 
-    if (!tx.AddInlineTable(kVehInlineSpecs, sizeof(kVehInlineSpecs) / sizeof(kVehInlineSpecs[0])) ||
-        !tx.AddVtablePatchTable(kVehVtSpecs, sizeof(kVehVtSpecs) / sizeof(kVehVtSpecs[0]))) {
+    if (!tx.AddInlineTable(kVehInlineSpecs, std::size(kVehInlineSpecs)) ||
+        !tx.AddVtablePatchTable(kVehVtSpecs, std::size(kVehVtSpecs))) {
         tx.Rollback();
-        g_origOnDeinit.store(nullptr, std::memory_order_release);
-        VehicleDtorBridge::ClearOrig();
         ru::log::Error("VehicleInterpolation: one or more ClientRaceVehicleComponent hooks/vtable patches failed; rolled back.");
         return;
     }
     tx.Commit();
-    g_origOnDeinit.store(reinterpret_cast<OnDeinitFn>(origDeinit), std::memory_order_release);
-    VehicleDtorBridge::StoreOrig(origDtor);
 
     // 4. Redirect ClientRaceVehicleComponentPrediction::worldTransform (0x141542188: 0x14082A0E0 -> 0x1402EC1B0
     //    ClientChassisComponentPrediction::worldTransform).
@@ -1645,44 +1624,21 @@ void InstallVehicleInterpolation() {
     }
 
     bool repPatched = false;
-    if (ru::mem::IsMemoryReadable(kAddrRepSlotWorldTransform, sizeof(uintptr_t)) &&
-        ru::mem::IsMemoryReadable(kAddrRepSlotPostPhysReq, sizeof(uintptr_t)) &&
-        ru::mem::IsMemoryReadable(kAddrRepSlotFrameInterpReq, sizeof(uintptr_t)) &&
-        *reinterpret_cast<const uintptr_t*>(kAddrRepSlotWorldTransform) == kExpectedRepWorldTransform &&
-        *reinterpret_cast<const uintptr_t*>(kAddrRepSlotPostPhysReq) == kExpectedReturnFalse &&
-        *reinterpret_cast<const uintptr_t*>(kAddrRepSlotFrameInterpReq) == kExpectedReturnFalse) {
-        void* origRepWt = reinterpret_cast<void*>(kExpectedRepWorldTransform);
-        g_origRepWorldTransform.store(
-            reinterpret_cast<ReplicationWorldTransformFn>(origRepWt), std::memory_order_release);
-
+    {
+        const ru::hooks::VtablePatchSpec kRepVtSpecs[] = {
+            {kAddrRepSlotWorldTransform, kExpectedRepWorldTransform, reinterpret_cast<void*>(&hkReplicationWorldTransform),           nullptr, "ClientRaceVehicleComponentReplication::worldTransform", &g_origRepWorldTransform},
+            {kAddrRepSlotPostPhysReq,    kExpectedReturnFalse,       reinterpret_cast<void*>(&hkReplicationPostPhysicsUpdateRequired),nullptr, "ClientRaceVehicleComponentReplication::postPhysicsReq", nullptr},
+            {kAddrRepSlotFrameInterpReq, kExpectedReturnFalse,       reinterpret_cast<void*>(kPatchedReturnTrue),                     nullptr, "ClientRaceVehicleComponentReplication::frameInterpReq", nullptr},
+        };
         ru::hooks::HookTransaction repTx;
         repTx.SetDrainCounter(&g_activeVehicleHookCalls, 200);
-        if (!repTx.AddVtablePatch(
-                kAddrRepSlotWorldTransform,
-                reinterpret_cast<void*>(&hkReplicationWorldTransform),
-                &origRepWt,
-                "ClientRaceVehicleComponentReplication::worldTransform") ||
-            !repTx.AddVtablePatch(
-                kAddrRepSlotPostPhysReq,
-                reinterpret_cast<void*>(&hkReplicationPostPhysicsUpdateRequired),
-                nullptr,
-                "ClientRaceVehicleComponentReplication::postPhysicsReq") ||
-            !repTx.AddVtablePatch(
-                kAddrRepSlotFrameInterpReq,
-                reinterpret_cast<void*>(kPatchedReturnTrue),
-                nullptr,
-                "ClientRaceVehicleComponentReplication::frameInterpReq")) {
+        if (!repTx.AddVtablePatchTable(kRepVtSpecs, std::size(kRepVtSpecs))) {
             repTx.Rollback();
-            g_origRepWorldTransform.store(nullptr, std::memory_order_release);
             ru::log::Warn("VehicleInterpolation: ClientRaceVehicleComponentReplication vtable patch failed; rolled back.");
         } else {
             repTx.Commit();
-            g_origRepWorldTransform.store(
-                reinterpret_cast<ReplicationWorldTransformFn>(origRepWt), std::memory_order_release);
             repPatched = true;
         }
-    } else {
-        ru::log::Warn("VehicleInterpolation: ClientRaceVehicleComponentReplication vtable slots did not match expected values.");
     }
 
     g_vehicleInterpActive.store(true, std::memory_order_release);

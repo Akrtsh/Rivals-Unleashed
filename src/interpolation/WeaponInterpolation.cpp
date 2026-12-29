@@ -53,8 +53,8 @@ class EntityDeinitInfo;
 using WeaponOnDeinitFn = void(__fastcall*)(ClientVehicleWeaponEntityNative*, const EntityDeinitInfo&);
 using WeaponDtorFn = void*(__fastcall*)(ClientVehicleWeaponEntityNative*, uintptr_t);
 
-std::atomic<WeaponOnDeinitFn> o_weaponOnDeinit{nullptr};
-std::atomic<WeaponDtorFn>     o_weaponDtor{nullptr};
+std::atomic<void*> o_weaponOnDeinit{nullptr};
+std::atomic<void*> o_weaponDtor{nullptr};
 
 constexpr uintptr_t kSlotWeaponDtor     = 0x141571370ULL;
 constexpr uintptr_t kSlotWeaponOnDeinit = 0x1415713B0ULL;
@@ -126,7 +126,7 @@ void __fastcall Hooked_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, co
         // (createFieldOverride only runs at entity creation) never permanently breaks TargetingAreaScreenRoot.
         st.pose.Reset();
     });
-    if (const WeaponOnDeinitFn orig = o_weaponOnDeinit.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrigFn<WeaponOnDeinitFn>(o_weaponOnDeinit)) {
         orig(self, info);
     }
 }
@@ -159,24 +159,6 @@ void InstallWeaponInterpolation() {
         ru::log::Warn("WeaponInterpolation: target mid-hook addresses unreadable; skipping.");
         return;
     }
-
-    if (!ru::mem::IsMemoryReadable(kSlotWeaponDtor, (kSlotWeaponSubC8 - kSlotWeaponDtor) + sizeof(uintptr_t)) ||
-        *reinterpret_cast<const uintptr_t*>(kSlotWeaponDtor) != kExpectedWeaponDtor ||
-        *reinterpret_cast<const uintptr_t*>(kSlotWeaponOnDeinit) != kExpectedWeaponOnDeinit ||
-        *reinterpret_cast<const uintptr_t*>(kSlotWeaponNeedFI) != kExpectedWeaponNeedFI ||
-        *reinterpret_cast<const uintptr_t*>(kSlotWeaponOnFI) != kExpectedWeaponOnFI ||
-        *reinterpret_cast<const uintptr_t*>(kSlotWeaponSub58) != kExpectedWeaponSub58 ||
-        *reinterpret_cast<const uintptr_t*>(kSlotWeaponSubB0) != kExpectedWeaponSubB0 ||
-        *reinterpret_cast<const uintptr_t*>(kSlotWeaponSubC8) != kExpectedWeaponSubC8) {
-        ru::log::Warn("WeaponInterpolation: ClientVehicleWeaponEntity vtable verification failed; skipping.");
-        return;
-    }
-
-    // Pre-populate original function pointers before publishing primary & MI secondary detours.
-    void* origOnDeinit = reinterpret_cast<void*>(kExpectedWeaponOnDeinit);
-    void* origDtor     = reinterpret_cast<void*>(kExpectedWeaponDtor);
-    o_weaponOnDeinit.store(reinterpret_cast<WeaponOnDeinitFn>(origOnDeinit), std::memory_order_release);
-    WeaponDtorBridge::StoreOrig(origDtor);
 
     const ru::hooks::MidHookSpec midSpecs[] = {
         {
@@ -266,13 +248,13 @@ void InstallWeaponInterpolation() {
     };
 
     const ru::hooks::VtablePatchSpec vtSpecs[] = {
-        {kSlotWeaponNeedFI, kExpectedWeaponNeedFI, reinterpret_cast<void*>(ru::frostbite::kAddrStubReturnTrue), nullptr, "ClientVehicleWeaponEntity::needFrameInterpolationUpdate"},
-        {kSlotWeaponOnFI, kExpectedWeaponOnFI, reinterpret_cast<void*>(&Hooked_Weapon_FrameInterpolationUpdate), nullptr, "ClientVehicleWeaponEntity::onFrameInterpolationUpdate"},
-        {kSlotWeaponOnDeinit, kExpectedWeaponOnDeinit, reinterpret_cast<void*>(&Hooked_Weapon_OnDeinit), &origOnDeinit, "ClientVehicleWeaponEntity::onDeinit"},
-        {kSlotWeaponDtor, kExpectedWeaponDtor, reinterpret_cast<void*>(&WeaponDtorBridge::Primary), &origDtor, "ClientVehicleWeaponEntity::dtor"},
-        {kSlotWeaponSub58, kExpectedWeaponSub58, reinterpret_cast<void*>(&WeaponDtorBridge::SubDtor<0x58>), nullptr, "ClientVehicleWeaponEntity::sub58::dtor"},
-        {kSlotWeaponSubB0, kExpectedWeaponSubB0, reinterpret_cast<void*>(&WeaponDtorBridge::SubDtor<0xB0>), nullptr, "ClientVehicleWeaponEntity::subB0::dtor"},
-        {kSlotWeaponSubC8, kExpectedWeaponSubC8, reinterpret_cast<void*>(&WeaponDtorBridge::SubDtor<0xC8>), nullptr, "ClientVehicleWeaponEntity::subC8::dtor"},
+        {kSlotWeaponNeedFI,   kExpectedWeaponNeedFI,   reinterpret_cast<void*>(ru::frostbite::kAddrStubReturnTrue),       nullptr, "ClientVehicleWeaponEntity::needFrameInterpolationUpdate", nullptr},
+        {kSlotWeaponOnFI,     kExpectedWeaponOnFI,     reinterpret_cast<void*>(&Hooked_Weapon_FrameInterpolationUpdate),  nullptr, "ClientVehicleWeaponEntity::onFrameInterpolationUpdate",   nullptr},
+        {kSlotWeaponOnDeinit, kExpectedWeaponOnDeinit, reinterpret_cast<void*>(&Hooked_Weapon_OnDeinit),                  nullptr, "ClientVehicleWeaponEntity::onDeinit",                     &o_weaponOnDeinit},
+        {kSlotWeaponDtor,     kExpectedWeaponDtor,     reinterpret_cast<void*>(&WeaponDtorBridge::Primary),               nullptr, "ClientVehicleWeaponEntity::dtor",                         &o_weaponDtor},
+        {kSlotWeaponSub58,    kExpectedWeaponSub58,    reinterpret_cast<void*>(&WeaponDtorBridge::SubDtor<0x58>),         nullptr, "ClientVehicleWeaponEntity::sub58::dtor",                  nullptr},
+        {kSlotWeaponSubB0,    kExpectedWeaponSubB0,    reinterpret_cast<void*>(&WeaponDtorBridge::SubDtor<0xB0>),         nullptr, "ClientVehicleWeaponEntity::subB0::dtor",                  nullptr},
+        {kSlotWeaponSubC8,    kExpectedWeaponSubC8,    reinterpret_cast<void*>(&WeaponDtorBridge::SubDtor<0xC8>),         nullptr, "ClientVehicleWeaponEntity::subC8::dtor",                  nullptr},
     };
 
     ru::hooks::HookTransaction tx;
@@ -282,20 +264,16 @@ void InstallWeaponInterpolation() {
     // into our SideTable without expanding ClientVehicleWeaponEntity's 0x710 arena allocation,
     // opt into UpdatePass_FrameInterpolation, and install lifecycle cleanup atomically.
     const bool okAll =
-        tx.AddMidTable(midSpecs, sizeof(midSpecs) / sizeof(midSpecs[0])) &&
-        tx.AddVtablePatchTable(vtSpecs, sizeof(vtSpecs) / sizeof(vtSpecs[0]));
+        tx.AddMidTable(midSpecs, std::size(midSpecs)) &&
+        tx.AddVtablePatchTable(vtSpecs, std::size(vtSpecs));
 
     if (!okAll) {
         tx.Rollback();
-        o_weaponOnDeinit.store(nullptr, std::memory_order_release);
-        WeaponDtorBridge::ClearOrig();
         ru::log::Error("WeaponInterpolation: hook/vtable installation failed; rolled back all weapon hooks.");
         return;
     }
 
     tx.Commit();
-    o_weaponOnDeinit.store(reinterpret_cast<WeaponOnDeinitFn>(origOnDeinit), std::memory_order_release);
-    WeaponDtorBridge::StoreOrig(origDtor);
 
     ru::log::Debug("WeaponInterpolation: installed (ClientVehicleWeaponEntity SideTable + dtor hooks).");
 }

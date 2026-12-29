@@ -5,6 +5,7 @@
 #include "core/HookTransaction.h"
 #include "core/Locks.h"
 #include "core/Logger.h"
+#include "core/LruCache.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
@@ -173,8 +174,8 @@ using ScreenEffectDtorFn = void*(__fastcall*)(ScreenEffectEntityNative*, uintptr
 
 ru::NoDestruct<SafetyHookInline> g_screenEffectCtorHook{};
 ru::NoDestruct<SafetyHookInline> g_screenEffectOnInitHook{};
-std::atomic<ScreenEffectOnDeinitFn> o_screenEffectOnDeinit{nullptr};
-std::atomic<ScreenEffectDtorFn>     o_screenEffectDtor{nullptr};
+std::atomic<void*> o_screenEffectOnDeinit{nullptr};
+std::atomic<void*> o_screenEffectDtor{nullptr};
 
 ScreenEffectEntityNative* __fastcall Hooked_ScreenEffect_Ctor(
     ScreenEffectEntityNative* self,
@@ -217,7 +218,7 @@ void __fastcall Hooked_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, con
         st.simInitialized = false;
         st.rotInitialized = false;
     });
-    if (const ScreenEffectOnDeinitFn orig = o_screenEffectOnDeinit.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrigFn<ScreenEffectOnDeinitFn>(o_screenEffectOnDeinit)) {
         orig(self, info);
     }
 }
@@ -433,8 +434,8 @@ using TransformMulDtorFn = void*(__fastcall*)(TransformMultiplierNative*, uintpt
 
 ru::NoDestruct<SafetyHookInline> g_transformMulOnCreateHook{};
 ru::NoDestruct<SafetyHookInline> g_transformMulOnInitHook{};
-std::atomic<TransformMulOnDeinitFn> o_transformMulOnDeinit{nullptr};
-std::atomic<TransformMulDtorFn>     o_transformMulDtor{nullptr};
+std::atomic<void*> o_transformMulOnDeinit{nullptr};
+std::atomic<void*> o_transformMulDtor{nullptr};
 ru::NoDestruct<SafetyHookInline> g_transformMulWriteOutHook{};
 
 bool __fastcall IsTransformMulInstanceActive(const TransformMultiplierNative* self) {
@@ -508,7 +509,7 @@ void __fastcall Hooked_TransformMul_OnInit(TransformMultiplierNative* self, cons
 void __fastcall Hooked_TransformMul_OnDeinit(TransformMultiplierNative* self, const EntityDeinitInfo& info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     UnregisterTransformMulFromUpdater(self);
-    if (const TransformMulOnDeinitFn orig = o_transformMulOnDeinit.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrigFn<TransformMulOnDeinitFn>(o_transformMulOnDeinit)) {
         orig(self, info);
     }
 }
@@ -669,8 +670,8 @@ ru::NoDestruct<ru::SideTable<EmpTargetEntityNative, EmpTargetInterpState>> g_emp
 EmpTargetPostFrameUpdater* g_empTargetUpdater = nullptr;
 
 ru::NoDestruct<SafetyHookInline> g_targetSlotUpdateHook{};
-std::atomic<EmpTargetOnDeinitFn> o_empTargetOnDeinit{nullptr};
-std::atomic<EmpTargetDtorFn>     o_empTargetDtor{nullptr};
+std::atomic<void*> o_empTargetOnDeinit{nullptr};
+std::atomic<void*> o_empTargetDtor{nullptr};
 
 uintptr_t ResolveWeakEntityPtrSeh(uintptr_t weakTokSlotAddr) noexcept {
     uintptr_t obj = 0ULL;
@@ -696,7 +697,7 @@ void UnregisterEmpTargetFromUpdater(EmpTargetEntityNative* self) {
 void __fastcall Hooked_EmpTarget_OnDeinit(EmpTargetEntityNative* self, const EntityDeinitInfo& info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     UnregisterEmpTargetFromUpdater(self);
-    if (const EmpTargetOnDeinitFn orig = o_empTargetOnDeinit.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrigFn<EmpTargetOnDeinitFn>(o_empTargetOnDeinit)) {
         orig(self, info);
     }
 }
@@ -980,24 +981,32 @@ float ComputeMapRingDeltaSec(uintptr_t entityAddr) noexcept {
 // with zero added latency.
 
 struct HudGaugeSlot {
-    uintptr_t key;
-    float prevVal;
-    float currVal;
-    float lastOut;
-    float periodSec;
-    int64_t lastChangeQpc;
-    int64_t interpStartQpc;
-    int64_t lastCallQpc;
-    uint16_t holdFrames;
-    uint8_t consecImmediateChanges;
-    uint8_t isStepped30Hz;
+    uintptr_t key = 0;
+    uint64_t  lastSeq = 0;
+    float     prevVal = 0.0f;
+    float     currVal = 0.0f;
+    float     lastOut = 0.0f;
+    float     periodSec = 1.0f / 30.0f;
+    int64_t   lastChangeQpc = 0;
+    int64_t   interpStartQpc = 0;
+    int64_t   lastCallQpc = 0;
+    uint16_t  holdFrames = 0;
+    uint8_t   consecImmediateChanges = 0;
+    uint8_t   isStepped30Hz = 0;
+
+    void Reset(uintptr_t inKey, float val, int64_t nowQpc, uint64_t seq) noexcept {
+        key = inKey;
+        lastSeq = seq;
+        prevVal = currVal = lastOut = val;
+        periodSec = 1.0f / 30.0f;
+        lastChangeQpc = interpStartQpc = lastCallQpc = nowQpc;
+        holdFrames = 0u;
+        consecImmediateChanges = 0u;
+        isStepped30Hz = 0u;
+    }
 };
 
-constexpr size_t kHudGaugeSets = 64;
-constexpr size_t kHudGaugeWays = 4;
-
-SRWLOCK g_hudGaugeLock = SRWLOCK_INIT;
-HudGaugeSlot g_hudGaugeCache[kHudGaugeSets][kHudGaugeWays]{};
+ru::SetAssociativeLruCache<HudGaugeSlot, 64, 4> g_hudGaugeCache{};
 
 float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
     if (!key || !std::isfinite(rawVal) || ru::state::IsSimulationPaused() ||
@@ -1012,45 +1021,18 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
     const int64_t now = ru::time::NowQpc();
     const double freq = static_cast<double>(qpcFreq);
 
-    const size_t setIdx = ((key >> 4) ^ (key >> 11) ^ (key >> 18)) & (kHudGaugeSets - 1u);
+    const size_t setIdx = decltype(g_hudGaugeCache)::HashKey(key);
     float outVal = rawVal;
 
-    ru::SrwExclusiveLock lock(g_hudGaugeLock);
-    HudGaugeSlot* ways = g_hudGaugeCache[setIdx];
-    HudGaugeSlot* slot = nullptr;
-    HudGaugeSlot* emptyWay = nullptr;
-    HudGaugeSlot* lruWay = &ways[0];
-
-    for (size_t i = 0; i < kHudGaugeWays; ++i) {
-        if (ways[i].key == key) {
-            slot = &ways[i];
-            break;
-        }
-        if (ways[i].key == 0 && !emptyWay) {
-            emptyWay = &ways[i];
-        }
-        if (ways[i].lastCallQpc < lruWay->lastCallQpc) {
-            lruWay = &ways[i];
-        }
-    }
-
+    ru::SrwExclusiveLock lock(g_hudGaugeCache.lock);
+    HudGaugeSlot* victim = nullptr;
+    HudGaugeSlot* slot = g_hudGaugeCache.Probe(setIdx, key, victim);
+    const uint64_t seq = ++g_hudGaugeCache.seq;
     if (!slot) {
-        slot = emptyWay ? emptyWay : lruWay;
-        *slot = HudGaugeSlot{
-            key,
-            rawVal,
-            rawVal,
-            rawVal,
-            1.0f / 30.0f,
-            now,
-            now,
-            now,
-            0u,
-            0u,
-            0u,
-        };
+        victim->Reset(key, rawVal, now, seq);
         return rawVal;
     }
+    slot->lastSeq = seq;
 
     const double dtCall = (now > slot->lastCallQpc)
         ? (static_cast<double>(now - slot->lastCallQpc) / freq)
@@ -1067,15 +1049,7 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
     constexpr float kLargeJumpThreshold = 0.25f;
 
     if (dtCall > kIdleSnapSec || delta > kLargeJumpThreshold) {
-        slot->prevVal = rawVal;
-        slot->currVal = rawVal;
-        slot->lastOut = rawVal;
-        slot->lastChangeQpc = now;
-        slot->interpStartQpc = now;
-        slot->lastCallQpc = now;
-        slot->holdFrames = 0u;
-        slot->consecImmediateChanges = 0u;
-        slot->isStepped30Hz = 0u;
+        slot->Reset(key, rawVal, now, seq);
         return rawVal;
     }
 
@@ -1086,15 +1060,7 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
 
         if (dtChange > kSlowChangeSnapSec) {
             // First tick after being idle or discrete menu change: snap with 0 ms lag.
-            slot->prevVal = rawVal;
-            slot->currVal = rawVal;
-            slot->lastOut = rawVal;
-            slot->lastChangeQpc = now;
-            slot->interpStartQpc = now;
-            slot->lastCallQpc = now;
-            slot->holdFrames = 0u;
-            slot->consecImmediateChanges = 0u;
-            slot->isStepped30Hz = 0u;
+            slot->Reset(key, rawVal, now, seq);
             return rawVal;
         }
 
@@ -1698,31 +1664,21 @@ void InstallUiAndWorldInterpolation() {
     {
         ru::hooks::HookTransaction seTx;
         seTx.SetDrainCounter(&g_activeUiWorldCalls, 200);
-        void* origSeDeinit = reinterpret_cast<void*>(kExpectedScreenEffectOnDeinit);
-        void* origSeDtor   = reinterpret_cast<void*>(kExpectedScreenEffectDtor);
-        o_screenEffectOnDeinit.store(reinterpret_cast<ScreenEffectOnDeinitFn>(origSeDeinit), std::memory_order_release);
-        ScreenEffectDtorBridge::StoreOrig(origSeDtor);
         const ru::hooks::InlineHookSpec kSeInlineSpecs[] = {
             {&g_screenEffectCtorHook, 0x1409847F0ULL, 0x14098495EULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_ScreenEffect_Ctor), "ClientUIScreenEffectEntity::ctor", true},
             {&g_screenEffectOnInitHook, 0x14098C150ULL, 0x14098C24EULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_ScreenEffect_OnInit), "ClientUIScreenEffectEntity::onInit", true},
         };
         const ru::hooks::VtablePatchSpec kSeVtSpecs[] = {
-            {kSlotScreenEffectOnDeinit, kExpectedScreenEffectOnDeinit, reinterpret_cast<void*>(&Hooked_ScreenEffect_OnDeinit), &origSeDeinit, "ClientUIScreenEffectEntity::onDeinit"},
-            {kSlotScreenEffectDtor, kExpectedScreenEffectDtor, reinterpret_cast<void*>(&ScreenEffectDtorBridge::Primary), &origSeDtor, "ClientUIScreenEffectEntity::dtor"},
-            {kSlotScreenEffectUpdaterDtor, kExpectedScreenEffectUpdaterDtor, ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::dtorHook), nullptr, "ClientUIScreenEffectEntityUpdater::dtor"},
-            {kSlotScreenEffectUpdaterPostQuery, kExpectedScreenEffectUpdaterPostQ, ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::postQueryUpdateHook), nullptr, "ClientUIScreenEffectEntityUpdater::postQueryUpdate"},
+            {kSlotScreenEffectOnDeinit,         kExpectedScreenEffectOnDeinit,     reinterpret_cast<void*>(&Hooked_ScreenEffect_OnDeinit),                         nullptr, "ClientUIScreenEffectEntity::onDeinit",          &o_screenEffectOnDeinit},
+            {kSlotScreenEffectDtor,             kExpectedScreenEffectDtor,         reinterpret_cast<void*>(&ScreenEffectDtorBridge::Primary),                        nullptr, "ClientUIScreenEffectEntity::dtor",              &o_screenEffectDtor},
+            {kSlotScreenEffectUpdaterDtor,      kExpectedScreenEffectUpdaterDtor,  ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::dtorHook),                    nullptr, "ClientUIScreenEffectEntityUpdater::dtor",       nullptr},
+            {kSlotScreenEffectUpdaterPostQuery, kExpectedScreenEffectUpdaterPostQ, ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::postQueryUpdateHook),         nullptr, "ClientUIScreenEffectEntityUpdater::postQueryUpdate", nullptr},
         };
-        if (seTx.AddInlineTable(kSeInlineSpecs, sizeof(kSeInlineSpecs) / sizeof(kSeInlineSpecs[0])) &&
-            seTx.AddVtablePatchTable(kSeVtSpecs, sizeof(kSeVtSpecs) / sizeof(kSeVtSpecs[0]))) {
+        if (seTx.AddInlineTable(kSeInlineSpecs, std::size(kSeInlineSpecs)) &&
+            seTx.AddVtablePatchTable(kSeVtSpecs, std::size(kSeVtSpecs))) {
             seTx.Commit();
-            o_screenEffectOnDeinit.store(reinterpret_cast<ScreenEffectOnDeinitFn>(origSeDeinit), std::memory_order_release);
-            ScreenEffectDtorBridge::StoreOrig(origSeDtor);
         } else {
             seTx.Rollback();
-            if (g_activeUiWorldCalls.IsZero()) {
-                o_screenEffectOnDeinit.store(nullptr, std::memory_order_release);
-                ScreenEffectDtorBridge::ClearOrig();
-            }
         }
     }
 
@@ -1730,30 +1686,20 @@ void InstallUiAndWorldInterpolation() {
     {
         ru::hooks::HookTransaction tmTx;
         tmTx.SetDrainCounter(&g_activeUiWorldCalls, 200);
-        void* origTmDeinit = reinterpret_cast<void*>(kExpectedTransformMulOnDeinit);
-        void* origTmDtor   = reinterpret_cast<void*>(kExpectedTransformMulDtor);
-        o_transformMulOnDeinit.store(reinterpret_cast<TransformMulOnDeinitFn>(origTmDeinit), std::memory_order_release);
-        TransformMulDtorBridge::StoreOrig(origTmDtor);
         const ru::hooks::InlineHookSpec kTmInlineSpecs[] = {
             {&g_transformMulOnCreateHook, 0x140221200ULL, 0x140221295ULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_TransformMul_OnCreate), "TransformMultiplierEntity::onCreate", true},
             {&g_transformMulOnInitHook, 0x1402233F0ULL, 0x140223489ULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_TransformMul_OnInit), "TransformMultiplierEntity::onInit", true},
             {&g_transformMulWriteOutHook, 0x140229F90ULL, 0x140229FB4ULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_TransformMul_WriteOut), "TransformMultiplierEntity::writeOut", true},
         };
         const ru::hooks::VtablePatchSpec kTmVtSpecs[] = {
-            {kSlotTransformMulOnDeinit, kExpectedTransformMulOnDeinit, reinterpret_cast<void*>(&Hooked_TransformMul_OnDeinit), &origTmDeinit, "TransformMultiplierEntity::onDeinit"},
-            {kSlotTransformMulDtor, kExpectedTransformMulDtor, reinterpret_cast<void*>(&TransformMulDtorBridge::Primary), &origTmDtor, "TransformMultiplierEntity::dtor"},
+            {kSlotTransformMulOnDeinit, kExpectedTransformMulOnDeinit, reinterpret_cast<void*>(&Hooked_TransformMul_OnDeinit), nullptr, "TransformMultiplierEntity::onDeinit", &o_transformMulOnDeinit},
+            {kSlotTransformMulDtor,     kExpectedTransformMulDtor,     reinterpret_cast<void*>(&TransformMulDtorBridge::Primary), nullptr, "TransformMultiplierEntity::dtor",     &o_transformMulDtor},
         };
-        if (tmTx.AddInlineTable(kTmInlineSpecs, sizeof(kTmInlineSpecs) / sizeof(kTmInlineSpecs[0])) &&
-            tmTx.AddVtablePatchTable(kTmVtSpecs, sizeof(kTmVtSpecs) / sizeof(kTmVtSpecs[0]))) {
+        if (tmTx.AddInlineTable(kTmInlineSpecs, std::size(kTmInlineSpecs)) &&
+            tmTx.AddVtablePatchTable(kTmVtSpecs, std::size(kTmVtSpecs))) {
             tmTx.Commit();
-            o_transformMulOnDeinit.store(reinterpret_cast<TransformMulOnDeinitFn>(origTmDeinit), std::memory_order_release);
-            TransformMulDtorBridge::StoreOrig(origTmDtor);
         } else {
             tmTx.Rollback();
-            if (g_activeUiWorldCalls.IsZero()) {
-                o_transformMulOnDeinit.store(nullptr, std::memory_order_release);
-                TransformMulDtorBridge::ClearOrig();
-            }
         }
     }
 
@@ -1772,26 +1718,17 @@ void InstallUiAndWorldInterpolation() {
             0x74, 0x24, 0x50, 0x0F, 0x29, 0x7C, 0x24, 0x40,
         };
 
-        const bool helpersVerified =
-            ru::hooks::VerifyFunctionPdataAndPrologue(
-                kAddrTargetSetTransform, kAddrTargetSetTransformEnd,
-                kPrologueTargetSetTransform, sizeof(kPrologueTargetSetTransform),
-                "ClientTargetEntity::setTransform", true) &&
-            ru::hooks::VerifyFunctionPdataAndPrologue(
-                kAddrTargetSetTimers, kAddrTargetSetTimersEnd,
-                kPrologueTargetSetTimers, sizeof(kPrologueTargetSetTimers),
-                "ClientTargetEntity::setTimers", true);
+        const ru::hooks::VerifyTargetSpec kEmpHelpers[] = {
+            {kAddrTargetSetTransform, 0, kAddrTargetSetTransformEnd, kPrologueTargetSetTransform, sizeof(kPrologueTargetSetTransform), "ClientTargetEntity::setTransform", true, false},
+            {kAddrTargetSetTimers,    0, kAddrTargetSetTimersEnd,    kPrologueTargetSetTimers,    sizeof(kPrologueTargetSetTimers),    "ClientTargetEntity::setTimers",    true, false},
+        };
 
-        if (helpersVerified) {
+        if (ru::hooks::VerifyTargetTable(kEmpHelpers, std::size(kEmpHelpers))) {
             ru::hooks::HookTransaction empTx;
             empTx.SetDrainCounter(&g_activeUiWorldCalls, 200);
-            void* origEmpDeinit = reinterpret_cast<void*>(kExpectedClientTargetDeinit);
-            void* origEmpDtor   = reinterpret_cast<void*>(kExpectedClientTargetDtor);
-            o_empTargetOnDeinit.store(reinterpret_cast<EmpTargetOnDeinitFn>(origEmpDeinit), std::memory_order_release);
-            EmpTargetDtorBridge::StoreOrig(origEmpDtor);
             const ru::hooks::VtablePatchSpec kEmpVtSpecs[] = {
-                {kSlotClientTargetOnDeinit, kExpectedClientTargetDeinit, reinterpret_cast<void*>(&Hooked_EmpTarget_OnDeinit), &origEmpDeinit, "ClientTargetEntity::onDeinit"},
-                {kSlotClientTargetDtor, kExpectedClientTargetDtor, reinterpret_cast<void*>(&EmpTargetDtorBridge::Primary), &origEmpDtor, "ClientTargetEntity::dtor"},
+                {kSlotClientTargetOnDeinit, kExpectedClientTargetDeinit, reinterpret_cast<void*>(&Hooked_EmpTarget_OnDeinit), nullptr, "ClientTargetEntity::onDeinit", &o_empTargetOnDeinit},
+                {kSlotClientTargetDtor,     kExpectedClientTargetDtor,   reinterpret_cast<void*>(&EmpTargetDtorBridge::Primary), nullptr, "ClientTargetEntity::dtor",     &o_empTargetDtor},
             };
             if (empTx.AddInlineVerified(
                     g_targetSlotUpdateHook,
@@ -1802,16 +1739,10 @@ void InstallUiAndWorldInterpolation() {
                     reinterpret_cast<void*>(&Hooked_TargetSlot_Update),
                     "ClientTargetingEntity::updateTargetSlot",
                     true) &&
-                empTx.AddVtablePatchTable(kEmpVtSpecs, sizeof(kEmpVtSpecs) / sizeof(kEmpVtSpecs[0]))) {
+                empTx.AddVtablePatchTable(kEmpVtSpecs, std::size(kEmpVtSpecs))) {
                 empTx.Commit();
-                o_empTargetOnDeinit.store(reinterpret_cast<EmpTargetOnDeinitFn>(origEmpDeinit), std::memory_order_release);
-                EmpTargetDtorBridge::StoreOrig(origEmpDtor);
             } else {
                 empTx.Rollback();
-                if (g_activeUiWorldCalls.IsZero()) {
-                    o_empTargetOnDeinit.store(nullptr, std::memory_order_release);
-                    EmpTargetDtorBridge::ClearOrig();
-                }
             }
         }
     }

@@ -88,11 +88,11 @@ using StateLogicOnEventFn = void(__fastcall*)(void*, const void*);
 using RenderViewSetNearPlaneFn = void(__fastcall*)(void* renderView, float nearPlane);
 
 ru::NoDestruct<SafetyHookInline> g_ctorHook{};
-std::atomic<DtorFn>             o_dtor{nullptr};
+std::atomic<void*>               o_dtor{nullptr};
 ru::NoDestruct<SafetyHookInline> g_resetStateHook{};
 ru::NoDestruct<SafetyHookInline> g_postFrameUpdateHook{};
-std::atomic<CameraActivateFn>   o_onActivate{nullptr};
-std::atomic<CameraDeactivateFn> o_onDeactivate{nullptr};
+std::atomic<void*>               o_onActivate{nullptr};
+std::atomic<void*>               o_onDeactivate{nullptr};
 ru::NoDestruct<SafetyHookInline> g_commitShotHook{};
 ru::NoDestruct<SafetyHookInline> g_stateLogicOnEventHook{};
 ru::NoDestruct<SafetyHookInline> g_clientCameraViewPostFrameHook{};
@@ -567,7 +567,7 @@ void __fastcall Hooked_CinebotCamera_OnActivate(CinebotCameraNative* self) {
             MarkCameraDiscontinuity(st);
         });
     }
-    if (const CameraActivateFn orig = o_onActivate.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrigFn<CameraActivateFn>(o_onActivate)) {
         orig(self);
     }
 }
@@ -579,7 +579,7 @@ void __fastcall Hooked_CinebotCamera_OnDeactivate(CinebotCameraNative* self) {
             MarkCameraDiscontinuity(st);
         });
     }
-    if (const CameraDeactivateFn orig = o_onDeactivate.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrigFn<CameraDeactivateFn>(o_onDeactivate)) {
         orig(self);
     }
 }
@@ -1729,15 +1729,6 @@ void InstallCameraInterpolation() {
         return;
     }
 
-    // Pre-populate original vtable pointers BEFORE installing all 4 CinebotCamera inline hooks and
-    // patching all 4 CinebotCamera vtable slots atomically inside HookTransaction.
-    void* origDtor       = reinterpret_cast<void*>(kExpectedVtDtor);
-    void* origOnActivate = reinterpret_cast<void*>(kExpectedVtOnActivate);
-    void* origOnDeact    = reinterpret_cast<void*>(kExpectedVtOnDeactivate);
-    CinebotDtorBridge::StoreOrig(origDtor);
-    o_onActivate.store(reinterpret_cast<CameraActivateFn>(origOnActivate), std::memory_order_release);
-    o_onDeactivate.store(reinterpret_cast<CameraDeactivateFn>(origOnDeact), std::memory_order_release);
-
     const ru::hooks::InlineHookSpec kCinebotInlineSpecs[] = {
         {&g_ctorHook, kAddrCinebotCameraCtor, 0x1400EFAEDULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_CinebotCamera_Ctor), "CinebotCamera::ctor", true},
         {&g_resetStateHook, kAddrCinebotCameraResetState, kAddrCinebotCameraResetStateEnd, kPrologCinebotResetState, sizeof(kPrologCinebotResetState), reinterpret_cast<void*>(&Hooked_CinebotCamera_ResetState), "CinebotCamera::resetState", true},
@@ -1745,27 +1736,20 @@ void InstallCameraInterpolation() {
         {&g_commitShotHook, kAddrCinebotCameraCommitShot, 0x1400F481CULL, nullptr, 0u, reinterpret_cast<void*>(&Hooked_CinebotCamera_CommitShot), "CinebotCamera::commitShot", true},
     };
     const ru::hooks::VtablePatchSpec kCinebotVtSpecs[] = {
-        {kCinebotCameraVtDtor, kExpectedVtDtor, reinterpret_cast<void*>(&CinebotDtorBridge::Primary), &origDtor, "CinebotCamera::vt[3]_dtor"},
-        {kCinebotCameraVtPostSimUpdate, kExpectedVtPostSimUpdate, reinterpret_cast<void*>(&Hooked_CinebotCamera_PostSimUpdate), nullptr, "CinebotCamera::vt[15]_postSim"},
-        {kCinebotCameraVtOnActivate, kExpectedVtOnActivate, reinterpret_cast<void*>(&Hooked_CinebotCamera_OnActivate), &origOnActivate, "CinebotCamera::vt[21]_onActivate"},
-        {kCinebotCameraVtOnDeactivate, kExpectedVtOnDeactivate, reinterpret_cast<void*>(&Hooked_CinebotCamera_OnDeactivate), &origOnDeact, "CinebotCamera::vt[22]_onDeactivate"},
+        {kCinebotCameraVtDtor,          kExpectedVtDtor,          reinterpret_cast<void*>(&CinebotDtorBridge::Primary),         nullptr, "CinebotCamera::vt[3]_dtor",         &o_dtor},
+        {kCinebotCameraVtPostSimUpdate, kExpectedVtPostSimUpdate, reinterpret_cast<void*>(&Hooked_CinebotCamera_PostSimUpdate), nullptr, "CinebotCamera::vt[15]_postSim",     nullptr},
+        {kCinebotCameraVtOnActivate,    kExpectedVtOnActivate,    reinterpret_cast<void*>(&Hooked_CinebotCamera_OnActivate),    nullptr, "CinebotCamera::vt[21]_onActivate",  &o_onActivate},
+        {kCinebotCameraVtOnDeactivate,  kExpectedVtOnDeactivate,  reinterpret_cast<void*>(&Hooked_CinebotCamera_OnDeactivate),  nullptr, "CinebotCamera::vt[22]_onDeactivate",&o_onDeactivate},
     };
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeCameraHookCalls, 200);
-    if (!tx.AddInlineTable(kCinebotInlineSpecs, sizeof(kCinebotInlineSpecs) / sizeof(kCinebotInlineSpecs[0])) ||
-        !tx.AddVtablePatchTable(kCinebotVtSpecs, sizeof(kCinebotVtSpecs) / sizeof(kCinebotVtSpecs[0]))) {
+    if (!tx.AddInlineTable(kCinebotInlineSpecs, std::size(kCinebotInlineSpecs)) ||
+        !tx.AddVtablePatchTable(kCinebotVtSpecs, std::size(kCinebotVtSpecs))) {
         tx.Rollback();
-        CinebotDtorBridge::ClearOrig();
-        o_onActivate.store(nullptr, std::memory_order_release);
-        o_onDeactivate.store(nullptr, std::memory_order_release);
         return;
     }
     tx.Commit();
-
-    CinebotDtorBridge::StoreOrig(origDtor);
-    o_onActivate.store(reinterpret_cast<CameraActivateFn>(origOnActivate), std::memory_order_release);
-    o_onDeactivate.store(reinterpret_cast<CameraDeactivateFn>(origOnDeact), std::memory_order_release);
 
     InstallCameraShakeFixes();
 

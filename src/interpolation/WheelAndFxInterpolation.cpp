@@ -1349,9 +1349,9 @@ using FnContactTrailUpdaterUpdate = void(__fastcall*)(void* self, const fb::Upda
 ru::NoDestruct<SafetyHookInline> g_contactTrailAddPointHook{};
 ru::NoDestruct<ru::SideTable<void, ContactTrailManagerState>> g_contactTrailMgrStates{};
 
-std::atomic<FnContactTrailDtor>          g_origContactTrailDtor{nullptr};
-std::atomic<FnContactTrailOnDeinit>      g_origContactTrailOnDeinit{nullptr};
-std::atomic<FnContactTrailUpdaterUpdate> g_origContactTrailUpdaterUpdate{nullptr};
+std::atomic<void*> g_origContactTrailDtor{nullptr};
+std::atomic<void*> g_origContactTrailOnDeinit{nullptr};
+std::atomic<void*> g_origContactTrailUpdaterUpdate{nullptr};
 ru::hooks::StripedCallCounter            g_activeContactTrailCalls{};
 
 bool TryGetContactTrailSlot(void* mgr, int32_t handle, ContactTrailNativeSlot*& outSlot, size_t& outIdx) noexcept {
@@ -1458,11 +1458,7 @@ bool PushTempTrailHead(ContactTrailSlotInterp& st, void* ribbon, const ContactTr
 }
 
 bool IsContactTrailPointFinite(const ContactTrailPoint& pt) noexcept {
-    const auto& t = pt.transform;
-    return std::isfinite(t.trans.x) && std::isfinite(t.trans.y) && std::isfinite(t.trans.z) &&
-           std::isfinite(t.left.x) && std::isfinite(t.left.y) && std::isfinite(t.left.z) &&
-           std::isfinite(t.up.x) && std::isfinite(t.up.y) && std::isfinite(t.up.z) &&
-           std::isfinite(t.forward.x) && std::isfinite(t.forward.y) && std::isfinite(t.forward.z) &&
+    return fb::IsFiniteLinearTransform(pt.transform) &&
            std::isfinite(pt.alpha) && std::isfinite(pt.width);
 }
 
@@ -1719,7 +1715,7 @@ void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noe
 
 void __fastcall Hooked_ContactTrailUpdater_Update(void* self, const fb::UpdateInfo* info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactTrailCalls);
-    if (const auto orig = g_origContactTrailUpdaterUpdate.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrigFn<FnContactTrailUpdaterUpdate>(g_origContactTrailUpdaterUpdate)) {
         orig(self, info);
     }
     if (!info || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(self)) ||
@@ -1759,7 +1755,7 @@ void __fastcall Hooked_ContactTrailUpdater_Update(void* self, const fb::UpdateIn
 void __fastcall Hooked_ContactTrailManager_OnDeinit(void* self, const void* info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactTrailCalls);
     g_contactTrailMgrStates->Erase(self);
-    if (const auto orig = g_origContactTrailOnDeinit.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrigFn<FnContactTrailOnDeinit>(g_origContactTrailOnDeinit)) {
         orig(self, info);
     }
 }
@@ -1775,28 +1771,15 @@ using ContactTrailDtorBridge = MiDtorBridge<
     &CleanupContactTrailManager>;
 
 void ApplyContactTrailSkidMarkInterpolation() {
-    if (!ru::mem::IsMemoryReadable(kSlotContactTrailDtor, sizeof(uintptr_t)) ||
-        *reinterpret_cast<const uintptr_t*>(kSlotContactTrailDtor) != kExpectedContactTrailDtor ||
-        !ru::mem::IsMemoryReadable(kSlotContactTrailOnDeinit, sizeof(uintptr_t)) ||
-        *reinterpret_cast<const uintptr_t*>(kSlotContactTrailOnDeinit) != kExpectedContactTrailOnDeinit ||
-        !ru::mem::IsMemoryReadable(kSlotContactTrailUpdaterUpdate, sizeof(uintptr_t)) ||
-        *reinterpret_cast<const uintptr_t*>(kSlotContactTrailUpdaterUpdate) != kExpectedContactTrailUpdaterUpd ||
-        !ru::hooks::VerifyFunctionPdata(kAddrDecalRibbonPushPoint, kAddrDecalRibbonPushPointEnd, "DecalRibbonEntity::pushPoint", true)) {
-        ru::log::Warn("WheelAndFxInterpolation: ContactTrailManagerEntity vtable/pdata check failed; skipping tire skidmark interpolation.");
+    if (!ru::hooks::VerifyFunctionPdata(kAddrDecalRibbonPushPoint, kAddrDecalRibbonPushPointEnd, "DecalRibbonEntity::pushPoint", true)) {
+        ru::log::Warn("WheelAndFxInterpolation: ContactTrailManagerEntity pdata check failed; skipping tire skidmark interpolation.");
         return;
     }
 
-    void* origDtor   = reinterpret_cast<void*>(kExpectedContactTrailDtor);
-    void* origDeinit = reinterpret_cast<void*>(kExpectedContactTrailOnDeinit);
-    void* origUpdate = reinterpret_cast<void*>(kExpectedContactTrailUpdaterUpd);
-    ContactTrailDtorBridge::StoreOrig(origDtor);
-    g_origContactTrailOnDeinit.store(reinterpret_cast<FnContactTrailOnDeinit>(origDeinit), std::memory_order_release);
-    g_origContactTrailUpdaterUpdate.store(reinterpret_cast<FnContactTrailUpdaterUpdate>(origUpdate), std::memory_order_release);
-
     const ru::hooks::VtablePatchSpec kCtVtSpecs[] = {
-        {kSlotContactTrailUpdaterUpdate, kExpectedContactTrailUpdaterUpd, reinterpret_cast<void*>(&Hooked_ContactTrailUpdater_Update), &origUpdate, "ContactTrailManagerEntityUpdater::update"},
-        {kSlotContactTrailOnDeinit, kExpectedContactTrailOnDeinit, reinterpret_cast<void*>(&Hooked_ContactTrailManager_OnDeinit), &origDeinit, "ContactTrailManagerEntity::onDeinit"},
-        {kSlotContactTrailDtor, kExpectedContactTrailDtor, reinterpret_cast<void*>(&ContactTrailDtorBridge::Primary), &origDtor, "ContactTrailManagerEntity::dtor"},
+        {kSlotContactTrailUpdaterUpdate, kExpectedContactTrailUpdaterUpd, reinterpret_cast<void*>(&Hooked_ContactTrailUpdater_Update),  nullptr, "ContactTrailManagerEntityUpdater::update", &g_origContactTrailUpdaterUpdate},
+        {kSlotContactTrailOnDeinit,      kExpectedContactTrailOnDeinit,   reinterpret_cast<void*>(&Hooked_ContactTrailManager_OnDeinit),  nullptr, "ContactTrailManagerEntity::onDeinit",      &g_origContactTrailOnDeinit},
+        {kSlotContactTrailDtor,          kExpectedContactTrailDtor,       reinterpret_cast<void*>(&ContactTrailDtorBridge::Primary),      nullptr, "ContactTrailManagerEntity::dtor",          &g_origContactTrailDtor},
     };
 
     ru::hooks::HookTransaction tx;
@@ -1811,21 +1794,15 @@ void ApplyContactTrailSkidMarkInterpolation() {
             reinterpret_cast<void*>(&Hooked_ContactTrailManager_AddTrailPoint),
             "ContactTrailManagerEntity::addTrailPoint",
             true) &&
-        tx.AddVtablePatchTable(kCtVtSpecs, sizeof(kCtVtSpecs) / sizeof(kCtVtSpecs[0]));
+        tx.AddVtablePatchTable(kCtVtSpecs, std::size(kCtVtSpecs));
 
     if (!ok) {
         tx.Rollback();
-        ContactTrailDtorBridge::ClearOrig();
-        g_origContactTrailOnDeinit.store(nullptr, std::memory_order_release);
-        g_origContactTrailUpdaterUpdate.store(nullptr, std::memory_order_release);
         ru::log::Warn("WheelAndFxInterpolation: ContactTrailManagerEntity hook installation failed; rolled back.");
         return;
     }
 
     tx.Commit();
-    ContactTrailDtorBridge::StoreOrig(origDtor);
-    g_origContactTrailOnDeinit.store(reinterpret_cast<FnContactTrailOnDeinit>(origDeinit), std::memory_order_release);
-    g_origContactTrailUpdaterUpdate.store(reinterpret_cast<FnContactTrailUpdaterUpdate>(origUpdate), std::memory_order_release);
     ru::log::Debug("WheelAndFxInterpolation: ContactTrailManagerEntity tire skidmark head interpolation installed.");
 }
 

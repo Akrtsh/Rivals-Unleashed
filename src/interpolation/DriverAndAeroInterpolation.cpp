@@ -257,8 +257,8 @@ constexpr AeroChannelDesc kAeroChannels[8] = {
 using AnimOnDeinitFn     = void(__fastcall*)(ClientAnimationComponentLayout* self);
 using AnimDeletingDtorFn = void*(__fastcall*)(ClientAnimationComponentLayout* self, uintptr_t flags);
 
-std::atomic<AnimOnDeinitFn>     g_origAnimOnDeinit{nullptr};
-std::atomic<AnimDeletingDtorFn> g_origAnimDtor{nullptr};
+std::atomic<void*> g_origAnimOnDeinit{nullptr};
+std::atomic<void*> g_origAnimDtor{nullptr};
 
 ru::NoDestruct<ru::SideTable<ClientAnimationComponentLayout, AeroHistoryState>> g_aeroStates{};
 
@@ -326,7 +326,7 @@ void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDriverAeroCalls);
     ClearAeroPhotoModeOverrideSlot(self);
     g_aeroStates->Erase(self);
-    if (const AnimOnDeinitFn orig = g_origAnimOnDeinit.load(std::memory_order_acquire)) {
+    if (const auto orig = LoadOrigFn<AnimOnDeinitFn>(g_origAnimOnDeinit)) {
         orig(self);
     }
 }
@@ -489,43 +489,22 @@ void ApplyActiveAeroPatches() {
     //   slot[31] @ 0x14154E718 = 0x14030A0B0 (componentFrameInterpolationUpdateRequired)
     //   slot[44] @ 0x14154E780 = 0x14086CBA0 (onPostPhysicsUpdateSync)
     //   slot[48] @ 0x14154E7A0 = 0x140169F90 (onFrameInterpolationUpdate)
-    if (!ru::mem::IsMemoryReadable(kAddrAnimSlotOnDeinit, (49 - 7) * sizeof(uintptr_t)) ||
-        *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotOnDeinit) != kExpectedAnimOnDeinit ||
-        *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotDtor) != kExpectedAnimDtor ||
-        *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotReqFI) != kFnReturnFalse ||
-        *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotPostPhys) != kExpectedAnimPostPhys ||
-        *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotOnFI) != kFnNoopStub) {
-        ru::log::Warn("DriverAndAeroInterpolation: ClientAnimationComponent vtable @ 0x14154E620 failed verification; skipping active aero patch.");
-        return;
-    }
-
-    void* origOnDeinit = reinterpret_cast<void*>(kExpectedAnimOnDeinit);
-    void* origDtor     = reinterpret_cast<void*>(kExpectedAnimDtor);
-    g_origAnimOnDeinit.store(reinterpret_cast<AnimOnDeinitFn>(origOnDeinit), std::memory_order_release);
-    AnimDtorBridge::StoreOrig(origDtor);
-
     const ru::hooks::VtablePatchSpec vtSpecs[] = {
-        {kAddrAnimSlotOnDeinit, kExpectedAnimOnDeinit, reinterpret_cast<void*>(&hkAnimOnDeinit), &origOnDeinit, "ClientAnimationComponent::onDeinit"},
-        {kAddrAnimSlotDtor, kExpectedAnimDtor, reinterpret_cast<void*>(&AnimDtorBridge::Primary), &origDtor, "ClientAnimationComponent::dtor"},
-        {kAddrAnimSlotReqFI, kFnReturnFalse, reinterpret_cast<void*>(kFnReturnTrue), nullptr, "ClientAnimationComponent::componentFrameInterpolationUpdateRequired"},
-        {kAddrAnimSlotPostPhys, kExpectedAnimPostPhys, reinterpret_cast<void*>(&hkAnimOnPostPhysicsUpdateSync), nullptr, "ClientAnimationComponent::onPostPhysicsUpdateSync"},
-        {kAddrAnimSlotOnFI, kFnNoopStub, reinterpret_cast<void*>(&hkAnimOnFrameInterpolationUpdate), nullptr, "ClientAnimationComponent::onFrameInterpolationUpdate"},
+        {kAddrAnimSlotOnDeinit, kExpectedAnimOnDeinit, reinterpret_cast<void*>(&hkAnimOnDeinit),                    nullptr, "ClientAnimationComponent::onDeinit",                                &g_origAnimOnDeinit},
+        {kAddrAnimSlotDtor,     kExpectedAnimDtor,     reinterpret_cast<void*>(&AnimDtorBridge::Primary),           nullptr, "ClientAnimationComponent::dtor",                                    &g_origAnimDtor},
+        {kAddrAnimSlotReqFI,    kFnReturnFalse,        reinterpret_cast<void*>(kFnReturnTrue),                      nullptr, "ClientAnimationComponent::componentFrameInterpolationUpdateRequired",nullptr},
+        {kAddrAnimSlotPostPhys, kExpectedAnimPostPhys, reinterpret_cast<void*>(&hkAnimOnPostPhysicsUpdateSync),     nullptr, "ClientAnimationComponent::onPostPhysicsUpdateSync",                 nullptr},
+        {kAddrAnimSlotOnFI,     kFnNoopStub,           reinterpret_cast<void*>(&hkAnimOnFrameInterpolationUpdate),  nullptr, "ClientAnimationComponent::onFrameInterpolationUpdate",              nullptr},
     };
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeDriverAeroCalls, 200);
-    if (!tx.AddVtablePatchTable(vtSpecs, sizeof(vtSpecs) / sizeof(vtSpecs[0]))) {
+    if (!tx.AddVtablePatchTable(vtSpecs, std::size(vtSpecs))) {
         tx.Rollback();
-        if (g_activeDriverAeroCalls.load(std::memory_order_acquire) == 0u) {
-            g_origAnimOnDeinit.store(nullptr, std::memory_order_release);
-            AnimDtorBridge::ClearOrig();
-        }
         ru::log::Error("DriverAndAeroInterpolation: partial active-aero patch failure; rolled back.");
         return;
     }
     tx.Commit();
-    g_origAnimOnDeinit.store(reinterpret_cast<AnimOnDeinitFn>(origOnDeinit), std::memory_order_release);
-    AnimDtorBridge::StoreOrig(origDtor);
 
     g_activeAeroPatched.store(true, std::memory_order_release);
     ru::log::Debug("DriverAndAeroInterpolation: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");

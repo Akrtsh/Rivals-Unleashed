@@ -91,6 +91,11 @@ inline auto MakeActiveCallGuard(CounterT& counter) noexcept {
 
 } // namespace detail
 
+template <typename Fn>
+inline Fn LoadOrigFn(const std::atomic<void*>& atom) noexcept {
+    return reinterpret_cast<Fn>(atom.load(std::memory_order_acquire));
+}
+
 // Shared primary and multiple-inheritance deleting-destructor trampoline bridge.
 // Cleans up SideTable/tracker state via CleanupFn before forwarding to the original primary dtor.
 template <
@@ -101,8 +106,20 @@ template <
 struct MiDtorBridge {
     using DtorFn = void*(__fastcall*)(EntityT*, uintptr_t);
 
+    static DtorFn LoadOrig() noexcept {
+        if constexpr (std::is_same_v<std::remove_reference_t<decltype(OrigDtorAtom)>, std::atomic<void*>>) {
+            return reinterpret_cast<DtorFn>(OrigDtorAtom.load(std::memory_order_acquire));
+        } else {
+            return OrigDtorAtom.load(std::memory_order_acquire);
+        }
+    }
+
     static void StoreOrig(void* fn) noexcept {
-        OrigDtorAtom.store(reinterpret_cast<DtorFn>(fn), std::memory_order_release);
+        if constexpr (std::is_same_v<std::remove_reference_t<decltype(OrigDtorAtom)>, std::atomic<void*>>) {
+            OrigDtorAtom.store(fn, std::memory_order_release);
+        } else {
+            OrigDtorAtom.store(reinterpret_cast<DtorFn>(fn), std::memory_order_release);
+        }
     }
 
     static void ClearOrig() noexcept {
@@ -113,7 +130,7 @@ struct MiDtorBridge {
         auto activeGuard = detail::MakeActiveCallGuard(CallCounter);
         (void)activeGuard;
         CleanupFn(self);
-        const DtorFn orig = OrigDtorAtom.load(std::memory_order_acquire);
+        const DtorFn orig = LoadOrig();
         return orig ? orig(self, flags) : nullptr;
     }
 
@@ -127,7 +144,7 @@ struct MiDtorBridge {
         auto* primarySelf = reinterpret_cast<EntityT*>(
             reinterpret_cast<uintptr_t>(subSelf) - SubOffset);
         CleanupFn(primarySelf);
-        const DtorFn orig = OrigDtorAtom.load(std::memory_order_acquire);
+        const DtorFn orig = LoadOrig();
         return orig ? orig(primarySelf, flags) : nullptr;
     }
 };
