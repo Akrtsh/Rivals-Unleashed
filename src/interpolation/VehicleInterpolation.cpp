@@ -2,9 +2,6 @@
 #include "interpolation/VehicleInterpolation.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
 #include <atomic>

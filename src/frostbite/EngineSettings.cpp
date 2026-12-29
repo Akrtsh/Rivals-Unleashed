@@ -16,9 +16,6 @@
 #include "frostbite/Types.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
 #include <atomic>
@@ -86,7 +83,6 @@ constexpr uintptr_t kAddrSettingsManagerApply          = 0x14016EC50ULL;
 constexpr uintptr_t kAddrSettingsManagerApplyEnd       = 0x14016ED71ULL;
 constexpr uintptr_t kAddrConsoleFlushCommands          = 0x140141E20ULL;
 constexpr uintptr_t kAddrConsoleFlushCommandsEnd       = 0x140141EE2ULL;
-
 
 // Frostbite 3's GameTime variable-FPS limiter computes minFrameTime = 1.0f / MaxVariableFps while
 // requiring MaxVariableFps > MaxSimFps (30.0f) to keep sub-step VisualFrameInterpolation active.

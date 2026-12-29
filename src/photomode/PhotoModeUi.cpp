@@ -15,9 +15,6 @@
 
 #include <windows.h>
 #include <winnt.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
 #include <array>
@@ -267,7 +264,6 @@ float EvalVanillaButtonFlashAlpha(float bgClockSec) noexcept {
     return 0.0f;
 }
 
-
 struct alignas(4) Vec3W0 {
     float x;
     float y;
@@ -431,7 +427,6 @@ void ClearAllLiveEntities() noexcept {
         g_slots[i].liveEntity.store(nullptr, std::memory_order_release);
     }
 }
-
 
 // ============================================================================
 // Live Per-Frame Entity Mutation Helpers (Works While Main::m_isPaused == true)
@@ -1917,7 +1912,6 @@ void ApplyLiveVisualsToEntities(
         toastSlideProgress,
         g_anim.shutterFlashAlpha);
 }
-
 
 // ============================================================================
 // Selective HUD & 3D AR Suppression + Live Entity Tracking Hooks

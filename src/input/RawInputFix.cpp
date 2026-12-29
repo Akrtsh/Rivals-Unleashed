@@ -12,9 +12,6 @@
 
 #include <windows.h>
 #include <objbase.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <array>
 #include <atomic>
@@ -126,7 +123,6 @@ struct EmptyXGamepadVector {
 static_assert(sizeof(EmptyXGamepadVector) == 24u);
 
 using FnXGamepadRelease = void(__fastcall*)(void*);
-
 
 std::atomic<bool>                g_installed{false};
 std::atomic<uint32_t>            g_activeInputCalls{0};
@@ -678,7 +674,6 @@ void OnRawKbKeyUpMid(SafetyHookContext& ctx) {
     ctx.rip = kAddrRawKbKeyUpResume;
 }
 
-
 void OnRawMouseButtonsMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeInputCalls);
     uint8_t lo = 0u;
@@ -811,7 +806,6 @@ void __fastcall Hooked_XInputPadRead(void* self, float dt, uint8_t pollOnly) {
         }
     }
 }
-
 
 void EnsureRawMouseRegisteredOnOwnerThread(HWND hwnd) noexcept {
     if (!hwnd || !IsWindow(hwnd)) {
@@ -1000,11 +994,15 @@ void InstallRawInputFix() {
         return;
     }
     ru::events::RegisterWndProcObserver(&RawInputWndProcObserver);
+    if (!ru::mem::IsMainExecutableRivalsX64()) {
+        return;
+    }
+
     // Hook Win32RawKeyboard::update (0x14034A7B0, vtable 0x141453670 slot 1) so Photo Mode
     // receives live Raw Input keyboard state, masks its toggle key, and suppresses gameplay keys
     // cleanly while active (NFS14.exe uses WM_INPUT RIM_TYPEKEYBOARD rather than DirectInput8
     // GetDeviceState for PC keyboard polling).
-    if (ru::mem::IsMainExecutableRivalsX64()) {
+    {
         static constexpr uint8_t kSigRawKeyboardUpdate[16] = {
             0x45, 0x84, 0xC0, 0x75, 0x2C, 0x48, 0x8D, 0x81,
             0xA8, 0x01, 0x00, 0x00, 0xBA, 0x00, 0x01, 0x00,
@@ -1022,16 +1020,11 @@ void InstallRawInputFix() {
         if (vtableOk && leafBoundsOk && prologOk) {
             ru::hooks::HookTransaction tx;
             tx.SetDrainCounter(&g_activeInputCalls, 200);
-            if (tx.AddInline(
-                    g_rawKeyboardUpdateHook,
-                    kAddrRawKeyboardUpdate,
-                    reinterpret_cast<void*>(&Hooked_RawKeyboardUpdate),
-                    "Win32RawKeyboard::update")) {
+            if (tx.AddInline(g_rawKeyboardUpdateHook, kAddrRawKeyboardUpdate, reinterpret_cast<void*>(&Hooked_RawKeyboardUpdate), "Win32RawKeyboard::update")) {
                 tx.Commit();
                 ru::log::Debug("RawInputFix: Hooked Win32RawKeyboard::update at 0x%llX.",
                               static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
             } else {
-                tx.Rollback();
                 ru::log::Warn("RawInputFix: Failed to hook Win32RawKeyboard::update at 0x%llX.",
                               static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
             }
@@ -1044,55 +1037,29 @@ void InstallRawInputFix() {
     // Preserve bit 1 (wentDown) on key-up and mouse button-up inside Win32RawKeyboard::wndProc
     // (0x14034D74D, 0x14034D78E) and Win32RawMouse::wndProc (0x14034DA8D..0x14034DB0A) so fast
     // taps shorter than one 33.3 ms sample window are not dropped.
-    if (ru::mem::IsMainExecutableRivalsX64()) {
-        static constexpr uint8_t kSigRawKbKeyUpPause[9] = {
-            0xC6, 0x83, 0x6D, 0x02, 0x00, 0x00, 0x04, 0xEB, 0x40,
-        };
-        static constexpr uint8_t kSigRawKbKeyUp[8] = {
-            0xC6, 0x84, 0x1A, 0xA8, 0x01, 0x00, 0x00, 0x04,
-        };
-        static constexpr uint8_t kSigRawMouseButtons[10] = {
-            0x0F, 0xB6, 0x45, 0xEB, 0xA8, 0x01, 0x74, 0x07, 0x80, 0x8E,
-        };
-        static constexpr uint8_t kSigRawMouseResume[5] = {
-            0xB9, 0x00, 0x04, 0x00, 0x00,
-        };
+    {
+        static constexpr uint8_t kSigRawKbKeyUpPause[9] = { 0xC6, 0x83, 0x6D, 0x02, 0x00, 0x00, 0x04, 0xEB, 0x40 };
+        static constexpr uint8_t kSigRawKbKeyUp[8]      = { 0xC6, 0x84, 0x1A, 0xA8, 0x01, 0x00, 0x00, 0x04 };
+        static constexpr uint8_t kSigRawMouseButtons[10] = { 0x0F, 0xB6, 0x45, 0xEB, 0xA8, 0x01, 0x74, 0x07, 0x80, 0x8E };
+        static constexpr uint8_t kSigRawMouseResume[5]   = { 0xB9, 0x00, 0x04, 0x00, 0x00 };
 
-        const bool kbPdataOk = ru::hooks::VerifyFunctionPdata(
-            kAddrRawKbWndProcStart, kAddrRawKbWndProcEnd, "Win32RawKeyboard::wndProc", true);
-        const bool mousePdataOk = ru::hooks::VerifyFunctionPdata(
-            kAddrRawMouseWndProcStart, kAddrRawMouseWndProcEnd, "Win32RawMouse::wndProc", true);
-        const bool mouseResumeOk = ru::mem::VerifyBytesEqual(
-            kAddrRawMouseButtonsResume, kSigRawMouseResume, sizeof(kSigRawMouseResume));
-
-        if (kbPdataOk && mousePdataOk && mouseResumeOk) {
+        const ru::hooks::VerifyTargetSpec kTapVerify[] = {
+            {kAddrRawKbWndProcStart,     0u, kAddrRawKbWndProcEnd,    nullptr,            0u,                        "Win32RawKeyboard::wndProc"},
+            {kAddrRawMouseWndProcStart,  0u, kAddrRawMouseWndProcEnd, nullptr,            0u,                        "Win32RawMouse::wndProc"},
+            {kAddrRawMouseButtonsResume, 0u, 0u,                      kSigRawMouseResume, sizeof(kSigRawMouseResume), "Win32RawMouse::wndProc resume"},
+        };
+        if (ru::hooks::VerifyTargetTable(kTapVerify, std::size(kTapVerify))) {
             ru::hooks::HookTransaction tx;
             tx.SetDrainCounter(&g_activeInputCalls, 200);
-            if (tx.AddMidVerified(
-                    g_rawKbKeyUpPauseMidHook,
-                    kAddrRawKbKeyUpPauseSite,
-                    kSigRawKbKeyUpPause,
-                    sizeof(kSigRawKbKeyUpPause),
-                    &OnRawKbKeyUpPauseMid,
-                    "Win32RawKeyboard::wndProc Pause key-up") &&
-                tx.AddMidVerified(
-                    g_rawKbKeyUpMidHook,
-                    kAddrRawKbKeyUpSite,
-                    kSigRawKbKeyUp,
-                    sizeof(kSigRawKbKeyUp),
-                    &OnRawKbKeyUpMid,
-                    "Win32RawKeyboard::wndProc DIK key-up") &&
-                tx.AddMidVerified(
-                    g_rawMouseButtonsMidHook,
-                    kAddrRawMouseButtonsSite,
-                    kSigRawMouseButtons,
-                    sizeof(kSigRawMouseButtons),
-                    &OnRawMouseButtonsMid,
-                    "Win32RawMouse::wndProc button-up")) {
+            const ru::hooks::MidHookSpec kTapHooks[] = {
+                {&g_rawKbKeyUpPauseMidHook, kAddrRawKbKeyUpPauseSite, 0u, 0u, kSigRawKbKeyUpPause, sizeof(kSigRawKbKeyUpPause), &OnRawKbKeyUpPauseMid, "Win32RawKeyboard::wndProc Pause key-up"},
+                {&g_rawKbKeyUpMidHook,      kAddrRawKbKeyUpSite,      0u, 0u, kSigRawKbKeyUp,      sizeof(kSigRawKbKeyUp),      &OnRawKbKeyUpMid,      "Win32RawKeyboard::wndProc DIK key-up"},
+                {&g_rawMouseButtonsMidHook, kAddrRawMouseButtonsSite, 0u, 0u, kSigRawMouseButtons, sizeof(kSigRawMouseButtons), &OnRawMouseButtonsMid, "Win32RawMouse::wndProc button-up"},
+            };
+            if (tx.AddMidTable(kTapHooks, std::size(kTapHooks))) {
                 tx.Commit();
                 ru::log::Debug("RawInputFix: Installed raw keyboard/mouse fast-tap preservation hooks.");
             } else {
-                tx.Rollback();
                 ru::log::Warn("RawInputFix: Failed to install raw keyboard/mouse fast-tap preservation hooks.");
             }
         } else {
@@ -1100,85 +1067,57 @@ void InstallRawInputFix() {
         }
     }
 
-    // Gate XInputPad::isConnected (0x140347B90) to skip redundant XInputGetCapabilities probes
-    // on disconnected slots (until WM_DEVICECHANGE or 2s backoff) and already-connected slots.
-    if (ru::mem::IsMainExecutableRivalsX64()) {
+    // Independent single-site inline hooks: XInputPad::isConnected, XInputPad::read, isXInputDeviceViaWmi.
+    {
         static constexpr uint8_t kSigXInputPadIsConnected[16] = {
             0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
             0xEC, 0x20, 0x33, 0xFF, 0x48, 0x8B, 0xD9, 0x39,
         };
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeInputCalls, 200);
-        if (tx.AddInlineVerified(
-                g_xinputPadIsConnectedHook,
-                kAddrXInputPadIsConnected,
-                kAddrXInputPadIsConnectedEnd,
-                kSigXInputPadIsConnected,
-                sizeof(kSigXInputPadIsConnected),
-                reinterpret_cast<void*>(&Hooked_XInputPadIsConnected),
-                "XInputPad::isConnected",
-                true)) {
-            tx.Commit();
-            ru::log::Debug("RawInputFix: Hooked XInputPad::isConnected at 0x%llX (WM_DEVICECHANGE + 2s disconnected backoff).",
-                          static_cast<unsigned long long>(kAddrXInputPadIsConnected));
-        } else {
-            tx.Rollback();
-            ru::log::Warn("RawInputFix: Failed to hook XInputPad::isConnected at 0x%llX.",
-                          static_cast<unsigned long long>(kAddrXInputPadIsConnected));
-        }
-    }
-
-    // Guard XInputPad::read (0x14034A510) against dt <= 0 before 1.0f / dt so zero-dt calls
-    // never produce NaN and slam stick axes to -32768 / triggers to 0, and gate disconnected probes.
-    if (ru::mem::IsMainExecutableRivalsX64()) {
         static constexpr uint8_t kSigXInputPadRead[16] = {
             0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83,
             0xEC, 0x60, 0x0F, 0x29, 0x7C, 0x24, 0x40, 0x48,
         };
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeInputCalls, 200);
-        if (tx.AddInlineVerified(
-                g_xinputPadReadHook,
-                kAddrXInputPadRead,
-                kAddrXInputPadReadEnd,
-                kSigXInputPadRead,
-                sizeof(kSigXInputPadRead),
-                reinterpret_cast<void*>(&Hooked_XInputPadRead),
-                "XInputPad::read",
-                true)) {
-            tx.Commit();
-            ru::log::Debug("RawInputFix: Hooked XInputPad::read at 0x%llX (zero-dt NaN guard).",
-                          static_cast<unsigned long long>(kAddrXInputPadRead));
-        } else {
-            tx.Rollback();
-            ru::log::Warn("RawInputFix: Failed to hook XInputPad::read at 0x%llX.",
-                          static_cast<unsigned long long>(kAddrXInputPadRead));
+        static constexpr uint8_t kSigIsXInputDeviceViaWmi[16] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x55, 0x56, 0x57,
+            0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+        };
+        const ru::hooks::InlineHookSpec kSingleHooks[] = {
+            {&g_xinputPadIsConnectedHook, kAddrXInputPadIsConnected, kAddrXInputPadIsConnectedEnd, kSigXInputPadIsConnected, sizeof(kSigXInputPadIsConnected), reinterpret_cast<void*>(&Hooked_XInputPadIsConnected), "XInputPad::isConnected"},
+            {&g_xinputPadReadHook,        kAddrXInputPadRead,        kAddrXInputPadReadEnd,        kSigXInputPadRead,        sizeof(kSigXInputPadRead),        reinterpret_cast<void*>(&Hooked_XInputPadRead),        "XInputPad::read"},
+            {&g_isXInputDeviceViaWmiHook, kAddrIsXInputDeviceViaWmi, kAddrIsXInputDeviceViaWmiEnd, kSigIsXInputDeviceViaWmi, sizeof(kSigIsXInputDeviceViaWmi), reinterpret_cast<void*>(&Hooked_IsXInputDeviceViaWmi), "isXInputDeviceViaWmi"},
+        };
+        for (const auto& s : kSingleHooks) {
+            ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeInputCalls, 200);
+            if (tx.AddInlineVerified(*s.slot, s.target, s.expectedEnd, s.sig, s.sigLen, s.detour, s.label, s.exactEnd)) {
+                tx.Commit();
+                ru::log::Debug("RawInputFix: Hooked %s at 0x%llX.", s.label, static_cast<unsigned long long>(s.target));
+            } else {
+                ru::log::Warn("RawInputFix: Failed to hook %s at 0x%llX.", s.label, static_cast<unsigned long long>(s.target));
+            }
         }
     }
 
     // Bypass legacy XGamepad.dll / ControllerManager.dll XboxGIP backend via IAT slots.
-    if (ru::mem::IsMainExecutableRivalsX64()) {
+    {
         HMODULE hXGamepad = GetModuleHandleW(L"XGamepad.dll");
-        uintptr_t pInit = 0;
-        uintptr_t pTerm = 0;
-        uintptr_t pGet  = 0;
-        uintptr_t pRel  = 0;
+        uintptr_t pInit = 0, pTerm = 0, pGet = 0, pRel = 0;
         if (hXGamepad != nullptr &&
             ru::seh::SafeReadPtr(kIatXGamepadInitialize, pInit) && ru::mem::IsPointerInsideModule(hXGamepad, pInit) &&
             ru::seh::SafeReadPtr(kIatXGamepadTerminate, pTerm) && ru::mem::IsPointerInsideModule(hXGamepad, pTerm) &&
             ru::seh::SafeReadPtr(kIatXGamepadGetList, pGet) && ru::mem::IsPointerInsideModule(hXGamepad, pGet) &&
             ru::seh::SafeReadPtr(kIatXGamepadRelease, pRel) && ru::mem::IsPointerInsideModule(hXGamepad, pRel)) {
             g_origXGamepadRelease.store(reinterpret_cast<FnXGamepadRelease>(pRel), std::memory_order_release);
-            void* origRel  = nullptr;
-
+            void* origRel = nullptr;
+            const ru::hooks::VtablePatchSpec kIatPatches[] = {
+                {kIatXGamepadInitialize, 0u, reinterpret_cast<void*>(&Hooked_InitializeXGamepad), nullptr,  "XGamepad::InitializeXGamepad"},
+                {kIatXGamepadTerminate,  0u, reinterpret_cast<void*>(&Hooked_TerminateXGamepad),  nullptr,  "XGamepad::TerminateXGamepad"},
+                {kIatXGamepadGetList,    0u, reinterpret_cast<void*>(&Hooked_GetGamepads),        nullptr,  "XGamepad::GetGamepads"},
+                {kIatXGamepadRelease,    0u, reinterpret_cast<void*>(&Hooked_ReleaseGamepads),    &origRel, "XGamepad::ReleaseGamepads"},
+            };
             ru::hooks::HookTransaction tx;
             tx.SetDrainCounter(&g_activeInputCalls, 200);
-            const bool ok =
-                tx.AddVtablePatch(kIatXGamepadInitialize, reinterpret_cast<void*>(&Hooked_InitializeXGamepad), nullptr, "XGamepad::InitializeXGamepad") &&
-                tx.AddVtablePatch(kIatXGamepadTerminate, reinterpret_cast<void*>(&Hooked_TerminateXGamepad), nullptr, "XGamepad::TerminateXGamepad") &&
-                tx.AddVtablePatch(kIatXGamepadGetList, reinterpret_cast<void*>(&Hooked_GetGamepads), nullptr, "XGamepad::GetGamepads") &&
-                tx.AddVtablePatch(kIatXGamepadRelease, reinterpret_cast<void*>(&Hooked_ReleaseGamepads), &origRel, "XGamepad::ReleaseGamepads");
-            if (ok) {
+            if (tx.AddVtablePatchTable(kIatPatches, std::size(kIatPatches))) {
                 tx.Commit();
                 if (origRel != nullptr) {
                     g_origXGamepadRelease.store(reinterpret_cast<FnXGamepadRelease>(origRel), std::memory_order_release);
@@ -1192,77 +1131,41 @@ void InstallRawInputFix() {
         }
     }
 
-    // Replace synchronous WMI Win32_PNPEntity enumeration in isXInputDeviceViaWmi (0x140347C80)
-    // with an in-process Raw Input HID IG_ check to eliminate the ~1.0-1.5s cold-boot stall.
-    if (ru::mem::IsMainExecutableRivalsX64()) {
-        static constexpr uint8_t kSigIsXInputDeviceViaWmi[16] = {
-            0x48, 0x89, 0x5C, 0x24, 0x08, 0x55, 0x56, 0x57,
-            0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
-        };
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeInputCalls, 200);
-        if (tx.AddInlineVerified(
-                g_isXInputDeviceViaWmiHook,
-                kAddrIsXInputDeviceViaWmi,
-                kAddrIsXInputDeviceViaWmiEnd,
-                kSigIsXInputDeviceViaWmi,
-                sizeof(kSigIsXInputDeviceViaWmi),
-                reinterpret_cast<void*>(&Hooked_IsXInputDeviceViaWmi),
-                "isXInputDeviceViaWmi",
-                true)) {
-            tx.Commit();
-            ru::log::Debug("RawInputFix: Replaced WMI isXInputDeviceViaWmi at 0x%llX with in-process Raw Input HID IG_ check.",
-                           static_cast<unsigned long long>(kAddrIsXInputDeviceViaWmi));
-        } else {
-            tx.Rollback();
-            ru::log::Warn("RawInputFix: Failed to hook isXInputDeviceViaWmi at 0x%llX.",
-                          static_cast<unsigned long long>(kAddrIsXInputDeviceViaWmi));
-        }
-    }
-
     // Overlap XInputGetCapabilities + DirectInput8Create/EnumDevices with GameRenderer::init
     // while keeping Win32RawKeyboard/Win32RawMouse WndProc subclassing synchronous on Thread 1.
     // Results are joined and committed at the top of InputManager::createDevices (0x14028B220).
-    if (ru::mem::IsMainExecutableRivalsX64()) {
-        static constexpr uint8_t kSigW32IdmXInputProbe[10] = {
-            0x4C, 0x8D, 0x46, 0x20, 0x41, 0x8B, 0xD4, 0x41, 0x8B, 0xCD,
-        };
-        static constexpr uint8_t kSigW32IdmXInputSkip[8] = {
-            0x48, 0x8B, 0x4D, 0x18, 0x48, 0x3B, 0x4D, 0x20,
-        };
-        static constexpr uint8_t kSigW32IdmDirectInput[9] = {
-            0x4C, 0x89, 0x74, 0x24, 0x20, 0x4C, 0x8D, 0x4D, 0x08,
-        };
-        static constexpr uint8_t kSigW32IdmDirectInputSkip[12] = {
-            0x48, 0x8B, 0x05, 0x51, 0x33, 0x70, 0x01, 0x48, 0x85, 0xC0, 0x75, 0x1A,
-        };
+    {
+        static constexpr uint8_t kSigW32IdmXInputProbe[10]    = { 0x4C, 0x8D, 0x46, 0x20, 0x41, 0x8B, 0xD4, 0x41, 0x8B, 0xCD };
+        static constexpr uint8_t kSigW32IdmXInputSkip[8]      = { 0x48, 0x8B, 0x4D, 0x18, 0x48, 0x3B, 0x4D, 0x20 };
+        static constexpr uint8_t kSigW32IdmDirectInput[9]     = { 0x4C, 0x89, 0x74, 0x24, 0x20, 0x4C, 0x8D, 0x4D, 0x08 };
+        static constexpr uint8_t kSigW32IdmDirectInputSkip[12] = { 0x48, 0x8B, 0x05, 0x51, 0x33, 0x70, 0x01, 0x48, 0x85, 0xC0, 0x75, 0x1A };
         static constexpr uint8_t kSigInputMgrCreateDevices[18] = {
             0x40, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x30,
             0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF,
         };
-        if (ru::hooks::VerifyFunctionPdata(kAddrW32IdmCtorBegin, kAddrW32IdmCtorEnd, "Win32InputDeviceManager::ctor", true) &&
-            ru::hooks::VerifyFunctionPdata(kAddrW32IdmEnumDiCallback, kAddrW32IdmEnumDiCallbackEnd, "Win32InputDeviceManager::enumDirectInputDevicesCallback", true) &&
-            ru::hooks::VerifyPrologueBytes(kAddrW32IdmXInputProbeSkip, kSigW32IdmXInputSkip, sizeof(kSigW32IdmXInputSkip), "W32Idm::xinputSkip") &&
-            ru::hooks::VerifyPrologueBytes(kAddrW32IdmDirectInputSkip, kSigW32IdmDirectInputSkip, sizeof(kSigW32IdmDirectInputSkip), "W32Idm::diSkip")) {
+        const ru::hooks::VerifyTargetSpec kAsyncVerify[] = {
+            {kAddrW32IdmCtorBegin,        0u, kAddrW32IdmCtorEnd,           nullptr,                  0u,                               "Win32InputDeviceManager::ctor"},
+            {kAddrW32IdmEnumDiCallback,   0u, kAddrW32IdmEnumDiCallbackEnd, nullptr,                  0u,                               "Win32InputDeviceManager::enumDirectInputDevicesCallback"},
+            {kAddrW32IdmXInputProbeSkip,  0u, 0u,                           kSigW32IdmXInputSkip,     sizeof(kSigW32IdmXInputSkip),     "W32Idm::xinputSkip"},
+            {kAddrW32IdmDirectInputSkip,  0u, 0u,                           kSigW32IdmDirectInputSkip, sizeof(kSigW32IdmDirectInputSkip), "W32Idm::diSkip"},
+        };
+        if (ru::hooks::VerifyTargetTable(kAsyncVerify, std::size(kAsyncVerify))) {
             ru::hooks::HookTransaction tx;
             tx.SetDrainCounter(&g_activeInputCalls, 200);
+            const ru::hooks::MidHookSpec kAsyncMidHooks[] = {
+                {&g_w32IdmXInputProbeMidHook, kAddrW32IdmXInputProbeMid, 0u, 0u, kSigW32IdmXInputProbe, sizeof(kSigW32IdmXInputProbe), &OnW32IdmXInputProbeMid, "W32Idm::xinputProbeAsync"},
+                {&g_w32IdmDirectInputMidHook, kAddrW32IdmDirectInputMid, 0u, 0u, kSigW32IdmDirectInput, sizeof(kSigW32IdmDirectInput), &OnW32IdmDirectInputMid, "W32Idm::directInputAsync"},
+            };
             const bool ok =
-                tx.AddMidVerified(g_w32IdmXInputProbeMidHook, kAddrW32IdmXInputProbeMid, kSigW32IdmXInputProbe, sizeof(kSigW32IdmXInputProbe), &OnW32IdmXInputProbeMid, "W32Idm::xinputProbeAsync") &&
-                tx.AddMidVerified(g_w32IdmDirectInputMidHook, kAddrW32IdmDirectInputMid, kSigW32IdmDirectInput, sizeof(kSigW32IdmDirectInput), &OnW32IdmDirectInputMid, "W32Idm::directInputAsync") &&
+                tx.AddMidTable(kAsyncMidHooks, std::size(kAsyncMidHooks)) &&
                 tx.AddInlineVerified(
-                    g_inputMgrCreateDevicesHook,
-                    kAddrInputMgrCreateDevices,
-                    kAddrInputMgrCreateDevicesEnd,
-                    kSigInputMgrCreateDevices,
-                    sizeof(kSigInputMgrCreateDevices),
-                    reinterpret_cast<void*>(&Hooked_InputManagerCreateDevices),
-                    "InputManager::createDevices",
-                    true);
+                    g_inputMgrCreateDevicesHook, kAddrInputMgrCreateDevices, kAddrInputMgrCreateDevicesEnd,
+                    kSigInputMgrCreateDevices, sizeof(kSigInputMgrCreateDevices),
+                    reinterpret_cast<void*>(&Hooked_InputManagerCreateDevices), "InputManager::createDevices", true);
             if (ok) {
                 tx.Commit();
                 ru::log::Debug("RawInputFix: Armed split-phase async XInput/DirectInput enumeration (join at InputManager::createDevices).");
             } else {
-                tx.Rollback();
                 ru::log::Warn("RawInputFix: Failed to arm split-phase async input enumeration; rolled back.");
             }
         } else {

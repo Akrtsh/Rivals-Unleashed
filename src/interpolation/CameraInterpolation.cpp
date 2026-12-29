@@ -16,9 +16,6 @@
 #include "interpolation/InterpCommon.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <atomic>
 #include <cmath>

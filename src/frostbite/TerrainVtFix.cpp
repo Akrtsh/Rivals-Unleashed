@@ -14,10 +14,6 @@
 
 #include <windows.h>
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -445,60 +441,23 @@ void InstallTerrainVtFix() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeTerrainCalls, 200);
 
-    const bool okRetire1 =
-        ru::hooks::VerifyFunctionPdata(kAddrRetire1FuncStart, kAddrRetire1FuncEnd, "TerrainVtFix::Retire1", true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrTerrainVtRetire1Insn, kExpectedRetire1Bytes, sizeof(kExpectedRetire1Bytes), "TerrainVtFix::Retire1") &&
-        tx.AddMid(g_terrainVtRetire1Hook, kAddrTerrainVtRetire1Hook, &OnTerrainVtRetire1, "TerrainVtFix::Retire1");
+    const ru::hooks::VerifyTargetSpec kRetireVerify[] = {
+        {kAddrTerrainVtRetire1Insn, kAddrRetire1FuncStart, kAddrRetire1FuncEnd, kExpectedRetire1Bytes, sizeof(kExpectedRetire1Bytes), "TerrainVtFix::Retire1"},
+        {kAddrTerrainVtRetire2Insn, kAddrRetire2FuncStart, kAddrRetire2FuncEnd, kExpectedRetire2Bytes, sizeof(kExpectedRetire2Bytes), "TerrainVtFix::Retire2"},
+    };
+    const ru::hooks::MidHookSpec kTerrainCoreHooks[] = {
+        {&g_terrainStreamingRetireHook, kAddrStreamingRetireHook,    kAddrStreamingRetireChunkStart, kAddrStreamingRetireChunkEnd, kExpectedStreamingRetireBytes,   sizeof(kExpectedStreamingRetireBytes),   &OnTerrainStreamingRetire,      "TerrainStreamingTree::update"},
+        {&g_visualTerrainApplyHook,     kAddrVisualTerrainApplyCopy, kAddrApplySettingsStart,        kAddrApplySettingsEnd,        kExpectedApplyCopyBytes,         sizeof(kExpectedApplyCopyBytes),         &OnVisualTerrainApplySettings,  "VisualTerrain::applySettings"},
+        {&g_terrainIndirInitHook,       kAddrIndirInitEpilogue,      kAddrIndirInitStart,            kAddrIndirInitEnd,            kExpectedIndirInitEpilogueBytes, sizeof(kExpectedIndirInitEpilogueBytes), &OnTerrainIndirInitComplete,    "TerrainIndirectionTexture::init"},
+        {&g_terrainIndirOriginCmpHook,  kAddrIndirJobOriginCmp,      kAddrIndirJobChunkStart,        kAddrIndirJobChunkEnd,        kExpectedIndirOriginCmpBytes,    sizeof(kExpectedIndirOriginCmpBytes),    &OnTerrainIndirJobCompareOrigin, "TerrainVtIndir::updateJob"},
+    };
+    const bool okCore =
+        ru::hooks::VerifyTargetTable(kRetireVerify, std::size(kRetireVerify)) &&
+        tx.AddMid(g_terrainVtRetire1Hook, kAddrTerrainVtRetire1Hook, &OnTerrainVtRetire1, "TerrainVtFix::Retire1") &&
+        tx.AddMid(g_terrainVtRetire2Hook, kAddrTerrainVtRetire2Hook, &OnTerrainVtRetire2, "TerrainVtFix::Retire2") &&
+        tx.AddMidTable(kTerrainCoreHooks, std::size(kTerrainCoreHooks));
 
-    const bool okRetire2 = okRetire1 &&
-        ru::hooks::VerifyFunctionPdata(kAddrRetire2FuncStart, kAddrRetire2FuncEnd, "TerrainVtFix::Retire2", true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrTerrainVtRetire2Insn, kExpectedRetire2Bytes, sizeof(kExpectedRetire2Bytes), "TerrainVtFix::Retire2") &&
-        tx.AddMid(g_terrainVtRetire2Hook, kAddrTerrainVtRetire2Hook, &OnTerrainVtRetire2, "TerrainVtFix::Retire2");
-
-    const bool okStreamRetire = okRetire2 &&
-        ru::hooks::VerifyFunctionPdata(
-            kAddrStreamingRetireChunkStart, kAddrStreamingRetireChunkEnd, "TerrainStreamingTree::update", true) &&
-        tx.AddMidVerified(
-            g_terrainStreamingRetireHook,
-            kAddrStreamingRetireHook,
-            kExpectedStreamingRetireBytes,
-            sizeof(kExpectedStreamingRetireBytes),
-            &OnTerrainStreamingRetire,
-            "TerrainStreamingTree::update");
-
-    const bool okApply = okStreamRetire &&
-        ru::hooks::VerifyFunctionPdata(kAddrApplySettingsStart, kAddrApplySettingsEnd, "VisualTerrain::applySettings", true) &&
-        tx.AddMidVerified(
-            g_visualTerrainApplyHook,
-            kAddrVisualTerrainApplyCopy,
-            kExpectedApplyCopyBytes,
-            sizeof(kExpectedApplyCopyBytes),
-            &OnVisualTerrainApplySettings,
-            "VisualTerrain::applySettings");
-
-    const bool okIndirInit = okApply &&
-        ru::hooks::VerifyFunctionPdata(kAddrIndirInitStart, kAddrIndirInitEnd, "TerrainIndirectionTexture::init", true) &&
-        tx.AddMidVerified(
-            g_terrainIndirInitHook,
-            kAddrIndirInitEpilogue,
-            kExpectedIndirInitEpilogueBytes,
-            sizeof(kExpectedIndirInitEpilogueBytes),
-            &OnTerrainIndirInitComplete,
-            "TerrainIndirectionTexture::init");
-
-    const bool okIndirCmp = okIndirInit &&
-        ru::hooks::VerifyFunctionPdata(kAddrIndirJobChunkStart, kAddrIndirJobChunkEnd, "TerrainVtIndir::updateJob", true) &&
-        tx.AddMidVerified(
-            g_terrainIndirOriginCmpHook,
-            kAddrIndirJobOriginCmp,
-            kExpectedIndirOriginCmpBytes,
-            sizeof(kExpectedIndirOriginCmpBytes),
-            &OnTerrainIndirJobCompareOrigin,
-            "TerrainVtIndir::updateJob");
-
-    if (okIndirCmp) {
+    if (okCore) {
         tx.Commit();
     } else {
         tx.Rollback();
@@ -507,30 +466,16 @@ void InstallTerrainVtFix() {
 
     // Install independent high-FPS render pacing fixes (VisualTerrain velocity EMA and extrapolation).
     bool okVtVel = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrVisualTerrainVelEmaSite, kAddrVisualTerrainUpdStart, kAddrVisualTerrainUpdEnd, "VisualTerrain::update(velEma)", true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrVisualTerrainExtrapSite, kAddrVisualTerrainUpdStart, kAddrVisualTerrainUpdEnd, "VisualTerrain::update(extrapDiv)", true)) {
+    {
         ru::hooks::HookTransaction txVel;
         txVel.SetDrainCounter(&g_activeTerrainCalls, 200);
-        if (txVel.AddMidVerified(
-                g_visualTerrainVelEmaHook,
-                kAddrVisualTerrainVelEmaSite,
-                kExpectedVtVelEmaBytes,
-                sizeof(kExpectedVtVelEmaBytes),
-                &OnVisualTerrainVelEmaMid,
-                "VisualTerrain::update(velEma)") &&
-            txVel.AddMidVerified(
-                g_visualTerrainExtrapHook,
-                kAddrVisualTerrainExtrapSite,
-                kExpectedVtExtrapDivBytes,
-                sizeof(kExpectedVtExtrapDivBytes),
-                &OnVisualTerrainExtrapDivMid,
-                "VisualTerrain::update(extrapDiv)")) {
+        const ru::hooks::MidHookSpec kVelHooks[] = {
+            {&g_visualTerrainVelEmaHook, kAddrVisualTerrainVelEmaSite, kAddrVisualTerrainUpdStart, kAddrVisualTerrainUpdEnd, kExpectedVtVelEmaBytes,    sizeof(kExpectedVtVelEmaBytes),    &OnVisualTerrainVelEmaMid,    "VisualTerrain::update(velEma)"},
+            {&g_visualTerrainExtrapHook, kAddrVisualTerrainExtrapSite, kAddrVisualTerrainUpdStart, kAddrVisualTerrainUpdEnd, kExpectedVtExtrapDivBytes, sizeof(kExpectedVtExtrapDivBytes), &OnVisualTerrainExtrapDivMid, "VisualTerrain::update(extrapDiv)"},
+        };
+        if (txVel.AddMidTable(kVelHooks, std::size(kVelHooks))) {
             txVel.Commit();
             okVtVel = true;
-        } else {
-            txVel.Rollback();
         }
     }
 
@@ -544,30 +489,16 @@ void InstallTerrainVtFix() {
         0x48, 0x8B, 0xCB,                               // mov rcx, rbx
         0xE8, 0x4D, 0x83, 0xFF, 0xFF,                   // call 0x140615A40
     };
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrTerrainCommitEntryMid, kAddrStreamingRetireChunkStart, kAddrStreamingRetireChunkEnd, "TerrainStreamingTree::updateInternal(entry)", true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrTerrainCommitGateMid, kAddrStreamingRetireChunkStart, kAddrStreamingRetireChunkEnd, "TerrainStreamingTree::updateInternal(commitGate)", true)) {
+    {
         ru::hooks::HookTransaction txCommit;
         txCommit.SetDrainCounter(&g_activeTerrainCalls, 200);
-        if (txCommit.AddMidVerified(
-                g_terrainCommitEntryHook,
-                kAddrTerrainCommitEntryMid,
-                kExpectedTerrainCommitEntryBytes,
-                sizeof(kExpectedTerrainCommitEntryBytes),
-                &OnTerrainCommitEntryMid,
-                "TerrainStreamingTree::updateInternal(entry)") &&
-            txCommit.AddMidVerified(
-                g_terrainCommitGateHook,
-                kAddrTerrainCommitGateMid,
-                kExpectedTerrainCommitGateBytes,
-                sizeof(kExpectedTerrainCommitGateBytes),
-                &OnTerrainCommitGateMid,
-                "TerrainStreamingTree::updateInternal(commitGate)")) {
+        const ru::hooks::MidHookSpec kCommitHooks[] = {
+            {&g_terrainCommitEntryHook, kAddrTerrainCommitEntryMid, kAddrStreamingRetireChunkStart, kAddrStreamingRetireChunkEnd, kExpectedTerrainCommitEntryBytes, sizeof(kExpectedTerrainCommitEntryBytes), &OnTerrainCommitEntryMid, "TerrainStreamingTree::updateInternal(entry)"},
+            {&g_terrainCommitGateHook,  kAddrTerrainCommitGateMid,  kAddrStreamingRetireChunkStart, kAddrStreamingRetireChunkEnd, kExpectedTerrainCommitGateBytes,  sizeof(kExpectedTerrainCommitGateBytes),  &OnTerrainCommitGateMid,  "TerrainStreamingTree::updateInternal(commitGate)"},
+        };
+        if (txCommit.AddMidTable(kCommitHooks, std::size(kCommitHooks))) {
             txCommit.Commit();
             okTerrainCommit = true;
-        } else {
-            txCommit.Rollback();
         }
     }
 

@@ -860,38 +860,19 @@ void RestoreWorldAudioImpl() noexcept {
 } // namespace
 
 bool VerifyTargets() noexcept {
-    struct VerifyTargetSpec {
-        uintptr_t      addr;
-        uintptr_t      pdataEnd;
-        const uint8_t* sig;
-        size_t         sigLen;
+    static constexpr ru::hooks::VerifyTargetSpec kVerifyTargets[] = {
+        {kAddrMixManagerSetPaused,     0, kAddrMixManagerSetPausedEnd,     kSigMixManagerSetPaused,     sizeof(kSigMixManagerSetPaused),     "MixManager::setPaused"},
+        {kAddrMutexLock,               0, 0,                               kSigMutexLock,               sizeof(kSigMutexLock),               "Mutex::lock"},
+        {kAddrMutexUnlock,             0, 0,                               kSigMutexUnlock,             sizeof(kSigMutexUnlock),             "Mutex::unlock"},
+        {kAddrUpdateGraphVoices,       0, kAddrUpdateGraphVoicesEnd,       kSigUpdateGraphVoices,       sizeof(kSigUpdateGraphVoices),       "SoundGraphVoiceUpdater::update"},
+        {kAddrAudioCoreAllocCmd,       0, kAddrAudioCoreAllocCmdEnd,       kSigAudioCoreAllocCmd,       sizeof(kSigAudioCoreAllocCmd),       "AudioCore::allocCmd"},
+        {kAddrAudioVoiceSetPauseState, 0, kAddrAudioVoiceSetPauseStateEnd, kSigAudioVoiceSetPauseState, sizeof(kSigAudioVoiceSetPauseState), "AudioCore::Voice::setPauseState"},
+        {kAddrCallbackNodeCtor,        0, 0,                               kSigCallbackNodeCtor,        sizeof(kSigCallbackNodeCtor),        "CallbackNode::ctor"},
+        {kAddrCallbackArrayAddNode,    0, kAddrCallbackArrayAddNodeEnd,    kSigCallbackArrayAddNode,    sizeof(kSigCallbackArrayAddNode),    "CallbackListArray::addNode"},
+        {kAddrAudioCoreActivateCb,     0, 0,                               kSigAudioCoreActivateCb,     sizeof(kSigAudioCoreActivateCb),     "AudioCore::activateCallback"},
+        {kAddrAudioCoreDeactivateCb,   0, kAddrAudioCoreDeactivateCbEnd,   kSigAudioCoreDeactivateCb,   sizeof(kSigAudioCoreDeactivateCb),   "AudioCore::deactivateCallback"},
     };
-    static constexpr VerifyTargetSpec kVerifyTargets[] = {
-        { kAddrMixManagerSetPaused,     kAddrMixManagerSetPausedEnd,     kSigMixManagerSetPaused,     sizeof(kSigMixManagerSetPaused) },
-        { kAddrMutexLock,               0,                               kSigMutexLock,               sizeof(kSigMutexLock) },
-        { kAddrMutexUnlock,             0,                               kSigMutexUnlock,             sizeof(kSigMutexUnlock) },
-        { kAddrUpdateGraphVoices,       kAddrUpdateGraphVoicesEnd,       kSigUpdateGraphVoices,       sizeof(kSigUpdateGraphVoices) },
-        { kAddrAudioCoreAllocCmd,       kAddrAudioCoreAllocCmdEnd,       kSigAudioCoreAllocCmd,       sizeof(kSigAudioCoreAllocCmd) },
-        { kAddrAudioVoiceSetPauseState, kAddrAudioVoiceSetPauseStateEnd, kSigAudioVoiceSetPauseState, sizeof(kSigAudioVoiceSetPauseState) },
-        { kAddrCallbackNodeCtor,        0,                               kSigCallbackNodeCtor,        sizeof(kSigCallbackNodeCtor) },
-        { kAddrCallbackArrayAddNode,    kAddrCallbackArrayAddNodeEnd,    kSigCallbackArrayAddNode,    sizeof(kSigCallbackArrayAddNode) },
-        { kAddrAudioCoreActivateCb,     0,                               kSigAudioCoreActivateCb,     sizeof(kSigAudioCoreActivateCb) },
-        { kAddrAudioCoreDeactivateCb,   kAddrAudioCoreDeactivateCbEnd,   kSigAudioCoreDeactivateCb,   sizeof(kSigAudioCoreDeactivateCb) },
-    };
-
-    for (const auto& t : kVerifyTargets) {
-        if (t.pdataEnd != 0 && !ru::hooks::VerifyFunctionPdata(t.addr, t.pdataEnd, "SinglePlayerPauseAudio", true)) {
-            log::Warn("SinglePlayerPauseAudio: .pdata RUNTIME_FUNCTION bounds mismatch; aborting install.");
-            return false;
-        }
-    }
-    for (const auto& t : kVerifyTargets) {
-        if (t.sig != nullptr && !ru::mem::VerifyBytesEqual(t.addr, t.sig, t.sigLen)) {
-            log::Warn("SinglePlayerPauseAudio: Function prologue byte signature mismatch; aborting install.");
-            return false;
-        }
-    }
-    return true;
+    return ru::hooks::VerifyTargetTable(kVerifyTargets, std::size(kVerifyTargets));
 }
 
 bool AddHooks(ru::hooks::HookTransaction& tx) noexcept {

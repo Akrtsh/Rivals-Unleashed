@@ -24,9 +24,6 @@
 #include "frostbite/Types.h"
 #include "interpolation/InterpCommon.h"
 #include "interpolation/VehicleInterpolation.h"
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 namespace ru::interp {
 
@@ -144,7 +141,6 @@ struct WheelSteerState {
 SRWLOCK         g_wheelSteerLock  = SRWLOCK_INIT;
 WheelSteerState g_wheelSteerTable[16]{};
 uint32_t        g_wheelSteerEpoch = 0u;
-
 
 void OnWheelSteerSmoothMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);

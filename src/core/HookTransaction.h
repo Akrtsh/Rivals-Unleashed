@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 
 namespace ru::hooks {
 
@@ -80,6 +81,27 @@ bool InstallMidHook(
     safetyhook::MidHookFn detour,
     const char* label,
     bool hotWorker = false) noexcept;
+
+struct VerifyTargetSpec {
+    uintptr_t      addr = 0;
+    uintptr_t      funcBegin = 0; // 0 = use addr as funcBegin when funcEnd != 0
+    uintptr_t      funcEnd = 0;   // 0 = skip .pdata check (leaf function or byte-only site)
+    const uint8_t* sig = nullptr;
+    size_t         sigLen = 0;
+    const char*    label = nullptr;
+    bool           exactEnd = true;
+    bool           allowChainedJmp = false;
+};
+
+bool VerifyTargetTable(const VerifyTargetSpec* specs, size_t count) noexcept;
+
+struct BytePatchSpec {
+    uintptr_t   addr = 0;
+    const void* expected = nullptr;
+    const void* replacement = nullptr;
+    size_t      size = 0;
+    const char* label = nullptr;
+};
 
 struct InlineHookSpec {
     ru::NoDestruct<SafetyHookInline>* slot = nullptr;
@@ -263,6 +285,7 @@ public:
     bool AddInlineTable(const InlineHookSpec* specs, size_t count) noexcept;
     bool AddMidTable(const MidHookSpec* specs, size_t count) noexcept;
     bool AddVtablePatchTable(const VtablePatchSpec* specs, size_t count) noexcept;
+    bool AddBytePatchTable(const BytePatchSpec* specs, size_t count) noexcept;
 
     bool AddVtablePatch(
         uintptr_t slotAddr,

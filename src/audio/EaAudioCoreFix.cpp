@@ -9,10 +9,6 @@
 
 #include <windows.h>
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -153,7 +149,6 @@ constexpr uint8_t   kSigFftGrow[14] = {
     0x8B, 0x53, 0x58, 0x4C, 0x8B, 0xF0, 0x85, 0xD2,
     0x7E, 0x1F, 0x44, 0x8B, 0x83, 0xA0,
 };
-
 
 ru::NoDestruct<SafetyHookMid> g_eaLayer3NullHook{};
 ru::NoDestruct<SafetyHookMid> g_pfn0NullHook{};

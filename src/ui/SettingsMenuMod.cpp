@@ -16,9 +16,6 @@
 #include "frostbite/Types.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
 #include <array>
@@ -463,7 +460,6 @@ std::atomic<bool> g_aoPromotedToProfile{false};
 std::atomic<bool> g_shadowPromotedToProfile{false};
 std::atomic<bool> g_reflectionPromotedToProfile{false};
 
-
 constexpr UpscalerPreset kUpscalerPresetUiOrder[5] = {
     UpscalerPreset::UltraPerformance, // 0
     UpscalerPreset::Performance,      // 1
@@ -563,7 +559,6 @@ void RebuildAaChoicesLocked(AntiAliasingMode currentAa) noexcept {
     g_stagedDisplay.aaIndex = resolvedAaIdx;
     g_stagedDisplay.antiAliasing = g_aaChoices[static_cast<size_t>(resolvedAaIdx)].mode;
 }
-
 
 void RebuildDisplayChoiceTablesLocked(int currentMaxFps, AntiAliasingMode currentAa, double primaryHz) noexcept {
     const double safeHz = (primaryHz >= 24.0 && primaryHz <= 1000.0) ? primaryHz : 60.0;
@@ -698,7 +693,6 @@ bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& o
     }
     return false;
 }
-
 
 const void* ResolveProfileEnumAssetByLabelSid(const char* sid) noexcept {
     if (!sid) {
@@ -1391,7 +1385,6 @@ void RefreshAllDisplayCustomWidgets() noexcept {
     SyncDisplayConditionalRowsVisibilitySeh();
 }
 
-
 bool TryReadSelectedResolutionDimensionsSeh(uint32_t& outW, uint32_t& outH) noexcept {
     outW = 0u;
     outH = 0u;
@@ -1806,7 +1799,6 @@ void __fastcall Hooked_LocMgrGetStringVt17(void* self, const char* sid, char* ou
     }
     g_locMgrVt17Hook->call<void>(self, sid, outBuf, bufSize);
 }
-
 
 template <typename EnumT>
 void SyncTierBeforeSave(
@@ -2582,7 +2574,6 @@ void* FindRenderProfileOptionDataSeh(const char* uniqueId) noexcept {
     return FindProfileOptionDataSeh(1, uniqueId); // 1 = GstRender
 }
 
-
 void RegisterEnumSelectorBinding(const void* listIfaceData, const void* optionAsset) noexcept {
     if (!listIfaceData || !optionAsset) {
         return;
@@ -2603,7 +2594,6 @@ void RegisterEnumSelectorBinding(const void* listIfaceData, const void* optionAs
         g_enumSelectorBindings[kMaxEnumSelectorBindings - 1] = {listIfaceData, optionAsset};
     }
 }
-
 
 void SyncStagedStateFromLiveConfig() noexcept {
     const Config cfg = Config::Get();
@@ -2634,7 +2624,6 @@ void SyncStagedStateFromLiveConfig() noexcept {
             ScalePercentToNormalized(displayedScale));
     }
 }
-
 
 void SyncAmbientOcclusionProfileFromConfig() noexcept {
     if (g_aoPromotedToProfile.load(std::memory_order_acquire)) {
@@ -2668,7 +2657,6 @@ void SyncAmbientOcclusionProfileFromConfig() noexcept {
     }
 }
 
-
 void SyncShadowQualityProfileFromConfig() noexcept {
     SyncUnleashedTierProfile<LightingQualityMode>(
         g_shadowPromotedToProfile, "ShadowQuality",
@@ -2680,7 +2668,6 @@ void SyncReflectionQualityProfileFromConfig() noexcept {
         g_reflectionPromotedToProfile, "ReflectionQuality",
         &Config::reflectionQuality, ReflectionQualityMode::Unleashed, ReflectionQualityMode::Default);
 }
-
 
 void SyncDisplayConditionalRowsVisibilitySeh() noexcept {
     bool wantUpscaler = false;

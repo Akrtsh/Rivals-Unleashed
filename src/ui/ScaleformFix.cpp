@@ -12,10 +12,6 @@
 
 #include <windows.h>
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -803,7 +799,6 @@ void __fastcall Hooked_UiUploadRingBuffers(uintptr_t backend, uint32_t frameIdx)
     g_uiRingLastFrameIdx = frameIdx;
     (void)ru::seh::WriteFieldSafeNoProtect<uint8_t>(backend + 0xC638ULL, 0u);
 }
-
 
 // slot height and fall back to dynamic per-frame tessellation or thrash the single atlas texture.
 constexpr uintptr_t kAddrScaleformInitLoaderStates    = 0x140660410ULL;

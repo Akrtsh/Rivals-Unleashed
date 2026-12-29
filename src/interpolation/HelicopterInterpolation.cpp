@@ -15,9 +15,6 @@
 #include "interpolation/InterpCommon.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
 #include <atomic>
@@ -1264,43 +1261,30 @@ bool VerifyBinaryTargets() {
         return false;
     }
 
-    if (!ru::hooks::VerifyFunctionPdata(kFnCompSetTransformImpl, kFnCompSetTransformImplEnd, "HelicopterInterpolation", true) ||
-        !ru::hooks::VerifyFunctionPdata(kFnPropNotify, kFnPropNotifyEnd, "HelicopterInterpolation", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrProjDtor, kAddrProjDtorEnd, "HelicopterInterpolation", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrProjOnInit, kAddrProjOnInitEnd, "HelicopterInterpolation", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrProjOnDeinit, kAddrProjOnDeinitEnd, "HelicopterInterpolation", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrProjPostPhysics, kAddrProjPostPhysicsEnd, "HelicopterInterpolation", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrProjOnFrameInterp, kAddrProjOnFrameInterpEnd, "HelicopterInterpolation", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrHeliDtor, kAddrHeliDtorEnd, "HelicopterInterpolation", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrHeliOnInit, kAddrHeliOnInitEnd, "HelicopterInterpolation", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrHeliOnDeinit, kAddrHeliOnDeinitEnd, "HelicopterInterpolation", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrHeliUpdate, kAddrHeliUpdateEnd, "HelicopterInterpolation", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrHeliRepApplyState, kAddrHeliRepApplyStateEnd, "HelicopterInterpolation", true)) {
-        ru::log::Warn("HelicopterInterpolation: .pdata RUNTIME_FUNCTION bounds mismatch; skipping.");
-        return false;
-    }
-
-    if (!ru::mem::VerifyBytesEqual(kFnSpatialGetTransform, kSigSpatialGetTransform, sizeof(kSigSpatialGetTransform)) ||
-        !ru::mem::VerifyBytesEqual(kFnCompSetTransformImpl, kSigCompSetTransformImpl, sizeof(kSigCompSetTransformImpl)) ||
-        !ru::mem::VerifyBytesEqual(kFnPropNotify, kSigPropNotify, sizeof(kSigPropNotify)) ||
-        !ru::mem::VerifyBytesEqual(kAddrProjDtor, kSigProjDtor, sizeof(kSigProjDtor)) ||
-        !ru::mem::VerifyBytesEqual(kAddrProjSubDtor60, kSigProjSubDtor60, sizeof(kSigProjSubDtor60)) ||
-        !ru::mem::VerifyBytesEqual(kAddrProjSubDtor68, kSigProjSubDtor68, sizeof(kSigProjSubDtor68)) ||
-        !ru::mem::VerifyBytesEqual(kAddrProjSubDtorC0, kSigProjSubDtorC0, sizeof(kSigProjSubDtorC0)) ||
-        !ru::mem::VerifyBytesEqual(kAddrProjSubDtorD8, kSigProjSubDtorD8, sizeof(kSigProjSubDtorD8)) ||
-        !ru::mem::VerifyBytesEqual(kAddrProjOnInit, kSigProjOnInit, sizeof(kSigProjOnInit)) ||
-        !ru::mem::VerifyBytesEqual(kAddrProjOnDeinit, kSigProjOnDeinit, sizeof(kSigProjOnDeinit)) ||
-        !ru::mem::VerifyBytesEqual(kAddrProjPrePhysics, kSigProjPrePhysics, sizeof(kSigProjPrePhysics)) ||
-        !ru::mem::VerifyBytesEqual(kAddrProjPostPhysics, kSigProjPostPhysics, sizeof(kSigProjPostPhysics)) ||
-        !ru::mem::VerifyBytesEqual(kAddrProjOnFrameInterp, kSigProjOnFrameInterp, sizeof(kSigProjOnFrameInterp)) ||
-        !ru::mem::VerifyBytesEqual(kAddrHeliDtor, kSigHeliDtor, sizeof(kSigHeliDtor)) ||
-        !ru::mem::VerifyBytesEqual(kAddrHeliSubDtor30, kSigHeliSubDtor30, sizeof(kSigHeliSubDtor30)) ||
-        !ru::mem::VerifyBytesEqual(kAddrHeliSubDtor48, kSigHeliSubDtor48, sizeof(kSigHeliSubDtor48)) ||
-        !ru::mem::VerifyBytesEqual(kAddrHeliOnInit, kSigHeliOnInit, sizeof(kSigHeliOnInit)) ||
-        !ru::mem::VerifyBytesEqual(kAddrHeliOnDeinit, kSigHeliOnDeinit, sizeof(kSigHeliOnDeinit)) ||
-        !ru::mem::VerifyBytesEqual(kAddrHeliUpdate, kSigHeliUpdate, sizeof(kSigHeliUpdate)) ||
-        !ru::mem::VerifyBytesEqual(kAddrHeliRepApplyState, kSigHeliRepApplyState, sizeof(kSigHeliRepApplyState))) {
-        ru::log::Warn("HelicopterInterpolation: function prologue byte signature mismatch; skipping.");
+    const ru::hooks::VerifyTargetSpec kVerifyTargets[] = {
+        {kFnSpatialGetTransform, 0u, 0u,                         kSigSpatialGetTransform, sizeof(kSigSpatialGetTransform), "HelicopterInterpolation"},
+        {kFnCompSetTransformImpl, 0u, kFnCompSetTransformImplEnd, kSigCompSetTransformImpl, sizeof(kSigCompSetTransformImpl), "HelicopterInterpolation"},
+        {kFnPropNotify,          0u, kFnPropNotifyEnd,           kSigPropNotify,          sizeof(kSigPropNotify),          "HelicopterInterpolation"},
+        {kAddrProjDtor,          0u, kAddrProjDtorEnd,           kSigProjDtor,            sizeof(kSigProjDtor),            "HelicopterInterpolation"},
+        {kAddrProjSubDtor60,     0u, 0u,                         kSigProjSubDtor60,       sizeof(kSigProjSubDtor60),       "HelicopterInterpolation"},
+        {kAddrProjSubDtor68,     0u, 0u,                         kSigProjSubDtor68,       sizeof(kSigProjSubDtor68),       "HelicopterInterpolation"},
+        {kAddrProjSubDtorC0,     0u, 0u,                         kSigProjSubDtorC0,       sizeof(kSigProjSubDtorC0),       "HelicopterInterpolation"},
+        {kAddrProjSubDtorD8,     0u, 0u,                         kSigProjSubDtorD8,       sizeof(kSigProjSubDtorD8),       "HelicopterInterpolation"},
+        {kAddrProjOnInit,        0u, kAddrProjOnInitEnd,         kSigProjOnInit,          sizeof(kSigProjOnInit),          "HelicopterInterpolation"},
+        {kAddrProjOnDeinit,      0u, kAddrProjOnDeinitEnd,       kSigProjOnDeinit,        sizeof(kSigProjOnDeinit),        "HelicopterInterpolation"},
+        {kAddrProjPrePhysics,    0u, 0u,                         kSigProjPrePhysics,      sizeof(kSigProjPrePhysics),      "HelicopterInterpolation"},
+        {kAddrProjPostPhysics,   0u, kAddrProjPostPhysicsEnd,    kSigProjPostPhysics,     sizeof(kSigProjPostPhysics),     "HelicopterInterpolation"},
+        {kAddrProjOnFrameInterp, 0u, kAddrProjOnFrameInterpEnd,  kSigProjOnFrameInterp,   sizeof(kSigProjOnFrameInterp),   "HelicopterInterpolation"},
+        {kAddrHeliDtor,          0u, kAddrHeliDtorEnd,           kSigHeliDtor,            sizeof(kSigHeliDtor),            "HelicopterInterpolation"},
+        {kAddrHeliSubDtor30,     0u, 0u,                         kSigHeliSubDtor30,       sizeof(kSigHeliSubDtor30),       "HelicopterInterpolation"},
+        {kAddrHeliSubDtor48,     0u, 0u,                         kSigHeliSubDtor48,       sizeof(kSigHeliSubDtor48),       "HelicopterInterpolation"},
+        {kAddrHeliOnInit,        0u, kAddrHeliOnInitEnd,         kSigHeliOnInit,          sizeof(kSigHeliOnInit),          "HelicopterInterpolation"},
+        {kAddrHeliOnDeinit,      0u, kAddrHeliOnDeinitEnd,       kSigHeliOnDeinit,        sizeof(kSigHeliOnDeinit),        "HelicopterInterpolation"},
+        {kAddrHeliUpdate,        0u, kAddrHeliUpdateEnd,         kSigHeliUpdate,          sizeof(kSigHeliUpdate),          "HelicopterInterpolation"},
+        {kAddrHeliRepApplyState, 0u, kAddrHeliRepApplyStateEnd,  kSigHeliRepApplyState,   sizeof(kSigHeliRepApplyState),   "HelicopterInterpolation"},
+    };
+    if (!ru::hooks::VerifyTargetTable(kVerifyTargets, std::size(kVerifyTargets))) {
+        ru::log::Warn("HelicopterInterpolation: .pdata or prologue byte signature mismatch; skipping.");
         return false;
     }
 

@@ -16,10 +16,6 @@
 #include "frostbite/RendererLayout.h"
 #include "frostbite/Types.h"
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <d3d11.h>
 #include <windows.h>
 

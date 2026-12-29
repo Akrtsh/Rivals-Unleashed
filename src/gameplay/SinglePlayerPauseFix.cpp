@@ -1882,53 +1882,36 @@ void InstallSinglePlayerPauseFix() {
         return;
     }
 
-    struct VerifyTargetSpec {
-        uintptr_t      addr;
-        uintptr_t      pdataEnd; // 0 for leaf functions
-        const uint8_t* sig;
-        size_t         sigLen;
+    static constexpr ru::hooks::VerifyTargetSpec kVerifyTargets[] = {
+        {kAddrMainSetPaused,           0, 0,                             kSigMainSetPaused,           sizeof(kSigMainSetPaused),           "Main::setPaused"},
+        {kAddrMainIsPaused,            0, 0,                             kSigMainIsPaused,            sizeof(kSigMainIsPaused),            "Main::isPaused"},
+        {kAddrMainIsServerReady,       0, 0,                             kSigMainIsServerReady,       sizeof(kSigMainIsServerReady),       "Main::isServerReady"},
+        {kAddrMainWaitForServerJob,    0, kAddrMainWaitForServerEnd,     nullptr,                     0,                                   "Main::waitForServerJob"},
+        {kAddrGetSessionClockTime,     0, kAddrGetSessionClockTimeEnd,   kSigGetSessionClockTime,     sizeof(kSigGetSessionClockTime),     "SessionClock::getTime"},
+        {kAddrFlushPending,            0, kAddrFlushPendingEnd,          kSigFlushPending,            sizeof(kSigFlushPending),            "EntityUpdaterBase::flushPending"},
+        {kAddrFlushDeferredSeq,        0, kAddrFlushDeferredSeqEnd,      kSigFlushDeferredSeq,        sizeof(kSigFlushDeferredSeq),        "SequenceEntityUpdater::flushDeferredCmds"},
+        {kAddrSeqUpdateSingle,         0, kAddrSeqUpdateSingleEnd,       kSigSeqUpdateSingle,         sizeof(kSigSeqUpdateSingle),         "SequenceEntity::updateSingle"},
+        {kAddrStopWatchGetMultProp,    0, kAddrStopWatchGetMultEnd,      kSigEntityGetProp,           sizeof(kSigEntityGetProp),           "StopWatch::getMultProp"},
+        {kAddrStopWatchGetTrigProp,    0, kAddrStopWatchGetTrigEnd,      kSigEntityGetProp,           sizeof(kSigEntityGetProp),           "StopWatch::getTrigProp"},
+        {kAddrBusFireEvent,            0, kAddrBusFireEventEnd,          kSigBusFireEvent,            sizeof(kSigBusFireEvent),            "EntityBus::fireEvent"},
+        {kAddrBusFireEventByHash,      0, kAddrBusFireEventByHashEnd,    kSigBusFireEventByHash,      sizeof(kSigBusFireEventByHash),      "EntityBus::fireEventByHash"},
+        {kAddrEntityFireEvent,         0, kAddrEntityFireEventEnd,       kSigEntityFireEvent,         sizeof(kSigEntityFireEvent),         "Entity::fireEvent"},
+        {kAddrGetBusInfo,              0, kAddrGetBusInfoEnd,            kSigGetBusInfo,              sizeof(kSigGetBusInfo),              "EntityBus::getBusInfo"},
+        {kAddrIntDeltaGetProp,         0, kAddrIntDeltaGetPropEnd,       kSigEntityGetProp,           sizeof(kSigEntityGetProp),           "IntDelta::getProp"},
+        {kAddrFloatDeltaGetProp,       0, kAddrFloatDeltaGetPropEnd,     kSigEntityGetProp,           sizeof(kSigEntityGetProp),           "FloatDelta::getProp"},
+        {kAddrPropGetPtr,              0, 0,                             kSigPropGetPtr,              sizeof(kSigPropGetPtr),              "PropGetPtr"},
+        {kAddrPropNotify,              0, kAddrPropNotifyEnd,            kSigPropNotify,              sizeof(kSigPropNotify),              "PropNotify"},
+        {kAddrDestManagerUpdate,       0, kAddrDestManagerUpdateEnd,     kSigDestManagerUpdate,       sizeof(kSigDestManagerUpdate),       "ClientDestinationManagerEntity::update"},
+        {kAddrUiDestTrackerUpdate,     0, kAddrUiDestTrackerUpdateEnd,   kSigUiDestTrackerUpdate,     sizeof(kSigUiDestTrackerUpdate),     "ClientUIDestinationTrackerEntity::update"},
+        {kAddrUiPoiProviderUpdate,     0, kAddrUiPoiProviderEnd,         kSigUiPoiProviderUpdate,     sizeof(kSigUiPoiProviderUpdate),     "ClientUIPointOfInterestProviderEntity::update"},
+        {kAddrUiCollectiblePoiUpdate,  0, kAddrUiCollectiblePoiEnd,      kSigUiPoiSubtypeUpdate,      sizeof(kSigUiPoiSubtypeUpdate),      "ClientUISelectedCollectiblePoi::update"},
+        {kAddrUiEventPoiUpdate,        0, kAddrUiEventPoiEnd,            kSigUiPoiSubtypeUpdate,      sizeof(kSigUiPoiSubtypeUpdate),      "ClientUISelectedEventPoi::update"},
+        {kAddrRemotePadStatusUpdate,   0, kAddrRemotePadStatusEnd,       kSigRemotePadStatusUpdate,   sizeof(kSigRemotePadStatusUpdate),   "RemotePadStatusEntity::update"},
+        {kAddrUiEntityManagerUpdate,   0, kAddrUiEntityManagerEnd,       kSigUiEntityManagerUpdate,   sizeof(kSigUiEntityManagerUpdate),   "ClientUIEntityManagerEntity::update"},
     };
-    static constexpr VerifyTargetSpec kVerifyTargets[] = {
-        { kAddrMainSetPaused,           0,                               kSigMainSetPaused,           sizeof(kSigMainSetPaused) },
-        { kAddrMainIsPaused,            0,                               kSigMainIsPaused,            sizeof(kSigMainIsPaused) },
-        { kAddrMainIsServerReady,       0,                               kSigMainIsServerReady,       sizeof(kSigMainIsServerReady) },
-        { kAddrMainWaitForServerJob,    kAddrMainWaitForServerEnd,       nullptr,                     0 },
-        { kAddrGetSessionClockTime,     kAddrGetSessionClockTimeEnd,     kSigGetSessionClockTime,     sizeof(kSigGetSessionClockTime) },
-        { kAddrFlushPending,            kAddrFlushPendingEnd,            kSigFlushPending,            sizeof(kSigFlushPending) },
-        { kAddrFlushDeferredSeq,        kAddrFlushDeferredSeqEnd,        kSigFlushDeferredSeq,        sizeof(kSigFlushDeferredSeq) },
-        { kAddrSeqUpdateSingle,         kAddrSeqUpdateSingleEnd,         kSigSeqUpdateSingle,         sizeof(kSigSeqUpdateSingle) },
-        { kAddrStopWatchGetMultProp,    kAddrStopWatchGetMultEnd,        kSigEntityGetProp,           sizeof(kSigEntityGetProp) },
-        { kAddrStopWatchGetTrigProp,    kAddrStopWatchGetTrigEnd,        kSigEntityGetProp,           sizeof(kSigEntityGetProp) },
-        { kAddrBusFireEvent,            kAddrBusFireEventEnd,            kSigBusFireEvent,            sizeof(kSigBusFireEvent) },
-        { kAddrBusFireEventByHash,      kAddrBusFireEventByHashEnd,      kSigBusFireEventByHash,      sizeof(kSigBusFireEventByHash) },
-        { kAddrEntityFireEvent,         kAddrEntityFireEventEnd,         kSigEntityFireEvent,         sizeof(kSigEntityFireEvent) },
-        { kAddrGetBusInfo,              kAddrGetBusInfoEnd,              kSigGetBusInfo,              sizeof(kSigGetBusInfo) },
-        { kAddrIntDeltaGetProp,         kAddrIntDeltaGetPropEnd,         kSigEntityGetProp,           sizeof(kSigEntityGetProp) },
-        { kAddrFloatDeltaGetProp,       kAddrFloatDeltaGetPropEnd,       kSigEntityGetProp,           sizeof(kSigEntityGetProp) },
-        { kAddrPropGetPtr,              0,                               kSigPropGetPtr,              sizeof(kSigPropGetPtr) },
-        { kAddrPropNotify,              kAddrPropNotifyEnd,              kSigPropNotify,              sizeof(kSigPropNotify) },
-        { kAddrDestManagerUpdate,       kAddrDestManagerUpdateEnd,       kSigDestManagerUpdate,       sizeof(kSigDestManagerUpdate) },
-        { kAddrUiDestTrackerUpdate,     kAddrUiDestTrackerUpdateEnd,     kSigUiDestTrackerUpdate,     sizeof(kSigUiDestTrackerUpdate) },
-        { kAddrUiPoiProviderUpdate,     kAddrUiPoiProviderEnd,           kSigUiPoiProviderUpdate,     sizeof(kSigUiPoiProviderUpdate) },
-        { kAddrUiCollectiblePoiUpdate,  kAddrUiCollectiblePoiEnd,        kSigUiPoiSubtypeUpdate,      sizeof(kSigUiPoiSubtypeUpdate) },
-        { kAddrUiEventPoiUpdate,        kAddrUiEventPoiEnd,              kSigUiPoiSubtypeUpdate,      sizeof(kSigUiPoiSubtypeUpdate) },
-        { kAddrRemotePadStatusUpdate,   kAddrRemotePadStatusEnd,         kSigRemotePadStatusUpdate,   sizeof(kSigRemotePadStatusUpdate) },
-        { kAddrUiEntityManagerUpdate,   kAddrUiEntityManagerEnd,         kSigUiEntityManagerUpdate,   sizeof(kSigUiEntityManagerUpdate) },
-    };
-
-    for (const auto& t : kVerifyTargets) {
-        if (t.pdataEnd != 0 && !ru::hooks::VerifyFunctionPdata(t.addr, t.pdataEnd, "SinglePlayerPauseFix", true)) {
-            g_installed.store(false, std::memory_order_release);
-            log::Warn("SinglePlayerPauseFix: .pdata RUNTIME_FUNCTION bounds mismatch; aborting install.");
-            return;
-        }
-    }
-    for (const auto& t : kVerifyTargets) {
-        if (t.sig != nullptr && !ru::mem::VerifyBytesEqual(t.addr, t.sig, t.sigLen)) {
-            g_installed.store(false, std::memory_order_release);
-            log::Warn("SinglePlayerPauseFix: Function prologue byte signature mismatch; aborting install.");
-            return;
-        }
+    if (!ru::hooks::VerifyTargetTable(kVerifyTargets, std::size(kVerifyTargets))) {
+        g_installed.store(false, std::memory_order_release);
+        return;
     }
 
     if (!pause_audio::VerifyTargets()) {

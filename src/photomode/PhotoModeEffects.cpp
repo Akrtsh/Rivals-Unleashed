@@ -20,9 +20,6 @@
 #include "photomode/PhotoModeWorldInternal.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
 #include <array>
@@ -456,7 +453,6 @@ bool IsGlobalSpriteDofPerfFixActiveSeh(const uint8_t* gpps) noexcept {
         return false;
     }
 }
-
 
 void ApplyGlobalSpriteDofPerfFix(bool forceRecheck = false) noexcept {
     uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();

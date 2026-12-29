@@ -1331,41 +1331,11 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
         return;
     }
 
-    // 1. Verify .pdata RUNTIME_FUNCTION bounds for every hooked and directly invoked function
-    if (!ru::hooks::VerifyFunctionPdata(kAddrPlayVideoCreate, kAddrPlayVideoCreateEnd, "ClientPlayVideoEntity::create", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoEvent, kAddrPlayVideoEventEnd, "ClientPlayVideoEntity::event", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoOnDeinit, kAddrPlayVideoOnDeinitEnd, "ClientPlayVideoEntity::onDeinit", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoOnMessage, kAddrPlayVideoOnMessageEnd, "ClientPlayVideoEntity::onMessage", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoDtor, kAddrPlayVideoDtorEnd, "ClientPlayVideoEntity::dtor", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoPlay, kAddrPlayVideoPlayEnd, "ClientPlayVideo::play", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrVideoSlotStopAndDone, kAddrVideoSlotStopAndDoneEnd, "VideoSlot::stopAndDone", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrEntityFireEvent, kAddrEntityFireEventEnd, "Entity::fireEvent", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrInputCacheGetLevel, kAddrInputCacheGetLevelEnd, "InputCache::getLevel", true)) {
-        g_hooksInstalled.store(false, std::memory_order_release);
-        log::Warn("IntroSkipFix: .pdata RUNTIME_FUNCTION bounds verification failed; aborting hooks.");
-        return;
-    }
-
-    // 2. Verify memory readability for all target vtables and code prologues
+    // 1. Verify target vtables are readable and match expected slots.
     if (!mem::IsMemoryReadable(kVtableClientPlayVideo, 0x98) ||
         !mem::IsMemoryReadable(kVtablePlayVideoListener, 0x20) ||
         !mem::IsMemoryReadable(kVtablePlayVideoCreator, 0x20) ||
-        !mem::IsMemoryReadable(kAddrPlayVideoCreate, sizeof(kSigPlayVideoCreate)) ||
-        !mem::IsMemoryReadable(kAddrPlayVideoEvent, sizeof(kSigPlayVideoEvent)) ||
-        !mem::IsMemoryReadable(kAddrPlayVideoOnDeinit, sizeof(kSigPlayVideoOnDeinit)) ||
-        !mem::IsMemoryReadable(kAddrPlayVideoOnMessage, sizeof(kSigPlayVideoOnMessage)) ||
-        !mem::IsMemoryReadable(kAddrPlayVideoDtor, sizeof(kSigPlayVideoDtor)) ||
-        !mem::IsMemoryReadable(kAddrPlayVideoPlay, sizeof(kSigPlayVideoPlay)) ||
-        !mem::IsMemoryReadable(kAddrVideoSlotStopAndDone, sizeof(kSigVideoSlotStopAndDone)) ||
-        !mem::IsMemoryReadable(kAddrEntityFireEvent, sizeof(kSigEntityFireEvent)) ||
-        !mem::IsMemoryReadable(kAddrInputCacheGetLevel, sizeof(kSigInputCacheGetLevel))) {
-        g_hooksInstalled.store(false, std::memory_order_release);
-        log::Warn("IntroSkipFix: Target vtable or code region is not readable; aborting hooks.");
-        return;
-    }
-
-    // 3. Verify expected vtable entries across ClientPlayVideoEntity
-    if (*reinterpret_cast<const uintptr_t*>(kVtableClientPlayVideo) != kExpectedPlayVideoGetType ||
+        *reinterpret_cast<const uintptr_t*>(kVtableClientPlayVideo) != kExpectedPlayVideoGetType ||
         *reinterpret_cast<const uintptr_t*>(kVtableSlotPlayVideoDtor) != kAddrPlayVideoDtor ||
         *reinterpret_cast<const uintptr_t*>(kVtableSlotPlayVideoEvent) != kAddrPlayVideoEvent ||
         *reinterpret_cast<const uintptr_t*>(kVtableSlotPlayVideoOnDeinit) != kAddrPlayVideoOnDeinit ||
@@ -1373,22 +1343,25 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
         *reinterpret_cast<const uintptr_t*>(kVtablePlayVideoCreator) != kExpectedCreatorSlot0 ||
         *reinterpret_cast<const uintptr_t*>(kVtableSlotPlayVideoCreate) != kAddrPlayVideoCreate) {
         g_hooksInstalled.store(false, std::memory_order_release);
-        log::Warn("IntroSkipFix: Vtable signature mismatch; aborting hooks.");
+        log::Warn("IntroSkipFix: Vtable readability or signature mismatch; aborting hooks.");
         return;
     }
 
-    // 4. Verify 16-byte instruction signatures on every target function
-    if (!ru::mem::VerifyBytesEqual(kAddrPlayVideoCreate, kSigPlayVideoCreate, sizeof(kSigPlayVideoCreate)) ||
-        !ru::mem::VerifyBytesEqual(kAddrPlayVideoEvent, kSigPlayVideoEvent, sizeof(kSigPlayVideoEvent)) ||
-        !ru::mem::VerifyBytesEqual(kAddrPlayVideoOnDeinit, kSigPlayVideoOnDeinit, sizeof(kSigPlayVideoOnDeinit)) ||
-        !ru::mem::VerifyBytesEqual(kAddrPlayVideoOnMessage, kSigPlayVideoOnMessage, sizeof(kSigPlayVideoOnMessage)) ||
-        !ru::mem::VerifyBytesEqual(kAddrPlayVideoDtor, kSigPlayVideoDtor, sizeof(kSigPlayVideoDtor)) ||
-        !ru::mem::VerifyBytesEqual(kAddrPlayVideoPlay, kSigPlayVideoPlay, sizeof(kSigPlayVideoPlay)) ||
-        !ru::hooks::VerifyPrologueOrChainedJmp(kAddrVideoSlotStopAndDone, kSigVideoSlotStopAndDone, sizeof(kSigVideoSlotStopAndDone), "VideoSlot::stopAndFireDone") ||
-        !ru::mem::VerifyBytesEqual(kAddrEntityFireEvent, kSigEntityFireEvent, sizeof(kSigEntityFireEvent)) ||
-        !ru::hooks::VerifyPrologueOrChainedJmp(kAddrInputCacheGetLevel, kSigInputCacheGetLevel, sizeof(kSigInputCacheGetLevel), "InputCache::getLevel")) {
+    // 2. Verify .pdata bounds and prologue bytes for every hooked and directly invoked function.
+    const ru::hooks::VerifyTargetSpec kVerifyTargets[] = {
+        {kAddrPlayVideoCreate,     0u, kAddrPlayVideoCreateEnd,     kSigPlayVideoCreate,     sizeof(kSigPlayVideoCreate),     "ClientPlayVideoEntity::create"},
+        {kAddrPlayVideoEvent,      0u, kAddrPlayVideoEventEnd,      kSigPlayVideoEvent,      sizeof(kSigPlayVideoEvent),      "ClientPlayVideoEntity::event"},
+        {kAddrPlayVideoOnDeinit,   0u, kAddrPlayVideoOnDeinitEnd,   kSigPlayVideoOnDeinit,   sizeof(kSigPlayVideoOnDeinit),   "ClientPlayVideoEntity::onDeinit"},
+        {kAddrPlayVideoOnMessage,  0u, kAddrPlayVideoOnMessageEnd,  kSigPlayVideoOnMessage,  sizeof(kSigPlayVideoOnMessage),  "ClientPlayVideoEntity::onMessage"},
+        {kAddrPlayVideoDtor,       0u, kAddrPlayVideoDtorEnd,       kSigPlayVideoDtor,       sizeof(kSigPlayVideoDtor),       "ClientPlayVideoEntity::dtor"},
+        {kAddrPlayVideoPlay,       0u, kAddrPlayVideoPlayEnd,       kSigPlayVideoPlay,       sizeof(kSigPlayVideoPlay),       "ClientPlayVideo::play"},
+        {kAddrVideoSlotStopAndDone, 0u, kAddrVideoSlotStopAndDoneEnd, kSigVideoSlotStopAndDone, sizeof(kSigVideoSlotStopAndDone), "VideoSlot::stopAndFireDone", true, true},
+        {kAddrEntityFireEvent,     0u, kAddrEntityFireEventEnd,     kSigEntityFireEvent,     sizeof(kSigEntityFireEvent),     "Entity::fireEvent"},
+        {kAddrInputCacheGetLevel,  0u, kAddrInputCacheGetLevelEnd,  kSigInputCacheGetLevel,  sizeof(kSigInputCacheGetLevel),  "InputCache::getLevel", true, true},
+    };
+    if (!ru::hooks::VerifyTargetTable(kVerifyTargets, std::size(kVerifyTargets))) {
         g_hooksInstalled.store(false, std::memory_order_release);
-        log::Warn("IntroSkipFix: Function prologue byte signature mismatch; aborting hooks.");
+        log::Warn("IntroSkipFix: .pdata or prologue byte signature mismatch; aborting hooks.");
         return;
     }
 

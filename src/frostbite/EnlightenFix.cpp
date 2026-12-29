@@ -16,10 +16,6 @@
 #include <intrin.h>
 #include <windows.h>
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1384,37 +1380,16 @@ void InstallEnlightenFix() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeEnlightenCalls, 200);
 
-    const bool okPdata = ru::hooks::VerifyFunctionPdata(
-        kAddrEnlightenDbCtorStart,
-        kAddrEnlightenDbCtorEnd,
-        "EnlightenDatabase::ctor",
-        true);
+    const ru::hooks::MidHookSpec kDbCtorHooks[] = {
+        {&g_createEnvTexHook,    kAddrCreateEnvTexHook,    0u, 0u, kExpectedEnvBytes,    sizeof(kExpectedEnvBytes),    &OnEnlightenCreateEnvTex,    "EnlightenFix::EnvTex"},
+        {&g_createChromaTexHook, kAddrCreateChromaTexHook, 0u, 0u, kExpectedChromaBytes, sizeof(kExpectedChromaBytes), &OnEnlightenCreateChromaTex, "EnlightenFix::ChromaTex"},
+        {&g_createLumaTexHook,   kAddrCreateLumaTexHook,   0u, 0u, kExpectedLumaBytes,   sizeof(kExpectedLumaBytes),   &OnEnlightenCreateLumaTex,   "EnlightenFix::LumaTex"},
+    };
+    const bool okDbCtor =
+        ru::hooks::VerifyFunctionPdata(kAddrEnlightenDbCtorStart, kAddrEnlightenDbCtorEnd, "EnlightenDatabase::ctor", true) &&
+        tx.AddMidTable(kDbCtorHooks, std::size(kDbCtorHooks));
 
-    const bool okEnv = okPdata && tx.AddMidVerified(
-        g_createEnvTexHook,
-        kAddrCreateEnvTexHook,
-        kExpectedEnvBytes,
-        sizeof(kExpectedEnvBytes),
-        &OnEnlightenCreateEnvTex,
-        "EnlightenFix::EnvTex");
-
-    const bool okChroma = okEnv && tx.AddMidVerified(
-        g_createChromaTexHook,
-        kAddrCreateChromaTexHook,
-        kExpectedChromaBytes,
-        sizeof(kExpectedChromaBytes),
-        &OnEnlightenCreateChromaTex,
-        "EnlightenFix::ChromaTex");
-
-    const bool okLuma = okChroma && tx.AddMidVerified(
-        g_createLumaTexHook,
-        kAddrCreateLumaTexHook,
-        kExpectedLumaBytes,
-        sizeof(kExpectedLumaBytes),
-        &OnEnlightenCreateLumaTex,
-        "EnlightenFix::LumaTex");
-
-    if (okLuma) {
+    if (okDbCtor) {
         tx.Commit();
         log::Debug("EnlightenFix: hooks armed in EnlightenDatabase::ctor (Env=0x%llX, Chroma=0x%llX, Luma=0x%llX).",
                   static_cast<unsigned long long>(kAddrCreateEnvTexHook),
@@ -1445,40 +1420,18 @@ void InstallEnlightenFix() {
         0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE,
     };
 
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrVisCopyMidSite,
-            kAddrVisCopyFuncBegin,
-            kAddrVisCopyFuncEnd,
-            "EnlightenFix::VisCopy",
-            true)) {
+    {
         ru::hooks::HookTransaction visTx;
         visTx.SetDrainCounter(&g_activeEnlightenCalls, 200);
+        const ru::hooks::InlineHookSpec kVisInlineHooks[] = {
+            {&g_visGetOrUpdateHook, kAddrVisGetOrUpdateBegin, kAddrVisGetOrUpdateEnd, kSigVisGetOrUpdate, sizeof(kSigVisGetOrUpdate), reinterpret_cast<void*>(&Hooked_GetOrUpdateGpuVisibility), "EnlightenFix::GetOrUpdateGpuVisibility"},
+            {&g_visDtorHook,        kAddrVisDtorBegin,        kAddrVisDtorEnd,        kSigVisDtor,        sizeof(kSigVisDtor),        reinterpret_cast<void*>(&Hooked_VisManagerDtor),           "EnlightenFix::VisManagerDtor"},
+        };
         const bool visOk =
-            visTx.AddMidVerified(
-                g_visCopyMidHook,
-                kAddrVisCopyMidSite,
-                kSigVisCopyMid,
-                sizeof(kSigVisCopyMid),
-                &OnVisCopyMid,
-                "EnlightenFix::VisCopy") &&
-            visTx.AddInlineVerified(
-                g_visGetOrUpdateHook,
-                kAddrVisGetOrUpdateBegin,
-                kAddrVisGetOrUpdateEnd,
-                kSigVisGetOrUpdate,
-                sizeof(kSigVisGetOrUpdate),
-                reinterpret_cast<void*>(&Hooked_GetOrUpdateGpuVisibility),
-                "EnlightenFix::GetOrUpdateGpuVisibility",
-                true) &&
-            visTx.AddInlineVerified(
-                g_visDtorHook,
-                kAddrVisDtorBegin,
-                kAddrVisDtorEnd,
-                kSigVisDtor,
-                sizeof(kSigVisDtor),
-                reinterpret_cast<void*>(&Hooked_VisManagerDtor),
-                "EnlightenFix::VisManagerDtor",
-                true);
+            visTx.AddMidInFunctionVerified(
+                g_visCopyMidHook, kAddrVisCopyMidSite, kAddrVisCopyFuncBegin, kAddrVisCopyFuncEnd,
+                kSigVisCopyMid, sizeof(kSigVisCopyMid), &OnVisCopyMid, "EnlightenFix::VisCopy") &&
+            visTx.AddInlineTable(kVisInlineHooks, std::size(kVisInlineHooks));
 
         if (visOk) {
             visTx.Commit();
@@ -1515,45 +1468,27 @@ void InstallEnlightenFix() {
         0x33, 0xED,                               // xor ebp, ebp
     };
 
-    const bool waitTargetOk =
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrRadiosityWaitSite, kAddrEnlightenUpdateBegin, kAddrEnlightenUpdateEnd, "EnlightenRuntime::update", true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrEnlightenRemoveDbWaitMid, kAddrEnlightenRemoveDbChunkBeg, kAddrEnlightenRemoveDbChunkEnd, "EnlightenRuntime::removeDatabase", true) &&
-        ru::hooks::VerifyFunctionPdata(
-            kAddrJobManagerWaitForJob, kAddrJobManagerWaitForJobEnd, "JobManager::waitForJob", true) &&
-        ru::mem::VerifyBytesEqual(kAddrRadiosityUnlockExit, kSigRadiosityUnlockExit, sizeof(kSigRadiosityUnlockExit)) &&
-        ru::mem::VerifyBytesEqual(kAddrJobManagerWaitForJob, kSigWaitForJob, sizeof(kSigWaitForJob));
-
-    if (waitTargetOk) {
+    const ru::hooks::VerifyTargetSpec kWaitVerify[] = {
+        {kAddrRadiosityWaitSite,       kAddrEnlightenUpdateBegin,      kAddrEnlightenUpdateEnd,      nullptr,                 0u,                              "EnlightenRuntime::update"},
+        {kAddrEnlightenRemoveDbWaitMid, kAddrEnlightenRemoveDbChunkBeg, kAddrEnlightenRemoveDbChunkEnd, nullptr,               0u,                              "EnlightenRuntime::removeDatabase"},
+        {kAddrJobManagerWaitForJob,    0u,                             kAddrJobManagerWaitForJobEnd, kSigWaitForJob,          sizeof(kSigWaitForJob),          "JobManager::waitForJob"},
+        {kAddrRadiosityUnlockExit,     0u,                             0u,                           kSigRadiosityUnlockExit, sizeof(kSigRadiosityUnlockExit), "EnlightenRuntime::unlockExit"},
+    };
+    if (ru::hooks::VerifyTargetTable(kWaitVerify, std::size(kWaitVerify))) {
         g_radiosityDeferState = RadiosityDeferState{};
         g_waitForJobVerified.store(true, std::memory_order_release);
         ru::hooks::HookTransaction radTx;
         radTx.SetDrainCounter(&g_activeEnlightenCalls, 200);
+        const ru::hooks::MidHookSpec kRadMidHooks[] = {
+            {&g_enlightenRemoveDbMidHook, kAddrEnlightenRemoveDbWaitMid, 0u, 0u, kSigRemoveDbWaitMid,   sizeof(kSigRemoveDbWaitMid),   &OnEnlightenRemoveDbWaitMid, "EnlightenFix::RemoveDatabaseWait"},
+            {&g_radiosityWaitMidHook,     kAddrRadiosityWaitSite,        0u, 0u, kSigRadiosityWaitSite, sizeof(kSigRadiosityWaitSite), &OnRadiosityWaitMid,         "EnlightenFix::RadiosityWaitDefer"},
+        };
         const bool radOk =
             radTx.AddInlineVerified(
-                g_enlightenDtorHook,
-                kAddrEnlightenDtorBegin,
-                kAddrEnlightenDtorEnd,
-                kSigEnlightenDtor,
-                sizeof(kSigEnlightenDtor),
-                reinterpret_cast<void*>(&Hooked_EnlightenRuntimeDtor),
-                "EnlightenFix::RuntimeDtorWait",
-                true) &&
-            radTx.AddMidVerified(
-                g_enlightenRemoveDbMidHook,
-                kAddrEnlightenRemoveDbWaitMid,
-                kSigRemoveDbWaitMid,
-                sizeof(kSigRemoveDbWaitMid),
-                &OnEnlightenRemoveDbWaitMid,
-                "EnlightenFix::RemoveDatabaseWait") &&
-            radTx.AddMidVerified(
-                g_radiosityWaitMidHook,
-                kAddrRadiosityWaitSite,
-                kSigRadiosityWaitSite,
-                sizeof(kSigRadiosityWaitSite),
-                &OnRadiosityWaitMid,
-                "EnlightenFix::RadiosityWaitDefer");
+                g_enlightenDtorHook, kAddrEnlightenDtorBegin, kAddrEnlightenDtorEnd,
+                kSigEnlightenDtor, sizeof(kSigEnlightenDtor),
+                reinterpret_cast<void*>(&Hooked_EnlightenRuntimeDtor), "EnlightenFix::RuntimeDtorWait", true) &&
+            radTx.AddMidTable(kRadMidHooks, std::size(kRadMidHooks));
 
         if (radOk) {
             radTx.Commit();
@@ -1574,14 +1509,9 @@ void InstallEnlightenFix() {
         ru::hooks::HookTransaction cpuidTx;
         cpuidTx.SetDrainCounter(&g_activeEnlightenCalls, 200);
         if (cpuidTx.AddInlineVerified(
-                g_detectCpuSimdHook,
-                kAddrDetectCpuSimdStart,
-                kAddrDetectCpuSimdEnd,
-                kSigDetectCpuSimdProlog,
-                sizeof(kSigDetectCpuSimdProlog),
-                reinterpret_cast<void*>(&Hooked_DetectCpuSimdFlags),
-                "Enlighten::DetectCpuSimdFlags(Cached)",
-                true)) {
+                g_detectCpuSimdHook, kAddrDetectCpuSimdStart, kAddrDetectCpuSimdEnd,
+                kSigDetectCpuSimdProlog, sizeof(kSigDetectCpuSimdProlog),
+                reinterpret_cast<void*>(&Hooked_DetectCpuSimdFlags), "Enlighten::DetectCpuSimdFlags(Cached)", true)) {
             cpuidTx.Commit();
             cpuidOk = true;
         }
@@ -1608,39 +1538,22 @@ void InstallEnlightenFix() {
         0x85, 0xD2, 0x75, 0x1F, 0x4C, 0x8D, 0x05, 0x6D,
     };
 
-    const bool syncCalleesOk =
-        ru::hooks::VerifyFunctionPdataAndPrologue(kAddrEndClusterAlbedoWorkspace, kAddrEndClusterAlbedoWsEnd, kSigEndClusterAlbedoWs, sizeof(kSigEndClusterAlbedoWs), "Enlighten::EndClusterAlbedoWorkspace", true) &&
-        ru::mem::IsMemoryReadable(kAddrGeoGuidInvalidLo, 16u) &&
-        ru::hooks::VerifyFunctionPdata(kAddrAddDynEnlightenDirtySite, kAddrAddDynEnlightenDirtyEnd, "EnlightenRuntime::addDynamicEnlightenEntity(dirtyChunk)", true) &&
-        ru::hooks::VerifyPrologueBytes(kAddrAddDynEnlightenDirtySite, kSigAddDynEnlightenDirtyChunk, sizeof(kSigAddDynEnlightenDirtyChunk), "EnlightenRuntime::addDynamicEnlightenEntity(dirtyBytes)");
-
-    if (syncCalleesOk) {
+    const ru::hooks::VerifyTargetSpec kSyncVerify[] = {
+        {kAddrEndClusterAlbedoWorkspace, 0u, kAddrEndClusterAlbedoWsEnd,    kSigEndClusterAlbedoWs,        sizeof(kSigEndClusterAlbedoWs),        "Enlighten::EndClusterAlbedoWorkspace"},
+        {kAddrAddDynEnlightenDirtySite,  0u, kAddrAddDynEnlightenDirtyEnd,  kSigAddDynEnlightenDirtyChunk, sizeof(kSigAddDynEnlightenDirtyChunk), "EnlightenRuntime::addDynamicEnlightenEntity(dirtyChunk)"},
+    };
+    if (ru::hooks::VerifyTargetTable(kSyncVerify, std::size(kSyncVerify)) &&
+        ru::mem::IsMemoryReadable(kAddrGeoGuidInvalidLo, 16u)) {
         ru::hooks::HookTransaction syncTx;
         syncTx.SetDrainCounter(&g_activeEnlightenCalls, 200);
+        const ru::hooks::InlineHookSpec kSyncInlineHooks[] = {
+            {&g_addDynEnlightenHook, kAddrAddDynEnlightenBegin, kAddrAddDynEnlightenEnd, kSigAddDynEnlighten, sizeof(kSigAddDynEnlighten), reinterpret_cast<void*>(&Hooked_AddDynamicEnlightenEntity), "EnlightenFix::AddDynamicEnlightenEntity"},
+            {&g_syncRadiosityHook,   kAddrSyncRadiosityBegin,   kAddrSyncRadiosityEnd,   kSigSyncRadiosity,   sizeof(kSigSyncRadiosity),   reinterpret_cast<void*>(&Hooked_SyncRadiosityModifiers),    "EnlightenFix::SyncRadiosityModifiers"},
+        };
         const bool syncOk =
-            syncTx.AddInlineVerified(
-                g_addDynEnlightenHook,
-                kAddrAddDynEnlightenBegin,
-                kAddrAddDynEnlightenEnd,
-                kSigAddDynEnlighten,
-                sizeof(kSigAddDynEnlighten),
-                reinterpret_cast<void*>(&Hooked_AddDynamicEnlightenEntity),
-                "EnlightenFix::AddDynamicEnlightenEntity",
-                true) &&
-            syncTx.AddInlineVerified(
-                g_syncRadiosityHook,
-                kAddrSyncRadiosityBegin,
-                kAddrSyncRadiosityEnd,
-                kSigSyncRadiosity,
-                sizeof(kSigSyncRadiosity),
-                reinterpret_cast<void*>(&Hooked_SyncRadiosityModifiers),
-                "EnlightenFix::SyncRadiosityModifiers",
-                true) &&
+            syncTx.AddInlineTable(kSyncInlineHooks, std::size(kSyncInlineHooks)) &&
             syncTx.AddBytePatchVerified(
-                kAddrAddDynEnlightenDirtySite,
-                kSigAddDynEnlightenDirtyChunk,
-                kNop4,
-                sizeof(kNop4),
+                kAddrAddDynEnlightenDirtySite, kSigAddDynEnlightenDirtyChunk, kNop4, sizeof(kNop4),
                 "EnlightenFix::SkipGlobalShaderDbDirty");
 
         if (syncOk) {

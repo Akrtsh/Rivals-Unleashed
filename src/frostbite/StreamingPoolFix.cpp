@@ -15,10 +15,6 @@
 #include <windows.h>
 #include <dxgi.h>
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -48,7 +44,6 @@ constexpr uintptr_t kAddrTsmUnregisterBegin  = 0x1405B0890ULL;
 constexpr uintptr_t kAddrTsmUnregisterEnd    = 0x1405B0AFDULL;
 constexpr uintptr_t kAddrTsmUnregHandleSite  = 0x1405B0919ULL;
 constexpr uintptr_t kAddrTsmUnregSkip        = 0x1405B0AC2ULL;
-
 
 // Verified NFS14.exe v1.4.0.0 x64 MeshStreamingManager addresses:
 // - MeshStreamingManager::registerCompartmentMeshes : 0x1405D6CD0..0x1405D7081
@@ -1269,331 +1264,211 @@ void InstallStreamingPoolFix() {
         0x48, 0x89, 0x86, 0x10, 0x42, 0x0C, 0x00,
     };
 
-    if (!ru::hooks::VerifyFunctionPdata(kAddrTsmRegisterBegin, kAddrTsmRegisterEnd, "TSM::registerCompartmentTextures", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrMsmRegisterBegin, kAddrMsmRegisterEnd, "MSM::registerCompartmentMeshes", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrMsmSubBodyBegin, kAddrMsmSubBodyEnd, "MSM::sub_1405D6B60", true)) {
+    auto runPoolTx = [](const char* failMsg, const auto& fn) noexcept {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePoolCalls, 200);
+        if (fn(tx)) {
+            tx.Commit();
+            return true;
+        }
+        tx.Rollback();
+        log::Warn("StreamingPoolFix: %s; rolled back.", failMsg);
+        return false;
+    };
+
+    const ru::hooks::VerifyTargetSpec kBasePdata[] = {
+        {kAddrTsmRegisterBegin, 0, kAddrTsmRegisterEnd, nullptr, 0, "TSM::registerCompartmentTextures"},
+        {kAddrMsmRegisterBegin, 0, kAddrMsmRegisterEnd, nullptr, 0, "MSM::registerCompartmentMeshes"},
+        {kAddrMsmSubBodyBegin,  0, kAddrMsmSubBodyEnd,  nullptr, 0, "MSM::sub_1405D6B60"},
+    };
+    if (!ru::hooks::VerifyTargetTable(kBasePdata, std::size(kBasePdata))) {
         return;
     }
 
-    ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activePoolCalls, 200);
-
-    const bool ok =
-        tx.AddMidVerified(g_tsmAllocHook, kAddrTsmAllocSlotSite, kSigTsmAlloc, sizeof(kSigTsmAlloc), &OnTsmAllocSlot, "TSM::registerSlotBound") &&
-        tx.AddMidVerified(g_tsmPendingPushHook, kAddrTsmPendingPushSite, kSigTsmPendingPush, sizeof(kSigTsmPendingPush), &OnTsmPendingPush, "TSM::registerPendingBound") &&
-        tx.AddMidVerified(g_tsmUnregHandleHook, kAddrTsmUnregHandleSite, kSigTsmUnregHandle, sizeof(kSigTsmUnregHandle), &OnTsmUnregisterHandle, "TSM::unregisterHandleGuard") &&
-        tx.AddInlineVerified(g_tsmUnregisterHook, kAddrTsmUnregisterBegin, kAddrTsmUnregisterEnd, kSigTsmUnregister, sizeof(kSigTsmUnregister), reinterpret_cast<void*>(&hkTsmUnregisterCompartmentTextures), "TSM::unregisterCompact", true) &&
-        tx.AddMidVerified(g_msmSlotPushHook, kAddrMsmSlotPushSite, kSigMsmSlotPush, sizeof(kSigMsmSlotPush), &OnMsmSlotPush, "MSM::meshSlotsBound") &&
-        tx.AddMidVerified(g_msmPendingPush1Hook, kAddrMsmPendingPush1Site, kSigMsmPendingPush, sizeof(kSigMsmPendingPush), &OnMsmPendingPush1, "MSM::pendingStreamInBound1") &&
-        tx.AddMidVerified(g_msmPendingPush2Hook, kAddrMsmPendingPush2Site, kSigMsmPendingPush, sizeof(kSigMsmPendingPush), &OnMsmPendingPush2, "MSM::pendingStreamInBound2");
-
-    if (ok) {
-        tx.Commit();
+    const ru::hooks::MidHookSpec kBaseMids[] = {
+        {&g_tsmAllocHook,        kAddrTsmAllocSlotSite,   0, 0, kSigTsmAlloc,       sizeof(kSigTsmAlloc),       &OnTsmAllocSlot,        "TSM::registerSlotBound"},
+        {&g_tsmPendingPushHook,  kAddrTsmPendingPushSite, 0, 0, kSigTsmPendingPush, sizeof(kSigTsmPendingPush), &OnTsmPendingPush,      "TSM::registerPendingBound"},
+        {&g_tsmUnregHandleHook,  kAddrTsmUnregHandleSite, 0, 0, kSigTsmUnregHandle, sizeof(kSigTsmUnregHandle), &OnTsmUnregisterHandle, "TSM::unregisterHandleGuard"},
+        {&g_msmSlotPushHook,     kAddrMsmSlotPushSite,    0, 0, kSigMsmSlotPush,    sizeof(kSigMsmSlotPush),    &OnMsmSlotPush,         "MSM::meshSlotsBound"},
+        {&g_msmPendingPush1Hook, kAddrMsmPendingPush1Site,0, 0, kSigMsmPendingPush, sizeof(kSigMsmPendingPush), &OnMsmPendingPush1,     "MSM::pendingStreamInBound1"},
+        {&g_msmPendingPush2Hook, kAddrMsmPendingPush2Site,0, 0, kSigMsmPendingPush, sizeof(kSigMsmPendingPush), &OnMsmPendingPush2,     "MSM::pendingStreamInBound2"},
+    };
+    if (runPoolTx("verification or hook install failed", [&](ru::hooks::HookTransaction& tx) {
+            return tx.AddMidTable(kBaseMids, std::size(kBaseMids)) &&
+                   tx.AddInlineVerified(g_tsmUnregisterHook, kAddrTsmUnregisterBegin, kAddrTsmUnregisterEnd, kSigTsmUnregister, sizeof(kSigTsmUnregister), reinterpret_cast<void*>(&hkTsmUnregisterCompartmentTextures), "TSM::unregisterCompact", true);
+        })) {
         log::Debug("StreamingPoolFix: armed (TSM 8192-slot guard/compaction + MSM 2048-slot/pendingStreamIn guards).");
-    } else {
-        tx.Rollback();
-        log::Warn("StreamingPoolFix: verification or hook install failed; rolled back.");
     }
 
     const int64_t qpcFreq = ru::time::QpcFreq();
-    // 1.0 ms render-thread fallback deadline during live driving.
     g_uploadBudgetTicks.store(qpcFreq / 1000LL, std::memory_order_release);
-    // 0.75 ms per-frame mesh LOD commit budget during live driving (>= 1 LOD guaranteed).
     g_msmBudgetTicks.store((qpcFreq * 3LL) / 4000LL, std::memory_order_release);
 
-    // VRAM-aware Pool 0 sizing (only affects streamed pool 0, stays < 2 GiB combined).
     static constexpr uint8_t kSigTsmResizePool[16] = {
         0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x56, 0x57,
         0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x30,
     };
-    if (ru::hooks::VerifyFunctionPdata(kAddrTsmResizePoolBegin, kAddrTsmResizePoolEnd, "TSM::resizeBackendPool", true)) {
-        ru::hooks::HookTransaction resizeTx;
-        resizeTx.SetDrainCounter(&g_activePoolCalls, 200);
-        if (resizeTx.AddInlineVerified(
-                g_tsmResizePoolHook,
-                kAddrTsmResizePoolBegin,
-                kAddrTsmResizePoolEnd,
-                kSigTsmResizePool,
-                sizeof(kSigTsmResizePool),
-                reinterpret_cast<void*>(&hkTsmResizeBackendPool),
-                "TSM::resizeBackendPool",
-                true)) {
-            resizeTx.Commit();
-            log::Debug("StreamingPoolFix: VRAM-aware texture pool 0 sizing armed.");
-        } else {
-            resizeTx.Rollback();
-            log::Warn("StreamingPoolFix: resizeBackendPool verification failed; rolled back.");
-        }
+    if (runPoolTx("resizeBackendPool verification failed", [&](ru::hooks::HookTransaction& tx) {
+            return tx.AddInlineVerified(g_tsmResizePoolHook, kAddrTsmResizePoolBegin, kAddrTsmResizePoolEnd, kSigTsmResizePool, sizeof(kSigTsmResizePool), reinterpret_cast<void*>(&hkTsmResizeBackendPool), "TSM::resizeBackendPool", true);
+        })) {
+        log::Debug("StreamingPoolFix: VRAM-aware texture pool 0 sizing armed.");
     }
 
-    // Apply MeshQuality-scaled MeshStreamingSettings.PoolSize (200/250/300/350 MiB) on pool init.
     static constexpr uint8_t kSigMsmInitPool[16] = {
         0x40, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC,
         0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF,
     };
-    if (ru::hooks::VerifyFunctionPdata(kAddrMsmInitPoolBegin, kAddrMsmInitPoolEnd, "MSM::initPool", true)) {
-        ru::hooks::HookTransaction msmInitTx;
-        msmInitTx.SetDrainCounter(&g_activePoolCalls, 200);
-        if (msmInitTx.AddInlineVerified(
-                g_msmInitPoolHook,
-                kAddrMsmInitPoolBegin,
-                kAddrMsmInitPoolEnd,
-                kSigMsmInitPool,
-                sizeof(kSigMsmInitPool),
-                reinterpret_cast<void*>(&hkMsmInitPool),
-                "MSM::initPool",
-                true)) {
-            msmInitTx.Commit();
-            log::Debug("StreamingPoolFix: MeshQuality-scaled mesh streaming pool sizing armed (200/250/300/350 MiB).");
-        } else {
-            msmInitTx.Rollback();
-            log::Warn("StreamingPoolFix: MSM::initPool verification failed; rolled back.");
-        }
+    if (runPoolTx("MSM::initPool verification failed", [&](ru::hooks::HookTransaction& tx) {
+            return tx.AddInlineVerified(g_msmInitPoolHook, kAddrMsmInitPoolBegin, kAddrMsmInitPoolEnd, kSigMsmInitPool, sizeof(kSigMsmInitPool), reinterpret_cast<void*>(&hkMsmInitPool), "MSM::initPool", true);
+        })) {
+        log::Debug("StreamingPoolFix: MeshQuality-scaled mesh streaming pool sizing armed (200/250/300/350 MiB).");
     }
 
-    // Pace texture uploads during driving via FPS-independent DMA token bucket + async backlog cap,
-    // while keeping full burst throughput during loading screens.
     static constexpr uint8_t kSigTsmUploadsBudget[12] = {
-        0x4C, 0x89, 0x65, 0x88,       // mov qword ptr [rbp-0x78], r12
-        0x48, 0x8D, 0x45, 0x98,       // lea rax, [rbp-0x68]
-        0x48, 0x89, 0x45, 0x90,       // mov qword ptr [rbp-0x70], rax
+        0x4C, 0x89, 0x65, 0x88, 0x48, 0x8D, 0x45, 0x98, 0x48, 0x89, 0x45, 0x90,
     };
     static constexpr uint8_t kSigTsmUploadsGate[9] = {
-        0x45, 0x84, 0xF6,                   // test r14b, r14b
-        0x0F, 0x84, 0x6E, 0x01, 0x00, 0x00, // je 0x1405F7F93
+        0x45, 0x84, 0xF6, 0x0F, 0x84, 0x6E, 0x01, 0x00, 0x00,
     };
     static constexpr uint8_t kSigTsmUploadsPost[10] = {
-        0x48, 0x8B, 0x5C, 0x24, 0x78, // mov rbx, [rsp+0x78]
-        0x48, 0x8B, 0x74, 0x24, 0x70, // mov rsi, [rsp+0x70]
+        0x48, 0x8B, 0x5C, 0x24, 0x78, 0x48, 0x8B, 0x74, 0x24, 0x70,
     };
-
     if (ru::hooks::VerifyFunctionPdata(kAddrTsmUploadsBegin, kAddrTsmUploadsEnd, "TSM::processPendingUploads", true)) {
-        ru::hooks::HookTransaction uploadTx;
-        uploadTx.SetDrainCounter(&g_activePoolCalls, 200);
-        const bool uploadOk =
-            uploadTx.AddBytePatchVerified(kAddrTsmUploadsBypass1Site, kExpectedUploadsBypass1, kNop10, sizeof(kNop10), "TSM::syncSizeBypassCreate") &&
-            uploadTx.AddBytePatchVerified(kAddrTsmUploadsBypass2Site, kExpectedUploadsBypass2, kNop10, sizeof(kNop10), "TSM::syncSizeBypassUpdate") &&
-            uploadTx.AddMidVerified(g_tsmUploadsBudgetHook, kAddrTsmUploadsBudgetMid, kSigTsmUploadsBudget, sizeof(kSigTsmUploadsBudget), &OnTsmUploadsBudgetMid, "TSM::uploadBudgetEntry") &&
-            uploadTx.AddMidVerified(g_tsmUploadsGateHook, kAddrTsmUploadsGateMid, kSigTsmUploadsGate, sizeof(kSigTsmUploadsGate), &OnTsmUploadsGateMid, "TSM::uploadEvictGate") &&
-            uploadTx.AddMidVerified(g_tsmUploadsPostCreateHook, kAddrTsmUploadsPostCreateMid, kSigTsmUploadsPost, sizeof(kSigTsmUploadsPost), &OnTsmUploadsPostCreateMid, "TSM::uploadBudgetPostCreate") &&
-            uploadTx.AddMidVerified(g_tsmUploadsPostUpdateHook, kAddrTsmUploadsPostUpdateMid, kSigTsmUploadsPost, sizeof(kSigTsmUploadsPost), &OnTsmUploadsPostUpdateMid, "TSM::uploadBudgetPostUpdate");
-
-        if (uploadOk) {
-            uploadTx.Commit();
-            log::Debug("StreamingPoolFix: DMA token-bucket + async backlog backpressure armed (load=unlimited, driving=192 MiB/s, burst=4 MiB, maxInFlight=%u, 1.0 ms).",
-                      kDrivingMaxAsyncInFlight);
-        } else {
-            uploadTx.Rollback();
-            log::Warn("StreamingPoolFix: processPendingUploads pacing verification failed; rolled back.");
+        const ru::hooks::BytePatchSpec kUploadPatches[] = {
+            {kAddrTsmUploadsBypass1Site, kExpectedUploadsBypass1, kNop10, sizeof(kNop10), "TSM::syncSizeBypassCreate"},
+            {kAddrTsmUploadsBypass2Site, kExpectedUploadsBypass2, kNop10, sizeof(kNop10), "TSM::syncSizeBypassUpdate"},
+        };
+        const ru::hooks::MidHookSpec kUploadMids[] = {
+            {&g_tsmUploadsBudgetHook,     kAddrTsmUploadsBudgetMid,     0, 0, kSigTsmUploadsBudget, sizeof(kSigTsmUploadsBudget), &OnTsmUploadsBudgetMid,     "TSM::uploadBudgetEntry"},
+            {&g_tsmUploadsGateHook,       kAddrTsmUploadsGateMid,       0, 0, kSigTsmUploadsGate,   sizeof(kSigTsmUploadsGate),   &OnTsmUploadsGateMid,       "TSM::uploadEvictGate"},
+            {&g_tsmUploadsPostCreateHook, kAddrTsmUploadsPostCreateMid, 0, 0, kSigTsmUploadsPost,   sizeof(kSigTsmUploadsPost),   &OnTsmUploadsPostCreateMid, "TSM::uploadBudgetPostCreate"},
+            {&g_tsmUploadsPostUpdateHook, kAddrTsmUploadsPostUpdateMid, 0, 0, kSigTsmUploadsPost,   sizeof(kSigTsmUploadsPost),   &OnTsmUploadsPostUpdateMid, "TSM::uploadBudgetPostUpdate"},
+        };
+        if (runPoolTx("processPendingUploads pacing verification failed", [&](ru::hooks::HookTransaction& tx) {
+                return tx.AddBytePatchTable(kUploadPatches, std::size(kUploadPatches)) &&
+                       tx.AddMidTable(kUploadMids, std::size(kUploadMids));
+            })) {
+            log::Debug("StreamingPoolFix: DMA token-bucket + async backlog backpressure armed (load=unlimited, driving=192 MiB/s, burst=4 MiB, maxInFlight=%u, 1.0 ms).", kDrivingMaxAsyncInFlight);
         }
     }
 
-    if (ru::hooks::VerifyFunctionPdata(kAddrTsmUpdateChunk6Begin, kAddrTsmUpdateChunk6End, "TSM::updateChunk6", true)) {
-        ru::hooks::HookTransaction mipTx;
-        mipTx.SetDrainCounter(&g_activePoolCalls, 200);
-        if (mipTx.AddMidVerified(g_tsmMipStepHook, kAddrTsmMipStepMid, kSigTsmMipStepMid, sizeof(kSigTsmMipStepMid), &OnTsmMipStepMid, "TSM::directMipJump")) {
-            mipTx.Commit();
-            log::Debug("StreamingPoolFix: direct-to-wanted mip stepping + 75%% opportunistic soft cap armed at 0x%llX.",
-                      static_cast<unsigned long long>(kAddrTsmMipStepMid));
-        } else {
-            mipTx.Rollback();
-            log::Warn("StreamingPoolFix: direct-to-wanted mip hook verification failed; rolled back.");
-        }
+    if (ru::hooks::VerifyFunctionPdata(kAddrTsmUpdateChunk6Begin, kAddrTsmUpdateChunk6End, "TSM::updateChunk6", true) &&
+        runPoolTx("direct-to-wanted mip hook verification failed", [&](ru::hooks::HookTransaction& tx) {
+            return tx.AddMidVerified(g_tsmMipStepHook, kAddrTsmMipStepMid, kSigTsmMipStepMid, sizeof(kSigTsmMipStepMid), &OnTsmMipStepMid, "TSM::directMipJump");
+        })) {
+        log::Debug("StreamingPoolFix: direct-to-wanted mip stepping + 75%% opportunistic soft cap armed at 0x%llX.", static_cast<unsigned long long>(kAddrTsmMipStepMid));
     }
 
-    // Pace burst mesh LOD commits in MeshStreamingManager::pollCompletedReads during driving.
     static constexpr uint8_t kSigMsmPollEntry[10] = {
-        0x41, 0xB9, 0xFE, 0xFF, 0x00, 0x00, // mov r9d, 0xFFFE
-        0x4D, 0x89, 0x7B, 0xD8,             // mov qword ptr [r11-0x28], r15
+        0x41, 0xB9, 0xFE, 0xFF, 0x00, 0x00, 0x4D, 0x89, 0x7B, 0xD8,
     };
     static constexpr uint8_t kSigMsmPollCommit[11] = {
-        0x83, 0x7B, 0x08, 0x00,             // cmp dword ptr [rbx+8], 0
-        0x4C, 0x8B, 0xB6, 0x20, 0x56, 0x0C, 0x00, // mov r14, qword ptr [rsi+0xC5620]
+        0x83, 0x7B, 0x08, 0x00, 0x4C, 0x8B, 0xB6, 0x20, 0x56, 0x0C, 0x00,
     };
-    if (ru::hooks::VerifyFunctionPdataContaining(kAddrMsmPollEntryMid, kAddrMsmPollEntryChunkBegin, kAddrMsmPollEntryChunkEnd, "MSM::pollCompletedReads(Entry)", true) &&
-        ru::hooks::VerifyFunctionPdataContaining(kAddrMsmPollCommitMid, kAddrMsmPollCommitChunkBegin, kAddrMsmPollCommitChunkEnd, "MSM::pollCompletedReads(Commit)", true)) {
-        ru::hooks::HookTransaction msmTx;
-        msmTx.SetDrainCounter(&g_activePoolCalls, 200);
-        if (msmTx.AddMidVerified(g_msmPollEntryHook, kAddrMsmPollEntryMid, kSigMsmPollEntry, sizeof(kSigMsmPollEntry), &OnMsmPollEntryMid, "MSM::pollEntry") &&
-            msmTx.AddMidVerified(g_msmPollCommitHook, kAddrMsmPollCommitMid, kSigMsmPollCommit, sizeof(kSigMsmPollCommit), &OnMsmPollCommitGateMid, "MSM::pollCommitGate")) {
-            msmTx.Commit();
-            log::Debug("StreamingPoolFix: mesh LOD commit pacing armed (load=unlimited, driving=0.75 ms / 2 MiB, >=1 LOD).");
-        } else {
-            msmTx.Rollback();
-            log::Warn("StreamingPoolFix: pollCompletedReads pacing verification failed; rolled back.");
-        }
+    const ru::hooks::MidHookSpec kMsmPollMids[] = {
+        {&g_msmPollEntryHook,  kAddrMsmPollEntryMid,  kAddrMsmPollEntryChunkBegin,  kAddrMsmPollEntryChunkEnd,  kSigMsmPollEntry,  sizeof(kSigMsmPollEntry),  &OnMsmPollEntryMid,      "MSM::pollEntry"},
+        {&g_msmPollCommitHook, kAddrMsmPollCommitMid, kAddrMsmPollCommitChunkBegin, kAddrMsmPollCommitChunkEnd, kSigMsmPollCommit, sizeof(kSigMsmPollCommit), &OnMsmPollCommitGateMid, "MSM::pollCommitGate"},
+    };
+    if (runPoolTx("pollCompletedReads pacing verification failed", [&](ru::hooks::HookTransaction& tx) {
+            return tx.AddMidTable(kMsmPollMids, std::size(kMsmPollMids));
+        })) {
+        log::Debug("StreamingPoolFix: mesh LOD commit pacing armed (load=unlimited, driving=0.75 ms / 2 MiB, >=1 LOD).");
     }
 
-    // Pace burst mesh buffer commits in MeshStreamingManager::flushPendingMeshReads on the render thread.
     static constexpr uint8_t kSigMsmFlushProlog[16] = {
         0x40, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56,
         0x41, 0x57, 0xB8, 0x90, 0x10, 0x00, 0x00, 0xE8,
     };
     static constexpr uint8_t kSigMsmFlushPoll[16] = {
-        0x41, 0x0F, 0xB6, 0xBE, 0xC0, 0x00, 0x00, 0x00, // movzx edi, byte ptr [r14+0xC0]
-        0x41, 0x0F, 0xB6, 0xB6, 0xBE, 0x00, 0x00, 0x00, // movzx esi, byte ptr [r14+0xBE]
+        0x41, 0x0F, 0xB6, 0xBE, 0xC0, 0x00, 0x00, 0x00,
+        0x41, 0x0F, 0xB6, 0xB6, 0xBE, 0x00, 0x00, 0x00,
     };
     static constexpr uint8_t kSigMsmFlushCommit[13] = {
-        0x45, 0x0F, 0xB6, 0xA6, 0xBF, 0x00, 0x00, 0x00, // movzx r12d, byte ptr [r14+0xBF]
-        0xC6, 0x44, 0x24, 0x20, 0x01,                   // mov byte ptr [rsp+0x20], 1
+        0x45, 0x0F, 0xB6, 0xA6, 0xBF, 0x00, 0x00, 0x00,
+        0xC6, 0x44, 0x24, 0x20, 0x01,
     };
     static constexpr uint8_t kSigMsmFlushDefer[16] = {
         0x48, 0x8B, 0x44, 0x24, 0x68, 0x48, 0x83, 0x44,
         0x24, 0x68, 0x02, 0x48, 0x85, 0xC0, 0x0F, 0x84,
     };
-    if (ru::hooks::VerifyFunctionPdata(kAddrMsmFlushBegin, kAddrMsmFlushEnd, "MSM::flushPendingMeshReads", true) &&
-        ru::hooks::VerifyPrologueBytes(kAddrMsmFlushDeferTarget, kSigMsmFlushDefer, sizeof(kSigMsmFlushDefer), "MSM::flushDeferTarget")) {
-        ru::hooks::HookTransaction flushTx;
-        flushTx.SetDrainCounter(&g_activePoolCalls, 200);
-        if (flushTx.AddInlineVerified(
-                g_msmFlushHook,
-                kAddrMsmFlushBegin,
-                kAddrMsmFlushEnd,
-                kSigMsmFlushProlog,
-                sizeof(kSigMsmFlushProlog),
-                reinterpret_cast<void*>(&hkMsmFlushPendingMeshReads),
-                "MSM::flushPendingMeshReads",
-                true) &&
-            flushTx.AddMidVerified(
-                g_msmFlushPollHook,
-                kAddrMsmFlushPollMid,
-                kSigMsmFlushPoll,
-                sizeof(kSigMsmFlushPoll),
-                &OnMsmFlushPollShortCircuitMid,
-                "MSM::flushPollShortCircuit") &&
-            flushTx.AddMidVerified(
-                g_msmFlushCommitHook,
-                kAddrMsmFlushCommitMid,
-                kSigMsmFlushCommit,
-                sizeof(kSigMsmFlushCommit),
-                &OnMsmFlushCommitGateMid,
-                "MSM::flushCommitGate")) {
-            flushTx.Commit();
-            log::Debug("StreamingPoolFix: render-thread mesh flush pacing armed (load=unlimited, driving=0.75 ms / 2 MiB / %u slots, >=1 slot).",
-                      kDrivingMsmMaxSlotsPerFrame);
-        } else {
-            flushTx.Rollback();
-            log::Warn("StreamingPoolFix: flushPendingMeshReads pacing verification failed; rolled back.");
+    if (ru::hooks::VerifyPrologueBytes(kAddrMsmFlushDeferTarget, kSigMsmFlushDefer, sizeof(kSigMsmFlushDefer), "MSM::flushDeferTarget")) {
+        const ru::hooks::MidHookSpec kFlushMids[] = {
+            {&g_msmFlushPollHook,   kAddrMsmFlushPollMid,   0, 0, kSigMsmFlushPoll,   sizeof(kSigMsmFlushPoll),   &OnMsmFlushPollShortCircuitMid, "MSM::flushPollShortCircuit"},
+            {&g_msmFlushCommitHook, kAddrMsmFlushCommitMid, 0, 0, kSigMsmFlushCommit, sizeof(kSigMsmFlushCommit), &OnMsmFlushCommitGateMid,       "MSM::flushCommitGate"},
+        };
+        if (runPoolTx("flushPendingMeshReads pacing verification failed", [&](ru::hooks::HookTransaction& tx) {
+                return tx.AddInlineVerified(g_msmFlushHook, kAddrMsmFlushBegin, kAddrMsmFlushEnd, kSigMsmFlushProlog, sizeof(kSigMsmFlushProlog), reinterpret_cast<void*>(&hkMsmFlushPendingMeshReads), "MSM::flushPendingMeshReads", true) &&
+                       tx.AddMidTable(kFlushMids, std::size(kFlushMids));
+            })) {
+            log::Debug("StreamingPoolFix: render-thread mesh flush pacing armed (load=unlimited, driving=0.75 ms / 2 MiB / %u slots, >=1 slot).", kDrivingMsmMaxSlotsPerFrame);
         }
     }
 
-    // Improve UI on-demand thumbnail streaming: route Pool 2 chunk loads to Shard 1 Queue 1,
-    // allow up to 16 concurrent UI streaming loads, and use FPS-independent cache eviction TTLs.
     static constexpr uint8_t kSigTsmReqMipEnqueue[11] = {
-        0x45, 0x8B, 0xC4,                         // mov r8d, r12d
-        0x41, 0x8B, 0xD7,                         // mov edx, r15d
-        0x48, 0x89, 0x44, 0x24, 0x20,             // mov qword ptr [rsp+0x20], rax
+        0x45, 0x8B, 0xC4, 0x41, 0x8B, 0xD7, 0x48, 0x89, 0x44, 0x24, 0x20,
     };
     static constexpr uint8_t kSigUiStreamIsAnyLoading[16] = {
         0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7,
         0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
     };
     static constexpr uint8_t kSigUiTexCacheEvictMid[7] = {
-        0x48, 0x8B, 0x4B, 0x30,                   // mov rcx, [rbx+0x30]
-        0x48, 0x85, 0xC9,                         // test rcx, rcx
+        0x48, 0x8B, 0x4B, 0x30, 0x48, 0x85, 0xC9,
     };
     static constexpr uint8_t kSigUiTexCacheSkipTarget[9] = {
-        0x48, 0x8B, 0x5B, 0x40,                   // mov rbx, [rbx+0x40]
-        0x48, 0x85, 0xDB,                         // test rbx, rbx
-        0x75, 0x0D,                               // jne +0x0D
+        0x48, 0x8B, 0x5B, 0x40, 0x48, 0x85, 0xDB, 0x75, 0x0D,
     };
-    if (ru::hooks::VerifyFunctionPdata(kAddrTsmReqMipBegin, kAddrTsmReqMipEnd, "TSM::requestMipLevelChange", true) &&
-        ru::hooks::VerifyFunctionPdata(kAddrUiStreamIsAnyLoadingBegin, kAddrUiStreamIsAnyLoadingEnd, "UIStreamingTexMgr::isAnyLoading", true) &&
-        ru::hooks::VerifyFunctionPdataContaining(kAddrUiTexCacheEvictMid, kAddrUiTexCacheUpdateChunk2Begin, kAddrUiTexCacheUpdateChunk2End, "UIScreenTexCache::update_chunk2", true) &&
-        ru::hooks::VerifyPrologueBytes(kAddrUiTexCacheSkipTarget, kSigUiTexCacheSkipTarget, sizeof(kSigUiTexCacheSkipTarget), "UIScreenTexCache::evictSkipTarget")) {
-        ru::hooks::HookTransaction uiStreamTx;
-        uiStreamTx.SetDrainCounter(&g_activePoolCalls, 200);
-        const bool uiOk =
-            uiStreamTx.AddMidVerified(
-                g_tsmReqMipPrioHook,
-                kAddrTsmReqMipEnqueueMid,
-                kSigTsmReqMipEnqueue,
-                sizeof(kSigTsmReqMipEnqueue),
-                &OnTsmReqMipEnqueueMid,
-                "TSM::onDemandHighPrioQueue") &&
-            uiStreamTx.AddInlineVerified(
-                g_uiStreamIsAnyLoadingHook,
-                kAddrUiStreamIsAnyLoadingBegin,
-                kAddrUiStreamIsAnyLoadingEnd,
-                kSigUiStreamIsAnyLoading,
-                sizeof(kSigUiStreamIsAnyLoading),
-                reinterpret_cast<void*>(&hkUiStreamIsAnyTextureLoading),
-                "UIStreamingTexMgr::isAnyLoading",
-                true) &&
-            uiStreamTx.AddMidVerified(
-                g_uiTexCacheEvictHook,
-                kAddrUiTexCacheEvictMid,
-                kSigUiTexCacheEvictMid,
-                sizeof(kSigUiTexCacheEvictMid),
-                &OnUiTexCacheEvictMid,
-                "UIScreenTexCache::evictTtl");
-        if (uiOk) {
-            uiStreamTx.Commit();
-            log::Debug("StreamingPoolFix: UI on-demand texture streaming fixes armed (pool2->Shard1Q1, maxConcurrent=%u, cacheTtl=60s garage / 15s world, loadGuard=10s).",
-                      kUiStreamMaxConcurrentLoads);
-        } else {
-            uiStreamTx.Rollback();
-            log::Warn("StreamingPoolFix: UI on-demand texture streaming verification failed; rolled back.");
+    const ru::hooks::VerifyTargetSpec kUiStreamVerify[] = {
+        {kAddrTsmReqMipBegin,      0, kAddrTsmReqMipEnd, nullptr, 0, "TSM::requestMipLevelChange"},
+        {kAddrUiTexCacheSkipTarget, 0, 0, kSigUiTexCacheSkipTarget, sizeof(kSigUiTexCacheSkipTarget), "UIScreenTexCache::evictSkipTarget"},
+    };
+    if (ru::hooks::VerifyTargetTable(kUiStreamVerify, std::size(kUiStreamVerify))) {
+        const ru::hooks::MidHookSpec kUiStreamMids[] = {
+            {&g_tsmReqMipPrioHook,   kAddrTsmReqMipEnqueueMid, 0, 0, kSigTsmReqMipEnqueue, sizeof(kSigTsmReqMipEnqueue), &OnTsmReqMipEnqueueMid, "TSM::onDemandHighPrioQueue"},
+            {&g_uiTexCacheEvictHook, kAddrUiTexCacheEvictMid,  kAddrUiTexCacheUpdateChunk2Begin, kAddrUiTexCacheUpdateChunk2End, kSigUiTexCacheEvictMid, sizeof(kSigUiTexCacheEvictMid), &OnUiTexCacheEvictMid, "UIScreenTexCache::evictTtl"},
+        };
+        if (runPoolTx("UI on-demand texture streaming verification failed", [&](ru::hooks::HookTransaction& tx) {
+                return tx.AddMidTable(kUiStreamMids, std::size(kUiStreamMids)) &&
+                       tx.AddInlineVerified(g_uiStreamIsAnyLoadingHook, kAddrUiStreamIsAnyLoadingBegin, kAddrUiStreamIsAnyLoadingEnd, kSigUiStreamIsAnyLoading, sizeof(kSigUiStreamIsAnyLoading), reinterpret_cast<void*>(&hkUiStreamIsAnyTextureLoading), "UIStreamingTexMgr::isAnyLoading", true);
+            })) {
+            log::Debug("StreamingPoolFix: UI on-demand texture streaming fixes armed (pool2->Shard1Q1, maxConcurrent=%u, cacheTtl=60s garage / 15s world, loadGuard=10s).", kUiStreamMaxConcurrentLoads);
         }
     }
 
-    // Guard MeshVariationManager against unresolved cross-partition EBX imports zeroed to nullptr
-    // during compartment finalization, plus missing base variations in redirect entries.
     static constexpr uint8_t kSigMvmEntryMesh[11] = {
-        0x8B, 0x48, 0x60,                         // mov ecx, dword ptr [rax+0x60]
-        0x48, 0xC1, 0xE1, 0x20,                   // shl rcx, 0x20
-        0x41, 0x8B, 0x45, 0xF8,                   // mov eax, dword ptr [r13-0x08]
+        0x8B, 0x48, 0x60, 0x48, 0xC1, 0xE1, 0x20, 0x41, 0x8B, 0x45, 0xF8,
     };
     static constexpr uint8_t kSigMvmEntrySkip[13] = {
-        0x49, 0x83, 0xC5, 0x18,                   // add r13, 0x18
-        0x49, 0x8D, 0x45, 0xF0,                   // lea rax, [r13-0x10]
-        0x48, 0x3B, 0x44, 0x24, 0x40,             // cmp rax, qword ptr [rsp+0x40]
+        0x49, 0x83, 0xC5, 0x18, 0x49, 0x8D, 0x45, 0xF0, 0x48, 0x3B, 0x44, 0x24, 0x40,
     };
     static constexpr uint8_t kSigMvmRedirectMesh[8] = {
-        0x41, 0x8B, 0x4A, 0x60,                   // mov ecx, dword ptr [r10+0x60]
-        0x48, 0xC1, 0xE1, 0x20,                   // shl rcx, 0x20
+        0x41, 0x8B, 0x4A, 0x60, 0x48, 0xC1, 0xE1, 0x20,
     };
     static constexpr uint8_t kSigMvmRedirectMiss[12] = {
-        0x4B, 0x8D, 0x0C, 0xC1,                   // lea rcx, [r9+r8*8]
-        0x48, 0x8B, 0x01,                         // mov rax, qword ptr [rcx]
-        0x48, 0x89, 0x44, 0x24, 0x48,             // mov qword ptr [rsp+0x48], rax
+        0x4B, 0x8D, 0x0C, 0xC1, 0x48, 0x8B, 0x01, 0x48, 0x89, 0x44, 0x24, 0x48,
     };
     static constexpr uint8_t kSigMvmRedirectSkip[9] = {
-        0x48, 0x83, 0xC3, 0x10,                   // add rbx, 0x10
-        0x48, 0x3B, 0xDF,                         // cmp rbx, rdi
-        0x75, 0x84,                               // jne 0x1405D5850
+        0x48, 0x83, 0xC3, 0x10, 0x48, 0x3B, 0xDF, 0x75, 0x84,
     };
     static constexpr uint8_t kSigMvmReleaseVarProlog[15] = {
-        0x48, 0x89, 0x5C, 0x24, 0x10,             // mov qword ptr [rsp+0x10], rbx
-        0x48, 0x89, 0x6C, 0x24, 0x20,             // mov qword ptr [rsp+0x20], rbp
-        0x56,                                     // push rsi
-        0x48, 0x83, 0xEC, 0x60,                   // sub rsp, 0x60
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
+        0x24, 0x20, 0x56, 0x48, 0x83, 0xEC, 0x60,
     };
-    if (ru::hooks::VerifyFunctionPdata(kAddrMvmOnDbLoadingBegin, kAddrMvmOnDbLoadingEnd, "MVM::onDatabaseLoading", true) &&
-        ru::hooks::VerifyFunctionPdata(kAddrMvmReleaseVarBegin, kAddrMvmReleaseVarEnd, "MVM::releaseVariation", true) &&
-        ru::hooks::VerifyPrologueBytes(kAddrMvmEntrySkip, kSigMvmEntrySkip, sizeof(kSigMvmEntrySkip), "MVM::entrySkipTarget") &&
-        ru::hooks::VerifyPrologueBytes(kAddrMvmRedirectSkip, kSigMvmRedirectSkip, sizeof(kSigMvmRedirectSkip), "MVM::redirectSkipTarget")) {
-        ru::hooks::HookTransaction mvmTx;
-        mvmTx.SetDrainCounter(&g_activePoolCalls, 200);
-        const bool mvmOk =
-            mvmTx.AddMidVerified(g_mvmEntryMeshHook, kAddrMvmEntryMeshMid, kSigMvmEntryMesh, sizeof(kSigMvmEntryMesh), &OnMvmEntryMeshMid, "MVM::entryMeshNullGuard") &&
-            mvmTx.AddMidVerified(g_mvmRedirectMeshHook, kAddrMvmRedirectMeshMid, kSigMvmRedirectMesh, sizeof(kSigMvmRedirectMesh), &OnMvmRedirectMeshMid, "MVM::redirectMeshNullGuard") &&
-            mvmTx.AddMidVerified(g_mvmRedirectMissHook, kAddrMvmRedirectMissMid, kSigMvmRedirectMiss, sizeof(kSigMvmRedirectMiss), &OnMvmRedirectMissMid, "MVM::redirectBaseMissGuard") &&
-            mvmTx.AddInlineVerified(
-                g_mvmReleaseVariationHook,
-                kAddrMvmReleaseVarBegin,
-                kAddrMvmReleaseVarEnd,
-                kSigMvmReleaseVarProlog,
-                sizeof(kSigMvmReleaseVarProlog),
-                reinterpret_cast<void*>(&hkMvmReleaseVariation),
-                "MVM::releaseVariation",
-                true);
-        if (mvmOk) {
-            mvmTx.Commit();
+    const ru::hooks::VerifyTargetSpec kMvmVerify[] = {
+        {kAddrMvmOnDbLoadingBegin, 0, kAddrMvmOnDbLoadingEnd, nullptr, 0, "MVM::onDatabaseLoading"},
+        {kAddrMvmEntrySkip,        0, 0, kSigMvmEntrySkip,    sizeof(kSigMvmEntrySkip),    "MVM::entrySkipTarget"},
+        {kAddrMvmRedirectSkip,     0, 0, kSigMvmRedirectSkip, sizeof(kSigMvmRedirectSkip), "MVM::redirectSkipTarget"},
+    };
+    if (ru::hooks::VerifyTargetTable(kMvmVerify, std::size(kMvmVerify))) {
+        const ru::hooks::MidHookSpec kMvmMids[] = {
+            {&g_mvmEntryMeshHook,    kAddrMvmEntryMeshMid,    0, 0, kSigMvmEntryMesh,    sizeof(kSigMvmEntryMesh),    &OnMvmEntryMeshMid,    "MVM::entryMeshNullGuard"},
+            {&g_mvmRedirectMeshHook, kAddrMvmRedirectMeshMid, 0, 0, kSigMvmRedirectMesh, sizeof(kSigMvmRedirectMesh), &OnMvmRedirectMeshMid, "MVM::redirectMeshNullGuard"},
+            {&g_mvmRedirectMissHook, kAddrMvmRedirectMissMid, 0, 0, kSigMvmRedirectMiss, sizeof(kSigMvmRedirectMiss), &OnMvmRedirectMissMid, "MVM::redirectBaseMissGuard"},
+        };
+        if (runPoolTx("MeshVariationManager guard verification failed", [&](ru::hooks::HookTransaction& tx) {
+                return tx.AddMidTable(kMvmMids, std::size(kMvmMids)) &&
+                       tx.AddInlineVerified(g_mvmReleaseVariationHook, kAddrMvmReleaseVarBegin, kAddrMvmReleaseVarEnd, kSigMvmReleaseVarProlog, sizeof(kSigMvmReleaseVarProlog), reinterpret_cast<void*>(&hkMvmReleaseVariation), "MVM::releaseVariation", true);
+            })) {
             log::Debug("StreamingPoolFix: MeshVariationManager null-mesh guards armed.");
-        } else {
-            mvmTx.Rollback();
-            log::Warn("StreamingPoolFix: MeshVariationManager guard verification failed; rolled back.");
         }
     }
 }

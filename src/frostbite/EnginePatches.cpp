@@ -9,9 +9,6 @@
 #include "core/RuntimeState.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <atomic>
 #include <cstdint>
@@ -74,7 +71,6 @@ constexpr uint8_t kSigSessionStatsUpdaterReg[16]       = {
 };
 constexpr uint8_t kExpectedSessionStatsPass2[4]        = { 0x44, 0x8D, 0x42, 0x02 }; // lea r8d, [rdx + 2] (PostFrame)
 constexpr uint8_t kPatchedSessionStatsPass1[4]         = { 0x44, 0x8D, 0x42, 0x01 }; // lea r8d, [rdx + 1] (PostSim)
-
 
 ru::NoDestruct<SafetyHookMid>    g_gameTimeMode4ClampHook{};
 ru::NoDestruct<SafetyHookInline> g_gameTimeWindowVisibleHook{};

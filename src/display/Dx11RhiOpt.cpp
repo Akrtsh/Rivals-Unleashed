@@ -11,10 +11,6 @@
 
 #include <windows.h>
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <atomic>
 #include <cstdint>
 
@@ -563,21 +559,13 @@ void InstallDx11RhiOpt() noexcept {
 
     bool anyInstalled = false;
 
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrGpuFenceSpinGetDataCall,
-            kAddrGpuFenceSpinChunkBeg,
-            kAddrGpuFenceSpinChunkEnd,
-            "Dx11RhiOpt::beginFrameAndWaitGpuFence",
-            true)) {
+    {
         ru::hooks::HookTransaction fenceTx;
         fenceTx.SetDrainCounter(&g_activeRhiOptCalls);
-        if (fenceTx.AddMidVerified(
-                g_gpuFenceSpinHook,
-                kAddrGpuFenceSpinGetDataCall,
-                kSigGpuFenceSpinGetDataCall,
-                sizeof(kSigGpuFenceSpinGetDataCall),
-                &OnGpuFenceSpinGetDataMid,
-                "Dx11RhiOpt::beginFrameAndWaitGpuFence")) {
+        if (fenceTx.AddMidInFunctionVerified(
+                g_gpuFenceSpinHook, kAddrGpuFenceSpinGetDataCall, kAddrGpuFenceSpinChunkBeg, kAddrGpuFenceSpinChunkEnd,
+                kSigGpuFenceSpinGetDataCall, sizeof(kSigGpuFenceSpinGetDataCall),
+                &OnGpuFenceSpinGetDataMid, "Dx11RhiOpt::beginFrameAndWaitGpuFence")) {
             fenceTx.Commit();
             anyInstalled = true;
             ru::log::Debug("Dx11RhiOpt: beginFrameAndWaitGpuFence DONOTFLUSH armed @ 0x%llX",
@@ -588,60 +576,28 @@ void InstallDx11RhiOpt() noexcept {
     // Restore DX11.1 CB offsetting & WRITE_NO_OVERWRITE instancing atomically alongside
     // the 3 retail DxConstantBufferPool bug fixes (both releaseMapping mutex leaks + ctor m_frameIndex)
     // and the WorldRenderer::buildDrawPasses thread-ownership deadlock fix.
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrDx11Dot1KillSwitch,
-            kAddrCreateDeviceBegin,
-            kAddrCreateDeviceEnd,
-            "Dx11RhiOpt::createDevice",
-            true) &&
-        ru::hooks::VerifyFunctionPdata(
-            kAddrCbPoolReleaseMapBegin,
-            kAddrCbPoolReleaseMapEnd,
-            "Dx11RhiOpt::DxConstantBufferPool::releaseMapping",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrBuildDrawPassesWaitJobs,
-            kAddrBuildDrawPassesBegin,
-            kAddrBuildDrawPassesEnd,
-            "Dx11RhiOpt::WorldRenderer::buildDrawPasses",
-            true)) {
+    const ru::hooks::VerifyTargetSpec kDx111Verify[] = {
+        {kAddrDx11Dot1KillSwitch,    kAddrCreateDeviceBegin,    kAddrCreateDeviceEnd,    nullptr, 0u, "Dx11RhiOpt::createDevice"},
+        {kAddrCbPoolReleaseMapBegin, 0u,                        kAddrCbPoolReleaseMapEnd, nullptr, 0u, "Dx11RhiOpt::DxConstantBufferPool::releaseMapping"},
+        {kAddrBuildDrawPassesWaitJobs, kAddrBuildDrawPassesBegin, kAddrBuildDrawPassesEnd, nullptr, 0u, "Dx11RhiOpt::WorldRenderer::buildDrawPasses"},
+    };
+    if (ru::hooks::VerifyTargetTable(kDx111Verify, std::size(kDx111Verify))) {
         ru::hooks::HookTransaction dx111Tx;
         dx111Tx.SetDrainCounter(&g_activeRhiOptCalls);
+        const ru::hooks::BytePatchSpec kCbPoolPatches[] = {
+            {kAddrCbPoolLeakEmptyBranch, kExpectedCbPoolLeakEmpty,  kPatchedCbPoolLeakEmpty,  sizeof(kPatchedCbPoolLeakEmpty),  "Dx11RhiOpt::cbPoolLeakEmpty"},
+            {kAddrCbPoolLeakNotFoundRet, kExpectedCbPoolLeakReturn, kPatchedCbPoolLeakReturn, sizeof(kPatchedCbPoolLeakReturn), "Dx11RhiOpt::cbPoolLeakReturn"},
+        };
         const bool ok =
-            dx111Tx.AddBytePatchVerified(
-                kAddrCbPoolLeakEmptyBranch,
-                kExpectedCbPoolLeakEmpty,
-                kPatchedCbPoolLeakEmpty,
-                sizeof(kPatchedCbPoolLeakEmpty),
-                "Dx11RhiOpt::cbPoolLeakEmpty") &&
-            dx111Tx.AddBytePatchVerified(
-                kAddrCbPoolLeakNotFoundRet,
-                kExpectedCbPoolLeakReturn,
-                kPatchedCbPoolLeakReturn,
-                sizeof(kPatchedCbPoolLeakReturn),
-                "Dx11RhiOpt::cbPoolLeakReturn") &&
+            dx111Tx.AddBytePatchTable(kCbPoolPatches, std::size(kCbPoolPatches)) &&
             dx111Tx.AddInlineVerified(
-                g_cbPoolCtorHook,
-                kAddrCbPoolCtorBegin,
-                kAddrCbPoolCtorEnd,
-                kSigCbPoolCtor,
-                sizeof(kSigCbPoolCtor),
-                reinterpret_cast<void*>(&Hooked_DxConstantBufferPoolCtor),
-                "Dx11RhiOpt::DxConstantBufferPool::ctor",
-                true) &&
+                g_cbPoolCtorHook, kAddrCbPoolCtorBegin, kAddrCbPoolCtorEnd, kSigCbPoolCtor, sizeof(kSigCbPoolCtor),
+                reinterpret_cast<void*>(&Hooked_DxConstantBufferPoolCtor), "Dx11RhiOpt::DxConstantBufferPool::ctor", true) &&
             dx111Tx.AddMidVerified(
-                g_buildDrawPassesWaitHook,
-                kAddrBuildDrawPassesWaitJobs,
-                kSigBuildDrawPassesWaitJobs,
-                sizeof(kSigBuildDrawPassesWaitJobs),
-                &OnBuildDrawPassesWaitJobsMid,
-                "Dx11RhiOpt::buildDrawPassesWaitReleaseOwnership") &&
+                g_buildDrawPassesWaitHook, kAddrBuildDrawPassesWaitJobs, kSigBuildDrawPassesWaitJobs, sizeof(kSigBuildDrawPassesWaitJobs),
+                &OnBuildDrawPassesWaitJobsMid, "Dx11RhiOpt::buildDrawPassesWaitReleaseOwnership") &&
             dx111Tx.AddBytePatchVerified(
-                kAddrDx11Dot1KillSwitch,
-                kExpectedDx11Dot1KillSwitch,
-                kNop8,
-                sizeof(kNop8),
-                "Dx11RhiOpt::dx11Dot1KillSwitch");
+                kAddrDx11Dot1KillSwitch, kExpectedDx11Dot1KillSwitch, kNop8, sizeof(kNop8), "Dx11RhiOpt::dx11Dot1KillSwitch");
 
         if (ok) {
             dx111Tx.Commit();
@@ -653,28 +609,15 @@ void InstallDx11RhiOpt() noexcept {
         }
     }
 
-    if (ru::hooks::VerifyFunctionPdata(
-            kAddrRenderCtxClearBegin,
-            kAddrRenderCtxClearEnd,
-            "Dx11RhiOpt::Dx11RenderContext::clear",
-            true)) {
+    if (ru::hooks::VerifyFunctionPdata(kAddrRenderCtxClearBegin, kAddrRenderCtxClearEnd, "Dx11RhiOpt::Dx11RenderContext::clear", true)) {
         ru::hooks::HookTransaction clearTx;
         // Apply entry skip (which zeroes [rsp+0x40]) first so any concurrent thread reaching
         // 0x1405E738C before the second patch lands sees bit 0 == 0 in ~StringBuilder.
-        const bool ok =
-            clearTx.AddBytePatchVerified(
-                kAddrRenderCtxClearSbStart,
-                kExpectedClearSbStart,
-                kPatchedClearSbStart,
-                sizeof(kPatchedClearSbStart),
-                "Dx11RhiOpt::clearSkipStringBuilder") &&
-            clearTx.AddBytePatchVerified(
-                kAddrRenderCtxClearSbDtor,
-                kExpectedClearSbDtor,
-                kPatchedClearSbDtor,
-                sizeof(kPatchedClearSbDtor),
-                "Dx11RhiOpt::clearNopStringBuilderDtor");
-        if (ok) {
+        const ru::hooks::BytePatchSpec kClearPatches[] = {
+            {kAddrRenderCtxClearSbStart, kExpectedClearSbStart, kPatchedClearSbStart, sizeof(kPatchedClearSbStart), "Dx11RhiOpt::clearSkipStringBuilder"},
+            {kAddrRenderCtxClearSbDtor,  kExpectedClearSbDtor,  kPatchedClearSbDtor,  sizeof(kPatchedClearSbDtor),  "Dx11RhiOpt::clearNopStringBuilderDtor"},
+        };
+        if (clearTx.AddBytePatchTable(kClearPatches, std::size(kClearPatches))) {
             clearTx.Commit();
             anyInstalled = true;
             ru::log::Debug("Dx11RhiOpt: skipped dead StringBuilder formatting in Dx11RenderContext::clear.");
@@ -685,23 +628,15 @@ void InstallDx11RhiOpt() noexcept {
     }
 
     uint32_t leakPatchedCount = 0u;
-    for (uint32_t i = 0u; i < 5u; ++i) {
-        const auto& site = kStateCacheLeakSites[i];
+    for (const auto& site : kStateCacheLeakSites) {
         if (!ru::hooks::VerifyFunctionPdata(site.funcBegin, site.funcEnd, site.label, true)) {
             continue;
         }
         ru::hooks::HookTransaction leakTx;
-        if (leakTx.AddBytePatchVerified(
-                site.addRefSeqAddr,
-                kExpectedExtraAddRef9,
-                kNop9,
-                sizeof(kNop9),
-                site.label)) {
+        if (leakTx.AddBytePatchVerified(site.addRefSeqAddr, kExpectedExtraAddRef9, kNop9, sizeof(kNop9), site.label)) {
             leakTx.Commit();
             ++leakPatchedCount;
             anyInstalled = true;
-        } else {
-            leakTx.Rollback();
         }
     }
     if (leakPatchedCount != 0u) {
@@ -710,18 +645,14 @@ void InstallDx11RhiOpt() noexcept {
 
     // Pass populated D3D11_UNORDERED_ACCESS_VIEW_DESC for texture UAVs instead of NULL.
     bool uavOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrUavDescResetMid, kAddrUavCtorBegin, kAddrUavCtorEnd, "DxRenderRwBufferView::ctor", true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrUavDescPassMid, kAddrUavCtorBegin, kAddrUavCtorEnd, "DxRenderRwBufferView::ctor", true)) {
+    {
         ru::hooks::HookTransaction uavTx;
         uavTx.SetDrainCounter(&g_activeRhiOptCalls, 200);
-        if (uavTx.AddMidVerified(
-                g_uavDescResetHook, kAddrUavDescResetMid, kSigUavDescReset, sizeof(kSigUavDescReset),
-                &OnUavDescResetMid, "DxRenderRwBufferView::ctor(ResetUavDim)") &&
-            uavTx.AddMidVerified(
-                g_uavDescPassHook, kAddrUavDescPassMid, kSigUavDescPass, sizeof(kSigUavDescPass),
-                &OnUavDescPassMid, "DxRenderRwBufferView::ctor(PassUavDesc)")) {
+        const ru::hooks::MidHookSpec kUavHooks[] = {
+            {&g_uavDescResetHook, kAddrUavDescResetMid, kAddrUavCtorBegin, kAddrUavCtorEnd, kSigUavDescReset, sizeof(kSigUavDescReset), &OnUavDescResetMid, "DxRenderRwBufferView::ctor(ResetUavDim)"},
+            {&g_uavDescPassHook,  kAddrUavDescPassMid,  kAddrUavCtorBegin, kAddrUavCtorEnd, kSigUavDescPass,  sizeof(kSigUavDescPass),  &OnUavDescPassMid,  "DxRenderRwBufferView::ctor(PassUavDesc)"},
+        };
+        if (uavTx.AddMidTable(kUavHooks, std::size(kUavHooks))) {
             uavTx.Commit();
             uavOk = true;
             anyInstalled = true;
@@ -730,13 +661,12 @@ void InstallDx11RhiOpt() noexcept {
 
     // Guard NULL output in createSwapChain and NULL screen in handleWindowMessage.
     bool scNullOk = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrSwapChainNullSite, kAddrCreateSwapChainBegin, kAddrCreateSwapChainEnd, "Dx11SwapChain::createSwapChain", true)) {
+    {
         ru::hooks::HookTransaction scTx;
         scTx.SetDrainCounter(&g_activeRhiOptCalls, 200);
-        if (scTx.AddMidVerified(
-                g_swapChainNullGuardHook, kAddrSwapChainNullSite, kSigSwapChainNull, sizeof(kSigSwapChainNull),
-                &OnSwapChainNullGuardMid, "Dx11SwapChain::createSwapChain(NullOutput)")) {
+        if (scTx.AddMidInFunctionVerified(
+                g_swapChainNullGuardHook, kAddrSwapChainNullSite, kAddrCreateSwapChainBegin, kAddrCreateSwapChainEnd,
+                kSigSwapChainNull, sizeof(kSigSwapChainNull), &OnSwapChainNullGuardMid, "Dx11SwapChain::createSwapChain(NullOutput)")) {
             scTx.Commit();
             scNullOk = true;
             anyInstalled = true;
@@ -748,14 +678,8 @@ void InstallDx11RhiOpt() noexcept {
         ru::hooks::HookTransaction wndTx;
         wndTx.SetDrainCounter(&g_activeRhiOptCalls, 200);
         if (wndTx.AddInlineVerified(
-                g_wndMsgNullScreenHook,
-                kAddrWndMsgBegin,
-                kAddrWndMsgEnd,
-                kSigWndMsgProlog,
-                sizeof(kSigWndMsgProlog),
-                reinterpret_cast<void*>(&Hooked_Dx11HandleWindowMessage),
-                "Dx11RenderDevice::handleWindowMessage(NullScreen)",
-                true)) {
+                g_wndMsgNullScreenHook, kAddrWndMsgBegin, kAddrWndMsgEnd, kSigWndMsgProlog, sizeof(kSigWndMsgProlog),
+                reinterpret_cast<void*>(&Hooked_Dx11HandleWindowMessage), "Dx11RenderDevice::handleWindowMessage(NullScreen)", true)) {
             wndTx.Commit();
             wndNullOk = true;
             anyInstalled = true;
@@ -766,88 +690,18 @@ void InstallDx11RhiOpt() noexcept {
 
     // Replace DxAsyncResourceManager's sleep-spin and ID-order race with per-request m_done
     // waiting plus a full destructor drain. Arm completion wakeups before waiter/dtor hooks.
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrDxAsyncWorkerNotify,
-            kAddrDxAsyncWorkerBegin,
-            kAddrDxAsyncWorkerEnd,
-            "DxAsyncResourceManager::workerThreadEntry",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrDxAsyncFlushNotify,
-            kAddrDxAsyncFlushOne,
-            kAddrDxAsyncFlushEnd,
-            "DxAsyncResourceManager::flushOnePendingRequest",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrDxAsyncWaitSpin,
-            kAddrDxAsyncWaitBegin,
-            kAddrDxAsyncWaitEnd,
-            "DxAsyncResourceManager::waitForRequest",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrDxAsyncDtorDrain,
-            kAddrDxAsyncDtorBegin,
-            kAddrDxAsyncDtorEnd,
-            "DxAsyncResourceManager::~DxAsyncResourceManager",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrDxAsyncCtorPrio,
-            kAddrDxAsyncCtorBegin,
-            kAddrDxAsyncCtorEnd,
-            "DxAsyncResourceManager::ctor(Priority)",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrDxAsyncEnqueuePostPush,
-            kAddrDxAsyncEnqueueBegin,
-            kAddrDxAsyncEnqueueEnd,
-            "DxAsyncResourceManager::enqueueCreate",
-            true)) {
+    {
         ru::hooks::HookTransaction asyncTx;
         asyncTx.SetDrainCounter(&g_activeRhiOptCalls, 200);
-        const bool ok =
-            asyncTx.AddMidVerified(
-                g_dxAsyncCtorPrioHook,
-                kAddrDxAsyncCtorPrio,
-                kSigDxAsyncCtorPrio,
-                sizeof(kSigDxAsyncCtorPrio),
-                &OnDxAsyncCtorPrioMid,
-                "DxAsyncResourceManager::ctor(Priority)") &&
-            asyncTx.AddMidVerified(
-                g_dxAsyncEnqueueHook,
-                kAddrDxAsyncEnqueuePostPush,
-                kSigDxAsyncEnqueuePostPush,
-                sizeof(kSigDxAsyncEnqueuePostPush),
-                &OnDxAsyncEnqueueMid,
-                "DxAsyncResourceManager::enqueueCreate(InFlight)") &&
-            asyncTx.AddMidVerified(
-                g_dxAsyncWorkerNotifyHook,
-                kAddrDxAsyncWorkerNotify,
-                kSigDxAsyncWorkerNotify,
-                sizeof(kSigDxAsyncWorkerNotify),
-                &OnDxAsyncWorkerCompletedMid,
-                "DxAsyncResourceManager::workerThreadEntry(Notify)") &&
-            asyncTx.AddMidVerified(
-                g_dxAsyncFlushNotifyHook,
-                kAddrDxAsyncFlushNotify,
-                kSigDxAsyncFlushNotify,
-                sizeof(kSigDxAsyncFlushNotify),
-                &OnDxAsyncFlushCompletedMid,
-                "DxAsyncResourceManager::flushOnePendingRequest(Notify)") &&
-            asyncTx.AddMidVerified(
-                g_dxAsyncWaitSpinHook,
-                kAddrDxAsyncWaitSpin,
-                kSigDxAsyncWaitSpin,
-                sizeof(kSigDxAsyncWaitSpin),
-                &OnDxAsyncWaitForRequestMid,
-                "DxAsyncResourceManager::waitForRequest(CvWait)") &&
-            asyncTx.AddMidVerified(
-                g_dxAsyncDtorDrainHook,
-                kAddrDxAsyncDtorDrain,
-                kSigDxAsyncDtorDrain,
-                sizeof(kSigDxAsyncDtorDrain),
-                &OnDxAsyncDtorDrainMid,
-                "DxAsyncResourceManager::~DxAsyncResourceManager(Drain)");
-        if (ok) {
+        const ru::hooks::MidHookSpec kAsyncHooks[] = {
+            {&g_dxAsyncCtorPrioHook,     kAddrDxAsyncCtorPrio,        kAddrDxAsyncCtorBegin,    kAddrDxAsyncCtorEnd,    kSigDxAsyncCtorPrio,        sizeof(kSigDxAsyncCtorPrio),        &OnDxAsyncCtorPrioMid,        "DxAsyncResourceManager::ctor(Priority)"},
+            {&g_dxAsyncEnqueueHook,      kAddrDxAsyncEnqueuePostPush, kAddrDxAsyncEnqueueBegin, kAddrDxAsyncEnqueueEnd, kSigDxAsyncEnqueuePostPush, sizeof(kSigDxAsyncEnqueuePostPush), &OnDxAsyncEnqueueMid,         "DxAsyncResourceManager::enqueueCreate(InFlight)"},
+            {&g_dxAsyncWorkerNotifyHook, kAddrDxAsyncWorkerNotify,    kAddrDxAsyncWorkerBegin,  kAddrDxAsyncWorkerEnd,  kSigDxAsyncWorkerNotify,    sizeof(kSigDxAsyncWorkerNotify),    &OnDxAsyncWorkerCompletedMid, "DxAsyncResourceManager::workerThreadEntry(Notify)"},
+            {&g_dxAsyncFlushNotifyHook,  kAddrDxAsyncFlushNotify,     kAddrDxAsyncFlushOne,     kAddrDxAsyncFlushEnd,   kSigDxAsyncFlushNotify,     sizeof(kSigDxAsyncFlushNotify),     &OnDxAsyncFlushCompletedMid,  "DxAsyncResourceManager::flushOnePendingRequest(Notify)"},
+            {&g_dxAsyncWaitSpinHook,     kAddrDxAsyncWaitSpin,        kAddrDxAsyncWaitBegin,    kAddrDxAsyncWaitEnd,    kSigDxAsyncWaitSpin,        sizeof(kSigDxAsyncWaitSpin),        &OnDxAsyncWaitForRequestMid,  "DxAsyncResourceManager::waitForRequest(CvWait)"},
+            {&g_dxAsyncDtorDrainHook,    kAddrDxAsyncDtorDrain,       kAddrDxAsyncDtorBegin,    kAddrDxAsyncDtorEnd,    kSigDxAsyncDtorDrain,       sizeof(kSigDxAsyncDtorDrain),       &OnDxAsyncDtorDrainMid,       "DxAsyncResourceManager::~DxAsyncResourceManager(Drain)"},
+        };
+        if (asyncTx.AddMidTable(kAsyncHooks, std::size(kAsyncHooks))) {
             asyncTx.Commit();
             anyInstalled = true;
             ru::log::Debug("Dx11RhiOpt: installed DxAsyncResourceManager priority boost, in-flight tracking, wait, and drain fixes.");
@@ -861,28 +715,14 @@ void InstallDx11RhiOpt() noexcept {
         ru::hooks::HookTransaction gpuProbeTx;
         gpuProbeTx.SetDrainCounter(&g_activeRhiOptCalls, 200);
         const bool initAdlOk = gpuProbeTx.AddInlineVerified(
-            g_initAmdAdlHook,
-            kAddrInitAmdAdlBegin,
-            kAddrInitAmdAdlEnd,
-            kSigInitAmdAdl,
-            sizeof(kSigInitAmdAdl),
-            reinterpret_cast<void*>(&Hooked_Dx11InitAmdAdl),
-            "Dx11RhiOpt::initAmdAdl(Skip)",
-            true);
+            g_initAmdAdlHook, kAddrInitAmdAdlBegin, kAddrInitAmdAdlEnd, kSigInitAmdAdl, sizeof(kSigInitAmdAdl),
+            reinterpret_cast<void*>(&Hooked_Dx11InitAmdAdl), "Dx11RhiOpt::initAmdAdl(Skip)", true);
         const bool multiGpuOk = gpuProbeTx.AddInlineVerified(
-            g_detectMultiGpuHook,
-            kAddrDetectMultiGpuBegin,
-            kAddrDetectMultiGpuEnd,
-            kSigDetectMultiGpu,
-            sizeof(kSigDetectMultiGpu),
-            reinterpret_cast<void*>(&Hooked_Dx11DetectMultiGpuTopology),
-            "Dx11RhiOpt::detectMultiGpuTopology(SkipNonSls)",
-            true);
+            g_detectMultiGpuHook, kAddrDetectMultiGpuBegin, kAddrDetectMultiGpuEnd, kSigDetectMultiGpu, sizeof(kSigDetectMultiGpu),
+            reinterpret_cast<void*>(&Hooked_Dx11DetectMultiGpuTopology), "Dx11RhiOpt::detectMultiGpuTopology(SkipNonSls)", true);
         if (initAdlOk || multiGpuOk) {
             gpuProbeTx.Commit();
             anyInstalled = true;
-        } else {
-            gpuProbeTx.Rollback();
         }
         ru::log::Debug(
             "Dx11RhiOpt: skipped legacy AMD ADL driver check and non-SLS Eyefinity/Surround topology probe (initAdl=%d, multiGpu=%d).",

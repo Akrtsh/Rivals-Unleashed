@@ -15,10 +15,6 @@
 
 #include <windows.h>
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -1159,20 +1155,11 @@ void OnDeltaNodeWriteOutput(SafetyHookContext& ctx) {
 void InstallWallTrackerLerpDtFix() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
-    if (!ru::hooks::VerifyFunctionPdataContaining(kAddrWallTrackerOrientLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End, "GinsuAudioFix", true) ||
-        !ru::hooks::VerifyFunctionPdataContaining(kAddrWallTrackerLevelDelayLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End, "GinsuAudioFix", true) ||
-        !tx.AddMidVerified(g_wallTrackerOrientLerpHook,
-                           kAddrWallTrackerOrientLerpHook,
-                           kExpectedWallTrackerOrientLerpBytes,
-                           sizeof(kExpectedWallTrackerOrientLerpBytes),
-                           &OnWallTrackerOrientLerp,
-                           "WallTrackerNode::OrientationLerp") ||
-        !tx.AddMidVerified(g_wallTrackerLevelDelayLerpHook,
-                           kAddrWallTrackerLevelDelayLerpHook,
-                           kExpectedWallTrackerLevelDelayLerpBytes,
-                           sizeof(kExpectedWallTrackerLevelDelayLerpBytes),
-                           &OnWallTrackerLevelDelayLerp,
-                           "WallTrackerNode::MainLevelDelayLerp")) {
+    const ru::hooks::MidHookSpec kWallHooks[] = {
+        {&g_wallTrackerOrientLerpHook,     kAddrWallTrackerOrientLerpHook,     kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End, kExpectedWallTrackerOrientLerpBytes,     sizeof(kExpectedWallTrackerOrientLerpBytes),     &OnWallTrackerOrientLerp,     "WallTrackerNode::OrientationLerp"},
+        {&g_wallTrackerLevelDelayLerpHook, kAddrWallTrackerLevelDelayLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End, kExpectedWallTrackerLevelDelayLerpBytes, sizeof(kExpectedWallTrackerLevelDelayLerpBytes), &OnWallTrackerLevelDelayLerp, "WallTrackerNode::MainLevelDelayLerp"},
+    };
+    if (!tx.AddMidTable(kWallHooks, std::size(kWallHooks))) {
         log::Warn("GinsuAudioFix: WallTrackerNode::update verification/hook failed; skipping lerp dt scaling.");
         return;
     }
@@ -1473,22 +1460,20 @@ void* __fastcall Hooked_VehAutoDtor(void* self, uint32_t flags) {
 }
 
 void InstallVehicleEffectDedupFix() {
-    if (!ru::hooks::VerifyFunctionPdataContaining(kAddrVehEffectPush0, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, "GinsuAudioFix::VehEffectPush0", true) ||
-        !ru::hooks::VerifyFunctionPdataContaining(kAddrVehEffectPush1, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, "GinsuAudioFix::VehEffectPush1", true) ||
-        !ru::hooks::VerifyFunctionPdataContaining(kAddrVehEffectPush2, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, "GinsuAudioFix::VehEffectPush2", true) ||
-        !ru::hooks::VerifyFunctionPdataContaining(kAddrVehEffectPush3, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, "GinsuAudioFix::VehEffectPush3", true)) {
-        log::Warn("GinsuAudioFix: VehicleEffectEntity::onPropertyChanged .pdata mismatch; skipping effect dedup.");
-        return;
-    }
-
+    const ru::hooks::MidHookSpec kDedupMids[] = {
+        {&g_vehEffectPush0Hook, kAddrVehEffectPush0, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, kExpectedVehEffectPush0, sizeof(kExpectedVehEffectPush0), &OnVehicleEffectPush<0x180u>, "VehicleEffectEntity::push0"},
+        {&g_vehEffectPush1Hook, kAddrVehEffectPush1, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, kExpectedVehEffectPush1, sizeof(kExpectedVehEffectPush1), &OnVehicleEffectPush<0x1A0u>, "VehicleEffectEntity::push1(RPM)"},
+        {&g_vehEffectPush2Hook, kAddrVehEffectPush2, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, kExpectedVehEffectPush2, sizeof(kExpectedVehEffectPush2), &OnVehicleEffectPush<0x1C0u>, "VehicleEffectEntity::push2(Load)"},
+        {&g_vehEffectPush3Hook, kAddrVehEffectPush3, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, kExpectedVehEffectPush3, sizeof(kExpectedVehEffectPush3), &OnVehicleEffectPush<0x1E0u>, "VehicleEffectEntity::push3(ForceLoad)"},
+    };
+    const ru::hooks::InlineHookSpec kDedupInlines[] = {
+        {&g_vehAutoClearHook, kAddrVehAutoClear, kAddrVehAutoClearEnd, kExpectedVehAutoClear, sizeof(kExpectedVehAutoClear), reinterpret_cast<void*>(&Hooked_VehAutoClear), "ClientRaceVehicleAutomationComponent::vfunc_44", true},
+        {&g_vehAutoDtorHook,  kAddrVehAutoDtor,  kAddrVehAutoDtorEnd,  kExpectedVehAutoDtor,  sizeof(kExpectedVehAutoDtor),  reinterpret_cast<void*>(&Hooked_VehAutoDtor),  "ClientRaceVehicleAutomationComponent::dtor",     true},
+    };
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
-    if (!tx.AddMidVerified(g_vehEffectPush0Hook, kAddrVehEffectPush0, kExpectedVehEffectPush0, sizeof(kExpectedVehEffectPush0), &OnVehicleEffectPush<0x180u>, "VehicleEffectEntity::push0") ||
-        !tx.AddMidVerified(g_vehEffectPush1Hook, kAddrVehEffectPush1, kExpectedVehEffectPush1, sizeof(kExpectedVehEffectPush1), &OnVehicleEffectPush<0x1A0u>, "VehicleEffectEntity::push1(RPM)") ||
-        !tx.AddMidVerified(g_vehEffectPush2Hook, kAddrVehEffectPush2, kExpectedVehEffectPush2, sizeof(kExpectedVehEffectPush2), &OnVehicleEffectPush<0x1C0u>, "VehicleEffectEntity::push2(Load)") ||
-        !tx.AddMidVerified(g_vehEffectPush3Hook, kAddrVehEffectPush3, kExpectedVehEffectPush3, sizeof(kExpectedVehEffectPush3), &OnVehicleEffectPush<0x1E0u>, "VehicleEffectEntity::push3(ForceLoad)") ||
-        !tx.AddInlineVerified(g_vehAutoClearHook, kAddrVehAutoClear, kAddrVehAutoClearEnd, kExpectedVehAutoClear, sizeof(kExpectedVehAutoClear), reinterpret_cast<void*>(&Hooked_VehAutoClear), "ClientRaceVehicleAutomationComponent::vfunc_44", true) ||
-        !tx.AddInlineVerified(g_vehAutoDtorHook, kAddrVehAutoDtor, kAddrVehAutoDtorEnd, kExpectedVehAutoDtor, sizeof(kExpectedVehAutoDtor), reinterpret_cast<void*>(&Hooked_VehAutoDtor), "ClientRaceVehicleAutomationComponent::dtor", true)) {
+    if (!tx.AddMidTable(kDedupMids, std::size(kDedupMids)) ||
+        !tx.AddInlineTable(kDedupInlines, std::size(kDedupInlines))) {
         tx.Rollback();
         log::Warn("GinsuAudioFix: VehicleEffectEntity dedup hook verification failed; rolled back.");
         return;
@@ -1611,11 +1596,14 @@ void InstallGinsuAudioFix() {
         return;
     }
 
-    if (!ru::hooks::VerifyFunctionPdataContaining(kAddrGinsuSlewMul, kAddrGinsuSlewOuterBegin, kAddrGinsuSlewOuterEnd, "GinsuAudioFix", true) ||
-        !ru::hooks::VerifyFunctionPdataContaining(kAddrGinsuSlewRemaining, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd, "GinsuAudioFix", true) ||
-        !ru::hooks::VerifyFunctionPdataContaining(kAddrGinsuSampleClampR8, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd, "GinsuAudioFix", true) ||
-        !ru::hooks::VerifyFunctionPdataContaining(kAddrGinsuSampleClampRcx, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd, "GinsuAudioFix", true)) {
-        log::Error("GinsuAudioFix: .pdata bounds mismatch in GinsuPlayer synthesis functions; aborting.");
+    const ru::hooks::VerifyTargetSpec kGinsuVerify[] = {
+        {kAddrGinsuSlewMul,        kAddrGinsuSlewOuterBegin, kAddrGinsuSlewOuterEnd, nullptr,                0u,                              "GinsuAudioFix"},
+        {kAddrGinsuSlewRemaining,  kAddrGinsuSynthBegin,     kAddrGinsuSynthEnd,     kExpectedSlewRemaining, sizeof(kExpectedSlewRemaining),  "GinsuPlayer::slewRemaining"},
+        {kAddrGinsuSampleClampR8,  kAddrGinsuSynthBegin,     kAddrGinsuSynthEnd,     nullptr,                0u,                              "GinsuAudioFix"},
+        {kAddrGinsuSampleClampRcx, kAddrGinsuSynthBegin,     kAddrGinsuSynthEnd,     nullptr,                0u,                              "GinsuAudioFix"},
+    };
+    if (!ru::hooks::VerifyTargetTable(kGinsuVerify, std::size(kGinsuVerify))) {
+        log::Error("GinsuAudioFix: .pdata or prologue mismatch in GinsuPlayer synthesis functions; aborting.");
         g_audioPatched.store(false, std::memory_order_release);
         return;
     }
@@ -1623,18 +1611,24 @@ void InstallGinsuAudioFix() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
 
+    const ru::hooks::BytePatchSpec kFreqPatches[] = {
+        {kAddrGinsuFreqAddNop,  kExpectedFreqAddNop,  kNop4,    sizeof(kNop4),    "GinsuPlayer::freqAdd"},
+        {kAddrGinsuFreqStepAdd, kExpectedFreqStepAdd, kAddXmm4, sizeof(kAddXmm4), "GinsuPlayer::freqStepAdd"},
+        {kAddrGinsuFreqCopy,    kExpectedFreqCopy,    kMovXmm7, sizeof(kMovXmm7), "GinsuPlayer::freqCopy"},
+        {kAddrGinsuFreqJump,    kExpectedFreqJump,    kJmpShort, sizeof(kJmpShort), "GinsuPlayer::freqJump"},
+    };
+    const ru::hooks::MidHookSpec kClampMids[] = {
+        {&g_sampleClampR8Hook,  kAddrGinsuSampleClampR8,  0u, 0u, kExpectedSampleClampR8,  sizeof(kExpectedSampleClampR8),  &OnGinsuClampSamplesR8,  "GinsuPlayer::clampR8"},
+        {&g_sampleClampRcxHook, kAddrGinsuSampleClampRcx, 0u, 0u, kExpectedSampleClampRcx, sizeof(kExpectedSampleClampRcx), &OnGinsuClampSamplesRcx, "GinsuPlayer::clampRcx"},
+    };
+
     // Swap `movss [rbx+0x218], xmm3` (0x9B) -> `xmm1` (0x8B) BEFORE installing SafetyHookMid at
     // 0x141031552 so neither instruction relocation into a trampoline nor 14-byte FF 25 fallback
     // can ever miss the register swap or overwrite a jump address.
     if (!tx.AddBytePatchVerified(kAddrGinsuSlewMul, kExpectedSlewMul, kNop8, sizeof(kNop8), "GinsuPlayer::slewMul") ||
         !tx.AddMid(g_slewTimeHook, kAddrGinsuSlewMul, &OnGinsuComputeSlewSamples, "GinsuPlayer::slewTime") ||
-        !tx.AddBytePatchVerified(kAddrGinsuFreqAddNop, kExpectedFreqAddNop, kNop4, sizeof(kNop4), "GinsuPlayer::freqAdd") ||
-        !tx.AddBytePatchVerified(kAddrGinsuFreqStepAdd, kExpectedFreqStepAdd, kAddXmm4, sizeof(kAddXmm4), "GinsuPlayer::freqStepAdd") ||
-        !tx.AddBytePatchVerified(kAddrGinsuFreqCopy, kExpectedFreqCopy, kMovXmm7, sizeof(kMovXmm7), "GinsuPlayer::freqCopy") ||
-        !tx.AddBytePatchVerified(kAddrGinsuFreqJump, kExpectedFreqJump, kJmpShort, sizeof(kJmpShort), "GinsuPlayer::freqJump") ||
-        !tx.AddMidVerified(g_sampleClampR8Hook, kAddrGinsuSampleClampR8, kExpectedSampleClampR8, sizeof(kExpectedSampleClampR8), &OnGinsuClampSamplesR8, "GinsuPlayer::clampR8") ||
-        !tx.AddMidVerified(g_sampleClampRcxHook, kAddrGinsuSampleClampRcx, kExpectedSampleClampRcx, sizeof(kExpectedSampleClampRcx), &OnGinsuClampSamplesRcx, "GinsuPlayer::clampRcx") ||
-        !ru::hooks::VerifyPrologueBytes(kAddrGinsuSlewRemaining, kExpectedSlewRemaining, sizeof(kExpectedSlewRemaining), "GinsuPlayer::slewRemaining") ||
+        !tx.AddBytePatchTable(kFreqPatches, std::size(kFreqPatches)) ||
+        !tx.AddMidTable(kClampMids, std::size(kClampMids)) ||
         !tx.AddBytePatchVerified(kAddrGinsuSlewStoreReg, kExpectedModRmXmm3, kPatchedModRmXmm1, sizeof(kPatchedModRmXmm1), "GinsuPlayer::slewStoreReg") ||
         !tx.AddMid(g_slewRemainingHook, kAddrGinsuSlewRemaining, &OnGinsuClampSlewRemaining, "GinsuPlayer::slewRemaining")) {
         tx.Rollback();

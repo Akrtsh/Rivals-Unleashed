@@ -9,9 +9,6 @@
 #include "frostbite/RendererLayout.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
 #include <atomic>
@@ -47,7 +44,6 @@ constexpr uintptr_t kAddrPrepareViewHudOverlayRtSite  = 0x1406CD2A6ULL;
 constexpr uintptr_t kAddrDrawTonemapStart           = 0x1405CE8B0ULL;
 constexpr uintptr_t kAddrDrawTonemapEnd             = 0x1405CF21AULL;
 constexpr uintptr_t kAddrDrawTonemapCaSite          = 0x1405CEC36ULL;
-
 
 std::atomic<uint32_t>         g_activeHudScaleCalls{0};
 ru::NoDestruct<SafetyHookMid> g_uiViewportScaleMidHook{};
@@ -133,7 +129,6 @@ void OnDrawTonemapCaMid(SafetyHookContext& ctx) {
     const float wInt = 1.0f / invW;
     ctx.xmm0.f32[0]  = rawOffset * ComputeChromostereopsisScale(wInt);
 }
-
 
 } // namespace
 

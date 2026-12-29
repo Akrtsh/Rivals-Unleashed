@@ -12,9 +12,6 @@
 #include "core/UnpackBarrier.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
 #include <atomic>
@@ -40,7 +37,6 @@ constexpr uint8_t kSigExecutionContextMid[14] = {
     0x48, 0x63, 0xF2,             // movsxd rsi, edx
     0x48, 0x8B, 0xE9,             // mov rbp, rcx
 };
-
 
 constexpr uint32_t kSafeVtPatchSlotCount                    = 736u;       // stock 368
 constexpr uint32_t kTargetAudioDataMgrMaxReadIssueCount     = 16u;       // stock 1

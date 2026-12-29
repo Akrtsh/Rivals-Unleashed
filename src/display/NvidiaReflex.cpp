@@ -19,10 +19,6 @@
 
 #pragma comment(lib, "advapi32.lib")
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <array>
 #include <atomic>
 #include <cmath>

@@ -13,10 +13,6 @@
 
 #include <windows.h>
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -1040,82 +1036,37 @@ void InstallVfxPacingFixes() {
     bool destrCreateOk  = false;
     bool destrDestroyOk = false;
     bool memberLoopGuardOk = false;
-    if (hooks::VerifyFunctionPdataContaining(
-            kAddrDestrCreatorBudgetSite, kAddrDestrCreatorBegin, kAddrDestrCreatorEnd, "DeferredMemberCreator::update", true)) {
+    {
         ru::hooks::HookTransaction txDc;
         txDc.SetDrainCounter(&g_activeVfxMiscCalls, 200);
-        if (txDc.AddInlineVerified(
-                g_destrCreatorUpdateHook,
-                kAddrDestrCreatorBegin,
-                kAddrDestrCreatorEnd,
-                kSigDestrCreatorPrologue,
-                sizeof(kSigDestrCreatorPrologue),
-                reinterpret_cast<void*>(&Hooked_DeferredMemberCreatorUpdate),
-                "DeferredMemberCreator::update(pace)",
-                true) &&
-            txDc.AddMidVerified(
-                g_destrCreatorBudgetHook,
-                kAddrDestrCreatorBudgetSite,
-                kSigDestrCreatorBudget,
-                sizeof(kSigDestrCreatorBudget),
-                &OnDestrCreatorBudgetMid,
-                "DeferredMemberCreator::update(budget)")) {
+        if (txDc.AddInlineVerified(g_destrCreatorUpdateHook, kAddrDestrCreatorBegin, kAddrDestrCreatorEnd, kSigDestrCreatorPrologue, sizeof(kSigDestrCreatorPrologue), reinterpret_cast<void*>(&Hooked_DeferredMemberCreatorUpdate), "DeferredMemberCreator::update(pace)", true) &&
+            txDc.AddMidInFunctionVerified(g_destrCreatorBudgetHook, kAddrDestrCreatorBudgetSite, kAddrDestrCreatorBegin, kAddrDestrCreatorEnd, kSigDestrCreatorBudget, sizeof(kSigDestrCreatorBudget), &OnDestrCreatorBudgetMid, "DeferredMemberCreator::update(budget)")) {
             txDc.Commit();
             destrCreateOk = true;
         }
     }
-    if (hooks::VerifyFunctionPdataContaining(
-            kAddrDestrDestroyerBudgetSite, kAddrDestrDestroyerBegin, kAddrDestrDestroyerEnd, "DeferredMemberDestroyer::update", true)) {
+    {
         ru::hooks::HookTransaction txDd;
         txDd.SetDrainCounter(&g_activeVfxMiscCalls, 200);
-        if (txDd.AddInlineVerified(
-                g_destrDestroyerUpdateHook,
-                kAddrDestrDestroyerEntry,
-                kAddrDestrDestroyerEntryEnd,
-                kSigDestrDestroyerPrologue,
-                sizeof(kSigDestrDestroyerPrologue),
-                reinterpret_cast<void*>(&Hooked_DeferredMemberDestroyerUpdate),
-                "DeferredMemberDestroyer::update(pace)",
-                true) &&
-            txDd.AddMidVerified(
-                g_destrDestroyerBudgetHook,
-                kAddrDestrDestroyerBudgetSite,
-                kSigDestrDestroyerBudget,
-                sizeof(kSigDestrDestroyerBudget),
-                &OnDestrDestroyerBudgetMid,
-                "DeferredMemberDestroyer::update(budget)")) {
+        if (txDd.AddInlineVerified(g_destrDestroyerUpdateHook, kAddrDestrDestroyerEntry, kAddrDestrDestroyerEntryEnd, kSigDestrDestroyerPrologue, sizeof(kSigDestrDestroyerPrologue), reinterpret_cast<void*>(&Hooked_DeferredMemberDestroyerUpdate), "DeferredMemberDestroyer::update(pace)", true) &&
+            txDd.AddMidInFunctionVerified(g_destrDestroyerBudgetHook, kAddrDestrDestroyerBudgetSite, kAddrDestrDestroyerBegin, kAddrDestrDestroyerEnd, kSigDestrDestroyerBudget, sizeof(kSigDestrDestroyerBudget), &OnDestrDestroyerBudgetMid, "DeferredMemberDestroyer::update(budget)")) {
             txDd.Commit();
             destrDestroyOk = true;
         }
     }
 
-    const bool loopGuardTargetsOk =
-        hooks::VerifyFunctionPdataContaining(
-            kAddrStaticModelOnEventLoop, kAddrStaticModelOnEventBegin, kAddrStaticModelOnEventEnd, "ClientStaticModelGroupEntity::onEvent", true) &&
-        hooks::VerifyFunctionPdataContaining(
-            kAddrStaticModelOnPropLoop, kAddrStaticModelOnPropBegin, kAddrStaticModelOnPropEnd, "ClientStaticModelGroupEntity::onPropertyChanged", true) &&
-        mem::IsMemoryReadable(kAddrStaticModelOnEventExit, sizeof(kSigStaticModelOnEventExit)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrStaticModelOnEventExit), kSigStaticModelOnEventExit, sizeof(kSigStaticModelOnEventExit)) == 0 &&
-        mem::IsMemoryReadable(kAddrStaticModelOnPropExit, sizeof(kSigStaticModelOnPropExit)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrStaticModelOnPropExit), kSigStaticModelOnPropExit, sizeof(kSigStaticModelOnPropExit)) == 0;
-
-    if (loopGuardTargetsOk) {
+    const ru::hooks::VerifyTargetSpec kLoopExitVerify[] = {
+        {kAddrStaticModelOnEventExit, 0u, 0u, kSigStaticModelOnEventExit, sizeof(kSigStaticModelOnEventExit), "ClientStaticModelGroupEntity::onEvent(exit)"},
+        {kAddrStaticModelOnPropExit,  0u, 0u, kSigStaticModelOnPropExit,  sizeof(kSigStaticModelOnPropExit),  "ClientStaticModelGroupEntity::onPropertyChanged(exit)"},
+    };
+    if (hooks::VerifyTargetTable(kLoopExitVerify, std::size(kLoopExitVerify))) {
         ru::hooks::HookTransaction txLoop;
         txLoop.SetDrainCounter(&g_activeVfxMiscCalls, 200);
-        if (txLoop.AddMidVerified(
-                g_staticModelOnEventLoopHook,
-                kAddrStaticModelOnEventLoop,
-                kSigStaticModelOnEventLoop,
-                sizeof(kSigStaticModelOnEventLoop),
-                &OnStaticModelOnEventLoopMid,
-                "ClientStaticModelGroupEntity::onEvent(capGuard)") &&
-            txLoop.AddMidVerified(
-                g_staticModelOnPropLoopHook,
-                kAddrStaticModelOnPropLoop,
-                kSigStaticModelOnPropLoop,
-                sizeof(kSigStaticModelOnPropLoop),
-                &OnStaticModelOnPropLoopMid,
-                "ClientStaticModelGroupEntity::onPropertyChanged(capGuard)")) {
+        const hooks::MidHookSpec kLoopHooks[] = {
+            {&g_staticModelOnEventLoopHook, kAddrStaticModelOnEventLoop, kAddrStaticModelOnEventBegin, kAddrStaticModelOnEventEnd, kSigStaticModelOnEventLoop, sizeof(kSigStaticModelOnEventLoop), &OnStaticModelOnEventLoopMid, "ClientStaticModelGroupEntity::onEvent(capGuard)"},
+            {&g_staticModelOnPropLoopHook,  kAddrStaticModelOnPropLoop,  kAddrStaticModelOnPropBegin,  kAddrStaticModelOnPropEnd,  kSigStaticModelOnPropLoop,  sizeof(kSigStaticModelOnPropLoop),  &OnStaticModelOnPropLoopMid,  "ClientStaticModelGroupEntity::onPropertyChanged(capGuard)"},
+        };
+        if (txLoop.AddMidTable(kLoopHooks, std::size(kLoopHooks))) {
             txLoop.Commit();
             memberLoopGuardOk = true;
         }
@@ -1171,54 +1122,22 @@ void InstallRendererParticleFix() {
         }
         g_turbTlsIndex.store(tlsIdx, std::memory_order_release);
 
-        const bool pdataOk =
-            hooks::VerifyFunctionPdataContaining(kAddrRibbonPtTurbSite, kAddrRibbonSimBegin, kAddrRibbonSimEnd, "PtTurbulance(Ribbon)", true) &&
-            hooks::VerifyFunctionPdataContaining(kAddrQuadPtTurbSite, kAddrQuadSimBegin, kAddrQuadSimEnd, "PtTurbulance(QuadPoint)", true) &&
-            hooks::VerifyFunctionPdataContaining(kAddrMeshPtTurbSite, kAddrMeshSimBegin, kAddrMeshSimEnd, "PtTurbulance(Mesh)", true);
-
-        if (!pdataOk) {
-            g_turbTlsIndex.store(TLS_OUT_OF_INDEXES, std::memory_order_release);
-            TlsFree(tlsIdx);
-            log::Warn("RendererParticleFix: PtTurbulance .pdata verification failed; MT race fix skipped.");
-            return;
-        }
-
         bool turbOk = false;
         {
             ru::hooks::HookTransaction txTurb;
             txTurb.AddDrainCounter(&g_activeTurbSetupCalls, 200);
             txTurb.AddDrainCounter(&g_perlinSampleStripes, 200);
+            const hooks::MidHookSpec kTurbMids[] = {
+                {&g_ribbonPtTurbHook, kAddrRibbonPtTurbSite, kAddrRibbonSimBegin, kAddrRibbonSimEnd, kSigRibbonPtTurb, sizeof(kSigRibbonPtTurb), &OnRibbonPtTurbulanceMid, "EmitterInstance::simulate(Ribbon PtTurbulance)"},
+                {&g_quadPtTurbHook,   kAddrQuadPtTurbSite,   kAddrQuadSimBegin,   kAddrQuadSimEnd,   kSigQuadPtTurb,   sizeof(kSigQuadPtTurb),   &OnQuadPtTurbulanceMid,   "EmitterInstance::simulate(QuadPoint PtTurbulance)"},
+                {&g_meshPtTurbHook,   kAddrMeshPtTurbSite,   kAddrMeshSimBegin,   kAddrMeshSimEnd,   kSigMeshPtTurb,   sizeof(kSigMeshPtTurb),   &OnMeshPtTurbulanceMid,   "EmitterInstance::simulate(Mesh PtTurbulance)"},
+            };
             turbOk =
-                txTurb.AddMidVerified(
-                    g_ribbonPtTurbHook,
-                    kAddrRibbonPtTurbSite,
-                    kSigRibbonPtTurb,
-                    sizeof(kSigRibbonPtTurb),
-                    &OnRibbonPtTurbulanceMid,
-                    "EmitterInstance::simulate(Ribbon PtTurbulance)") &&
-                txTurb.AddMidVerified(
-                    g_quadPtTurbHook,
-                    kAddrQuadPtTurbSite,
-                    kSigQuadPtTurb,
-                    sizeof(kSigQuadPtTurb),
-                    &OnQuadPtTurbulanceMid,
-                    "EmitterInstance::simulate(QuadPoint PtTurbulance)") &&
-                txTurb.AddMidVerified(
-                    g_meshPtTurbHook,
-                    kAddrMeshPtTurbSite,
-                    kSigMeshPtTurb,
-                    sizeof(kSigMeshPtTurb),
-                    &OnMeshPtTurbulanceMid,
-                    "EmitterInstance::simulate(Mesh PtTurbulance)") &&
+                txTurb.AddMidTable(kTurbMids, std::size(kTurbMids)) &&
                 txTurb.AddInlineVerified(
-                    g_perlinSampleHook,
-                    kAddrPerlinNoiseSample,
-                    kAddrPerlinNoiseSampleEnd,
-                    kSigPerlinNoiseSample,
-                    sizeof(kSigPerlinNoiseSample),
-                    reinterpret_cast<void*>(&hkPerlinNoiseSample),
-                    "PerlinNoise3D::sample",
-                    true);
+                    g_perlinSampleHook, kAddrPerlinNoiseSample, kAddrPerlinNoiseSampleEnd,
+                    kSigPerlinNoiseSample, sizeof(kSigPerlinNoiseSample),
+                    reinterpret_cast<void*>(&hkPerlinNoiseSample), "PerlinNoise3D::sample", true);
 
             if (turbOk) {
                 txTurb.Commit();

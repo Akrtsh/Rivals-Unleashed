@@ -1310,16 +1310,16 @@ void InstallSaveIntegrityFix() {
 
     hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
-    const bool armed =
-        tx.AddInlineVerified(g_writeHeaderAndBodyHook, kAddrMemCardWriteHeaderAndBody, kEndMemCardWriteHeaderAndBody, kSigMemCardWriteHeaderAndBody, sizeof(kSigMemCardWriteHeaderAndBody), reinterpret_cast<void*>(&Hooked_WriteHeaderAndBody), "Win32MemoryCardManager::writeHeaderAndBody", true) &&
-        tx.AddInlineVerified(g_writeProfileBlobHook, kAddrMemCardWriteProfileBlob, kEndMemCardWriteProfileBlob, kSigMemCardWriteProfileBlob, sizeof(kSigMemCardWriteProfileBlob), reinterpret_cast<void*>(&Hooked_WriteProfileBlob), "Win32MemoryCardManager::writeProfileBlob", true) &&
-        tx.AddInlineVerified(g_readHeaderAndBodyHook, kAddrMemCardReadHeaderAndBody, kEndMemCardReadHeaderAndBody, kSigMemCardReadHeaderAndBody, sizeof(kSigMemCardReadHeaderAndBody), reinterpret_cast<void*>(&Hooked_ReadHeaderAndBody), "Win32MemoryCardManager::readHeaderAndBody", true) &&
-        tx.AddInlineVerified(g_entryExistsHook, kAddrMemCardEntryExists, kEndMemCardEntryExists, kSigMemCardEntryExists, sizeof(kSigMemCardEntryExists), reinterpret_cast<void*>(&Hooked_EntryExists), "Win32MemoryCardManager::entryExists", true) &&
-        tx.AddInlineVerified(g_onMessageHook, kAddrMemCardOnMessage, kEndMemCardOnMessage, kSigMemCardOnMessage, sizeof(kSigMemCardOnMessage), reinterpret_cast<void*>(&Hooked_OnMessage), "Win32MemoryCardManager::onMessage", true) &&
-        tx.AddInlineVerified(g_updateHook, kAddrMemCardUpdate, kEndMemCardUpdate, kSigMemCardUpdate, sizeof(kSigMemCardUpdate), reinterpret_cast<void*>(&Hooked_Update), "Win32MemoryCardManager::update", true) &&
-        tx.AddInlineVerified(g_dtorHook, kAddrMemCardDtor, kEndMemCardDtor, kSigMemCardDtor, sizeof(kSigMemCardDtor), reinterpret_cast<void*>(&Hooked_Dtor), "Win32MemoryCardManager::dtor", true);
-
-    if (!armed) {
+    const hooks::InlineHookSpec kSaveHooks[] = {
+        {&g_writeHeaderAndBodyHook, kAddrMemCardWriteHeaderAndBody, kEndMemCardWriteHeaderAndBody, kSigMemCardWriteHeaderAndBody, sizeof(kSigMemCardWriteHeaderAndBody), reinterpret_cast<void*>(&Hooked_WriteHeaderAndBody), "Win32MemoryCardManager::writeHeaderAndBody"},
+        {&g_writeProfileBlobHook,   kAddrMemCardWriteProfileBlob,   kEndMemCardWriteProfileBlob,   kSigMemCardWriteProfileBlob,   sizeof(kSigMemCardWriteProfileBlob),   reinterpret_cast<void*>(&Hooked_WriteProfileBlob),   "Win32MemoryCardManager::writeProfileBlob"},
+        {&g_readHeaderAndBodyHook,  kAddrMemCardReadHeaderAndBody,  kEndMemCardReadHeaderAndBody,  kSigMemCardReadHeaderAndBody,  sizeof(kSigMemCardReadHeaderAndBody),  reinterpret_cast<void*>(&Hooked_ReadHeaderAndBody),  "Win32MemoryCardManager::readHeaderAndBody"},
+        {&g_entryExistsHook,        kAddrMemCardEntryExists,        kEndMemCardEntryExists,        kSigMemCardEntryExists,        sizeof(kSigMemCardEntryExists),        reinterpret_cast<void*>(&Hooked_EntryExists),        "Win32MemoryCardManager::entryExists"},
+        {&g_onMessageHook,          kAddrMemCardOnMessage,          kEndMemCardOnMessage,          kSigMemCardOnMessage,          sizeof(kSigMemCardOnMessage),          reinterpret_cast<void*>(&Hooked_OnMessage),          "Win32MemoryCardManager::onMessage"},
+        {&g_updateHook,             kAddrMemCardUpdate,             kEndMemCardUpdate,             kSigMemCardUpdate,             sizeof(kSigMemCardUpdate),             reinterpret_cast<void*>(&Hooked_Update),             "Win32MemoryCardManager::update"},
+        {&g_dtorHook,               kAddrMemCardDtor,               kEndMemCardDtor,               kSigMemCardDtor,               sizeof(kSigMemCardDtor),               reinterpret_cast<void*>(&Hooked_Dtor),               "Win32MemoryCardManager::dtor"},
+    };
+    if (!tx.AddInlineTable(kSaveHooks, std::size(kSaveHooks))) {
         log::Error("SaveIntegrityFix: failed to arm all Win32MemoryCardManager hooks; rolled back.");
         g_installed.store(false, std::memory_order_release);
         return;

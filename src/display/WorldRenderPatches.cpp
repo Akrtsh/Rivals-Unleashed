@@ -15,9 +15,6 @@
 
 #include <d3d11_1.h>
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <atomic>
 #include <cmath>
@@ -1288,283 +1285,98 @@ void InstallWorldRenderPatches() noexcept {
         return;
     }
 
-    bool okReadOnlyDepth = false;
-    if (ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrWorldRendererCtor,
-            kAddrWorldRendererCtorEnd,
-            kSigWorldRendererCtor,
-            sizeof(kSigWorldRendererCtor),
-            "WorldRenderer::WorldRenderer",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPrepareViewDecalVolRoDepth,
-            kAddrWorldRendererPrepareView,
-            kAddrWorldRendererPrepareViewEnd,
-            "WorldRenderer::prepareView (DecalVolume read-only DSV)",
-            true)) {
+    auto runTx = [](const auto& fn) noexcept {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activePatchCalls, 200u);
-        if (tx.AddMidVerified(
-                g_prepareViewDecalVolRoDepthHook,
-                kAddrPrepareViewDecalVolRoDepth,
-                kBytesPrepareViewDecalVolRoDepth,
-                sizeof(kBytesPrepareViewDecalVolRoDepth),
-                &OnPrepareViewDecalVolRoDepthMid,
-                "WorldRenderer::prepareView DecalVolume read-only DSV") &&
-            tx.AddBytePatchVerified(
-                kAddrWorldRendererCtorRoDepth,
-                kExpectedWorldRendererRoDepth0,
-                kPatchedWorldRendererRoDepth1,
-                sizeof(kPatchedWorldRendererRoDepth1),
-                "WorldRenderer::WorldRenderer ReadOnlyDepthEnable=1")) {
+        if (fn(tx)) {
             tx.Commit();
-            okReadOnlyDepth = true;
+            return true;
         }
-    }
+        return false;
+    };
 
-    bool okSsaoPingPongDrop = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPrepareViewSsaoStart,
-            kAddrWorldRendererPrepareView,
-            kAddrWorldRendererPrepareViewEnd,
-            "WorldRenderer::prepareView (legacy SSAO ping-pong skip)",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPrepareViewSsaoResume,
-            kAddrWorldRendererPrepareView,
-            kAddrWorldRendererPrepareViewEnd,
-            "WorldRenderer::prepareView (legacy SSAO ping-pong resume)",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrPrepareViewSsaoResume,
-            kBytesPrepareViewSsaoResume,
-            sizeof(kBytesPrepareViewSsaoResume),
-            "WorldRenderer::prepareView (legacy SSAO ping-pong resume)")) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePatchCalls, 200u);
-        if (tx.AddMidVerified(
-                g_prepareViewSsaoPingPongHook,
-                kAddrPrepareViewSsaoStart,
-                kBytesPrepareViewSsaoStart,
-                sizeof(kBytesPrepareViewSsaoStart),
-                &OnPrepareViewSsaoPingPongMid,
-                "WorldRenderer::prepareView legacy SSAO ping-pong skip")) {
-            tx.Commit();
-            okSsaoPingPongDrop = true;
-        }
-    }
+    const ru::hooks::VerifyTargetSpec kRoDepthVerify[] = {
+        {kAddrWorldRendererCtor, 0, kAddrWorldRendererCtorEnd, kSigWorldRendererCtor, sizeof(kSigWorldRendererCtor), "WorldRenderer::WorldRenderer"},
+        {kAddrPrepareViewDecalVolRoDepth, kAddrWorldRendererPrepareView, kAddrWorldRendererPrepareViewEnd, nullptr, 0, "WorldRenderer::prepareView (DecalVolume read-only DSV)"},
+    };
+    const bool okReadOnlyDepth =
+        ru::hooks::VerifyTargetTable(kRoDepthVerify, std::size(kRoDepthVerify)) &&
+        runTx([](ru::hooks::HookTransaction& tx) {
+            return tx.AddMidVerified(g_prepareViewDecalVolRoDepthHook, kAddrPrepareViewDecalVolRoDepth, kBytesPrepareViewDecalVolRoDepth, sizeof(kBytesPrepareViewDecalVolRoDepth), &OnPrepareViewDecalVolRoDepthMid, "WorldRenderer::prepareView DecalVolume read-only DSV") &&
+                   tx.AddBytePatchVerified(kAddrWorldRendererCtorRoDepth, kExpectedWorldRendererRoDepth0, kPatchedWorldRendererRoDepth1, sizeof(kPatchedWorldRendererRoDepth1), "WorldRenderer::WorldRenderer ReadOnlyDepthEnable=1");
+        });
 
-    bool okHbaoHalfLinZDrop = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPrepareViewHbaoHalfLinZStart,
-            kAddrWorldRendererPrepareView,
-            kAddrWorldRendererPrepareViewEnd,
-            "WorldRenderer::prepareView (HBAO half-res linZ skip)",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPrepareViewHbaoHalfLinZResume,
-            kAddrWorldRendererPrepareView,
-            kAddrWorldRendererPrepareViewEnd,
-            "WorldRenderer::prepareView (HBAO half-res linZ resume)",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrPrepareViewHbaoHalfLinZResume,
-            kBytesPrepareViewHbaoHalfLinZResume,
-            sizeof(kBytesPrepareViewHbaoHalfLinZResume),
-            "WorldRenderer::prepareView (HBAO half-res linZ resume)")) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePatchCalls, 200u);
-        if (tx.AddMidVerified(
-                g_prepareViewHbaoHalfLinZHook,
-                kAddrPrepareViewHbaoHalfLinZStart,
-                kBytesPrepareViewHbaoHalfLinZStart,
-                sizeof(kBytesPrepareViewHbaoHalfLinZStart),
-                &OnPrepareViewHbaoHalfLinZMid,
-                "WorldRenderer::prepareView HBAO half-res linZ skip") &&
-            tx.AddInlineVerified(
-                g_checkPpSettingsChangedHook,
-                kAddrCheckPpSettingsChanged,
-                kAddrCheckPpSettingsChangedEnd,
-                kSigCheckPpSettingsChanged,
-                sizeof(kSigCheckPpSettingsChanged),
-                reinterpret_cast<void*>(&Hooked_CheckPostProcessSettingsChanged),
-                "PostProcessSystem::checkSettingsChanged",
-                true)) {
-            tx.Commit();
-            okHbaoHalfLinZDrop = true;
-        }
-    }
+    const ru::hooks::VerifyTargetSpec kSsaoVerify[] = {
+        {kAddrPrepareViewSsaoStart,  kAddrWorldRendererPrepareView, kAddrWorldRendererPrepareViewEnd, nullptr, 0, "WorldRenderer::prepareView (legacy SSAO ping-pong skip)"},
+        {kAddrPrepareViewSsaoResume, kAddrWorldRendererPrepareView, kAddrWorldRendererPrepareViewEnd, kBytesPrepareViewSsaoResume, sizeof(kBytesPrepareViewSsaoResume), "WorldRenderer::prepareView (legacy SSAO ping-pong resume)"},
+    };
+    const bool okSsaoPingPongDrop =
+        ru::hooks::VerifyTargetTable(kSsaoVerify, std::size(kSsaoVerify)) &&
+        runTx([](ru::hooks::HookTransaction& tx) {
+            return tx.AddMidVerified(g_prepareViewSsaoPingPongHook, kAddrPrepareViewSsaoStart, kBytesPrepareViewSsaoStart, sizeof(kBytesPrepareViewSsaoStart), &OnPrepareViewSsaoPingPongMid, "WorldRenderer::prepareView legacy SSAO ping-pong skip");
+        });
 
-    bool okSsssDrop = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPrepareViewSsssHdrCount,
-            kAddrWorldRendererPrepareView,
-            kAddrWorldRendererPrepareViewEnd,
-            "WorldRenderer::prepareView (SSSS HDR target count)",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPrepareViewSsssHdrRtvBranch,
-            kAddrWorldRendererPrepareView,
-            kAddrWorldRendererPrepareViewEnd,
-            "WorldRenderer::prepareView (SSSS HDR RTV skip)",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPrepareViewSsssMrtRtvStart,
-            kAddrWorldRendererPrepareView,
-            kAddrWorldRendererPrepareViewEnd,
-            "WorldRenderer::prepareView (SSSS 2-MRT RTV skip)",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrSetupViewSsssBranch,
-            kAddrSetupViewChunkBegin,
-            kAddrSetupViewChunkEnd,
-            "WorldRenderer::setupView (SSSS split-light gate)",
-            true)) {
-        ru::hooks::HookTransaction tx;
-        if (tx.AddBytePatchVerified(
-                kAddrPrepareViewSsssHdrCount,
-                kExpectedSsssHdrCount,
-                kPatchedSsssHdrCount,
-                sizeof(kPatchedSsssHdrCount),
-                "WorldRenderer::prepareView SSSS 3rd HDR RT skip") &&
-            tx.AddBytePatchVerified(
-                kAddrPrepareViewSsssHdrRtvBranch,
-                kExpectedSsssHdrRtvBranch,
-                kPatchedSsssHdrRtvBranch,
-                sizeof(kPatchedSsssHdrRtvBranch),
-                "WorldRenderer::prepareView SSSS HDR RTV skip") &&
-            tx.AddBytePatchVerified(
-                kAddrPrepareViewSsssMrtRtvStart,
-                kExpectedSsssMrtRtvStart,
-                kPatchedSsssMrtRtvSkip,
-                sizeof(kPatchedSsssMrtRtvSkip),
-                "WorldRenderer::prepareView SSSS 2-MRT RTV skip") &&
-            tx.AddBytePatchVerified(
-                kAddrSetupViewSsssBranch,
-                kExpectedSetupViewSsssBranch,
-                kPatchedSetupViewSsssBranch,
-                sizeof(kPatchedSetupViewSsssBranch),
-                "WorldRenderer::setupView SSSS split-light disable")) {
-            tx.Commit();
-            okSsssDrop = true;
-        }
-    }
+    const ru::hooks::VerifyTargetSpec kHbaoHalfLinZVerify[] = {
+        {kAddrPrepareViewHbaoHalfLinZStart,  kAddrWorldRendererPrepareView, kAddrWorldRendererPrepareViewEnd, nullptr, 0, "WorldRenderer::prepareView (HBAO half-res linZ skip)"},
+        {kAddrPrepareViewHbaoHalfLinZResume, kAddrWorldRendererPrepareView, kAddrWorldRendererPrepareViewEnd, kBytesPrepareViewHbaoHalfLinZResume, sizeof(kBytesPrepareViewHbaoHalfLinZResume), "WorldRenderer::prepareView (HBAO half-res linZ resume)"},
+    };
+    const bool okHbaoHalfLinZDrop =
+        ru::hooks::VerifyTargetTable(kHbaoHalfLinZVerify, std::size(kHbaoHalfLinZVerify)) &&
+        runTx([](ru::hooks::HookTransaction& tx) {
+            return tx.AddMidVerified(g_prepareViewHbaoHalfLinZHook, kAddrPrepareViewHbaoHalfLinZStart, kBytesPrepareViewHbaoHalfLinZStart, sizeof(kBytesPrepareViewHbaoHalfLinZStart), &OnPrepareViewHbaoHalfLinZMid, "WorldRenderer::prepareView HBAO half-res linZ skip") &&
+                   tx.AddInlineVerified(g_checkPpSettingsChangedHook, kAddrCheckPpSettingsChanged, kAddrCheckPpSettingsChangedEnd, kSigCheckPpSettingsChanged, sizeof(kSigCheckPpSettingsChanged), reinterpret_cast<void*>(&Hooked_CheckPostProcessSettingsChanged), "PostProcessSystem::checkSettingsChanged", true);
+        });
+
+    const ru::hooks::VerifyTargetSpec kSsssVerify[] = {
+        {kAddrPrepareViewSsssHdrCount,    kAddrWorldRendererPrepareView, kAddrWorldRendererPrepareViewEnd, nullptr, 0, "WorldRenderer::prepareView (SSSS HDR target count)"},
+        {kAddrPrepareViewSsssHdrRtvBranch, kAddrWorldRendererPrepareView, kAddrWorldRendererPrepareViewEnd, nullptr, 0, "WorldRenderer::prepareView (SSSS HDR RTV skip)"},
+        {kAddrPrepareViewSsssMrtRtvStart, kAddrWorldRendererPrepareView, kAddrWorldRendererPrepareViewEnd, nullptr, 0, "WorldRenderer::prepareView (SSSS 2-MRT RTV skip)"},
+        {kAddrSetupViewSsssBranch,        kAddrSetupViewChunkBegin,      kAddrSetupViewChunkEnd,           nullptr, 0, "WorldRenderer::setupView (SSSS split-light gate)"},
+    };
+    const ru::hooks::BytePatchSpec kSsssPatches[] = {
+        {kAddrPrepareViewSsssHdrCount,    kExpectedSsssHdrCount,      kPatchedSsssHdrCount,      sizeof(kPatchedSsssHdrCount),      "WorldRenderer::prepareView SSSS 3rd HDR RT skip"},
+        {kAddrPrepareViewSsssHdrRtvBranch, kExpectedSsssHdrRtvBranch,  kPatchedSsssHdrRtvBranch,  sizeof(kPatchedSsssHdrRtvBranch),  "WorldRenderer::prepareView SSSS HDR RTV skip"},
+        {kAddrPrepareViewSsssMrtRtvStart, kExpectedSsssMrtRtvStart,   kPatchedSsssMrtRtvSkip,    sizeof(kPatchedSsssMrtRtvSkip),    "WorldRenderer::prepareView SSSS 2-MRT RTV skip"},
+        {kAddrSetupViewSsssBranch,        kExpectedSetupViewSsssBranch, kPatchedSetupViewSsssBranch, sizeof(kPatchedSetupViewSsssBranch), "WorldRenderer::setupView SSSS split-light disable"},
+    };
+    const bool okSsssDrop =
+        ru::hooks::VerifyTargetTable(kSsssVerify, std::size(kSsssVerify)) &&
+        runTx([&](ru::hooks::HookTransaction& tx) {
+            return tx.AddBytePatchTable(kSsssPatches, std::size(kSsssPatches));
+        });
 
     log::Debug(
         "WorldRenderPatches: armed render-target patches (ReadOnlyDepth=%d @ 0x%llX, SsaoPingPongDrop=%d @ 0x%llX, HbaoHalfLinZDrop=%d @ 0x%llX, SsssDrop=%d @ 0x%llX).",
-        okReadOnlyDepth ? 1 : 0,
-        static_cast<unsigned long long>(kAddrWorldRendererCtorRoDepth),
-        okSsaoPingPongDrop ? 1 : 0,
-        static_cast<unsigned long long>(kAddrPrepareViewSsaoStart),
-        okHbaoHalfLinZDrop ? 1 : 0,
-        static_cast<unsigned long long>(kAddrPrepareViewHbaoHalfLinZStart),
-        okSsssDrop ? 1 : 0,
-        static_cast<unsigned long long>(kAddrPrepareViewSsssHdrCount));
+        okReadOnlyDepth ? 1 : 0, static_cast<unsigned long long>(kAddrWorldRendererCtorRoDepth),
+        okSsaoPingPongDrop ? 1 : 0, static_cast<unsigned long long>(kAddrPrepareViewSsaoStart),
+        okHbaoHalfLinZDrop ? 1 : 0, static_cast<unsigned long long>(kAddrPrepareViewHbaoHalfLinZStart),
+        okSsssDrop ? 1 : 0, static_cast<unsigned long long>(kAddrPrepareViewSsssHdrCount));
 
-    bool okStockMbTeardown = false;
-    if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPrepareViewHdr1MotionBlurCmp,
-            kAddrWorldRendererPrepareView,
-            kAddrWorldRendererPrepareViewEnd,
-            "WorldRenderer::prepareView (HDR1 MotionBlurEnable skip)",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrPrepareViewHdr1MotionBlurCmp,
-            kBytesPrepareViewHdr1MbCmp,
-            sizeof(kBytesPrepareViewHdr1MbCmp),
-            "WorldRenderer::prepareView (HDR1 MotionBlurEnable cmp)") &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPrepareViewVelTargetsStart,
-            kAddrWorldRendererPrepareView,
-            kAddrWorldRendererPrepareViewEnd,
-            "WorldRenderer::prepareView (velocity target skip)",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrPrepareViewVelTargetsResume,
-            kAddrWorldRendererPrepareView,
-            kAddrWorldRendererPrepareViewEnd,
-            "WorldRenderer::prepareView (velocity target resume)",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrPrepareViewVelTargetsResume,
-            kBytesPrepareViewVelTargetsResume,
-            sizeof(kBytesPrepareViewVelTargetsResume),
-            "WorldRenderer::prepareView (velocity target resume)") &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrSetupViewMotionBlurFlagStore,
-            kAddrSetupViewChunkBegin,
-            kAddrSetupViewChunkEnd,
-            "WorldRenderer::setupView (view+0x3279F force 0)",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrDrawRootViewPreTransparent,
-            kAddrDrawRootViewStart,
-            kAddrDrawRootViewEnd,
-            "WorldRenderer::drawRootView (radial blur decouple)",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrDrawRootViewSmaaVelRead,
-            kAddrDrawRootViewStart,
-            kAddrDrawRootViewEnd,
-            "WorldRenderer::drawRootView (SMAA velocity null guard)",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrDrawRootViewSmaaVelNull,
-            kBytesDrawRootViewSmaaVelNull,
-            sizeof(kBytesDrawRootViewSmaaVelNull),
-            "WorldRenderer::drawRootView (SMAA velocity null branch)") &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrDrawRadialMotionBlur,
-            kAddrDrawRadialMotionBlurEnd,
-            kSigDrawRadialMotionBlur,
-            sizeof(kSigDrawRadialMotionBlur),
-            "PostProcess::drawRadialMotionBlur",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrGetPpsRadialBlurTex,
-            kBytesGetPpsRadialBlurTex,
-            sizeof(kBytesGetPpsRadialBlurTex),
-            "PostProcessSystem::getRadialBlurTexture")) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePatchCalls, 200u);
-        if (tx.AddBytePatchVerified(
-                kAddrPrepareViewHdr1MotionBlurJne,
-                kExpectedPrepareViewHdr1MbJne,
-                kPatchedPrepareViewHdr1MbNop,
-                sizeof(kPatchedPrepareViewHdr1MbNop),
-                "WorldRenderer::prepareView HDR1 MotionBlurEnable skip") &&
-            tx.AddMidVerified(
-                g_prepareViewVelTargetsHook,
-                kAddrPrepareViewVelTargetsStart,
-                kBytesPrepareViewVelTargetsStart,
-                sizeof(kBytesPrepareViewVelTargetsStart),
-                &OnPrepareViewVelocityTargetsMid,
-                "WorldRenderer::prepareView velocity target skip") &&
-            tx.AddMidVerified(
-                g_setupViewMbFlagHook,
-                kAddrSetupViewMotionBlurFlagStore,
-                kBytesSetupViewMotionBlurFlagStore,
-                sizeof(kBytesSetupViewMotionBlurFlagStore),
-                &OnSetupViewMotionBlurFlagMid,
-                "WorldRenderer::setupView view+0x3279F force 0") &&
-            tx.AddMidVerified(
-                g_drawRootViewSmaaVelHook,
-                kAddrDrawRootViewSmaaVelRead,
-                kBytesDrawRootViewSmaaVelRead,
-                sizeof(kBytesDrawRootViewSmaaVelRead),
-                &OnDrawRootViewSmaaVelGuardMid,
-                "WorldRenderer::drawRootView SMAA velocity null guard") &&
-            tx.AddMidVerified(
-                g_drawRootViewPreTranspHook,
-                kAddrDrawRootViewPreTransparent,
-                kBytesDrawRootViewPreTransparent,
-                sizeof(kBytesDrawRootViewPreTransparent),
-                &OnDrawRootViewPreTransparentMid,
-                "WorldRenderer::drawRootView decoupled wheel radial blur")) {
-            tx.Commit();
-            ru::events::RegisterOnCleanExit(&ReleaseAllRadialBlurScratch);
-            okStockMbTeardown = true;
-        }
+    const ru::hooks::VerifyTargetSpec kStockMbVerify[] = {
+        {kAddrPrepareViewHdr1MotionBlurCmp, kAddrWorldRendererPrepareView, kAddrWorldRendererPrepareViewEnd, kBytesPrepareViewHdr1MbCmp, sizeof(kBytesPrepareViewHdr1MbCmp), "WorldRenderer::prepareView (HDR1 MotionBlurEnable cmp)"},
+        {kAddrPrepareViewVelTargetsStart,   kAddrWorldRendererPrepareView, kAddrWorldRendererPrepareViewEnd, nullptr, 0, "WorldRenderer::prepareView (velocity target skip)"},
+        {kAddrPrepareViewVelTargetsResume,  kAddrWorldRendererPrepareView, kAddrWorldRendererPrepareViewEnd, kBytesPrepareViewVelTargetsResume, sizeof(kBytesPrepareViewVelTargetsResume), "WorldRenderer::prepareView (velocity target resume)"},
+        {kAddrSetupViewMotionBlurFlagStore, kAddrSetupViewChunkBegin,      kAddrSetupViewChunkEnd,           nullptr, 0, "WorldRenderer::setupView (view+0x3279F force 0)"},
+        {kAddrDrawRootViewPreTransparent,   kAddrDrawRootViewStart,        kAddrDrawRootViewEnd,             nullptr, 0, "WorldRenderer::drawRootView (radial blur decouple)"},
+        {kAddrDrawRootViewSmaaVelRead,      kAddrDrawRootViewStart,        kAddrDrawRootViewEnd,             nullptr, 0, "WorldRenderer::drawRootView (SMAA velocity null guard)"},
+        {kAddrDrawRootViewSmaaVelNull,      0, 0, kBytesDrawRootViewSmaaVelNull, sizeof(kBytesDrawRootViewSmaaVelNull), "WorldRenderer::drawRootView (SMAA velocity null branch)"},
+        {kAddrDrawRadialMotionBlur,         0, kAddrDrawRadialMotionBlurEnd, kSigDrawRadialMotionBlur, sizeof(kSigDrawRadialMotionBlur), "PostProcess::drawRadialMotionBlur"},
+        {kAddrGetPpsRadialBlurTex,          0, 0, kBytesGetPpsRadialBlurTex, sizeof(kBytesGetPpsRadialBlurTex), "PostProcessSystem::getRadialBlurTexture"},
+    };
+    const ru::hooks::MidHookSpec kStockMbMids[] = {
+        {&g_prepareViewVelTargetsHook, kAddrPrepareViewVelTargetsStart,   0, 0, kBytesPrepareViewVelTargetsStart,   sizeof(kBytesPrepareViewVelTargetsStart),   &OnPrepareViewVelocityTargetsMid, "WorldRenderer::prepareView velocity target skip"},
+        {&g_setupViewMbFlagHook,       kAddrSetupViewMotionBlurFlagStore, 0, 0, kBytesSetupViewMotionBlurFlagStore, sizeof(kBytesSetupViewMotionBlurFlagStore), &OnSetupViewMotionBlurFlagMid,    "WorldRenderer::setupView view+0x3279F force 0"},
+        {&g_drawRootViewSmaaVelHook,   kAddrDrawRootViewSmaaVelRead,      0, 0, kBytesDrawRootViewSmaaVelRead,      sizeof(kBytesDrawRootViewSmaaVelRead),      &OnDrawRootViewSmaaVelGuardMid,   "WorldRenderer::drawRootView SMAA velocity null guard"},
+        {&g_drawRootViewPreTranspHook, kAddrDrawRootViewPreTransparent,   0, 0, kBytesDrawRootViewPreTransparent,   sizeof(kBytesDrawRootViewPreTransparent),   &OnDrawRootViewPreTransparentMid, "WorldRenderer::drawRootView decoupled wheel radial blur"},
+    };
+    const bool okStockMbTeardown =
+        ru::hooks::VerifyTargetTable(kStockMbVerify, std::size(kStockMbVerify)) &&
+        runTx([&](ru::hooks::HookTransaction& tx) {
+            return tx.AddBytePatchVerified(kAddrPrepareViewHdr1MotionBlurJne, kExpectedPrepareViewHdr1MbJne, kPatchedPrepareViewHdr1MbNop, sizeof(kPatchedPrepareViewHdr1MbNop), "WorldRenderer::prepareView HDR1 MotionBlurEnable skip") &&
+                   tx.AddMidTable(kStockMbMids, std::size(kStockMbMids));
+        });
+    if (okStockMbTeardown) {
+        ru::events::RegisterOnCleanExit(&ReleaseAllRadialBlurScratch);
     }
 
     log::Debug(
@@ -1576,71 +1388,22 @@ void InstallWorldRenderPatches() noexcept {
         static_cast<unsigned long long>(kAddrDrawRootViewSmaaVelRead),
         static_cast<unsigned long long>(kAddrDrawRootViewPreTransparent));
 
-    bool okSkyEnvmapDiag = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePatchCalls, 200u);
-        if (tx.AddInlineVerified(
-                g_skyRendererDrawCubemapHook,
-                kAddrSkyRendererDrawCubemap,
-                kAddrSkyRendererDrawCubemapEnd,
-                kSigSkyRendererDrawCubemap,
-                sizeof(kSigSkyRendererDrawCubemap),
-                reinterpret_cast<void*>(&Hooked_SkyRendererDrawCubemap),
-                "SkyRenderer::drawCubemap (static envmap fallback diag)",
-                true)) {
-            tx.Commit();
-            okSkyEnvmapDiag = true;
-        }
+    const ru::hooks::InlineHookSpec kSingleInlines[] = {
+        {&g_skyRendererDrawCubemapHook, kAddrSkyRendererDrawCubemap, kAddrSkyRendererDrawCubemapEnd, kSigSkyRendererDrawCubemap, sizeof(kSigSkyRendererDrawCubemap), reinterpret_cast<void*>(&Hooked_SkyRendererDrawCubemap), "SkyRenderer::drawCubemap (static envmap fallback diag)", true},
+        {&g_skyEnvmapDrawHook,          kAddrSkyEnvmapDraw,          kAddrSkyEnvmapDrawEnd,          kSigSkyEnvmapDraw,          sizeof(kSigSkyEnvmapDraw),          reinterpret_cast<void*>(&Hooked_SkyEnvmapDraw),          "SkyEnvmap::draw (single-GPU radiosity parity fix)",      true},
+        {&g_vemUpdateHook,              kAddrVemUpdate,              kAddrVemUpdateEnd,              kSigVemUpdate,              sizeof(kSigVemUpdate),              reinterpret_cast<void*>(&Hooked_VemUpdate),              "VisualEnvironmentManager::update (VEM post-dispatch and skyEnvmapDirty fix)", true},
+    };
+    bool okSingle[3]{};
+    for (size_t i = 0u; i < std::size(kSingleInlines); ++i) {
+        okSingle[i] = runTx([&](ru::hooks::HookTransaction& tx) {
+            return tx.AddInlineTable(&kSingleInlines[i], 1u);
+        });
     }
     log::Debug(
-        "WorldRenderPatches: SkyRenderer::drawCubemap fallback diagnostic=%d @ 0x%llX.",
-        okSkyEnvmapDiag ? 1 : 0,
-        static_cast<unsigned long long>(kAddrSkyRendererDrawCubemap));
-
-    bool okSkyEnvmapParityFix = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePatchCalls, 200u);
-        if (tx.AddInlineVerified(
-                g_skyEnvmapDrawHook,
-                kAddrSkyEnvmapDraw,
-                kAddrSkyEnvmapDrawEnd,
-                kSigSkyEnvmapDraw,
-                sizeof(kSigSkyEnvmapDraw),
-                reinterpret_cast<void*>(&Hooked_SkyEnvmapDraw),
-                "SkyEnvmap::draw (single-GPU radiosity parity fix)",
-                true)) {
-            tx.Commit();
-            okSkyEnvmapParityFix = true;
-        }
-    }
-    log::Debug(
-        "WorldRenderPatches: SkyEnvmap::draw single-GPU radiosity parity fix=%d @ 0x%llX.",
-        okSkyEnvmapParityFix ? 1 : 0,
-        static_cast<unsigned long long>(kAddrSkyEnvmapDraw));
-
-    bool okVemSkyDirtyFix = false;
-    {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activePatchCalls, 200u);
-        if (tx.AddInlineVerified(
-                g_vemUpdateHook,
-                kAddrVemUpdate,
-                kAddrVemUpdateEnd,
-                kSigVemUpdate,
-                sizeof(kSigVemUpdate),
-                reinterpret_cast<void*>(&Hooked_VemUpdate),
-                "VisualEnvironmentManager::update (VEM post-dispatch and skyEnvmapDirty fix)",
-                true)) {
-            tx.Commit();
-            okVemSkyDirtyFix = true;
-        }
-    }
-    log::Debug(
-        "WorldRenderPatches: VisualEnvironmentManager::update skyEnvmapDirty fix=%d @ 0x%llX.",
-        okVemSkyDirtyFix ? 1 : 0,
-        static_cast<unsigned long long>(kAddrVemUpdate));
+        "WorldRenderPatches: SkyRenderer::drawCubemap=%d, SkyEnvmap::draw=%d, VisualEnvironmentManager::update=%d.",
+        okSingle[0] ? 1 : 0,
+        okSingle[1] ? 1 : 0,
+        okSingle[2] ? 1 : 0);
 }
 
 } // namespace ru::display

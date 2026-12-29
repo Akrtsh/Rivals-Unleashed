@@ -327,14 +327,43 @@ bool HookTransaction::AddMidInFunctionVerified(
     return AddMid(slot, target, detour, label, hotWorker);
 }
 
+bool VerifyTargetTable(const VerifyTargetSpec* specs, size_t count) noexcept {
+    if (specs == nullptr && count > 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const VerifyTargetSpec& s = specs[i];
+        if (s.funcEnd != 0u) {
+            const uintptr_t begin = (s.funcBegin != 0u) ? s.funcBegin : s.addr;
+            if (!VerifyFunctionPdataContaining(s.addr, begin, s.funcEnd, s.label, s.exactEnd)) {
+                return false;
+            }
+        }
+        if (s.sig != nullptr && s.sigLen > 0u) {
+            const bool ok = s.allowChainedJmp
+                ? VerifyPrologueOrChainedJmp(s.addr, s.sig, s.sigLen, s.label)
+                : VerifyPrologueBytes(s.addr, s.sig, s.sigLen, s.label);
+            if (!ok) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool HookTransaction::AddInlineTable(const InlineHookSpec* specs, size_t count) noexcept {
     if (specs == nullptr && count > 0u) {
         return false;
     }
     for (size_t i = 0u; i < count; ++i) {
         const InlineHookSpec& s = specs[i];
-        if (!s.slot ||
-            !AddInlineVerified(*s.slot, s.target, s.expectedEnd, s.sig, s.sigLen, s.detour, s.label, s.exactEnd)) {
+        if (!s.slot) {
+            return false;
+        }
+        const bool ok = (s.expectedEnd != 0u)
+            ? AddInlineVerified(*s.slot, s.target, s.expectedEnd, s.sig, s.sigLen, s.detour, s.label, s.exactEnd)
+            : (VerifyPrologueBytes(s.target, s.sig, s.sigLen, s.label) && AddInline(*s.slot, s.target, s.detour, s.label));
+        if (!ok) {
             return false;
         }
     }
@@ -347,9 +376,36 @@ bool HookTransaction::AddMidTable(const MidHookSpec* specs, size_t count) noexce
     }
     for (size_t i = 0u; i < count; ++i) {
         const MidHookSpec& s = specs[i];
-        if (!s.slot ||
-            !AddMidInFunctionVerified(
-                *s.slot, s.target, s.funcBegin, s.funcEnd, s.sig, s.sigLen, s.detour, s.label, s.exactEnd, s.hotWorker)) {
+        if (!s.slot) {
+            return false;
+        }
+        const bool ok = (s.funcEnd != 0u)
+            ? AddMidInFunctionVerified(
+                  *s.slot,
+                  s.target,
+                  (s.funcBegin != 0u) ? s.funcBegin : s.target,
+                  s.funcEnd,
+                  s.sig,
+                  s.sigLen,
+                  s.detour,
+                  s.label,
+                  s.exactEnd,
+                  s.hotWorker)
+            : AddMidVerified(*s.slot, s.target, s.sig, s.sigLen, s.detour, s.label, s.hotWorker);
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HookTransaction::AddBytePatchTable(const BytePatchSpec* specs, size_t count) noexcept {
+    if (specs == nullptr && count > 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const BytePatchSpec& s = specs[i];
+        if (!AddBytePatchVerified(s.addr, s.expected, s.replacement, s.size, s.label)) {
             return false;
         }
     }

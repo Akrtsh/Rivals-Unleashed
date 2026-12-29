@@ -12,10 +12,6 @@
 
 #include <windows.h>
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -89,7 +85,6 @@ constexpr uintptr_t kExpectedNativeFileRead     = 0x1401651B0ULL;
 constexpr uintptr_t kExpectedNativeFileSkip     = 0x140166DB0ULL;
 constexpr uintptr_t kExpectedNativeFileSetPos   = 0x140166CB0ULL;
 constexpr uintptr_t kExpectedNativeFileGetPos   = 0x1401637D0ULL;
-
 
 constexpr size_t   kOffStreamAccessMode         = 0x08ULL;
 constexpr size_t   kOffCacheMutex               = 0x10ULL;

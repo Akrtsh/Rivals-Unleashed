@@ -10,10 +10,6 @@
 
 #include <windows.h>
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -586,7 +582,6 @@ bool ApplyVerifiedCodePatch(const HavokCodePatch& patch) {
         patch.name);
 }
 
-
 bool ApplyVerifiedVarPatch(const HavokVarPatch& patch) {
     if (!hooks::VerifyFunctionPdataContaining(patch.address, patch.pdataBegin, patch.pdataEnd, patch.name, true)) {
         return false;
@@ -598,7 +593,6 @@ bool ApplyVerifiedVarPatch(const HavokVarPatch& patch) {
         patch.size,
         patch.name);
 }
-
 
 std::atomic<bool> g_installed{false};
 

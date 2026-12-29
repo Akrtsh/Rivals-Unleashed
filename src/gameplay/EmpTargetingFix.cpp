@@ -8,10 +8,6 @@
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <atomic>
 #include <cstdint>
 #include <type_traits>

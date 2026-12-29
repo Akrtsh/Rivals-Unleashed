@@ -11,10 +11,6 @@
 #include "core/SehMemory.h"
 #include "frostbite/RendererLayout.h"
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <d3d11_1.h>
 #include <windows.h>
 

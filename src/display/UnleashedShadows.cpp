@@ -15,10 +15,6 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <windows.h>

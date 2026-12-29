@@ -13,9 +13,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
 #include <atomic>
@@ -557,7 +554,6 @@ void OnOriginRichPresenceCooldownMid(SafetyHookContext& ctx) {
     ctx.rip = kAddrOriginRpDirtyCheck;
 }
 
-
 // ============================================================================
 // Redirector-Aware Blaze Sign-In Detection (Zero Static Imports, Loader-Lock Safe)
 // ============================================================================
@@ -933,26 +929,14 @@ void InstallOnlineNetworkFix() {
 
     // Fix Blaze::QosManager::qosCallback bitwise OR typo (`or eax, 0x10` -> `test al, 0x10; nop`)
     // unconditionally so online / custom Blaze redirector sessions never query 'extn' on uncontacted probes.
-    if (!g_blazeQosPatchApplied.load(std::memory_order_acquire) &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrBlazeQosCallback,
-            kAddrBlazeQosCallbackEnd,
-            kSigBlazeQosCallback,
-            sizeof(kSigBlazeQosCallback),
-            "Blaze::QosManager::qosCallback",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrBlazeQosCheckContext,
-            kExpectedBlazeQosCheckContext,
-            sizeof(kExpectedBlazeQosCheckContext),
-            "Blaze::QosManager::qosCallback CONTACTED check")) {
+    if (!g_blazeQosPatchApplied.load(std::memory_order_acquire)) {
+        const ru::hooks::VerifyTargetSpec kQosVerify[] = {
+            {kAddrBlazeQosCallback,     0u, kAddrBlazeQosCallbackEnd, kSigBlazeQosCallback,         sizeof(kSigBlazeQosCallback),         "Blaze::QosManager::qosCallback"},
+            {kAddrBlazeQosCheckContext, 0u, 0u,                       kExpectedBlazeQosCheckContext, sizeof(kExpectedBlazeQosCheckContext), "Blaze::QosManager::qosCallback CONTACTED check"},
+        };
         ru::hooks::HookTransaction tx;
-        if (tx.AddBytePatchVerified(
-                kAddrBlazeQosOrPatchSite,
-                kExpectedBlazeQosOrBytes,
-                kPatchedBlazeQosTestBytes,
-                sizeof(kPatchedBlazeQosTestBytes),
-                "Blaze::QosManager::qosCallback or->test")) {
+        if (ru::hooks::VerifyTargetTable(kQosVerify, std::size(kQosVerify)) &&
+            tx.AddBytePatchVerified(kAddrBlazeQosOrPatchSite, kExpectedBlazeQosOrBytes, kPatchedBlazeQosTestBytes, sizeof(kPatchedBlazeQosTestBytes), "Blaze::QosManager::qosCallback or->test")) {
             tx.Commit();
             g_blazeQosPatchApplied.store(true, std::memory_order_release);
             log::Debug("OnlineNetworkFix: Patched Blaze::QosManager::qosCallback at 0x%llX (or eax, 0x10 -> test al, 0x10; nop).",
@@ -962,31 +946,11 @@ void InstallOnlineNetworkFix() {
 
     // Bound Blaze::Xml2Decoder nesting depth (< 31) and DirtySDK::QosApiParseFirewallResponse
     // numinterfaces ([0..2]) unconditionally to block remote heap overflows on multiplayer servers.
-    if (!*g_blazeXmlStartElementHook && !*g_qosFwNumIfHook &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrQosFwNumIfSite,
-            kAddrQosFwChunkBegin,
-            kAddrQosFwChunkEnd,
-            "DirtySDK::QosApiParseFirewallResponse",
-            true)) {
+    if (!*g_blazeXmlStartElementHook && !*g_qosFwNumIfHook) {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeOnlineSecCalls, 200);
-        if (tx.AddInlineVerified(
-                g_blazeXmlStartElementHook,
-                kAddrBlazeXmlStartElement,
-                kAddrBlazeXmlStartElementEnd,
-                kSigBlazeXmlStartElement,
-                sizeof(kSigBlazeXmlStartElement),
-                reinterpret_cast<void*>(&Hooked_BlazeXml2StartElement),
-                "Blaze::Xml2Decoder::startElement",
-                true) &&
-            tx.AddMidVerified(
-                g_qosFwNumIfHook,
-                kAddrQosFwNumIfSite,
-                kSigQosFwNumIfSite,
-                sizeof(kSigQosFwNumIfSite),
-                &OnQosApiFirewallNumInterfacesMid,
-                "DirtySDK::QosApiParseFirewallResponse")) {
+        if (tx.AddInlineVerified(g_blazeXmlStartElementHook, kAddrBlazeXmlStartElement, kAddrBlazeXmlStartElementEnd, kSigBlazeXmlStartElement, sizeof(kSigBlazeXmlStartElement), reinterpret_cast<void*>(&Hooked_BlazeXml2StartElement), "Blaze::Xml2Decoder::startElement", true) &&
+            tx.AddMidInFunctionVerified(g_qosFwNumIfHook, kAddrQosFwNumIfSite, kAddrQosFwChunkBegin, kAddrQosFwChunkEnd, kSigQosFwNumIfSite, sizeof(kSigQosFwNumIfSite), &OnQosApiFirewallNumInterfacesMid, "DirtySDK::QosApiParseFirewallResponse")) {
             tx.Commit();
             log::Debug("OnlineNetworkFix: Armed Blaze::Xml2Decoder depth guard (<31) and DirtySDK::QosApi numinterfaces clamp (<=2).");
         } else {
@@ -996,26 +960,14 @@ void InstallOnlineNetworkFix() {
     }
 
     // Fix Blaze::HttpProtocolUtil::getContentTypeFromMimeType length typo (0x17 -> 0x11 for 17-byte "application/heat;").
-    if (!g_blazeMimePatchApplied.load(std::memory_order_acquire) &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrBlazeMimeFnBegin,
-            kAddrBlazeMimeFnEnd,
-            kSigBlazeMimeFn,
-            sizeof(kSigBlazeMimeFn),
-            "Blaze::HttpProtocolUtil::getContentTypeFromMimeType",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrBlazeMimeHeatCtx,
-            kExpectedBlazeMimeHeatCtx,
-            sizeof(kExpectedBlazeMimeHeatCtx),
-            "Blaze::HttpProtocolUtil heat MIME check")) {
+    if (!g_blazeMimePatchApplied.load(std::memory_order_acquire)) {
+        const ru::hooks::VerifyTargetSpec kMimeVerify[] = {
+            {kAddrBlazeMimeFnBegin, 0u, kAddrBlazeMimeFnEnd, kSigBlazeMimeFn,          sizeof(kSigBlazeMimeFn),          "Blaze::HttpProtocolUtil::getContentTypeFromMimeType"},
+            {kAddrBlazeMimeHeatCtx, 0u, 0u,                  kExpectedBlazeMimeHeatCtx, sizeof(kExpectedBlazeMimeHeatCtx), "Blaze::HttpProtocolUtil heat MIME check"},
+        };
         ru::hooks::HookTransaction tx;
-        if (tx.AddBytePatchVerified(
-                kAddrBlazeMimeHeatLen,
-                kExpectedBlazeMimeLenByte,
-                kPatchedBlazeMimeLenByte,
-                sizeof(kPatchedBlazeMimeLenByte),
-                "Blaze::HttpProtocolUtil 0x17->0x11")) {
+        if (ru::hooks::VerifyTargetTable(kMimeVerify, std::size(kMimeVerify)) &&
+            tx.AddBytePatchVerified(kAddrBlazeMimeHeatLen, kExpectedBlazeMimeLenByte, kPatchedBlazeMimeLenByte, sizeof(kPatchedBlazeMimeLenByte), "Blaze::HttpProtocolUtil 0x17->0x11")) {
             tx.Commit();
             g_blazeMimePatchApplied.store(true, std::memory_order_release);
             log::Debug("OnlineNetworkFix: Patched Blaze::HttpProtocolUtil::getContentTypeFromMimeType (0x17 -> 0x11).");
@@ -1023,19 +975,18 @@ void InstallOnlineNetworkFix() {
     }
 
     // Guard EA::XML::XmlReader against PI/DTD infinite loops, OOM memcpy NULL, and uninit mDecoderFn wild calls.
-    if (!*g_xmlPiLoopEofHook &&
-        ru::hooks::VerifyFunctionPdataContaining(kAddrXmlPiLoopEofSite, kAddrXmlPiBegin, kAddrXmlPiEnd, "XmlReader::ParsePI", true) &&
-        ru::hooks::VerifyFunctionPdataContaining(kAddrXmlDtdCloseSite, kAddrXmlDtdChunkBegin, kAddrXmlDtdChunkEnd, "XmlReader::ParseDoctype", true) &&
-        ru::hooks::VerifyFunctionPdataContaining(kAddrXmlCreateAllocSite, kAddrXmlCreateChunkBegin, kAddrXmlCreateChunkEnd, "XmlReader::CreateInputStream", true) &&
-        ru::hooks::VerifyFunctionPdataContaining(kAddrXmlPushAfterCreate, kAddrXmlPushBegin, kAddrXmlPushEnd, "XmlReader::PushInputBuffer", true)) {
+    if (!*g_xmlPiLoopEofHook) {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeOnlineSecCalls, 200);
-        if (tx.AddMidVerified(g_xmlPiLoopEofHook, kAddrXmlPiLoopEofSite, kSigXmlPiLoopEof, sizeof(kSigXmlPiLoopEof), &OnXmlPiLoopEofMid, "XmlReader::ParsePI EOF") &&
-            tx.AddMidVerified(g_xmlPiEqHook, kAddrXmlPiEqSite, kSigXmlPiEq, sizeof(kSigXmlPiEq), &OnXmlPiEqMid, "XmlReader::ParsePI '='") &&
-            tx.AddMidVerified(g_xmlPiQuoteHook, kAddrXmlPiQuoteSite, kSigXmlPiQuote, sizeof(kSigXmlPiQuote), &OnXmlPiQuoteMid, "XmlReader::ParsePI quote") &&
-            tx.AddMidVerified(g_xmlDtdCloseHook, kAddrXmlDtdCloseSite, kSigXmlDtdClose, sizeof(kSigXmlDtdClose), &OnXmlDtdCloseMid, "XmlReader::ParseDoctype ']'") &&
-            tx.AddMidVerified(g_xmlCreateAllocHook, kAddrXmlCreateAllocSite, kSigXmlCreateAlloc, sizeof(kSigXmlCreateAlloc), &OnXmlCreateAllocMid, "XmlReader::CreateInputStream OOM") &&
-            tx.AddMidVerified(g_xmlPushAfterCreateHook, kAddrXmlPushAfterCreate, kSigXmlPushAfterCreate, sizeof(kSigXmlPushAfterCreate), &OnXmlPushAfterCreateMid, "XmlReader::PushInputBuffer encoding")) {
+        const ru::hooks::MidHookSpec kXmlHooks[] = {
+            {&g_xmlPiLoopEofHook,       kAddrXmlPiLoopEofSite,    kAddrXmlPiBegin,          kAddrXmlPiEnd,          kSigXmlPiLoopEof,       sizeof(kSigXmlPiLoopEof),       &OnXmlPiLoopEofMid,       "XmlReader::ParsePI EOF"},
+            {&g_xmlPiEqHook,            kAddrXmlPiEqSite,         0u,                       0u,                     kSigXmlPiEq,            sizeof(kSigXmlPiEq),            &OnXmlPiEqMid,            "XmlReader::ParsePI '='"},
+            {&g_xmlPiQuoteHook,         kAddrXmlPiQuoteSite,      0u,                       0u,                     kSigXmlPiQuote,         sizeof(kSigXmlPiQuote),         &OnXmlPiQuoteMid,         "XmlReader::ParsePI quote"},
+            {&g_xmlDtdCloseHook,        kAddrXmlDtdCloseSite,     kAddrXmlDtdChunkBegin,    kAddrXmlDtdChunkEnd,    kSigXmlDtdClose,        sizeof(kSigXmlDtdClose),        &OnXmlDtdCloseMid,        "XmlReader::ParseDoctype ']'"},
+            {&g_xmlCreateAllocHook,     kAddrXmlCreateAllocSite,  kAddrXmlCreateChunkBegin, kAddrXmlCreateChunkEnd, kSigXmlCreateAlloc,     sizeof(kSigXmlCreateAlloc),     &OnXmlCreateAllocMid,     "XmlReader::CreateInputStream OOM"},
+            {&g_xmlPushAfterCreateHook, kAddrXmlPushAfterCreate,  kAddrXmlPushBegin,        kAddrXmlPushEnd,        kSigXmlPushAfterCreate, sizeof(kSigXmlPushAfterCreate), &OnXmlPushAfterCreateMid, "XmlReader::PushInputBuffer encoding"},
+        };
+        if (tx.AddMidTable(kXmlHooks, std::size(kXmlHooks))) {
             tx.Commit();
             log::Debug("OnlineNetworkFix: Armed EA::XML::XmlReader PI/DTD hang guards and stream OOM/encoding safety hooks.");
         } else {
@@ -1046,19 +997,9 @@ void InstallOnlineNetworkFix() {
 
     // Fix EA::Json::JsonDomReader::CreateNode leak on non-node eventTypes (0x141058722 -> 0x141058905).
     if (!g_jsonCreateNodePatchApplied.load(std::memory_order_acquire) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrJsonCreateNodeLeak,
-            kAddrJsonCreateNodeBegin,
-            kAddrJsonCreateNodeEnd,
-            "EA::Json::JsonDomReader::CreateNode",
-            true)) {
+        ru::hooks::VerifyFunctionPdataContaining(kAddrJsonCreateNodeLeak, kAddrJsonCreateNodeBegin, kAddrJsonCreateNodeEnd, "EA::Json::JsonDomReader::CreateNode", true)) {
         ru::hooks::HookTransaction tx;
-        if (tx.AddBytePatchVerified(
-                kAddrJsonCreateNodeLeak,
-                kExpectedJsonCreateNodeLeak,
-                kPatchedJsonCreateNodeJump,
-                sizeof(kPatchedJsonCreateNodeJump),
-                "EA::Json::JsonDomReader::CreateNode leak")) {
+        if (tx.AddBytePatchVerified(kAddrJsonCreateNodeLeak, kExpectedJsonCreateNodeLeak, kPatchedJsonCreateNodeJump, sizeof(kPatchedJsonCreateNodeJump), "EA::Json::JsonDomReader::CreateNode leak")) {
             tx.Commit();
             g_jsonCreateNodePatchApplied.store(true, std::memory_order_release);
             log::Debug("OnlineNetworkFix: Patched EA::Json::JsonDomReader::CreateNode to return NULL before allocating on non-node events.");
@@ -1067,50 +1008,19 @@ void InstallOnlineNetworkFix() {
 
     // Guard DIME event queue overflow leak + high-FPS reconnect timer, and fix OriginRichPresenceManager monotonic cooldown.
     if (!*g_dimeEnqueueHook && !*g_dimeDisconnHook && !*g_originRpCooldownHook &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrDimeQueuePushBegin,
-            kAddrDimeQueuePushEnd,
-            kSigDimeEnqueue,
-            sizeof(kSigDimeEnqueue),
-            "DIME::DimeEventQueue::push",
-            true) &&
-        ru::hooks::VerifyFunctionPdataContaining(
-            kAddrOriginRpCooldownSite,
-            kAddrOriginRpUpdateBegin,
-            kAddrOriginRpUpdateEnd,
-            "OriginRichPresenceManager::update",
-            true)) {
+        ru::hooks::VerifyFunctionPdataAndPrologue(kAddrDimeQueuePushBegin, kAddrDimeQueuePushEnd, kSigDimeEnqueue, sizeof(kSigDimeEnqueue), "DIME::DimeEventQueue::push", true)) {
         g_dimeLastReconnectPollMs.store(0ULL, std::memory_order_relaxed);
         g_originRpCooldownEndMs.store(0ULL, std::memory_order_relaxed);
         g_originRpCooldownActive.store(false, std::memory_order_relaxed);
 
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeOnlineSecCalls, 200);
-        if (tx.AddInlineVerified(
-                g_dimeEnqueueHook,
-                kAddrDimeEnqueueBegin,
-                kAddrDimeEnqueueEnd,
-                kSigDimeEnqueue,
-                sizeof(kSigDimeEnqueue),
-                reinterpret_cast<void*>(&Hooked_DimeEnqueueEvent),
-                "DIME::DimeManager::enqueueEvent",
-                true) &&
-            tx.AddInlineVerified(
-                g_dimeDisconnHook,
-                kAddrDimeDisconnBegin,
-                kAddrDimeDisconnEnd,
-                kSigDimeDisconn,
-                sizeof(kSigDimeDisconn),
-                reinterpret_cast<void*>(&Hooked_DimeDisconnectedHandleEvent),
-                "DIME::DimeDisconnectedState::handleEvent",
-                true) &&
-            tx.AddMidVerified(
-                g_originRpCooldownHook,
-                kAddrOriginRpCooldownSite,
-                kSigOriginRpCooldown,
-                sizeof(kSigOriginRpCooldown),
-                &OnOriginRichPresenceCooldownMid,
-                "OriginRichPresenceManager::update cooldown")) {
+        const ru::hooks::InlineHookSpec kDimeInlineHooks[] = {
+            {&g_dimeEnqueueHook, kAddrDimeEnqueueBegin, kAddrDimeEnqueueEnd, kSigDimeEnqueue, sizeof(kSigDimeEnqueue), reinterpret_cast<void*>(&Hooked_DimeEnqueueEvent),            "DIME::DimeManager::enqueueEvent"},
+            {&g_dimeDisconnHook, kAddrDimeDisconnBegin, kAddrDimeDisconnEnd, kSigDimeDisconn, sizeof(kSigDimeDisconn), reinterpret_cast<void*>(&Hooked_DimeDisconnectedHandleEvent), "DIME::DimeDisconnectedState::handleEvent"},
+        };
+        if (tx.AddInlineTable(kDimeInlineHooks, std::size(kDimeInlineHooks)) &&
+            tx.AddMidInFunctionVerified(g_originRpCooldownHook, kAddrOriginRpCooldownSite, kAddrOriginRpUpdateBegin, kAddrOriginRpUpdateEnd, kSigOriginRpCooldown, sizeof(kSigOriginRpCooldown), &OnOriginRichPresenceCooldownMid, "OriginRichPresenceManager::update cooldown")) {
             tx.Commit();
             log::Debug("OnlineNetworkFix: Armed DIME queue leak/reconnect-timer fixes and OriginRichPresence monotonic 60s throttle.");
         } else {

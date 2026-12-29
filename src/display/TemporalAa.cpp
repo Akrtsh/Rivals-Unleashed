@@ -21,10 +21,6 @@
 #include "frostbite/RendererLayout.h"
 #include "frostbite/Singletons.h"
 
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
-
 #include <d3d11_1.h>
 #include <windows.h>
 

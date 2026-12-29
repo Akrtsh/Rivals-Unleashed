@@ -1251,274 +1251,98 @@ void InstallLoadingFix(bool fastLoading) {
 
     int installedGroupCount = 0;
 
-    // ------------------------------------------------------------------------
+    auto runGroupTx = [&](const char* failMsg, const auto& fn) noexcept {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (fn(tx)) {
+            tx.Commit();
+            ++installedGroupCount;
+            return true;
+        }
+        tx.Rollback();
+        log::Warn("LoadingFix: %s; rolled back.", failMsg);
+        return false;
+    };
+
     // Group A2: LocalSocket-only PacketSocket + TimeSync fast-path
-    // ------------------------------------------------------------------------
-    bool localSyncInstalled = false;
-    {
-        ru::hooks::HookTransaction txNet;
-        txNet.SetDrainCounter(&g_activeHookCalls, 200);
-        if (txNet.AddInlineVerified(
-                g_packetSocketUpdateHook,
-                kAddrPacketSocketUpdate,
-                kAddrPacketSocketUpdateEnd,
-                kSigPacketSocketUpdate,
-                sizeof(kSigPacketSocketUpdate),
-                reinterpret_cast<void*>(&Hooked_PacketSocketUpdate),
-                "LoadingFix(PacketSocket::update)",
-                true) &&
-            ru::hooks::VerifyPrologueBytes(
-                kAddrStartTimeSync,
-                kSigStartTimeSync,
-                sizeof(kSigStartTimeSync),
-                "LoadingFix(TransportConnectionPeer::startTimeSync)") &&
-            txNet.AddInline(
-                g_startTimeSyncHook,
-                kAddrStartTimeSync,
-                reinterpret_cast<void*>(&Hooked_StartTimeSync),
-                "LoadingFix(TransportConnectionPeer::startTimeSync)") &&
-            txNet.AddInlineVerified(
-                g_updateClockSkewHook,
-                kAddrUpdateClockSkewMedian,
-                kAddrUpdateClockSkewMedianEnd,
-                kSigUpdateClockSkewMedian,
-                sizeof(kSigUpdateClockSkewMedian),
-                reinterpret_cast<void*>(&Hooked_UpdateClockSkewMedian),
-                "LoadingFix(TransportConnectionPeer::updateClockSkewMedian)",
-                true)) {
-            txNet.Commit();
-            localSyncInstalled = true;
-            ++installedGroupCount;
-            log::Debug("LoadingFix: LocalSocket-only PacketSocket + TimeSync fast-path armed (AllDrive UDP untouched).");
-        } else {
-            txNet.Rollback();
-            log::Warn("LoadingFix: LocalSocket handshake fast-path verification failed; rolled back.");
-        }
+    const ru::hooks::InlineHookSpec kLocalSyncInlines[] = {
+        {&g_packetSocketUpdateHook, kAddrPacketSocketUpdate,    kAddrPacketSocketUpdateEnd,    kSigPacketSocketUpdate,    sizeof(kSigPacketSocketUpdate),    reinterpret_cast<void*>(&Hooked_PacketSocketUpdate),    "LoadingFix(PacketSocket::update)",                         true},
+        {&g_startTimeSyncHook,      kAddrStartTimeSync,         0,                             kSigStartTimeSync,         sizeof(kSigStartTimeSync),         reinterpret_cast<void*>(&Hooked_StartTimeSync),         "LoadingFix(TransportConnectionPeer::startTimeSync)",        true},
+        {&g_updateClockSkewHook,    kAddrUpdateClockSkewMedian, kAddrUpdateClockSkewMedianEnd, kSigUpdateClockSkewMedian, sizeof(kSigUpdateClockSkewMedian), reinterpret_cast<void*>(&Hooked_UpdateClockSkewMedian), "LoadingFix(TransportConnectionPeer::updateClockSkewMedian)", true},
+    };
+    const bool localSyncInstalled = runGroupTx("LocalSocket handshake fast-path verification failed", [&](ru::hooks::HookTransaction& tx) {
+        return tx.AddInlineTable(kLocalSyncInlines, std::size(kLocalSyncInlines));
+    });
+    if (localSyncInstalled) {
+        log::Debug("LoadingFix: LocalSocket-only PacketSocket + TimeSync fast-path armed (AllDrive UDP untouched).");
     }
 
-    // ------------------------------------------------------------------------
     // Group A4: Pipelined Server SubLevel loading (lookahead + same-tick pops)
-    // ------------------------------------------------------------------------
-    bool subLevelPipelineInstalled = false;
     const bool reqSubLevelOk = ru::hooks::VerifyFunctionPdataAndPrologue(
-        kAddrRequestSubLevel,
-        kAddrRequestSubLevelEnd,
-        kSigRequestSubLevel,
-        sizeof(kSigRequestSubLevel),
-        "LoadingFix(ServerSubLevel::request)",
-        true);
+        kAddrRequestSubLevel, kAddrRequestSubLevelEnd, kSigRequestSubLevel, sizeof(kSigRequestSubLevel), "LoadingFix(ServerSubLevel::request)", true);
     g_requestSubLevelVerified.store(reqSubLevelOk, std::memory_order_release);
-    if (reqSubLevelOk &&
-        ru::hooks::VerifyFunctionPdata(kAddrServerSubLevelStep, kAddrServerSubLevelStepEnd, "LoadingFix(ServerSubLevel::step)", true)) {
-        ru::hooks::HookTransaction txSl;
-        txSl.SetDrainCounter(&g_activeHookCalls, 200);
-        if (txSl.AddInlineVerified(
-                g_serverSubLevelStepHook,
-                kAddrServerSubLevelStep,
-                kAddrServerSubLevelStepEnd,
-                kSigServerSubLevelStep,
-                sizeof(kSigServerSubLevelStep),
-                reinterpret_cast<void*>(&Hooked_ServerSubLevelStep),
-                "LoadingFix(ServerSubLevel::step)",
-                true)) {
-            txSl.Commit();
-            subLevelPipelineInstalled = true;
-            ++installedGroupCount;
-            log::Debug("LoadingFix: Pipelined Server SubLevel loading armed (lookahead=%u, maxPop=%u).",
-                       kSubLevelLookaheadLimit, kSubLevelMaxPopPerTick);
-        } else {
-            txSl.Rollback();
-            log::Warn("LoadingFix: Server SubLevel step hook verification failed; rolled back.");
-        }
-    } else {
-        log::Warn("LoadingFix: Server SubLevel .pdata or signature mismatch; skipping SubLevel pipelining.");
+    const bool subLevelPipelineInstalled = reqSubLevelOk && runGroupTx("Server SubLevel step hook verification failed", [&](ru::hooks::HookTransaction& tx) {
+        return tx.AddInlineVerified(g_serverSubLevelStepHook, kAddrServerSubLevelStep, kAddrServerSubLevelStepEnd, kSigServerSubLevelStep, sizeof(kSigServerSubLevelStep), reinterpret_cast<void*>(&Hooked_ServerSubLevelStep), "LoadingFix(ServerSubLevel::step)", true);
+    });
+    if (subLevelPipelineInstalled) {
+        log::Debug("LoadingFix: Pipelined Server SubLevel loading armed (lookahead=%u, maxPop=%u).", kSubLevelLookaheadLimit, kSubLevelMaxPopPerTick);
     }
 
-    // ------------------------------------------------------------------------
     // Group A5: Local-only ServerGameplayEntity sync countdown fast-path
-    // ------------------------------------------------------------------------
-    bool serverSyncFastInstalled = false;
-    if (ru::hooks::VerifyFunctionPdata(
-            kAddrServerSyncEnterBegin,
-            kAddrServerSyncEnterEnd,
-            "LoadingFix(ServerGameplayEntity::onEnterSyncState)",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrServerSyncAdd5,
-            kSigServerSyncAdd5,
-            sizeof(kSigServerSyncAdd5),
-            "LoadingFix(ServerGameplayEntity::syncAdd5)")) {
-        ru::hooks::HookTransaction txSync;
-        txSync.SetDrainCounter(&g_activeHookCalls, 200);
-        if (txSync.AddMidVerified(
-                g_serverSyncDeadlineHook,
-                kAddrServerSyncDeadlineMid,
-                kSigServerSyncDeadlineMid,
-                sizeof(kSigServerSyncDeadlineMid),
-                &OnServerSyncDeadlineMid,
-                "LoadingFix(ServerGameplayEntity::syncDeadline)")) {
-            txSync.Commit();
-            serverSyncFastInstalled = true;
-            ++installedGroupCount;
-            log::Debug("LoadingFix: Local-only ServerGameplayEntity sync countdown fast-path armed (5.0s -> 0.05s; remote MP untouched).");
-        } else {
-            txSync.Rollback();
-            log::Warn("LoadingFix: ServerGameplayEntity sync countdown hook verification failed; rolled back.");
-        }
-    } else {
-        log::Warn("LoadingFix: ServerGameplayEntity::onEnterSyncState .pdata or signature mismatch; skipping sync fast-path.");
+    const bool serverSyncFastInstalled =
+        ru::hooks::VerifyPrologueBytes(kAddrServerSyncAdd5, kSigServerSyncAdd5, sizeof(kSigServerSyncAdd5), "LoadingFix(ServerGameplayEntity::syncAdd5)") &&
+        runGroupTx("ServerGameplayEntity sync countdown hook verification failed", [&](ru::hooks::HookTransaction& tx) {
+            return tx.AddMidInFunctionVerified(g_serverSyncDeadlineHook, kAddrServerSyncDeadlineMid, kAddrServerSyncEnterBegin, kAddrServerSyncEnterEnd, kSigServerSyncDeadlineMid, sizeof(kSigServerSyncDeadlineMid), &OnServerSyncDeadlineMid, "LoadingFix(ServerGameplayEntity::syncDeadline)");
+        });
+    if (serverSyncFastInstalled) {
+        log::Debug("LoadingFix: Local-only ServerGameplayEntity sync countdown fast-path armed (5.0s -> 0.05s; remote MP untouched).");
     }
 
-    // ------------------------------------------------------------------------
     // Group A6: Local-only handshake pump on Main::waitForServerJob
-    // ------------------------------------------------------------------------
-    bool handshakePumpInstalled = false;
-    const bool handshakePumpHelpersOk =
-        ru::hooks::VerifyPrologueBytes(
-            kAddrGameContextSetThread,
-            kSigGameContextSetThread,
-            sizeof(kSigGameContextSetThread),
-            "LoadingFix(GameContext::setCurrentThreadContext)") &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrEnginePeerUpdate,
-            kAddrEnginePeerUpdateEnd,
-            kSigEnginePeerUpdate,
-            sizeof(kSigEnginePeerUpdate),
-            "LoadingFix(EnginePeer::update)",
-            true) &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrEnginePeerRecv,
-            kAddrEnginePeerRecvEnd,
-            kSigEnginePeerRecv,
-            sizeof(kSigEnginePeerRecv),
-            "LoadingFix(EnginePeer::receivePackets)",
-            true) &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrEnginePeerSendPulse,
-            kAddrEnginePeerSendPulseEnd,
-            kSigEnginePeerSendPulse,
-            sizeof(kSigEnginePeerSendPulse),
-            "LoadingFix(EnginePeer::sendPulse)",
-            true);
+    const ru::hooks::VerifyTargetSpec kHandshakePumpVerify[] = {
+        {kAddrGameContextSetThread, 0, 0,                       kSigGameContextSetThread, sizeof(kSigGameContextSetThread), "LoadingFix(GameContext::setCurrentThreadContext)"},
+        {kAddrEnginePeerUpdate,     0, kAddrEnginePeerUpdateEnd,kSigEnginePeerUpdate,     sizeof(kSigEnginePeerUpdate),     "LoadingFix(EnginePeer::update)"},
+        {kAddrEnginePeerRecv,       0, kAddrEnginePeerRecvEnd,  kSigEnginePeerRecv,       sizeof(kSigEnginePeerRecv),       "LoadingFix(EnginePeer::receivePackets)"},
+        {kAddrEnginePeerSendPulse,  0, kAddrEnginePeerSendPulseEnd, kSigEnginePeerSendPulse, sizeof(kSigEnginePeerSendPulse), "LoadingFix(EnginePeer::sendPulse)"},
+    };
+    const bool handshakePumpHelpersOk = ru::hooks::VerifyTargetTable(kHandshakePumpVerify, std::size(kHandshakePumpVerify));
     g_handshakePumpHelpersVerified.store(handshakePumpHelpersOk, std::memory_order_release);
-    if (handshakePumpHelpersOk) {
-        ru::hooks::HookTransaction txPump;
-        txPump.SetDrainCounter(&g_activeHookCalls, 200);
-        if (txPump.AddInlineVerified(
-                g_mainWaitForServerJobHook,
-                kAddrMainWaitForServerJob,
-                kAddrMainWaitForServerJobEnd,
-                kSigMainWaitForServerJob,
-                sizeof(kSigMainWaitForServerJob),
-                reinterpret_cast<void*>(&Hooked_MainWaitForServerJob),
-                "LoadingFix(Main::waitForServerJob)",
-                true)) {
-            txPump.Commit();
-            handshakePumpInstalled = true;
-            ++installedGroupCount;
-            log::Debug("LoadingFix: Local-only handshake pump armed on Main::waitForServerJob (maxRounds=%u).",
-                       kMaxLocalHandshakePumpRounds);
-        } else {
-            txPump.Rollback();
-            log::Warn("LoadingFix: Main::waitForServerJob hook verification failed; rolled back.");
-        }
-    } else {
-        log::Warn("LoadingFix: Handshake pump helper verification failed; skipping local handshake pump.");
+    const bool handshakePumpInstalled = handshakePumpHelpersOk && runGroupTx("Main::waitForServerJob hook verification failed", [&](ru::hooks::HookTransaction& tx) {
+        return tx.AddInlineVerified(g_mainWaitForServerJobHook, kAddrMainWaitForServerJob, kAddrMainWaitForServerJobEnd, kSigMainWaitForServerJob, sizeof(kSigMainWaitForServerJob), reinterpret_cast<void*>(&Hooked_MainWaitForServerJob), "LoadingFix(Main::waitForServerJob)", true);
+    });
+    if (handshakePumpInstalled) {
+        log::Debug("LoadingFix: Local-only handshake pump armed on Main::waitForServerJob (maxRounds=%u).", kMaxLocalHandshakePumpRounds);
     }
 
-    // ------------------------------------------------------------------------
     // Group C: UiLoadingScreen::show / ::hide 300 ms artificial hold removal
-    // ------------------------------------------------------------------------
+    const ru::hooks::InlineHookSpec kUiHoldInlines[] = {
+        {&g_uiLoadingShowHook, kAddrUiLoadingShow, kAddrUiLoadingShowEnd, kSigUiLoadingPrologue, sizeof(kSigUiLoadingPrologue), reinterpret_cast<void*>(&Hooked_UiLoadingShow), "LoadingFix(UiLoadingScreen::show)", true},
+        {&g_uiLoadingHideHook, kAddrUiLoadingHide, kAddrUiLoadingHideEnd, kSigUiLoadingPrologue, sizeof(kSigUiLoadingPrologue), reinterpret_cast<void*>(&Hooked_UiLoadingHide), "LoadingFix(UiLoadingScreen::hide)", true},
+    };
     if (ru::mem::VerifyBytesEqual(kAddrUiLoadingShowTimer, kSigUiLoadingHoldTimer, sizeof(kSigUiLoadingHoldTimer)) &&
         ru::mem::VerifyBytesEqual(kAddrUiLoadingHideTimer, kSigUiLoadingHoldTimer, sizeof(kSigUiLoadingHoldTimer))) {
-        ru::hooks::HookTransaction txC;
-        txC.SetDrainCounter(&g_activeHookCalls, 200);
-        if (txC.AddInlineVerified(
-                g_uiLoadingShowHook,
-                kAddrUiLoadingShow,
-                kAddrUiLoadingShowEnd,
-                kSigUiLoadingPrologue,
-                sizeof(kSigUiLoadingPrologue),
-                reinterpret_cast<void*>(&Hooked_UiLoadingShow),
-                "LoadingFix(UiLoadingScreen::show)",
-                true) &&
-            txC.AddInlineVerified(
-                g_uiLoadingHideHook,
-                kAddrUiLoadingHide,
-                kAddrUiLoadingHideEnd,
-                kSigUiLoadingPrologue,
-                sizeof(kSigUiLoadingPrologue),
-                reinterpret_cast<void*>(&Hooked_UiLoadingHide),
-                "LoadingFix(UiLoadingScreen::hide)",
-                true)) {
-            txC.Commit();
-            ++installedGroupCount;
-        } else {
-            log::Warn("LoadingFix: Failed to hook UiLoadingScreen show/hide; rolled back.");
-        }
+        (void)runGroupTx("Failed to hook UiLoadingScreen show/hide", [&](ru::hooks::HookTransaction& tx) {
+            return tx.AddInlineTable(kUiHoldInlines, std::size(kUiHoldInlines));
+        });
     } else {
         log::Warn("LoadingFix: UiLoadingScreen .pdata or hold-timer signature mismatch; skipping hold removal.");
     }
 
-    // ------------------------------------------------------------------------
     // Group C2: UiLoadingScreen LoadingScreenHost bundle cache
-    // ------------------------------------------------------------------------
-    bool hostCacheInstalled = false;
     const bool unmountCompAsyncOk = ru::hooks::VerifyFunctionPdataAndPrologue(
-        kAddrUnmountCompartmentAsync,
-        kAddrUnmountCompartmentAsyncEnd,
-        kSigUnmountCompartmentAsync,
-        sizeof(kSigUnmountCompartmentAsync),
-        "LoadingFix(ResourceManager::unmountCompartmentAsync)",
-        true);
+        kAddrUnmountCompartmentAsync, kAddrUnmountCompartmentAsyncEnd, kSigUnmountCompartmentAsync, sizeof(kSigUnmountCompartmentAsync), "LoadingFix(ResourceManager::unmountCompartmentAsync)", true);
     g_unmountCompAsyncVerified.store(unmountCompAsyncOk, std::memory_order_release);
-    if (unmountCompAsyncOk) {
-        ru::hooks::HookTransaction txC2;
-        txC2.SetDrainCounter(&g_activeHookCalls, 200);
-        if (txC2.AddInlineVerified(
-                g_uiLoadingUpdateHook,
-                kAddrUiLoadingUpdate,
-                kAddrUiLoadingUpdateEnd,
-                kSigUiLoadingUpdate,
-                sizeof(kSigUiLoadingUpdate),
-                reinterpret_cast<void*>(&Hooked_UiLoadingUpdate),
-                "LoadingFix(UiLoadingScreen::update)",
-                true) &&
-            txC2.AddMidVerified(
-                g_uiLoadingUnmountMidHook,
-                kAddrUiLoadingUnmountMid,
-                kSigUiLoadingUnmountMid,
-                sizeof(kSigUiLoadingUnmountMid),
-                &OnUiLoadingUnmountMid,
-                "LoadingFix(UiLoadingScreen::unmountSkip)") &&
-            txC2.AddInlineVerified(
-                g_uiLoadingFlushUnmountHook,
-                kAddrUiLoadingFlushUnmount,
-                kAddrUiLoadingFlushUnmountEnd,
-                kSigUiLoadingFlushUnmount,
-                sizeof(kSigUiLoadingFlushUnmount),
-                reinterpret_cast<void*>(&Hooked_UiLoadingFlushUnmount),
-                "LoadingFix(UiLoadingScreen::flushAndUnmount)",
-                true) &&
-            txC2.AddInlineVerified(
-                g_clientUnloadLevelHook,
-                kAddrClientUnloadLevel,
-                kAddrClientUnloadLevelEnd,
-                kSigClientUnloadLevel,
-                sizeof(kSigClientUnloadLevel),
-                reinterpret_cast<void*>(&Hooked_ClientUnloadLevel),
-                "LoadingFix(Client::unloadLevel)",
-                true)) {
-            txC2.Commit();
-            hostCacheInstalled = true;
-            ++installedGroupCount;
-            log::Debug("LoadingFix: UiLoadingScreen LoadingScreenHost bundle cache armed.");
-        } else {
-            txC2.Rollback();
-            log::Warn("LoadingFix: UiLoadingScreen host cache hook verification failed; rolled back.");
-        }
-    } else {
-        log::Warn("LoadingFix: unmountCompartmentAsync verification failed; skipping LoadingScreenHost cache.");
+    const ru::hooks::InlineHookSpec kHostCacheInlines[] = {
+        {&g_uiLoadingUpdateHook,       kAddrUiLoadingUpdate,       kAddrUiLoadingUpdateEnd,       kSigUiLoadingUpdate,       sizeof(kSigUiLoadingUpdate),       reinterpret_cast<void*>(&Hooked_UiLoadingUpdate),       "LoadingFix(UiLoadingScreen::update)",         true},
+        {&g_uiLoadingFlushUnmountHook, kAddrUiLoadingFlushUnmount, kAddrUiLoadingFlushUnmountEnd, kSigUiLoadingFlushUnmount, sizeof(kSigUiLoadingFlushUnmount), reinterpret_cast<void*>(&Hooked_UiLoadingFlushUnmount), "LoadingFix(UiLoadingScreen::flushAndUnmount)", true},
+        {&g_clientUnloadLevelHook,     kAddrClientUnloadLevel,     kAddrClientUnloadLevelEnd,     kSigClientUnloadLevel,     sizeof(kSigClientUnloadLevel),     reinterpret_cast<void*>(&Hooked_ClientUnloadLevel),     "LoadingFix(Client::unloadLevel)",             true},
+    };
+    const bool hostCacheInstalled = unmountCompAsyncOk && runGroupTx("UiLoadingScreen host cache hook verification failed", [&](ru::hooks::HookTransaction& tx) {
+        return tx.AddInlineTable(kHostCacheInlines, std::size(kHostCacheInlines)) &&
+               tx.AddMidVerified(g_uiLoadingUnmountMidHook, kAddrUiLoadingUnmountMid, kSigUiLoadingUnmountMid, sizeof(kSigUiLoadingUnmountMid), &OnUiLoadingUnmountMid, "LoadingFix(UiLoadingScreen::unmountSkip)");
+    });
+    if (hostCacheInstalled) {
+        log::Debug("LoadingFix: UiLoadingScreen LoadingScreenHost bundle cache armed.");
     }
 
     if (installedGroupCount == 0) {

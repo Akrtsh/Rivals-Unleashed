@@ -15,9 +15,6 @@
 #include "frostbite/Types.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #pragma warning(push)
 #pragma warning(disable : 4265)

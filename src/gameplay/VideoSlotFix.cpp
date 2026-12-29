@@ -9,9 +9,6 @@
 #include "frostbite/Singletons.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <atomic>
 #include <cstdint>
@@ -133,7 +130,6 @@ constexpr uint8_t kSigMoviePlayer2Stop[16] = {
     0xEC, 0x20, 0x8B, 0x81, 0x58, 0x04, 0x00, 0x00,
 };
 
-
 // Vanilla Frostbite VideoSlot::moviePlayer (+0x08) UAF race fix:
 // VideoSlot::render (0x1403531A0, render thread) calls VideoSlot::stopAndFireDone (0x1403597C0),
 // which runs RtlDeleteCriticalSection + free(moviePlayer) BEFORE nulling slot->moviePlayer (+0x08).
@@ -202,7 +198,6 @@ void UntrackPendingMovieUnloader(uintptr_t unloader) noexcept {
         }
     }
 }
-
 
 bool IsGameShuttingDownFlagSet() noexcept {
     return ru::frostbite::IsGameShuttingDownSeh();
@@ -407,7 +402,6 @@ void __fastcall Hooked_MovieSubsystemDtor(void* self) {
     }
 }
 
-
 } // namespace
 
 void InstallVideoSlotFix() {
@@ -424,60 +418,15 @@ void InstallVideoSlotFix() {
     if (g_videoSlotMovieCsInit.load(std::memory_order_acquire)) {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeVideoSlotCalls, 200);
-        if (tx.AddInlineVerified(
-                g_videoSlotUpdateHook,
-                kAddrVideoSlotUpdate,
-                kAddrVideoSlotUpdateEnd,
-                kSigVideoSlotUpdate,
-                sizeof(kSigVideoSlotUpdate),
-                reinterpret_cast<void*>(&Hooked_VideoSlotUpdate),
-                "VideoSlot::update",
-                true) &&
-            tx.AddInlineVerified(
-                g_videoSlotRenderHook,
-                kAddrVideoSlotRender,
-                kAddrVideoSlotRenderEnd,
-                kSigVideoSlotRender,
-                sizeof(kSigVideoSlotRender),
-                reinterpret_cast<void*>(&Hooked_VideoSlotRender),
-                "VideoSlot::render",
-                true) &&
-            tx.AddInlineVerified(
-                g_videoSlotRenderToRectHook,
-                kAddrVideoSlotRenderToRect,
-                kAddrVideoSlotRenderToRectEnd,
-                kSigVideoSlotRenderToRect,
-                sizeof(kSigVideoSlotRenderToRect),
-                reinterpret_cast<void*>(&Hooked_VideoSlotRenderToRect),
-                "VideoSlot::renderToRect",
-                true) &&
-            tx.AddInlineVerified(
-                g_videoSlotStopDoneHook,
-                kAddrVideoSlotStopAndDone,
-                kAddrVideoSlotStopAndDoneEnd,
-                kSigVideoSlotStopAndDone,
-                sizeof(kSigVideoSlotStopAndDone),
-                reinterpret_cast<void*>(&Hooked_VideoSlotStopAndDone),
-                "VideoSlot::stopAndFireDone",
-                true) &&
-            tx.AddInlineVerified(
-                g_videoSlotApplyAspectHook,
-                kAddrVideoSlotApplyAspect,
-                kAddrVideoSlotApplyAspectEnd,
-                kSigVideoSlotApplyAspect,
-                sizeof(kSigVideoSlotApplyAspect),
-                reinterpret_cast<void*>(&Hooked_VideoSlotApplyAspectViewport),
-                "VideoSlot::applyAspectViewport",
-                true) &&
-            tx.AddInlineVerified(
-                g_videoSlotQueuePlayHook,
-                kAddrVideoSlotQueuePlay,
-                kAddrVideoSlotQueuePlayEnd,
-                kSigVideoSlotQueuePlay,
-                sizeof(kSigVideoSlotQueuePlay),
-                reinterpret_cast<void*>(&Hooked_VideoSlotQueuePlay),
-                "VideoSlot::queuePlay",
-                true)) {
+        const ru::hooks::InlineHookSpec kVideoSlotHooks[] = {
+            {&g_videoSlotUpdateHook,       kAddrVideoSlotUpdate,      kAddrVideoSlotUpdateEnd,      kSigVideoSlotUpdate,      sizeof(kSigVideoSlotUpdate),      reinterpret_cast<void*>(&Hooked_VideoSlotUpdate),              "VideoSlot::update"},
+            {&g_videoSlotRenderHook,       kAddrVideoSlotRender,      kAddrVideoSlotRenderEnd,      kSigVideoSlotRender,      sizeof(kSigVideoSlotRender),      reinterpret_cast<void*>(&Hooked_VideoSlotRender),              "VideoSlot::render"},
+            {&g_videoSlotRenderToRectHook, kAddrVideoSlotRenderToRect, kAddrVideoSlotRenderToRectEnd, kSigVideoSlotRenderToRect, sizeof(kSigVideoSlotRenderToRect), reinterpret_cast<void*>(&Hooked_VideoSlotRenderToRect),       "VideoSlot::renderToRect"},
+            {&g_videoSlotStopDoneHook,     kAddrVideoSlotStopAndDone, kAddrVideoSlotStopAndDoneEnd, kSigVideoSlotStopAndDone, sizeof(kSigVideoSlotStopAndDone), reinterpret_cast<void*>(&Hooked_VideoSlotStopAndDone),         "VideoSlot::stopAndFireDone"},
+            {&g_videoSlotApplyAspectHook,  kAddrVideoSlotApplyAspect, kAddrVideoSlotApplyAspectEnd, kSigVideoSlotApplyAspect, sizeof(kSigVideoSlotApplyAspect), reinterpret_cast<void*>(&Hooked_VideoSlotApplyAspectViewport), "VideoSlot::applyAspectViewport"},
+            {&g_videoSlotQueuePlayHook,    kAddrVideoSlotQueuePlay,   kAddrVideoSlotQueuePlayEnd,   kSigVideoSlotQueuePlay,   sizeof(kSigVideoSlotQueuePlay),   reinterpret_cast<void*>(&Hooked_VideoSlotQueuePlay),           "VideoSlot::queuePlay"},
+        };
+        if (tx.AddInlineTable(kVideoSlotHooks, std::size(kVideoSlotHooks))) {
             tx.Commit();
             videoSlotRaceFixed = true;
         }
@@ -486,18 +435,11 @@ void InstallVideoSlotFix() {
     bool videoStopLockSkipped = false;
     if (videoSlotRaceFixed) {
         ru::hooks::HookTransaction lockTx;
-        if (lockTx.AddBytePatchVerified(
-                kAddrVideoSlotStopAcquireOwnership,
-                kExpectedVideoSlotStopAcquireOwnership,
-                kNop13,
-                sizeof(kNop13),
-                "VideoSlot::stopAndFireDone skip acquireThreadOwnership") &&
-            lockTx.AddBytePatchVerified(
-                kAddrVideoSlotStopReleaseOwnership,
-                kExpectedVideoSlotStopReleaseOwnership,
-                kNop13,
-                sizeof(kNop13),
-                "VideoSlot::stopAndFireDone skip releaseThreadOwnership")) {
+        const ru::hooks::BytePatchSpec kStopLockPatches[] = {
+            {kAddrVideoSlotStopAcquireOwnership, kExpectedVideoSlotStopAcquireOwnership, kNop13, sizeof(kNop13), "VideoSlot::stopAndFireDone skip acquireThreadOwnership"},
+            {kAddrVideoSlotStopReleaseOwnership, kExpectedVideoSlotStopReleaseOwnership, kNop13, sizeof(kNop13), "VideoSlot::stopAndFireDone skip releaseThreadOwnership"},
+        };
+        if (lockTx.AddBytePatchTable(kStopLockPatches, std::size(kStopLockPatches))) {
             lockTx.Commit();
             videoStopLockSkipped = true;
         }
@@ -506,73 +448,31 @@ void InstallVideoSlotFix() {
     bool movieShutdownFixed = false;
     {
         const bool mp2StopOk = ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrMoviePlayer2Stop,
-            kAddrMoviePlayer2StopEnd,
-            kSigMoviePlayer2Stop,
-            sizeof(kSigMoviePlayer2Stop),
-            "MoviePlayer2::stop",
-            true);
+            kAddrMoviePlayer2Stop, kAddrMoviePlayer2StopEnd, kSigMoviePlayer2Stop, sizeof(kSigMoviePlayer2Stop), "MoviePlayer2::stop", true);
         g_moviePlayer2StopVerified.store(mp2StopOk, std::memory_order_release);
 
-        if (ru::hooks::VerifyFunctionPdataContaining(
-                kAddrMoviePlayerStopAsyncSite,
-                kAddrMoviePlayerStopStart,
-                kAddrMoviePlayerStopEnd,
-                "MoviePlayer::stop",
-                true)) {
-            ru::hooks::HookTransaction tx;
-            tx.SetDrainCounter(&g_activeVideoSlotCalls, 200);
-            if (tx.AddMidVerified(
-                    g_moviePlayerStopAsyncHook,
-                    kAddrMoviePlayerStopAsyncSite,
-                    kSigMoviePlayerStopAsync,
-                    sizeof(kSigMoviePlayerStopAsync),
-                    &OnMoviePlayerStopAsyncMid,
-                    "MoviePlayer::stop sync-on-shutdown") &&
-                tx.AddInlineVerified(
-                    g_movieAsyncUnloaderFreeHook,
-                    kAddrMovieAsyncUnloaderFree,
-                    kAddrMovieAsyncUnloaderFreeEnd,
-                    kSigMovieAsyncUnloaderFree,
-                    sizeof(kSigMovieAsyncUnloaderFree),
-                    reinterpret_cast<void*>(&Hooked_MovieAsyncUnloaderFinishAndFree),
-                    "MovieAsyncUnloader::finishAndFree",
-                    true) &&
-                tx.AddInlineVerified(
-                    g_movieSubsystemDtorHook,
-                    kAddrMovieSubsystemDtor,
-                    kAddrMovieSubsystemDtorEnd,
-                    kSigMovieSubsystemDtor,
-                    sizeof(kSigMovieSubsystemDtor),
-                    reinterpret_cast<void*>(&Hooked_MovieSubsystemDtor),
-                    "MovieSubsystem::~MovieSubsystem",
-                    true)) {
-                tx.Commit();
-                movieShutdownFixed = true;
-            }
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeVideoSlotCalls, 200);
+        const ru::hooks::InlineHookSpec kShutdownInlines[] = {
+            {&g_movieAsyncUnloaderFreeHook, kAddrMovieAsyncUnloaderFree, kAddrMovieAsyncUnloaderFreeEnd, kSigMovieAsyncUnloaderFree, sizeof(kSigMovieAsyncUnloaderFree), reinterpret_cast<void*>(&Hooked_MovieAsyncUnloaderFinishAndFree), "MovieAsyncUnloader::finishAndFree"},
+            {&g_movieSubsystemDtorHook,     kAddrMovieSubsystemDtor,     kAddrMovieSubsystemDtorEnd,     kSigMovieSubsystemDtor,     sizeof(kSigMovieSubsystemDtor),     reinterpret_cast<void*>(&Hooked_MovieSubsystemDtor),              "MovieSubsystem::~MovieSubsystem"},
+        };
+        if (tx.AddMidInFunctionVerified(g_moviePlayerStopAsyncHook, kAddrMoviePlayerStopAsyncSite, kAddrMoviePlayerStopStart, kAddrMoviePlayerStopEnd, kSigMoviePlayerStopAsync, sizeof(kSigMoviePlayerStopAsync), &OnMoviePlayerStopAsyncMid, "MoviePlayer::stop sync-on-shutdown") &&
+            tx.AddInlineTable(kShutdownInlines, std::size(kShutdownInlines))) {
+            tx.Commit();
+            movieShutdownFixed = true;
         }
     }
 
     bool movieCadenceFixed = false;
-    if (ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrMovieSelectCurrentFrame,
-            kAddrMovieSelectCurrentFrameEnd,
-            kSigMovieSelectCurrentFrame,
-            sizeof(kSigMovieSelectCurrentFrame),
-            "MoviePlayer2::selectCurrentFrame",
-            true) &&
-        ru::hooks::VerifyPrologueBytes(
-            kAddrMovieCadenceBumpSite,
-            kExpectedMovieCadenceBump,
-            sizeof(kExpectedMovieCadenceBump),
-            "MoviePlayer2::selectCurrentFrame cadence bump")) {
+    {
+        const ru::hooks::VerifyTargetSpec kCadenceVerify[] = {
+            {kAddrMovieSelectCurrentFrame, 0u, kAddrMovieSelectCurrentFrameEnd, kSigMovieSelectCurrentFrame, sizeof(kSigMovieSelectCurrentFrame), "MoviePlayer2::selectCurrentFrame"},
+            {kAddrMovieCadenceBumpSite,    0u, 0u,                              kExpectedMovieCadenceBump,   sizeof(kExpectedMovieCadenceBump),   "MoviePlayer2::selectCurrentFrame cadence bump"},
+        };
         ru::hooks::HookTransaction tx;
-        if (tx.AddBytePatchVerified(
-                kAddrMovieCadenceBumpJcc,
-                kExpectedMovieCadenceJne,
-                kPatchedMovieCadenceJmp,
-                sizeof(kPatchedMovieCadenceJmp),
-                "MoviePlayer2::selectCurrentFrame high-FPS cadence fix")) {
+        if (ru::hooks::VerifyTargetTable(kCadenceVerify, std::size(kCadenceVerify)) &&
+            tx.AddBytePatchVerified(kAddrMovieCadenceBumpJcc, kExpectedMovieCadenceJne, kPatchedMovieCadenceJmp, sizeof(kPatchedMovieCadenceJmp), "MoviePlayer2::selectCurrentFrame high-FPS cadence fix")) {
             tx.Commit();
             movieCadenceFixed = true;
         }

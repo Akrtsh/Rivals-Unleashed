@@ -26,9 +26,6 @@
 #include "photomode/PhotoModeWorld.h"
 
 #include <windows.h>
-#pragma warning(push, 0)
-#include <safetyhook.hpp>
-#pragma warning(pop)
 
 #include <algorithm>
 #include <atomic>
@@ -1820,7 +1817,6 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
 
     ru::log::Info("PhotoMode: exited (%s).", reason ? reason : "user");
 }
-
 
 // ============================================================================
 // Low-Level Input Interception Hooks (XInput IAT, InputCache::getLevel, DI8 KB)
