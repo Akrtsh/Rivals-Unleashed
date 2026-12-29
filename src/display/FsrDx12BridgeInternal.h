@@ -34,11 +34,6 @@ using FnD3D12CreateDevice = HRESULT(WINAPI*)(
     REFIID riid,
     void** ppDevice);
 
-using FnD3D12GetInterface = HRESULT(WINAPI*)(
-    REFCLSID rclsid,
-    REFIID riid,
-    void** ppvDebug);
-
 using FnFfxCreateContext  = uint32_t(__cdecl*)(void** context, FfxApiHeader* desc, const void* memCb);
 using FnFfxDestroyContext = uint32_t(__cdecl*)(void** context, const void* memCb);
 using FnFfxConfigure      = uint32_t(__cdecl*)(void** context, const FfxApiHeader* desc);
@@ -59,33 +54,6 @@ struct ExternalSharedTexEntry {
     uint32_t         h        = 0u;
     DXGI_FORMAT      fmt      = DXGI_FORMAT_UNKNOWN;
     bool             failed   = false;
-};
-
-struct LastFsrDispatchSnapshot {
-    uint64_t         dispatchSeq      = 0ULL;
-    AntiAliasingMode mode             = AntiAliasingMode::None;
-    uint64_t         versionId        = 0ULL;
-    uint32_t         intW             = 0u;
-    uint32_t         intH             = 0u;
-    uint32_t         dspW             = 0u;
-    uint32_t         dspH             = 0u;
-    bool             useR11G11B10     = false;
-    bool             sharedMv         = false;
-    bool             sharedReact      = false;
-    bool             fuseStage24      = false;
-    bool             depthIsRawNdc    = false;
-    bool             enableSharpening = false;
-    bool             reset            = false;
-    float            jitterX          = 0.0f;
-    float            jitterY          = 0.0f;
-    float            dtMs             = 0.0f;
-    float            nearPlane        = 0.0f;
-    float            farPlane         = 0.0f;
-    float            fovY             = 0.0f;
-    float            sharpness        = 0.0f;
-    uint32_t         flags            = 0u;
-    uint64_t         signalD3d11      = 0ULL;
-    uint64_t         signalD3d12      = 0ULL;
 };
 
 struct FsrPrepCB {
@@ -129,14 +97,11 @@ struct FsrBridgeState {
     bool bridgeDead       = false;
     bool loggedActive     = false;
     bool loggedDeviceFail = false;
-    bool dredAttempted    = false;
-    bool dredEnabled      = false;
 
     HMODULE             hUpscalerDll        = nullptr;
     HMODULE             hD3d12Dll           = nullptr;
     HMODULE             hAmdxcffxDll        = nullptr;
     FnD3D12CreateDevice pfnD3d12Create      = nullptr;
-    FnD3D12GetInterface pfnD3d12GetInterface = nullptr;
     FnFfxCreateContext  pfnCreateContext    = nullptr;
     FnFfxDestroyContext pfnDestroyContext   = nullptr;
     FnFfxConfigure      pfnConfigure        = nullptr;
@@ -189,11 +154,9 @@ struct FsrBridgeState {
 
     int64_t                 lastQpc          = 0;
     bool                    hasLastQpc       = false;
-    LastFsrDispatchSnapshot lastDispatch{};
 };
 
 extern ru::NoDestruct<FsrBridgeState> g_bridge;
-extern std::atomic<bool>              g_loggedDredReport;
 extern std::atomic<bool>              g_bypassAmdxcSigCheck;
 
 class ScopedAmdxcBypassArm {
@@ -209,10 +172,6 @@ public:
 private:
     bool m_prev = false;
 };
-
-// DRED enablement and device-removed reporting (FsrDx12Dred.cpp).
-void EnableD3d12DredLocked(FsrBridgeState& b) noexcept;
-void LogDredReportSehLocked(const FsrBridgeState& b, const char* sourceTag, HRESULT d3d11Reason) noexcept;
 
 // FidelityFX DLL lookup and amdxcffx64.dll signature validator bypass (FsrDx12AmdBypass.cpp).
 HMODULE FindAndLoadFidelityFxDllLocked(const wchar_t* dllName) noexcept;

@@ -192,7 +192,6 @@ void __fastcall Hooked_DxRendererDriverError(
         static_cast<unsigned long>(hr),
         funcBuf[0] != '\0' ? funcBuf : "<none>",
         extraBuf[0] != '\0' ? extraBuf : "<none>");
-    LogFsrDx12DeviceRemovedDiagnostics("DxRenderer::driverError", static_cast<long>(hr));
     ru::log::Flush();
     if (*g_driverErrorHook) {
         g_driverErrorHook->call<void>(self, hrRaw, funcName, extraMsg);
@@ -656,9 +655,6 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
                 "DisplayHub: IDXGISwapChain::Present failed with 0x%08lX (DeviceRemovedReason=0x%08lX).",
                 static_cast<unsigned long>(hr),
                 static_cast<unsigned long>(reason));
-            LogFsrDx12DeviceRemovedDiagnostics(
-                "DisplayHub::Present",
-                static_cast<long>(reason != S_OK ? reason : hr));
             ru::log::Flush();
         }
         SetAntiLag2PresentOccluded(hr == DXGI_STATUS_OCCLUDED || deviceLost);
@@ -1142,8 +1138,8 @@ void InstallDisplayHub() {
         }
     }
 
-    // Hook fb::DxRenderer::driverError (0x1405EC080) to capture device-removed reasons and
-    // D3D12 DRED breadcrumbs before Frostbite displays its modal dialog and exits.
+    // Hook fb::DxRenderer::driverError (0x1405EC080) to log device-removed reasons before
+    // Frostbite displays its modal dialog and exits.
     if (!g_driverErrorHooked && ru::mem::IsMainExecutableRivalsX64()) {
         static constexpr uint8_t kSigDriverError[16] = {
             0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41,

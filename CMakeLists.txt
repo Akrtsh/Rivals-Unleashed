@@ -140,7 +140,6 @@ add_library(ru_rhi STATIC
     src/display/FsrDx12AmdBypass.cpp
     src/display/FsrDx12Bridge.cpp
     src/display/FsrDx12Bridge.h
-    src/display/FsrDx12Dred.cpp
     src/display/UpscalerTypes.h
 )
 ru_configure_static_lib(ru_rhi)

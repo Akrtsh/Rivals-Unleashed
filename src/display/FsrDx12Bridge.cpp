@@ -191,8 +191,6 @@ CONDITION_VARIABLE                      g_asyncProbeCv   = CONDITION_VARIABLE_IN
 HANDLE                                  g_asyncProbeThread = nullptr;
 std::atomic<DWORD>                      g_asyncProbeThreadId{0u};
 std::atomic<bool>                       g_asyncProbeInFlight{false};
-SRWLOCK                                 g_lastDispatchLock = SRWLOCK_INIT;
-LastFsrDispatchSnapshot                 g_lastDispatchCopy{};
 std::atomic<bool>                       g_probeCompletionDirty{false};
 std::atomic<bool>                       g_bridgeShuttingDown{false};
 std::atomic<bool>                       g_fsr3Failed{false};
@@ -723,8 +721,6 @@ bool EnsureD3d12CreateLoadedLocked(FsrBridgeState& b) noexcept {
     if (b.hD3d12Dll != nullptr) {
         b.pfnD3d12Create = reinterpret_cast<FnD3D12CreateDevice>(
             GetProcAddress(b.hD3d12Dll, "D3D12CreateDevice"));
-        b.pfnD3d12GetInterface = reinterpret_cast<FnD3D12GetInterface>(
-            GetProcAddress(b.hD3d12Dll, "D3D12GetInterface"));
     }
     return b.pfnD3d12Create != nullptr;
 }
@@ -974,7 +970,6 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
         if (!EnsureD3d12CreateLoadedLocked(b)) {
             return failWithAdapters("d3d12.dll or D3D12CreateDevice unavailable");
         }
-        EnableD3d12DredLocked(b);
 
         IUnknown* adapterForCreate = (matchedAdapter != nullptr)
             ? static_cast<IUnknown*>(matchedAdapter)
@@ -1549,7 +1544,6 @@ FsrDx12CapabilityReport ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device) noexce
         } else if (b.cachedProbeD3d12Dev != nullptr && b.cachedProbeD3d11Dev == dx11Device) {
             probeD3d12Dev = b.cachedProbeD3d12Dev;
         } else if (EnsureD3d12CreateLoadedLocked(b)) {
-            EnableD3d12DredLocked(b);
             IUnknown* adapterForCreate = (matchedAdapter != nullptr)
                 ? static_cast<IUnknown*>(matchedAdapter)
                 : static_cast<IUnknown*>(dxgiAdapter);
@@ -1954,8 +1948,6 @@ bool TryDispatchFsrDx12(
         (input.stage24ExpectedHdrToken == reinterpret_cast<uintptr_t>(input.srcHdrSrv));
     ID3D12Resource* activeMvD3d12    = nullptr;
     ID3D12Resource* activeReactD3d12 = nullptr;
-    bool            usedSharedMv     = false;
-    bool            usedSharedReact  = false;
     uint64_t        signalD3d11      = 0ULL;
     uint32_t        slot             = 0u;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1985,8 +1977,6 @@ bool TryDispatchFsrDx12(
 
         activeMvD3d12    = sharedMv ? extMvD3d12 : b.inMv.d3d12Res;
         activeReactD3d12 = sharedReact ? extReactD3d12 : b.inReactive.d3d12Res;
-        usedSharedMv     = sharedMv;
-        usedSharedReact  = sharedReact;
 
         if (sharedMv && !b.loggedZeroCopyMv) {
             b.loggedZeroCopyMv = true;
@@ -2037,13 +2027,6 @@ bool TryDispatchFsrDx12(
         signalD3d11 = ++b.fenceValue;
         HRESULT hr = ctx4->Signal(b.d3d11Fence, signalD3d11);
         if (FAILED(hr)) {
-            const HRESULT hrDev = (b.d3d12Dev != nullptr) ? b.d3d12Dev->GetDeviceRemovedReason() : S_OK;
-            if (FAILED(hrDev) ||
-                hr == DXGI_ERROR_DEVICE_REMOVED ||
-                hr == DXGI_ERROR_DEVICE_RESET ||
-                hr == DXGI_ERROR_DEVICE_HUNG) {
-                LogDredReportSehLocked(b, "FsrDx12Bridge::D3D11Signal", hr);
-            }
             return failBridgeLocked("D3D11 fence Signal failed", hr);
         }
         // Submit the D3D11 prep + Signal before D3D12 waits on it so Signal and the post-FSR
@@ -2053,13 +2036,11 @@ bool TryDispatchFsrDx12(
         slot = b.allocIndex % kAllocatorSlots;
         if (!WaitForD3d12FenceCpu(b, b.allocFenceValues[slot])) {
             const HRESULT hrDev = (b.d3d12Dev != nullptr) ? b.d3d12Dev->GetDeviceRemovedReason() : S_OK;
-            LogDredReportSehLocked(b, "FsrDx12Bridge::FenceWaitTimeout", S_OK);
             return failBridgeLocked("D3D12 command allocator fence wait failed or timed out", hrDev);
         }
 
         hr = b.d3d12Queue->Wait(b.d3d12Fence, signalD3d11);
         if (FAILED(hr)) {
-            LogDredReportSehLocked(b, "FsrDx12Bridge::D3D12QueueWait", hr);
             return failBridgeLocked("D3D12 queue Wait failed", hr);
         }
 
@@ -2070,7 +2051,6 @@ bool TryDispatchFsrDx12(
             hr = b.d3d12CmdList->Reset(curAlloc, nullptr);
         }
         if (FAILED(hr)) {
-            LogDredReportSehLocked(b, "FsrDx12Bridge::CmdListReset", hr);
             return failBridgeLocked("D3D12 command list Reset failed", hr);
         }
 
@@ -2147,34 +2127,8 @@ bool TryDispatchFsrDx12(
 
     HRESULT hr = b.d3d12CmdList->Close();
     if (FAILED(hr)) {
-        LogDredReportSehLocked(b, "FsrDx12Bridge::CmdListClose", hr);
         return failBridgeLocked("D3D12 command list Close failed", hr);
     }
-
-    b.lastDispatch.dispatchSeq      = b.lastDispatch.dispatchSeq + 1ULL;
-    b.lastDispatch.mode             = mode;
-    b.lastDispatch.versionId        = targetVersionId;
-    b.lastDispatch.intW             = input.internalWidth;
-    b.lastDispatch.intH             = input.internalHeight;
-    b.lastDispatch.dspW             = input.displayWidth;
-    b.lastDispatch.dspH             = input.displayHeight;
-    b.lastDispatch.useR11G11B10     = b.useR11G11B10;
-    b.lastDispatch.sharedMv         = usedSharedMv;
-    b.lastDispatch.sharedReact      = usedSharedReact;
-    b.lastDispatch.fuseStage24      = fuseStage24;
-    b.lastDispatch.depthIsRawNdc    = depthIsRawNdc;
-    b.lastDispatch.enableSharpening = dispatchEnableSharpening;
-    b.lastDispatch.reset            = input.historyReset || switchedContext;
-    b.lastDispatch.jitterX          = safeJitterX;
-    b.lastDispatch.jitterY          = safeJitterY;
-    b.lastDispatch.dtMs             = dtMs;
-    b.lastDispatch.nearPlane        = safeNear;
-    b.lastDispatch.farPlane         = safeFar;
-    b.lastDispatch.fovY             = safeFovY;
-    b.lastDispatch.sharpness        = clampedSharpness;
-    b.lastDispatch.flags            = wantDebugView ? kFfxUpscaleFlagDrawDebugView : 0u;
-    b.lastDispatch.signalD3d11      = signalD3d11;
-    b.lastDispatch.signalD3d12      = 0ULL;
 
     ID3D12CommandList* cmdLists[1] = { b.d3d12CmdList };
     b.d3d12Queue->ExecuteCommandLists(1u, cmdLists);
@@ -2182,24 +2136,17 @@ bool TryDispatchFsrDx12(
     const uint64_t signalD3d12 = ++b.fenceValue;
     hr = b.d3d12Queue->Signal(b.d3d12Fence, signalD3d12);
     if (FAILED(hr)) {
-        LogDredReportSehLocked(b, "FsrDx12Bridge::D3D12QueueSignal", hr);
         return failBridgeLocked("D3D12 queue Signal failed", hr);
     }
-    b.lastDispatch.signalD3d12 = signalD3d12;
-    AcquireSRWLockExclusive(&g_lastDispatchLock);
-    g_lastDispatchCopy = b.lastDispatch;
-    ReleaseSRWLockExclusive(&g_lastDispatchLock);
     b.allocFenceValues[slot] = signalD3d12;
     b.allocIndex = (slot + 1u) % kAllocatorSlots;
     hr = ctx4->Wait(b.d3d11Fence, signalD3d12);
     if (FAILED(hr)) {
-        LogDredReportSehLocked(b, "FsrDx12Bridge::D3D11Wait", hr);
         return failBridgeLocked("D3D11 context Wait failed", hr);
     }
 
     const HRESULT hrDev = b.d3d12Dev->GetDeviceRemovedReason();
     if (FAILED(hrDev)) {
-        LogDredReportSehLocked(b, "FsrDx12Bridge::PostDispatchRemoved", hrDev);
         return failBridgeLocked("D3D12 device removed", hrDev);
     }
 
@@ -2219,32 +2166,6 @@ void SetFsrDebugViewActive(bool active) noexcept {
 
 bool IsFsrDebugViewActive() noexcept {
     return g_fsrDebugViewActive.load(std::memory_order_acquire);
-}
-
-void LogFsrDx12DeviceRemovedDiagnostics(const char* sourceTag, long d3d11Reason) noexcept {
-    if (TryAcquireSRWLockShared(&g_bridge->lock) != 0) {
-        LogDredReportSehLocked(*g_bridge, sourceTag, static_cast<HRESULT>(d3d11Reason));
-        ReleaseSRWLockShared(&g_bridge->lock);
-    } else if (!g_loggedDredReport.exchange(true, std::memory_order_acq_rel)) {
-        LastFsrDispatchSnapshot snap{};
-        AcquireSRWLockShared(&g_lastDispatchLock);
-        snap = g_lastDispatchCopy;
-        ReleaseSRWLockShared(&g_lastDispatchLock);
-        log::Error(
-            "FsrDx12Bridge [DRED] source='%s' d3d11Reason=0x%08lX (bridge lock contended; "
-            "lastSeq=%llu mode=%u int=%ux%u dsp=%ux%u sig11=%llu sig12=%llu).",
-            sourceTag != nullptr ? sourceTag : "<unknown>",
-            static_cast<unsigned long>(d3d11Reason),
-            static_cast<unsigned long long>(snap.dispatchSeq),
-            static_cast<unsigned>(snap.mode),
-            snap.intW,
-            snap.intH,
-            snap.dspW,
-            snap.dspH,
-            static_cast<unsigned long long>(snap.signalD3d11),
-            static_cast<unsigned long long>(snap.signalD3d12));
-        log::Flush();
-    }
 }
 
 void ShutdownFsrDx12Bridge() noexcept {
@@ -2285,16 +2206,8 @@ void ShutdownFsrDx12Bridge() noexcept {
     g_bridge->pfnConfigure      = nullptr;
     g_bridge->pfnQuery          = nullptr;
     g_bridge->pfnDispatch       = nullptr;
-    g_bridge->pfnD3d12GetInterface = nullptr;
     g_bridge->bridgeDead        = false;
     g_bridge->loggedDeviceFail  = false;
-    g_bridge->dredAttempted     = false;
-    g_bridge->dredEnabled       = false;
-    g_bridge->lastDispatch      = LastFsrDispatchSnapshot{};
-    AcquireSRWLockExclusive(&g_lastDispatchLock);
-    g_lastDispatchCopy = LastFsrDispatchSnapshot{};
-    ReleaseSRWLockExclusive(&g_lastDispatchLock);
-    g_loggedDredReport.store(false, std::memory_order_release);
     g_bridgeFailed.store(false, std::memory_order_release);
     g_fsr3Failed.store(false, std::memory_order_release);
     g_fsr4Failed.store(false, std::memory_order_release);
