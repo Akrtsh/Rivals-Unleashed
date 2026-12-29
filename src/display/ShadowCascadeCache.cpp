@@ -3,7 +3,7 @@
 #include "display/D3d11Helpers.h"
 #include "display/JitterController.h"
 #include "display/MotionVectors.h"
-#include "display/TemporalAa.h"
+#include "display/TemporalState.h"
 
 #include "core/Callbacks.h"
 #include "core/Config.h"

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core/Config.h"
+#include "display/TemporalState.h"
 
 #include <cstdint>
 
@@ -18,13 +19,6 @@ enum class MipBiasMode : uint8_t {
     FidelityFx  = 1,
 };
 
-struct EffectiveAaScaleState {
-    AntiAliasingMode effectiveAa    = AntiAliasingMode::None;
-    float            effectiveScale = 1.0f;
-    bool             isTempOverride = false;
-    bool             photoModeSsaa  = false;
-};
-
 struct JitterViewState {
     float      jitterPxX     = 0.0f; // Subpixel offset in pixels [-0.5, +0.5]; texel sp samples unjittered scene at sp + (+jxPx, -jyPx)
     float      jitterPxY     = 0.0f;
@@ -36,8 +30,6 @@ struct JitterViewState {
 };
 
 void InstallJitterController();
-
-EffectiveAaScaleState ResolveEffectiveAaScaleState() noexcept;
 
 void SetJitterModeOverride(JitterMode mode) noexcept; // Profiler Ctrl+F7 / upscaler control
 void ClearJitterModeOverride() noexcept;

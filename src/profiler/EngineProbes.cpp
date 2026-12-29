@@ -162,6 +162,7 @@ constexpr std::array<ProbeDesc, kProbeCount> kProbes = {{
     // Runs inside EnlightenRenderer::drawUpdate, which already records inclusive Enlighten ticks.
     { 0x140696840ULL, 0x14069686BULL, "EnlightenRuntime::syncRadiosityModifiers",   true,  TimingKind::None,      SubsystemId::Main            },
     { 0x14034B630ULL, 0x14034B662ULL, "SoundManager::update",                       false, TimingKind::Subsystem, SubsystemId::Audio           },
+    // Skip Tracy zone emission on RT audio mix thread (Dac::mixTick) to keep audio callbacks wait-free.
     { 0x14101A450ULL, 0x14101A47FULL, "Dac::mixTick",                               true,  TimingKind::None,      SubsystemId::Main            },
     { 0x14108EA90ULL, 0x14108EAE2ULL, "SoundStreamPoolManager::update",             true,  TimingKind::None,      SubsystemId::Main            },
     { 0x140FF3380ULL, 0x0ULL,         "AudioCore::System::lock",                    false, TimingKind::None,      SubsystemId::LockWait        },
@@ -188,10 +189,13 @@ R ProbeDetour(Args... args) {
     static constexpr tracy::SourceLocationData s_loc{
         desc.label, __FUNCTION__, __FILE__, __LINE__, 0
     };
+    constexpr bool kEmitTracy = (Id != ProbeId::DacMixTick);
     const int64_t t0 = (desc.timing != TimingKind::None) ? ru::time::NowQpc() : 0;
     if constexpr (std::is_void_v<R>) {
-        {
+        if constexpr (kEmitTracy) {
             tracy::ScopedZone ___tracy_prof_zone(&s_loc, 0, tracy::IsProfilerStarted());
+            g_hooks[kIdx]->call<void>(args...);
+        } else {
             g_hooks[kIdx]->call<void>(args...);
         }
         if constexpr (desc.timing == TimingKind::Subsystem) {
@@ -201,8 +205,10 @@ R ProbeDetour(Args... args) {
         }
     } else {
         R ret{};
-        {
+        if constexpr (kEmitTracy) {
             tracy::ScopedZone ___tracy_prof_zone(&s_loc, 0, tracy::IsProfilerStarted());
+            ret = g_hooks[kIdx]->call<R>(args...);
+        } else {
             ret = g_hooks[kIdx]->call<R>(args...);
         }
         if constexpr (desc.timing == TimingKind::Subsystem) {

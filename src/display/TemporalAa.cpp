@@ -6,6 +6,7 @@
 #include "display/JitterController.h"
 #include "display/MotionBlur.h"
 #include "display/MotionVectors.h"
+#include "display/RenderPipeline.h"
 
 #include "core/Callbacks.h"
 #include "core/Config.h"
@@ -132,26 +133,6 @@ constexpr uint32_t kFbTextureFormatR11G11B10F  = 0x24u;
 constexpr uint32_t kMaxViews                   = static_cast<uint32_t>(ru::frostbite::render::kMaxViews);
 
 // ============================================================================
-// Embedded HLSL Shaders
-// ============================================================================
-
-constexpr char kHlslCopyPs[] = R"HLSL(
-Texture2D<float4> g_srcTex : register(t0);
-SamplerState g_linearClamp : register(s0);
-
-struct CopyPsIn
-{
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
-
-float4 PS_Copy(CopyPsIn input) : SV_Target0
-{
-    return g_srcTex.SampleLevel(g_linearClamp, input.uv, 0.0f);
-}
-)HLSL";
-
-// ============================================================================
 // State & D3D11 Resources (Zero TLS, Zero Dynamic Global Destructors)
 // ============================================================================
 
@@ -224,15 +205,6 @@ struct PostAaColorTarget {
     }
 };
 
-struct BlitResources {
-    ID3D11Device*             dev              = nullptr;
-    ID3D11VertexShader*       vs               = nullptr;
-    ID3D11PixelShader*        psCopy           = nullptr;
-    ID3D11SamplerState*       sampLinear       = nullptr;
-    FullscreenPassStates      passStates{};
-    bool                      compileFailed    = false;
-};
-
 struct ActiveRootViewContext {
     bool      active                 = false;
     uintptr_t viewAddr               = 0ULL;
@@ -274,7 +246,6 @@ struct TemporalAaState {
     PostAaColorTarget         postHdrA{};
     PostAaColorTarget         postHdrB{};
     PostAaColorTarget         hdrSrcCopy{};
-    BlitResources             blit{};
     TextureProxyBuffer        upscaledHdrProxy{};
     TextureProxyBuffer        dispLdrTexProxy{};
     RenderTargetProxyBuffer   dispLdrRtProxy{};
@@ -282,17 +253,7 @@ struct TemporalAaState {
     RenderTargetProxyBuffer   fgHdrRtProxy{};
     ActiveRootViewContext     curRootView{};
     TemporalAaKind            lastTaaKind              = TemporalAaKind::Off;
-    float                     lastRenderedJitterPxX    = 0.0f;
-    float                     lastRenderedJitterPxY    = 0.0f;
-    bool                      hasLastRenderedJitter    = false;
-    uint32_t                  pausedStaticFrames       = 0u;
-    uint64_t                  lastPausedRevision       = 0ULL;
-    AntiAliasingMode          lastPausedAa             = AntiAliasingMode::None;
-    float                     lastPausedSharpness      = -1.0f;
-    uint32_t                  lastPausedIntW           = 0u;
-    uint32_t                  lastPausedIntH           = 0u;
-    uint32_t                  lastPausedDspW           = 0u;
-    uint32_t                  lastPausedDspH           = 0u;
+    PausedFreezeTracker       pausedFreeze{};
     bool                      bypassedForOpaqueLoading = false;
 };
 #ifdef _MSC_VER
@@ -307,16 +268,9 @@ ru::NoDestruct<SafetyHookMid>    g_worldOverlayMidHook{};
 std::atomic<bool>                  g_installed{ false };
 std::atomic<bool>                  g_shuttingDown{ false };
 std::atomic<uint32_t>              g_activeCalls{ 0u };
-std::atomic<bool>                  g_captureDebugSrvs{ false };
-std::atomic<TemporalGpuPassHookFn> g_gpuPassHook{ nullptr };
 std::atomic<const UpscalerDelegate*> g_upscalerDelegate{ nullptr };
 
 std::atomic<bool>                  g_viewProducedDisplayResInFinalPost[kMaxViews]{};
-std::atomic<uint32_t>              g_temporalFrameIndex{ 0u };
-std::atomic<bool>                  g_pausedTemporalFrozen{ false };
-std::atomic<uint32_t>              g_settledFrames{ 0u };
-std::atomic<bool>                  g_hasSettledHistory{ false };
-std::atomic<bool>                  g_hasLastRenderedJitterAtomic{ false };
 std::atomic<bool>                  g_probedCapabilitiesInFinalPost{ false };
 std::atomic<bool>                  g_deferStage24FgForView0{ false };
 
@@ -334,15 +288,6 @@ void ReleaseDisplayLdrLocked(DisplayLdrTargets& d) noexcept {
     d.width  = 0u;
     d.height = 0u;
     d.valid  = false;
-}
-
-void ReleaseBlitLocked(BlitResources& r) noexcept {
-    r.passStates.Release();
-    SafeRelease(r.sampLinear);
-    SafeRelease(r.psCopy);
-    SafeRelease(r.vs);
-    SafeRelease(r.dev);
-    r.compileFailed = false;
 }
 
 bool EnsureDisplayLdrTargetsLocked(
@@ -557,45 +502,6 @@ bool RunPostAaDofAndMotionBlurHdr(
     SafeRelease(bSrv); SafeRelease(bRtv); SafeRelease(bTex);
     SafeRelease(aSrv); SafeRelease(aRtv); SafeRelease(aTex);
     return ranDof || ranMb;
-}
-
-bool EnsureBlitResourcesLocked(ID3D11Device* dev, BlitResources& r) noexcept {
-    if (dev == nullptr) {
-        return false;
-    }
-    if (r.dev == dev && r.vs != nullptr && r.psCopy != nullptr &&
-        r.sampLinear != nullptr &&
-        r.passStates.rs != nullptr && r.passStates.dss != nullptr && r.passStates.bs != nullptr) {
-        return true;
-    }
-    if (r.dev == dev && r.compileFailed) {
-        return false;
-    }
-
-    ReleaseBlitLocked(r);
-    dev->AddRef();
-    r.dev = dev;
-
-    if (!CompileAndCreateVertexShader(
-            dev, "TemporalAa", kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u,
-            "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", r.vs) ||
-        !CompileAndCreatePixelShader(
-            dev, "TemporalAa", kHlslCopyPs, sizeof(kHlslCopyPs) - 1u,
-            "Copy.hlsl", "PS_Copy", r.psCopy)) {
-        ReleaseBlitLocked(r);
-        dev->AddRef();
-        r.dev           = dev;
-        r.compileFailed = true;
-        return false;
-    }
-
-    if (!CreateClampSampler(dev, true, r.sampLinear) ||
-        !r.passStates.Create(dev, false)) {
-        ReleaseBlitLocked(r);
-        return false;
-    }
-
-    return true;
 }
 
 // ============================================================================
@@ -844,26 +750,6 @@ bool WriteFinalPostViewportSeh(uintptr_t paramsAddr, uint16_t x, uint16_t y, uin
 // Mode Evaluation & Hooks
 // ============================================================================
 
-TemporalAaKind EvaluateTemporalAaKind(uint32_t worldViewMode) noexcept {
-    if (worldViewMode != 0u) {
-        return TemporalAaKind::Off;
-    }
-
-    const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
-
-    if (IsFidelityFxTemporalUpscaler(aa.effectiveAa) &&
-        !aa.photoModeSsaa &&
-        aa.effectiveScale <= 1.001f &&
-        g_upscalerDelegate.load(std::memory_order_acquire) != nullptr) {
-        return TemporalAaKind::Fsr;
-    }
-
-    if (aa.effectiveAa == AntiAliasingMode::SmaaT2x) {
-        return TemporalAaKind::SmaaT2x;
-    }
-    return TemporalAaKind::Off;
-}
-
 void RestorePatchedWorldOverlaySeh(ActiveRootViewContext& rootCtx) noexcept {
     if (rootCtx.patchedDispatchList == 0ULL) {
         return;
@@ -943,20 +829,16 @@ void __fastcall Hooked_DrawRootView(void* wr, void* view, void* drawViewOutput) 
         }
         if (kind == TemporalAaKind::SmaaT2x) {
             if (g_state->lastTaaKind != TemporalAaKind::SmaaT2x || info.isCameraCut) {
-                g_settledFrames.store(0u, std::memory_order_release);
-                g_hasSettledHistory.store(false, std::memory_order_release);
+                UpdateTemporalSettledHistory(false, 0u);
             } else {
-                const uint32_t s = g_settledFrames.load(std::memory_order_acquire);
-                g_settledFrames.store((std::min)(s + 1u, 10000u), std::memory_order_release);
-                g_hasSettledHistory.store(true, std::memory_order_release);
+                IncrementTemporalSettledFrames(true);
             }
             g_state->lastTaaKind = kind;
-            g_temporalFrameIndex.fetch_add(1u, std::memory_order_acq_rel);
+            AdvanceTemporalFrameIndex();
         } else if (kind == TemporalAaKind::Off) {
-            g_settledFrames.store(0u, std::memory_order_release);
-            g_hasSettledHistory.store(false, std::memory_order_release);
-            g_pausedTemporalFrozen.store(false, std::memory_order_release);
-            g_state->pausedStaticFrames = 0u;
+            UpdateTemporalSettledHistory(false, 0u);
+            SetPausedTemporalFrozen(false);
+            g_state->pausedFreeze.Reset();
             g_state->lastTaaKind = kind;
         }
         ReleaseSRWLockExclusive(&g_state->lock);
@@ -1716,6 +1598,31 @@ bool BuildDisplayLdrProxiesLocked(
                g_state->dispLdrTexProxy.data);
 }
 
+bool IsStage24FgDeferralActiveLocal() noexcept;
+
+bool CanBuildDisplayLdrProxies(const FinalPostInputs& fpIn) noexcept {
+    return ru::seh::IsPlausibleUserPtr(fpIn.srcHdrTexObj) &&
+           ru::seh::IsPlausibleUserPtr(fpIn.dstLdrRtObj);
+}
+
+void RunFallbackToStockFinalPost(
+    void*                        ppSystem,
+    void*                        dx11RenderCtx,
+    void*                        finalPostParams,
+    const ActiveRootViewContext& rootCtx,
+    const FinalPostInputs&       fpIn,
+    ID3D11Device*                dev) noexcept {
+    if (IsStage24FgDeferralActiveLocal() && rootCtx.viewAddr != 0ULL) {
+        (void)ExecutePreFinalPostHdrMbAndDofInternal(
+            rootCtx.viewAddr, reinterpret_cast<uintptr_t>(dx11RenderCtx));
+    }
+    FlushOrDiscardDeferredFgFallback(fpIn.d3dCtx, dx11RenderCtx, true);
+    SafeRelease(dev);
+    if (*g_drawFinalPostHook) {
+        g_drawFinalPostHook->call<void>(ppSystem, dx11RenderCtx, finalPostParams);
+    }
+}
+
 void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* finalPostParams) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
 
@@ -1764,23 +1671,11 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
         {
             ru::SrwExclusiveLock lock(g_state->lock);
             g_state->bypassedForOpaqueLoading = true;
-            g_state->pausedStaticFrames       = 0u;
-            g_state->lastRenderedJitterPxX    = 0.0f;
-            g_state->lastRenderedJitterPxY    = 0.0f;
-            g_state->hasLastRenderedJitter    = false;
+            g_state->pausedFreeze.Reset();
         }
-        g_hasLastRenderedJitterAtomic.store(false, std::memory_order_release);
-        g_pausedTemporalFrozen.store(false, std::memory_order_release);
-
-        if (IsStage24FgDeferralActive() && rootCtx.viewAddr != 0ULL) {
-            (void)ExecutePreFinalPostHdrMbAndDofInternal(
-                rootCtx.viewAddr, reinterpret_cast<uintptr_t>(dx11RenderCtx));
-        }
-        FlushOrDiscardDeferredFgFallback(fpIn.d3dCtx, dx11RenderCtx, true);
-        SafeRelease(dev);
-        if (*g_drawFinalPostHook) {
-            g_drawFinalPostHook->call<void>(ppSystem, dx11RenderCtx, finalPostParams);
-        }
+        SetLastRenderedJitterPx(false, 0.0f, 0.0f);
+        SetPausedTemporalFrozen(false);
+        RunFallbackToStockFinalPost(ppSystem, dx11RenderCtx, finalPostParams, rootCtx, fpIn, dev);
         return;
     }
 
@@ -1798,21 +1693,8 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
     const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
     if (del == nullptr || del->tryRunTemporalUpscale == nullptr ||
         !IsFidelityFxTemporalUpscaler(aa.effectiveAa) || aa.effectiveScale > 1.001f) {
-        if (g_hasLastRenderedJitterAtomic.exchange(false, std::memory_order_acq_rel)) {
-            ru::SrwExclusiveLock lock(g_state->lock);
-            g_state->lastRenderedJitterPxX = 0.0f;
-            g_state->lastRenderedJitterPxY = 0.0f;
-            g_state->hasLastRenderedJitter = false;
-        }
-        if (IsStage24FgDeferralActive() && rootCtx.viewAddr != 0ULL) {
-            (void)ExecutePreFinalPostHdrMbAndDofInternal(
-                rootCtx.viewAddr, reinterpret_cast<uintptr_t>(dx11RenderCtx));
-        }
-        FlushOrDiscardDeferredFgFallback(fpIn.d3dCtx, dx11RenderCtx, true);
-        SafeRelease(dev);
-        if (*g_drawFinalPostHook) {
-            g_drawFinalPostHook->call<void>(ppSystem, dx11RenderCtx, finalPostParams);
-        }
+        SetLastRenderedJitterPx(false, 0.0f, 0.0f);
+        RunFallbackToStockFinalPost(ppSystem, dx11RenderCtx, finalPostParams, rootCtx, fpIn, dev);
         return;
     }
     const ScopedMotionVectorViewResources mvGuard{ GetMotionVectorViewResources(0u) };
@@ -1826,7 +1708,7 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
     }
     const uint32_t dspW = (rootCtx.displayWidth >= 16u) ? rootCtx.displayWidth : fpIn.srcWidth;
     const uint32_t dspH = (rootCtx.displayHeight >= 16u) ? rootCtx.displayHeight : fpIn.srcHeight;
-    const bool captureDbg = g_captureDebugSrvs.load(std::memory_order_acquire);
+    const bool captureDbg = IsTemporalDebugSrvsCaptureActive();
     const bool simPaused = ru::state::IsSimulationPaused();
     const bool photoCaptureBusy = ru::state::IsPhotoModeCaptureBusy();
     const uint64_t curPausedRev = ru::state::GetPausedSceneRevision();
@@ -1841,28 +1723,19 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
     bool resetAfterLoading = false;
     AcquireSRWLockExclusive(&g_state->lock);
     resetAfterLoading = g_state->bypassedForOpaqueLoading;
-    const bool canAccumStaticPaused =
-        pausedStaticBase &&
-        !resetAfterLoading &&
-        (curPausedRev == g_state->lastPausedRevision) &&
-        (aa.effectiveAa == g_state->lastPausedAa) &&
-        (std::fabs(curSharpness - g_state->lastPausedSharpness) <= 1e-4f) &&
-        (fpIn.srcWidth == g_state->lastPausedIntW) &&
-        (fpIn.srcHeight == g_state->lastPausedIntH) &&
-        (dspW == g_state->lastPausedDspW) &&
-        (dspH == g_state->lastPausedDspH);
-    if (!canAccumStaticPaused) {
-        g_state->pausedStaticFrames  = 0u;
-        g_state->lastPausedRevision  = curPausedRev;
-        g_state->lastPausedAa        = aa.effectiveAa;
-        g_state->lastPausedSharpness = curSharpness;
-        g_state->lastPausedIntW      = fpIn.srcWidth;
-        g_state->lastPausedIntH      = fpIn.srcHeight;
-        g_state->lastPausedDspW      = dspW;
-        g_state->lastPausedDspH      = dspH;
-        g_pausedTemporalFrozen.store(false, std::memory_order_release);
-    } else if (g_state->pausedStaticFrames >= convergeTarget) {
-        wantPausedFreeze = true;
+    wantPausedFreeze = g_state->pausedFreeze.Evaluate(
+        pausedStaticBase,
+        resetAfterLoading,
+        curPausedRev,
+        aa.effectiveAa,
+        curSharpness,
+        fpIn.srcWidth,
+        fpIn.srcHeight,
+        dspW,
+        dspH,
+        convergeTarget);
+    if (!wantPausedFreeze && g_state->pausedFreeze.staticFrames == 0u) {
+        SetPausedTemporalFrozen(false);
     }
     ReleaseSRWLockExclusive(&g_state->lock);
 
@@ -1892,7 +1765,7 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
             }
             ReleaseSRWLockShared(&g_state->lock);
 
-            if (cleanTex != nullptr && cleanSrv != nullptr) {
+            if (cleanTex != nullptr && cleanSrv != nullptr && CanBuildDisplayLdrProxies(fpIn)) {
                 AcquireSRWLockExclusive(&g_state->lock);
                 const bool dispTargetReady = EnsureDisplayLdrTargetsLocked(
                     g_state->dispLdr, dev, dspW, dspH, fpIn.origDstDsv != nullptr);
@@ -1921,7 +1794,7 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
                     const bool proxiesReady = BuildDisplayLdrProxiesLocked(
                         dev, fpIn, dspW, dspH, finalRes, finalSrv);
                     if (proxiesReady) {
-                        g_pausedTemporalFrozen.store(true, std::memory_order_release);
+                        SetPausedTemporalFrozen(true);
                     }
                     ReleaseSRWLockExclusive(&g_state->lock);
 
@@ -1944,9 +1817,9 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
                         SafeRelease(finalRes);
                     }
                 }
-                SafeRelease(cleanSrv);
-                SafeRelease(cleanTex);
             }
+            SafeRelease(cleanSrv);
+            SafeRelease(cleanTex);
         }
         UpscalerFinalPostInput upIn{};
         upIn.d3dDev                 = dev;
@@ -1984,10 +1857,13 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
                 (void)upRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&upTex));
             }
 
-            AcquireSRWLockExclusive(&g_state->lock);
-            const bool dispTargetReady = EnsureDisplayLdrTargetsLocked(
-                g_state->dispLdr, dev, dspW, dspH, fpIn.origDstDsv != nullptr);
-            ReleaseSRWLockExclusive(&g_state->lock);
+            bool dispTargetReady = false;
+            if (CanBuildDisplayLdrProxies(fpIn)) {
+                AcquireSRWLockExclusive(&g_state->lock);
+                dispTargetReady = EnsureDisplayLdrTargetsLocked(
+                    g_state->dispLdr, dev, dspW, dspH, fpIn.origDstDsv != nullptr);
+                ReleaseSRWLockExclusive(&g_state->lock);
+            }
 
             if (dispTargetReady) {
                 ID3D11Resource*           finalRes   = upRes;
@@ -2019,21 +1895,16 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
                     g_state->dispLdr.valid = true;
 
                     if (g_state->lastTaaKind != TemporalAaKind::Fsr || upIn.historyReset) {
-                        g_settledFrames.store(0u, std::memory_order_release);
+                        UpdateTemporalSettledHistory(true, 0u);
                     } else {
-                        const uint32_t s = g_settledFrames.load(std::memory_order_acquire);
-                        g_settledFrames.store((std::min)(s + 1u, 10000u), std::memory_order_release);
+                        IncrementTemporalSettledFrames(true);
                     }
-                    g_hasSettledHistory.store(true, std::memory_order_release);
-                    g_state->lastTaaKind              = TemporalAaKind::Fsr;
-                    g_state->lastRenderedJitterPxX    = frameJxPx;
-                    g_state->lastRenderedJitterPxY    = frameJyPx;
-                    g_state->hasLastRenderedJitter    = true;
-                    g_hasLastRenderedJitterAtomic.store(true, std::memory_order_release);
+                    g_state->lastTaaKind = TemporalAaKind::Fsr;
+                    SetLastRenderedJitterPx(true, frameJxPx, frameJyPx);
                     if (pausedStaticBase) {
-                        g_state->pausedStaticFrames = (std::min)(g_state->pausedStaticFrames + 1u, 1000u);
+                        g_state->pausedFreeze.NoteAccumulatedFrame();
                     }
-                    g_temporalFrameIndex.fetch_add(1u, std::memory_order_acq_rel);
+                    AdvanceTemporalFrameIndex();
                 }
                 ReleaseSRWLockExclusive(&g_state->lock);
                 SafeRelease(upRes);
@@ -2065,29 +1936,16 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
         }
     }
 
-    {
-        ru::SrwExclusiveLock lock(g_state->lock);
-        g_state->lastRenderedJitterPxX = 0.0f;
-        g_state->lastRenderedJitterPxY = 0.0f;
-        g_state->hasLastRenderedJitter = false;
-    }
-    g_hasLastRenderedJitterAtomic.store(false, std::memory_order_release);
-
-    if (IsStage24FgDeferralActive() && rootCtx.viewAddr != 0ULL) {
-        (void)ExecutePreFinalPostHdrMbAndDofInternal(
-            rootCtx.viewAddr, reinterpret_cast<uintptr_t>(dx11RenderCtx));
-    }
-    FlushOrDiscardDeferredFgFallback(fpIn.d3dCtx, dx11RenderCtx, true);
-    SafeRelease(dev);
-    if (*g_drawFinalPostHook) {
-        g_drawFinalPostHook->call<void>(ppSystem, dx11RenderCtx, finalPostParams);
-    }
+    SetLastRenderedJitterPx(false, 0.0f, 0.0f);
+    RunFallbackToStockFinalPost(ppSystem, dx11RenderCtx, finalPostParams, rootCtx, fpIn, dev);
 }
 
 void ShutdownTemporalAa() noexcept {
     if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    SetTemporalStateShuttingDown(true);
+    RegisterStage24Delegate(nullptr);
 
     if (g_installed.exchange(false, std::memory_order_acq_rel)) {
         g_worldOverlayMidHook->reset();
@@ -2097,6 +1955,7 @@ void ShutdownTemporalAa() noexcept {
     }
 
     const UpscalerDelegate* del = g_upscalerDelegate.exchange(nullptr, std::memory_order_acq_rel);
+    SetTemporalUpscalerDelegateAvailable(false);
     if (del != nullptr && del->onShutdown != nullptr) {
         del->onShutdown();
     }
@@ -2109,249 +1968,72 @@ void ShutdownTemporalAa() noexcept {
     g_state->postHdrA.Release();
     g_state->postHdrB.Release();
     g_state->hdrSrcCopy.Release();
-    ReleaseBlitLocked(g_state->blit);
     g_state->curRootView.active    = false;
     g_state->curRootView.deferredFgValid        = false;
     g_state->curRootView.deferredFgDispatchList = 0ULL;
     g_state->curRootView.deferredFgOrigRts20    = 0ULL;
     g_state->curRootView.deferredFgOrigRts98    = 0ULL;
     g_state->curRootView.deferredFgOrigDsv      = nullptr;
-    g_state->lastRenderedJitterPxX = 0.0f;
-    g_state->lastRenderedJitterPxY = 0.0f;
-    g_state->hasLastRenderedJitter = false;
-    g_state->pausedStaticFrames    = 0u;
+    g_state->pausedFreeze.Reset();
     ReleaseSRWLockExclusive(&g_state->lock);
 
     g_deferStage24FgForView0.store(false, std::memory_order_release);
-    g_settledFrames.store(0u, std::memory_order_release);
-    g_hasSettledHistory.store(false, std::memory_order_release);
-    g_hasLastRenderedJitterAtomic.store(false, std::memory_order_release);
-    g_pausedTemporalFrozen.store(false, std::memory_order_release);
 }
 
-} // namespace
-
-// ============================================================================
-// Public API
-// ============================================================================
-
-bool BlitDisplayTexture(
-    ID3D11DeviceContext* d3dCtx,
-    ID3D11ShaderResourceView* srcSrv,
-    ID3D11RenderTargetView* dstRtv,
-    uint32_t width,
-    uint32_t height) noexcept {
-    if (g_shuttingDown.load(std::memory_order_acquire) ||
-        d3dCtx == nullptr || srcSrv == nullptr || dstRtv == nullptr ||
-        width < 16u || height < 16u) {
-        return false;
-    }
-
-    ID3D11Resource* srcRes = nullptr;
-    ID3D11Resource* dstRes = nullptr;
-    srcSrv->GetResource(&srcRes);
-    dstRtv->GetResource(&dstRes);
-    if (srcRes == nullptr || dstRes == nullptr) {
-        SafeRelease(srcRes);
-        SafeRelease(dstRes);
-        return false;
-    }
-
-    const bool sameResource = (srcRes == dstRes);
-    if (sameResource) {
-        SafeRelease(srcRes);
-        SafeRelease(dstRes);
-        return true;
-    }
-
-    D3D11_TEXTURE2D_DESC srcDesc{};
-    D3D11_TEXTURE2D_DESC dstDesc{};
-    const bool gotSrc2d = QueryTexture2DDesc(srcRes, srcDesc);
-    const bool gotDst2d = QueryTexture2DDesc(dstRes, dstDesc);
-
-    if (gotSrc2d && gotDst2d &&
-        srcDesc.Width == dstDesc.Width &&
-        srcDesc.Height == dstDesc.Height &&
-        srcDesc.Format == dstDesc.Format &&
-        srcDesc.SampleDesc.Count == dstDesc.SampleDesc.Count &&
-        srcDesc.MipLevels == dstDesc.MipLevels &&
-        srcDesc.ArraySize == dstDesc.ArraySize) {
-        d3dCtx->CopyResource(dstRes, srcRes);
-        SafeRelease(srcRes);
-        SafeRelease(dstRes);
-        return true;
-    }
-
-    ID3D11Device* dev = nullptr;
-    d3dCtx->GetDevice(&dev);
-    if (dev == nullptr) {
-        SafeRelease(srcRes);
-        SafeRelease(dstRes);
-        return false;
-    }
-
-    ID3D11VertexShader*      vs      = nullptr;
-    ID3D11PixelShader*       ps      = nullptr;
-    ID3D11SamplerState*      sampLin = nullptr;
-    ID3D11RasterizerState*   rs      = nullptr;
-    ID3D11DepthStencilState* dss     = nullptr;
-    ID3D11BlendState*        bs      = nullptr;
-    bool shadersReady = false;
-    {
-        ru::SrwExclusiveLock lock(g_state->lock);
-        shadersReady = EnsureBlitResourcesLocked(dev, g_state->blit);
-        if (shadersReady) {
-            vs      = g_state->blit.vs;
-            ps      = g_state->blit.psCopy;
-            sampLin = g_state->blit.sampLinear;
-            rs      = g_state->blit.passStates.rs;
-            dss     = g_state->blit.passStates.dss;
-            bs      = g_state->blit.passStates.bs;
-
-            vs->AddRef();
-            ps->AddRef();
-            sampLin->AddRef();
-            rs->AddRef();
-            dss->AddRef();
-            bs->AddRef();
-        }
-    }
-    SafeRelease(dev);
-    if (!shadersReady) {
-        SafeRelease(srcRes);
-        SafeRelease(dstRes);
-        return false;
-    }
-
-    SavedGraphicsState<1u, 1u, 1u, 0u> saved{};
-    saved.Save(d3dCtx);
-
-    const D3D11_VIEWPORT vp = MakeViewport(width, height);
-    ID3D11ShaderResourceView* nullSrv = nullptr;
-    d3dCtx->PSSetShaderResources(0u, 1u, &nullSrv);
-
-    const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    d3dCtx->OMSetRenderTargets(1u, &dstRtv, nullptr);
-    d3dCtx->RSSetViewports(1u, &vp);
-    d3dCtx->RSSetState(rs);
-    d3dCtx->OMSetDepthStencilState(dss, 0u);
-    d3dCtx->OMSetBlendState(bs, blendFactor, 0xFFFFFFFFu);
-    d3dCtx->IASetInputLayout(nullptr);
-    d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    d3dCtx->GSSetShader(nullptr, nullptr, 0u);
-    d3dCtx->HSSetShader(nullptr, nullptr, 0u);
-    d3dCtx->DSSetShader(nullptr, nullptr, 0u);
-    d3dCtx->VSSetShader(vs, nullptr, 0u);
-    d3dCtx->PSSetShader(ps, nullptr, 0u);
-    d3dCtx->PSSetSamplers(0u, 1u, &sampLin);
-    d3dCtx->PSSetShaderResources(0u, 1u, &srcSrv);
-    d3dCtx->Draw(3u, 0u);
-
-    saved.Restore(d3dCtx);
-
-    SafeRelease(bs);
-    SafeRelease(dss);
-    SafeRelease(rs);
-    SafeRelease(sampLin);
-    SafeRelease(ps);
-    SafeRelease(vs);
-    SafeRelease(srcRes);
-    SafeRelease(dstRes);
-    return true;
+bool IsStage24FgDeferralActiveLocal() noexcept {
+    return g_deferStage24FgForView0.load(std::memory_order_acquire) &&
+           !g_shuttingDown.load(std::memory_order_acquire);
 }
 
-bool RunPreFinalPostHdrMbAndDof(
+bool RunPreFinalPostHdrMbAndDofLocal(
     uintptr_t viewAddr,
     uintptr_t renderCtxAddr) noexcept {
     if (g_shuttingDown.load(std::memory_order_acquire) ||
-        IsStage24FgDeferralActive() ||
+        IsStage24FgDeferralActiveLocal() ||
         ru::state::IsOpaqueLoadingOverlayActive()) {
         return false;
     }
     return ExecutePreFinalPostHdrMbAndDofInternal(viewAddr, renderCtxAddr);
 }
 
-TemporalAaKind GetActiveTemporalAaKind() noexcept {
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
-        return TemporalAaKind::Off;
-    }
-    return EvaluateTemporalAaKind(0u);
-}
-
-bool IsTemporalAccumulationActive() noexcept {
-    const TemporalAaKind k = GetActiveTemporalAaKind();
-    return k == TemporalAaKind::SmaaT2x ||
-           k == TemporalAaKind::Fsr;
-}
-
-bool IsMultiFrameTaaActive() noexcept {
-    return GetActiveTemporalAaKind() == TemporalAaKind::Fsr;
-}
-
-uint32_t GetTemporalFrameIndex() noexcept {
-    return g_temporalFrameIndex.load(std::memory_order_acquire);
-}
-
-bool IsPausedTemporalFrozen() noexcept {
-    return g_pausedTemporalFrozen.load(std::memory_order_acquire);
-}
-
-void SetPausedTemporalFrozen(bool frozen) noexcept {
-    g_pausedTemporalFrozen.store(frozen, std::memory_order_release);
-}
-
-uint32_t GetTemporalPeriod() noexcept {
-    const TemporalAaKind k = GetActiveTemporalAaKind();
-    if (k == TemporalAaKind::SmaaT2x) {
-        return 2u;
-    }
-    if (k == TemporalAaKind::Fsr) {
-        const JitterViewState jit = GetJitterViewState(0u);
-        return (jit.period > 0u) ? (std::clamp)(jit.period, 1u, 256u) : 8u;
-    }
-    return 1u;
-}
-
-void GetLastRenderedJitterPx(float& outJx, float& outJy) noexcept {
-    AcquireSRWLockShared(&g_state->lock);
-    if (g_state->hasLastRenderedJitter) {
-        outJx = g_state->lastRenderedJitterPxX;
-        outJy = g_state->lastRenderedJitterPxY;
-    } else {
-        outJx = 0.0f;
-        outJy = 0.0f;
-    }
-    ReleaseSRWLockShared(&g_state->lock);
-}
-
-bool IsTemporalAaConverged(uint32_t minSettledFrames) noexcept {
-    if (!IsTemporalAccumulationActive()) {
-        return true;
-    }
-    if (!g_hasSettledHistory.load(std::memory_order_acquire)) {
+bool TryDeferStage24FgTransparentLocal(
+    uintptr_t viewAddr,
+    uintptr_t drawViewOutAddr) noexcept {
+    if (!IsStage24FgDeferralActiveLocal()) {
         return false;
     }
-    return g_settledFrames.load(std::memory_order_acquire) >= minSettledFrames;
-}
-
-void SetTemporalDebugSrvsCaptureActive(bool active) noexcept {
-    g_captureDebugSrvs.store(active, std::memory_order_release);
-}
-
-bool IsTemporalDebugSrvsCaptureActive() noexcept {
-    return g_captureDebugSrvs.load(std::memory_order_acquire);
-}
-
-void SetTemporalGpuPassHook(TemporalGpuPassHookFn fn) noexcept {
-    g_gpuPassHook.store(fn, std::memory_order_release);
-}
-
-void NotifyTemporalGpuPass(void* d3dCtx, uint32_t passKind, bool begin) noexcept {
-    const TemporalGpuPassHookFn fn = g_gpuPassHook.load(std::memory_order_acquire);
-    if (fn != nullptr) {
-        fn(d3dCtx, passKind, begin);
+    DeferredFgDispatchInfo info{};
+    if (!ReadDeferredFgDispatchInfoSeh(viewAddr, drawViewOutAddr, info)) {
+        return false;
     }
+    AcquireSRWLockExclusive(&g_state->lock);
+    const bool canDefer =
+        g_state->curRootView.active &&
+        g_state->curRootView.viewIndex == 0u &&
+        g_state->curRootView.worldViewMode == 0u &&
+        !g_state->curRootView.photoModeSsaa;
+    if (canDefer) {
+        g_state->curRootView.deferredFgValid        = true;
+        g_state->curRootView.deferredFgDispatchList = info.dispatchList;
+        g_state->curRootView.deferredFgOrigRts20    = info.origRts20;
+        g_state->curRootView.deferredFgOrigRts98    = info.origRts98;
+        g_state->curRootView.deferredFgOrigDsv      = info.origDsv;
+    }
+    ReleaseSRWLockExclusive(&g_state->lock);
+    return canDefer;
 }
+
+constexpr Stage24Delegate kStage24Delegate = {
+    &IsStage24FgDeferralActiveLocal,
+    &TryDeferStage24FgTransparentLocal,
+    &RunPreFinalPostHdrMbAndDofLocal,
+};
+
+} // namespace
+
+// ============================================================================
+// Public API
+// ============================================================================
 
 bool HasViewProducedDisplayResInFinalPost(uint32_t viewIndex) noexcept {
     if (viewIndex >= kMaxViews) {
@@ -2396,38 +2078,7 @@ bool GetUpscaledDisplayLdrInfo(
 
 void RegisterUpscalerDelegate(const UpscalerDelegate* delegate) noexcept {
     g_upscalerDelegate.store(delegate, std::memory_order_release);
-}
-
-bool IsStage24FgDeferralActive() noexcept {
-    return g_deferStage24FgForView0.load(std::memory_order_acquire) &&
-           !g_shuttingDown.load(std::memory_order_acquire);
-}
-
-bool TryDeferStage24FgTransparent(
-    uintptr_t viewAddr,
-    uintptr_t drawViewOutAddr) noexcept {
-    if (!IsStage24FgDeferralActive()) {
-        return false;
-    }
-    DeferredFgDispatchInfo info{};
-    if (!ReadDeferredFgDispatchInfoSeh(viewAddr, drawViewOutAddr, info)) {
-        return false;
-    }
-    AcquireSRWLockExclusive(&g_state->lock);
-    const bool canDefer =
-        g_state->curRootView.active &&
-        g_state->curRootView.viewIndex == 0u &&
-        g_state->curRootView.worldViewMode == 0u &&
-        !g_state->curRootView.photoModeSsaa;
-    if (canDefer) {
-        g_state->curRootView.deferredFgValid        = true;
-        g_state->curRootView.deferredFgDispatchList = info.dispatchList;
-        g_state->curRootView.deferredFgOrigRts20    = info.origRts20;
-        g_state->curRootView.deferredFgOrigRts98    = info.origRts98;
-        g_state->curRootView.deferredFgOrigDsv      = info.origDsv;
-    }
-    ReleaseSRWLockExclusive(&g_state->lock);
-    return canDefer;
+    SetTemporalUpscalerDelegateAvailable(delegate != nullptr);
 }
 
 void InitTemporalAa() noexcept {
@@ -2450,6 +2101,7 @@ void InitTemporalAa() noexcept {
     }
 
     g_shuttingDown.store(false, std::memory_order_release);
+    SetTemporalStateShuttingDown(false);
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeCalls, 200);
@@ -2485,13 +2137,7 @@ void InitTemporalAa() noexcept {
     }
     tx.Commit();
 
-    PrecompileHlslShaderAsync(
-        "TemporalAa", kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u,
-        "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", "vs_5_0", nullptr, kD3dCompileOptLevel3, false);
-    PrecompileHlslShaderAsync(
-        "TemporalAa", kHlslCopyPs, sizeof(kHlslCopyPs) - 1u,
-        "Copy.hlsl", "PS_Copy", "ps_5_0", nullptr, kD3dCompileOptLevel3, false);
-
+    RegisterStage24Delegate(&kStage24Delegate);
     ru::events::RegisterOnCleanExit(&ShutdownTemporalAa);
     log::Debug("TemporalAa: armed drawRootView/drawFinalPost/worldOverlay hooks.");
 }

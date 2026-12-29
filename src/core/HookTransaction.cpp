@@ -206,12 +206,13 @@ bool CreateAndEnableMidHook(
     ru::NoDestruct<SafetyHookMid>& slot,
     uintptr_t target,
     safetyhook::MidHookFn detour,
-    const char* label) noexcept {
+    const char* label,
+    bool hotWorker) noexcept {
     if (target == 0 || detour == nullptr) {
         return false;
     }
     auto* effectiveDetour = reinterpret_cast<safetyhook::MidHookFn>(
-        ru::events::WrapMidHookIfObserved(target, reinterpret_cast<void*>(detour), label));
+        ru::events::WrapMidHookIfObserved(target, reinterpret_cast<void*>(detour), label, hotWorker));
     auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), effectiveDetour);
     if (!res) {
         ru::log::Error(
@@ -271,7 +272,8 @@ bool HookTransaction::AddMid(
     ru::NoDestruct<SafetyHookMid>& slot,
     uintptr_t target,
     safetyhook::MidHookFn detour,
-    const char* label) noexcept {
+    const char* label,
+    bool hotWorker) noexcept {
     if (m_count >= kMaxEntries) {
         ru::log::Error(
             "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
@@ -280,7 +282,7 @@ bool HookTransaction::AddMid(
             label ? label : "<unnamed>");
         return false;
     }
-    if (!CreateAndEnableMidHook(slot, target, detour, label)) {
+    if (!CreateAndEnableMidHook(slot, target, detour, label, hotWorker)) {
         return false;
     }
     Entry& e = m_entries[m_count++];
@@ -299,11 +301,12 @@ bool HookTransaction::AddMidVerified(
     const uint8_t* expectedBytes,
     size_t expectedLen,
     safetyhook::MidHookFn detour,
-    const char* label) noexcept {
+    const char* label,
+    bool hotWorker) noexcept {
     if (!VerifyPrologueBytes(target, expectedBytes, expectedLen, label)) {
         return false;
     }
-    return AddMid(slot, target, detour, label);
+    return AddMid(slot, target, detour, label, hotWorker);
 }
 
 bool HookTransaction::AddMidInFunctionVerified(
@@ -315,12 +318,13 @@ bool HookTransaction::AddMidInFunctionVerified(
     size_t expectedLen,
     safetyhook::MidHookFn detour,
     const char* label,
-    bool exactEnd) noexcept {
+    bool exactEnd,
+    bool hotWorker) noexcept {
     if (!VerifyFunctionPdataContaining(target, funcBegin, funcEnd, label, exactEnd) ||
         !VerifyPrologueBytes(target, expectedBytes, expectedLen, label)) {
         return false;
     }
-    return AddMid(slot, target, detour, label);
+    return AddMid(slot, target, detour, label, hotWorker);
 }
 
 bool HookTransaction::AddInlineTable(const InlineHookSpec* specs, size_t count) noexcept {
@@ -345,7 +349,7 @@ bool HookTransaction::AddMidTable(const MidHookSpec* specs, size_t count) noexce
         const MidHookSpec& s = specs[i];
         if (!s.slot ||
             !AddMidInFunctionVerified(
-                *s.slot, s.target, s.funcBegin, s.funcEnd, s.sig, s.sigLen, s.detour, s.label, s.exactEnd)) {
+                *s.slot, s.target, s.funcBegin, s.funcEnd, s.sig, s.sigLen, s.detour, s.label, s.exactEnd, s.hotWorker)) {
             return false;
         }
     }
@@ -626,8 +630,9 @@ bool InstallMidHook(
     ru::NoDestruct<SafetyHookMid>& slot,
     uintptr_t target,
     safetyhook::MidHookFn detour,
-    const char* label) noexcept {
-    if (!CreateAndEnableMidHook(slot, target, detour, label)) {
+    const char* label,
+    bool hotWorker) noexcept {
+    if (!CreateAndEnableMidHook(slot, target, detour, label, hotWorker)) {
         return false;
     }
     ru::events::NotifyHookInstalled(1u, target, label);
@@ -659,7 +664,7 @@ size_t InstallMidHookTable(const MidHookSpec* specs, size_t count) noexcept {
         if (s.slot &&
             VerifyFunctionPdataContaining(s.target, s.funcBegin, s.funcEnd, s.label, s.exactEnd) &&
             VerifyPrologueBytes(s.target, s.sig, s.sigLen, s.label) &&
-            InstallMidHook(*s.slot, s.target, s.detour, s.label)) {
+            InstallMidHook(*s.slot, s.target, s.detour, s.label, s.hotWorker)) {
             ++installed;
         }
     }

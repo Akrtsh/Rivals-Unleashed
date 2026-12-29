@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/WorldRenderPatches.h"
 #include "display/D3d11Helpers.h"
+#include "display/RenderPipeline.h"
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
@@ -840,7 +841,7 @@ PreparedRadialBlurHdr PrepareHdr0CopyForRadialBlurSeh(const RadialBlurInvokePara
 
 void OnDrawRootViewPreTransparentMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
-    ru::events::DispatchPreTransparentBeforeRadial(
+    DispatchPreTransparentBeforeRadial(
         reinterpret_cast<void*>(ctx.r15),
         reinterpret_cast<void*>(ctx.rsi),
         reinterpret_cast<void*>(ctx.r14),
@@ -872,7 +873,7 @@ void OnDrawRootViewPreTransparentMid(SafetyHookContext& ctx) {
         }
     }
 
-    ru::events::DispatchPreTransparentAfterRadial(
+    DispatchPreTransparentAfterRadial(
         reinterpret_cast<void*>(ctx.r15),
         reinterpret_cast<void*>(ctx.rsi),
         reinterpret_cast<void*>(ctx.r14),

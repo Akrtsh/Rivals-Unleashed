@@ -42,28 +42,6 @@ struct alignas(64) MidSlot {
 };
 #pragma warning(pop)
 
-// Per-particle / per-emitter worker loop mid-hooks fire tens of millions of times per capture;
-// keep call counters for HUD/CSV summaries while skipping QPC and Tracy zone emission.
-bool IsUltraHotWorkerMidTarget(uintptr_t target) noexcept {
-    switch (target) {
-        case 0x1401D8E6FULL: // ribbon lifetime update age
-        case 0x1401DC7A0ULL: // ribbon simulate EfNormTime clamp
-        case 0x1401EAF9DULL: // ribbon builder variant 1 EfNormTime clamp
-        case 0x1401EFB33ULL: // ribbon builder variant 2 EfNormTime clamp
-        case 0x140209BE1ULL: // emitter postStep lifetime frame count
-        case 0x1401DDE34ULL: // ribbon bbox EMA
-        case 0x1401E3DF4ULL: // quad bbox EMA
-        case 0x1401EA1FEULL: // mesh bbox EMA
-        case 0x1401DD1A1ULL: // ribbon turbulence white noise
-        case 0x1401E31C3ULL: // quad turbulence white noise
-        case 0x1401E92DDULL: // mesh turbulence white noise
-        case 0x140204599ULL: // emitter quad motion stretch dispatch
-            return true;
-        default:
-            return false;
-    }
-}
-
 MidSlot             g_midSlots[kMaxMidSlots]{};
 std::atomic<size_t> g_midSlotCount{0};
 std::atomic<bool>   g_loggedOverflow{false};
@@ -124,7 +102,7 @@ constexpr auto MakeTrampolineTable(std::index_sequence<Is...>) noexcept {
 
 constexpr auto kMidTrampolines = MakeTrampolineTable(std::make_index_sequence<kMaxMidSlots>{});
 
-void* WrapMidHook(uintptr_t target, void* origDetour, const char* label) noexcept {
+void* WrapMidHook(uintptr_t target, void* origDetour, const char* label, bool hotWorker) noexcept {
     if (target == 0 || origDetour == nullptr) {
         return origDetour;
     }
@@ -139,7 +117,7 @@ void* WrapMidHook(uintptr_t target, void* origDetour, const char* label) noexcep
     }
     MidSlot& slot = g_midSlots[idx];
     slot.label = (label != nullptr) ? label : "";
-    slot.emitTracyZone = !IsUltraHotWorkerMidTarget(target);
+    slot.emitTracyZone = !hotWorker;
     FormatShortName(slot.shortName, sizeof(slot.shortName), target, slot.label);
     slot.srcLoc = tracy::SourceLocationData{
         slot.shortName,
@@ -180,8 +158,8 @@ size_t GetMidHookSlotCount() noexcept {
     return (n > kMaxMidSlots) ? kMaxMidSlots : n;
 }
 
-void* WrapMidHookBridge(uintptr_t target, void* origDetour, const char* label) noexcept {
-    return WrapMidHook(target, origDetour, label);
+void* WrapMidHookBridge(uintptr_t target, void* origDetour, const char* label, bool hotWorker) noexcept {
+    return WrapMidHook(target, origDetour, label, hotWorker);
 }
 
 void RecordHookBridge(uint8_t kind, uintptr_t target, const char* label) noexcept {

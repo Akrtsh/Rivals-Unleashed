@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/MotionVectors.h"
 #include "display/MotionVectorsInternal.h"
-#include "display/TemporalAa.h"
+#include "display/RenderPipeline.h"
 
 namespace ru::display::mv_detail {
 
@@ -1057,7 +1057,7 @@ void OnStage22_23Mid(SafetyHookContext& ctx) {
             // When Stage 24 foreground transparents are present and not deferred past post-AA, and
             // DoF is off or expected to passthrough, write the tonemapped post-Stage-21 HDR into
             // preTm2Tex via MRT1 so Stage 24 Pre skips a redundant full-frame HDR snapshot read.
-            const bool wantPostTmSnap = doDiff && (s24Blocks != 0u) && !IsStage24FgDeferralActive() &&
+            const bool wantPostTmSnap = doDiff && (s24Blocks != 0u) && !IsPipelineStage24FgDeferralActive() &&
                 (!spriteDof || v.lastDofPassthrough) && EnsurePreTm2Target(v) &&
                 (v.preTm2Uav != nullptr && g_shaders->csReactiveDiffAndSnap[v.reactiveHalfRes ? 1u : 0u] != nullptr);
             std::vector<std::shared_ptr<FinishedDrawListData>> emitterLists;
@@ -1141,17 +1141,17 @@ void OnStage24PreMid(SafetyHookContext& ctx) {
     const uintptr_t renderCtx   = static_cast<uintptr_t>(ctx.r14);
     const uintptr_t drawViewOut = static_cast<uintptr_t>(ctx.r12);
 
-    const bool deferFgForFsr = IsStage24FgDeferralActive();
-    if (deferFgForFsr && TryDeferStage24FgTransparent(viewAddr, drawViewOut)) {
+    const bool deferFgForFsr = IsPipelineStage24FgDeferralActive();
+    if (deferFgForFsr && TryPipelineDeferStage24FgTransparent(viewAddr, drawViewOut)) {
         if (IsReactiveMaskNeeded()) {
             AcquireSRWLockExclusive(&g_gpuLock);
             PerViewResources& v = g_viewPool->views[0u];
-            v.stage22PostTmValid     = false;
-            v.stage24Taken           = false;
-            v.stage24PreSrv          = nullptr;
-            v.stage24DeferredValid   = false;
-            v.stage24DeferredHalfRes = false;
-            v.stage24DeferredPreSrv  = nullptr;
+            v.stage22PostTmValid      = false;
+            v.stage24Taken            = false;
+            v.stage24PreSrv           = nullptr;
+            v.stage24DeferredValid    = false;
+            v.stage24DeferredHalfRes  = false;
+            v.stage24DeferredPreSrv   = nullptr;
             v.stage24DeferredHdrToken = 0u;
             ReleaseSRWLockExclusive(&g_gpuLock);
         }
@@ -1161,7 +1161,7 @@ void OnStage24PreMid(SafetyHookContext& ctx) {
 
     // In FSR mode, MB and DoF always run post-FSR in Hooked_DrawFinalPost even when
     // Stage 24 has zero foreground transparent draw blocks on the current frame.
-    const bool ranPreFgMbOrDof = !deferFgForFsr && RunPreFinalPostHdrMbAndDof(viewAddr, renderCtx);
+    const bool ranPreFgMbOrDof = !deferFgForFsr && RunPipelinePreFinalPostHdrMbAndDof(viewAddr, renderCtx);
     if (ranPreFgMbOrDof && IsReactiveMaskNeeded()) {
         AcquireSRWLockExclusive(&g_gpuLock);
         g_viewPool->views[0u].stage22PostTmValid = false;
@@ -1567,6 +1567,8 @@ void InstallMotionVectors() {
     }
 
     tx.Commit();
+    RegisterPreTransparentAfterRadial(&OnPreMainTransparent);
+    RegisterDofPassthroughCallback(&NotifyDofPassthrough);
     ru::events::RegisterOnCleanExit(&OnCleanExitMotionVectors);
     log::Debug("MotionVectors: Stage A, Stage B, and reactive mask hooks installed.");
 }

@@ -4,6 +4,7 @@
 #include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/Logger.h"
+#include "core/Memory.h"
 #include "core/RuntimeState.h"
 #include "display/DynamicEnvmapOpt.h"
 #include "display/FsrDx12Bridge.h"
@@ -198,6 +199,17 @@ void HostGetGtaoDebugSrv(RuProfilerGtaoDebug* out) noexcept {
     out->valid  = src.valid;
 }
 
+void HostReleaseGtaoDebugSrv(RuProfilerGtaoDebug* dbg) noexcept {
+    if (!dbg || dbg->structSize < sizeof(RuProfilerGtaoDebug)) {
+        return;
+    }
+    auto* srv = static_cast<ID3D11ShaderResourceView*>(dbg->aoSrv);
+    ru::mem::SafeRelease(srv);
+    const uint32_t sz = dbg->structSize;
+    *dbg = RuProfilerGtaoDebug{};
+    dbg->structSize = sz;
+}
+
 void HostGetMotionBlurTileSnapshot(uint32_t viewIndex, RuProfilerMbTileSnapshot* out) noexcept {
     if (!out || out->structSize < sizeof(RuProfilerMbTileSnapshot)) {
         return;
@@ -212,6 +224,21 @@ void HostGetMotionBlurTileSnapshot(uint32_t viewIndex, RuProfilerMbTileSnapshot*
     out->tileW       = src.tileW;
     out->tileH       = src.tileH;
     out->valid       = src.valid;
+}
+
+void HostReleaseMotionBlurTileSnapshot(RuProfilerMbTileSnapshot* snap) noexcept {
+    if (!snap || snap->structSize < sizeof(RuProfilerMbTileSnapshot)) {
+        return;
+    }
+    auto* argsBuf = static_cast<ID3D11Buffer*>(snap->tileArgsBuf);
+    ru::mem::SafeRelease(argsBuf);
+    for (void*& srvPtr : snap->tileListSrv) {
+        auto* srv = static_cast<ID3D11ShaderResourceView*>(srvPtr);
+        ru::mem::SafeRelease(srv);
+    }
+    const uint32_t sz = snap->structSize;
+    *snap = RuProfilerMbTileSnapshot{};
+    snap->structSize = sz;
 }
 
 bool HostGetUpscaledDisplayLdrInfo(
@@ -235,6 +262,19 @@ bool HostGetUpscaledDisplayLdrInfo(
     if (outWidth) *outWidth = w;
     if (outHeight) *outHeight = h;
     return ok;
+}
+
+void HostReleaseUpscaledDisplayLdrInfo(void** srv, void** tex) noexcept {
+    if (srv != nullptr && *srv != nullptr) {
+        auto* s = static_cast<ID3D11ShaderResourceView*>(*srv);
+        ru::mem::SafeRelease(s);
+        *srv = nullptr;
+    }
+    if (tex != nullptr && *tex != nullptr) {
+        auto* t = static_cast<ID3D11Texture2D*>(*tex);
+        ru::mem::SafeRelease(t);
+        *tex = nullptr;
+    }
 }
 
 bool HostGetUpscalerDebugSrvs(RuProfilerUpscalerDebugSrvs* out) noexcept {
@@ -271,7 +311,9 @@ void HostGetUpscalerTelemetry(RuProfilerUpscalerTelemetry* out) noexcept {
     if (!out || out->structSize < sizeof(RuProfilerUpscalerTelemetry)) {
         return;
     }
+    const uint32_t callerSize = out->structSize;
     *out = RuProfilerUpscalerTelemetry{};
+    out->structSize = callerSize;
     const display::DisplayUpscalerTelemetry src = display::GetDisplayUpscalerTelemetry();
     const display::TemporalAaKind taaKind = display::GetActiveTemporalAaKind();
 
@@ -362,6 +404,9 @@ constexpr RuProfilerHostApi kHostApi = {
     &display::SetEnvmapGpuPassHook,
     &HostReleaseMotionVectorViewResources,
     &HostReleaseViewDebugSrvs,
+    &HostReleaseGtaoDebugSrv,
+    &HostReleaseMotionBlurTileSnapshot,
+    &HostReleaseUpscaledDisplayLdrInfo,
 };
 
 } // namespace

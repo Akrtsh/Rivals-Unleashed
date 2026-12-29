@@ -476,6 +476,18 @@ inline bool InstallChainedMidHook(
     if (!ru::hooks::VerifyFunctionPdataContaining(target, expectedBegin, expectedEnd, label, exactEnd)) {
         return false;
     }
+    if (!ru::mem::IsMemoryReadable(target, 5)) {
+        ru::log::Warn("Profiler: MidHook target unreadable for %s @ 0x%llX.",
+                      label ? label : "<unnamed>",
+                      static_cast<unsigned long long>(target));
+        return false;
+    }
+    if (IsRuHookedTarget(target) || IsJmpStub(target)) {
+        ru::log::Warn("Profiler: skipping MidHook for %s @ 0x%llX (existing hook or jump stub present).",
+                      label ? label : "<unnamed>",
+                      static_cast<unsigned long long>(target));
+        return false;
+    }
     auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), detour);
     if (!res) {
         ru::log::Warn("Profiler: MidHook create failed for %s @ 0x%llX.",

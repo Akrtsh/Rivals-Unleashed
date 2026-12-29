@@ -8,7 +8,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
-#include "display/TemporalAa.h"
+#include "display/TemporalState.h"
 #include "frostbite/EngineSettings.h"
 #include "frostbite/RendererLayout.h"
 
@@ -351,17 +351,6 @@ void InstallJitterController() {
         static_cast<unsigned long long>(kAddrSetupViewsJitterHook));
 }
 
-EffectiveAaScaleState ResolveEffectiveAaScaleState() noexcept {
-    EffectiveAaScaleState out{};
-    const Config cfg = Config::Get();
-    const float tempOverride = ru::frostbite::GetTemporaryResolutionScaleOverride();
-    out.isTempOverride = std::isfinite(tempOverride) && (tempOverride > 0.0f);
-    out.photoModeSsaa  = out.isTempOverride && (tempOverride > 1.001f);
-    out.effectiveScale = out.isTempOverride ? tempOverride : GetEffectiveRenderScale(cfg);
-    out.effectiveAa    = ResolveEffectiveAntiAliasingMode(cfg);
-    return out;
-}
-
 void SetJitterModeOverride(JitterMode mode) noexcept {
     g_overrideMode.store(static_cast<uint8_t>(mode), std::memory_order_release);
     g_overrideActive.store(true, std::memory_order_release);
@@ -409,6 +398,7 @@ void SetUpscaleRatioForJitter(float ratio, MipBiasMode biasMode, uint32_t explic
 
     if (updateHaltonPeriod) {
         g_haltonPeriod.store(period, std::memory_order_release);
+        SetTemporalHaltonPeriodHint(period);
     }
     g_appliedMipmapBias.store(mipBias, std::memory_order_release);
 
@@ -425,6 +415,7 @@ void SetUpscalerJitterPeriodOverride(uint32_t period) noexcept {
     const uint32_t clamped = (std::clamp)(period, 1u, kMaxHaltonPeriod);
     g_upscalerJitterPeriodOverride.store(clamped, std::memory_order_release);
     g_haltonPeriod.store(clamped, std::memory_order_release);
+    SetTemporalHaltonPeriodHint(clamped);
 }
 
 void ClearUpscalerJitterPeriodOverride() noexcept {

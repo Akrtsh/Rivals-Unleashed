@@ -74,7 +74,6 @@ constexpr size_t kMaxPeriodicCallbacks         = 16u;
 constexpr size_t kMaxWorldRenderCallbacks      = 16u;
 constexpr size_t kMaxPostProcessCallbacks      = 16u;
 constexpr size_t kMaxConfigChangedCallbacks    = 24u;
-constexpr size_t kMaxPreTransparentCallbacks   = 8u;
 constexpr size_t kMaxVemUpdatePostCallbacks    = 8u;
 constexpr size_t kMaxWndProcObservers          = 8u;
 constexpr size_t kMaxCleanExitCallbacks        = 64u;
@@ -87,8 +86,6 @@ CallbackList<VoidCallback, kMaxPeriodicCallbacks>                          g_per
 CallbackList<WorldRenderSyncCallback, kMaxWorldRenderCallbacks>            g_worldRenderCallbacks{"WorldRenderSettingsSync"};
 CallbackList<PostProcessAoCallback, kMaxPostProcessCallbacks>              g_postProcessCallbacks{"PostProcessAoSync"};
 CallbackList<ConfigChangedCallback, kMaxConfigChangedCallbacks>            g_configChangedCallbacks{"ConfigChanged"};
-CallbackList<PreTransparentStageCallback, kMaxPreTransparentCallbacks>     g_preTransparentBeforeRadialCallbacks{"PreTransparentBeforeRadial"};
-CallbackList<PreTransparentStageCallback, kMaxPreTransparentCallbacks>     g_preTransparentAfterRadialCallbacks{"PreTransparentAfterRadial"};
 CallbackList<VemUpdatePostCallback, kMaxVemUpdatePostCallbacks>            g_vemUpdatePostCallbacks{"VemUpdatePost"};
 CallbackList<WndProcObserver, kMaxWndProcObservers>                        g_wndProcObservers{"WndProcObservers"};
 CallbackList<VoidCallback, kMaxCleanExitCallbacks>                         g_cleanExitCallbacks{"CleanExit"};
@@ -132,10 +129,10 @@ void SetMidHookWrapCallback(MidHookWrapCallback fn) noexcept {
     g_midHookWrapCallback.store(fn, std::memory_order_release);
 }
 
-void* WrapMidHookIfObserved(uintptr_t target, void* origDetour, const char* label) noexcept {
+void* WrapMidHookIfObserved(uintptr_t target, void* origDetour, const char* label, bool hotWorker) noexcept {
     const MidHookWrapCallback fn = g_midHookWrapCallback.load(std::memory_order_acquire);
     if (fn != nullptr) {
-        void* wrapped = fn(target, origDetour, label);
+        void* wrapped = fn(target, origDetour, label, hotWorker);
         if (wrapped != nullptr) {
             return wrapped;
         }
@@ -227,36 +224,6 @@ void RegisterOnConfigChanged(ConfigChangedCallback fn) noexcept {
 
 void DispatchConfigChanged(const ru::Config& cfg) noexcept {
     g_configChangedCallbacks.ForEach([&cfg](ConfigChangedCallback fn) { fn(cfg); });
-}
-
-void RegisterOnPreTransparentBeforeRadial(PreTransparentStageCallback fn) noexcept {
-    g_preTransparentBeforeRadialCallbacks.Register(fn);
-}
-
-void DispatchPreTransparentBeforeRadial(
-    void* worldRenderer,
-    void* view,
-    void* renderCtx,
-    void* drawViewOutput) noexcept {
-    g_preTransparentBeforeRadialCallbacks.ForEach(
-        [worldRenderer, view, renderCtx, drawViewOutput](PreTransparentStageCallback fn) {
-            fn(worldRenderer, view, renderCtx, drawViewOutput);
-        });
-}
-
-void RegisterOnPreTransparentAfterRadial(PreTransparentStageCallback fn) noexcept {
-    g_preTransparentAfterRadialCallbacks.Register(fn);
-}
-
-void DispatchPreTransparentAfterRadial(
-    void* worldRenderer,
-    void* view,
-    void* renderCtx,
-    void* drawViewOutput) noexcept {
-    g_preTransparentAfterRadialCallbacks.ForEach(
-        [worldRenderer, view, renderCtx, drawViewOutput](PreTransparentStageCallback fn) {
-            fn(worldRenderer, view, renderCtx, drawViewOutput);
-        });
 }
 
 void RegisterOnVemUpdatePost(VemUpdatePostCallback fn) noexcept {

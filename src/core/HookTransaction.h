@@ -78,7 +78,8 @@ bool InstallMidHook(
     ru::NoDestruct<SafetyHookMid>& slot,
     uintptr_t target,
     safetyhook::MidHookFn detour,
-    const char* label) noexcept;
+    const char* label,
+    bool hotWorker = false) noexcept;
 
 struct InlineHookSpec {
     ru::NoDestruct<SafetyHookInline>* slot = nullptr;
@@ -101,6 +102,7 @@ struct MidHookSpec {
     safetyhook::MidHookFn          detour = nullptr;
     const char*                    label = nullptr;
     bool                           exactEnd = true;
+    bool                           hotWorker = false;
 };
 
 struct VtablePatchSpec {
@@ -234,7 +236,8 @@ public:
         ru::NoDestruct<SafetyHookMid>& slot,
         uintptr_t target,
         safetyhook::MidHookFn detour,
-        const char* label) noexcept;
+        const char* label,
+        bool hotWorker = false) noexcept;
 
     bool AddMidVerified(
         ru::NoDestruct<SafetyHookMid>& slot,
@@ -242,7 +245,8 @@ public:
         const uint8_t* expectedBytes,
         size_t expectedLen,
         safetyhook::MidHookFn detour,
-        const char* label) noexcept;
+        const char* label,
+        bool hotWorker = false) noexcept;
 
     bool AddMidInFunctionVerified(
         ru::NoDestruct<SafetyHookMid>& slot,
@@ -253,7 +257,8 @@ public:
         size_t expectedLen,
         safetyhook::MidHookFn detour,
         const char* label,
-        bool exactEnd = true) noexcept;
+        bool exactEnd = true,
+        bool hotWorker = false) noexcept;
 
     bool AddInlineTable(const InlineHookSpec* specs, size_t count) noexcept;
     bool AddMidTable(const MidHookSpec* specs, size_t count) noexcept;

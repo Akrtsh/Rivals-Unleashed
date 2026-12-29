@@ -800,4 +800,13 @@ struct ScopedD3dState {
     ScopedD3dState& operator=(const ScopedD3dState&) = delete;
 };
 
+// Copies or linearly blits `srcSrv` into `dstRtv` (using CopyResource when dimensions/formats match,
+// falling back to a fullscreen triangle PS_Copy draw while preserving caller graphics state).
+bool BlitDisplayTexture(
+    ID3D11DeviceContext* d3dCtx,
+    ID3D11ShaderResourceView* srcSrv,
+    ID3D11RenderTargetView* dstRtv,
+    uint32_t width,
+    uint32_t height) noexcept;
+
 } // namespace ru::display

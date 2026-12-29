@@ -13,7 +13,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "display/TemporalAa.h"
+#include "display/TemporalState.h"
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>

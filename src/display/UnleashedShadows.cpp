@@ -2,7 +2,7 @@
 #include "display/UnleashedShadows.h"
 #include "display/UnleashedShadowsShaders.h"
 #include "display/D3d11Helpers.h"
-#include "display/TemporalAa.h"
+#include "display/TemporalState.h"
 
 #include "core/Config.h"
 #include "core/HookTransaction.h"

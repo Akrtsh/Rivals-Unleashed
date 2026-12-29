@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/MotionBlur.h"
+#include "display/RenderPipeline.h"
 #include "display/D3d11Helpers.h"
 #include "display/MotionBlurShaders.h"
 #include "display/MotionVectors.h"
@@ -809,6 +810,9 @@ void InstallMotionBlur() {
         return;
     }
     StartAsyncShaderPrecompile();
+    RegisterPreTransparentBeforeRadial([](void* wr, void* view, void* renderCtx, void* /*drawViewOut*/) {
+        CaptureMotionBlurForView(wr, view, renderCtx);
+    });
     ru::events::RegisterOnCleanExit(&OnCleanExitMotionBlur);
     log::Debug("MotionBlur: installed deferred linear-HDR tile motion blur hooks.");
 }

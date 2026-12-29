@@ -755,6 +755,10 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
             api->getMotionBlurTileSnapshot(0u, &snap);
         }
         auto releaseSnap = [&]() noexcept {
+            if (api->releaseMotionBlurTileSnapshot != nullptr) {
+                api->releaseMotionBlurTileSnapshot(&snap);
+                return;
+            }
             auto* argsBuf = static_cast<ID3D11Buffer*>(snap.tileArgsBuf);
             SafeRelease(argsBuf);
             snap.tileArgsBuf = nullptr;
@@ -874,6 +878,30 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
     UpscalerDebugSrvsGuard upDbg{ api };
     MvResourcesGuard       mvResGuard{ api };
     DebugBuffersGuard      dbgResGuard{ api };
+    ru::RuProfilerGtaoDebug aoDbg{};
+    void*                   hostLdrSrv = nullptr;
+    auto releaseHostOwned = [&]() noexcept {
+        if (aoDbg.aoSrv != nullptr) {
+            if (api->releaseGtaoDebugSrv != nullptr) {
+                api->releaseGtaoDebugSrv(&aoDbg);
+            } else {
+                auto* s = static_cast<ID3D11ShaderResourceView*>(aoDbg.aoSrv);
+                SafeRelease(s);
+                aoDbg.aoSrv = nullptr;
+            }
+        }
+        if (hostLdrSrv != nullptr) {
+            if (api->releaseUpscaledDisplayLdrInfo != nullptr) {
+                api->releaseUpscaledDisplayLdrInfo(&hostLdrSrv, nullptr);
+            } else {
+                auto* s = static_cast<ID3D11ShaderResourceView*>(hostLdrSrv);
+                SafeRelease(s);
+                hostLdrSrv = nullptr;
+            }
+        }
+        SafeRelease(ownedSrv0);
+        SafeRelease(ownedSrv1);
+    };
     if ((mode == BufferViewMode::ReactiveMask ||
          mode == BufferViewMode::UpscaledOutput ||
          mode == BufferViewMode::UpscalerDiff) &&
@@ -915,33 +943,30 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
             return;
         }
     } else if (mode == BufferViewMode::AmbientOcclusion) {
-        ru::RuProfilerGtaoDebug aoDbg{};
         if (api->getGtaoDebugSrv != nullptr) {
             api->getGtaoDebugSrv(&aoDbg);
         }
         if (!aoDbg.valid || aoDbg.aoSrv == nullptr) {
+            releaseHostOwned();
             UpdateHudBannerForMode(mode, true);
             return;
         }
-        srv0      = static_cast<ID3D11ShaderResourceView*>(aoDbg.aoSrv);
-        ownedSrv0 = srv0;
-        srcW      = aoDbg.width;
-        srcH      = aoDbg.height;
+        srv0 = static_cast<ID3D11ShaderResourceView*>(aoDbg.aoSrv);
+        srcW = aoDbg.width;
+        srcH = aoDbg.height;
     } else if (mode == BufferViewMode::UpscaledOutput) {
         ru::RuProfilerUpscalerTelemetry telem{};
         if (api->getUpscalerTelemetry != nullptr) {
             api->getUpscalerTelemetry(&telem);
         }
-        void* rawLdrSrv = nullptr;
         if (telem.fsr1ConditionalActive && upDbg.valid && upDbg.srvs.fsr1OutputSrv != nullptr) {
             srv0    = static_cast<ID3D11ShaderResourceView*>(upDbg.srvs.fsr1OutputSrv);
             subMode = 0u;
         } else if (api->getUpscaledDisplayLdrInfo != nullptr &&
-                   api->getUpscaledDisplayLdrInfo(0u, &rawLdrSrv, nullptr, &srcW, &srcH) &&
-                   rawLdrSrv != nullptr) {
-            ownedSrv0 = static_cast<ID3D11ShaderResourceView*>(rawLdrSrv);
-            srv0      = ownedSrv0;
-            subMode   = 0u;
+                   api->getUpscaledDisplayLdrInfo(0u, &hostLdrSrv, nullptr, &srcW, &srcH) &&
+                   hostLdrSrv != nullptr) {
+            srv0    = static_cast<ID3D11ShaderResourceView*>(hostLdrSrv);
+            subMode = 0u;
         } else if (upDbg.valid && upDbg.srvs.upscaledHdrSrv != nullptr) {
             srv0    = static_cast<ID3D11ShaderResourceView*>(upDbg.srvs.upscaledHdrSrv);
             subMode = 1u;
@@ -953,7 +978,7 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
             (void)TryQuerySrvDimensions(srv0, srcW, srcH);
         }
         if (srv0 == nullptr || srcW == 0u || srcH == 0u) {
-            SafeRelease(ownedSrv0);
+            releaseHostOwned();
             UpdateHudBannerForMode(mode, true);
             return;
         }
@@ -1140,8 +1165,7 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
         bb.ctx->Draw(3u, 0u);
     }
 
-    SafeRelease(ownedSrv0);
-    SafeRelease(ownedSrv1);
+    releaseHostOwned();
 }
 
 void ShutdownBufferViewer() noexcept {

@@ -5,7 +5,7 @@
 
 namespace ru {
 
-inline constexpr uint32_t kProfilerBridgeAbiVersion = 3u;
+inline constexpr uint32_t kProfilerBridgeAbiVersion = 4u;
 
 enum class RuProfilerAaMode : uint8_t {
     None       = 0u,
@@ -128,14 +128,14 @@ struct RuProfilerUpscalerTelemetry {
     float    mipBiasApplied          = 0.0f;
     bool     builtInSharpeningActive = false;
     float    userSharpness           = 0.0f;
-    char     fsr3DisplayName[24]{};
-    char     fsr4DisplayName[24]{};
+    char     fsr3DisplayName[32]{};
+    char     fsr4DisplayName[32]{};
 };
 
 using RuProfilerVoidCallback             = void (*)();
 using RuProfilerPresentSwapChainCallback = void (*)(void* swapChain, bool beforePresent);
 using RuProfilerWndProcObserver          = RuProfilerWndProcResult (*)(void* hwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam);
-using RuProfilerMidHookWrapCallback      = void* (*)(uintptr_t target, void* origDetour, const char* label);
+using RuProfilerMidHookWrapCallback      = void* (*)(uintptr_t target, void* origDetour, const char* label, bool hotWorker);
 using RuProfilerHookRecordCallback       = void (*)(uint8_t kind, uintptr_t target, const char* label);
 using RuProfilerScopedRegionWrapCallback = void (*)(void (*fn)(void*), void* ctx);
 using RuProfilerGpuPassHook              = void (*)(void* d3dCtx, uint32_t passKind, bool begin);
@@ -190,12 +190,19 @@ struct RuProfilerHostApi {
     void (*setEnvmapGpuPassHook)(RuProfilerGpuPassHook hook) noexcept;
     void (*releaseMotionVectorViewResources)(RuProfilerMvResources* res) noexcept;
     void (*releaseViewDebugSrvs)(RuProfilerDebugBuffers* srvs) noexcept;
+    void (*releaseGtaoDebugSrv)(RuProfilerGtaoDebug* dbg) noexcept;
+    void (*releaseMotionBlurTileSnapshot)(RuProfilerMbTileSnapshot* snap) noexcept;
+    void (*releaseUpscaledDisplayLdrInfo)(void** srv, void** tex) noexcept;
 };
 
 using FnRuProfilerAttachHost = bool(__cdecl*)(const RuProfilerHostApi* api, const wchar_t* exeDir) noexcept;
 
+#ifdef RU_TARGET_ASI
 void AttachProfilerIfLoaded(const wchar_t* exeDir) noexcept;
+#endif
 
 } // namespace ru
 
+#ifdef RU_TARGET_ASI
 extern "C" __declspec(dllexport) const ru::RuProfilerHostApi* __cdecl RuGetProfilerHostApi(uint32_t expectedAbiVersion) noexcept;
+#endif

@@ -101,6 +101,7 @@ add_library(ru_core_base STATIC
     src/core/Memory.cpp
     src/core/SehMemory.cpp
     src/core/HookTransaction.cpp
+    src/core/ProfilerBridge.h
     src/core/RuntimeState.cpp
     src/core/UnpackBarrier.cpp
 )
@@ -117,7 +118,6 @@ target_link_libraries(ru_core_base PUBLIC
 add_library(ru_core STATIC
     src/core/Config.cpp
     src/core/HangDebugger.cpp
-    src/core/ProfilerBridge.h
 )
 ru_configure_static_lib(ru_core)
 target_link_libraries(ru_core PUBLIC ru_core_base)
@@ -234,25 +234,38 @@ add_library(ru_window STATIC
 ru_configure_static_lib(ru_window)
 target_link_libraries(ru_window PUBLIC ru_core ru_frostbite ru_rhi)
 
-# Layer 4b: WorldRenderer pass graph and post-processing pipeline
-add_library(ru_render STATIC
-    src/display/ArOverlayFix.cpp
-    src/display/AutoExposureFix.cpp
-    src/display/DiaphragmDof.cpp
-    src/display/DynamicEnvmapOpt.cpp
-    src/display/HbaoTemporalFix.cpp
+# Layer 4b-core: shared temporal state, jitter, motion vectors, and pass coordination (acyclic base)
+add_library(ru_render_core STATIC
     src/display/HudScalingFix.cpp
     src/display/JitterController.cpp
-    src/display/MotionBlur.cpp
     src/display/MotionVectors.cpp
     src/display/MotionVectorsCapture.cpp
     src/display/MotionVectorsGpu.cpp
     src/display/MotionVectorsInternal.h
     src/display/MotionVectorsShaders.h
-    src/display/OcclusionScaleFix.cpp
-    src/display/PlanarReflectionOpt.cpp
     src/display/RenderPipeline.cpp
     src/display/RenderPipeline.h
+    src/display/TemporalState.cpp
+    src/display/TemporalState.h
+)
+ru_configure_static_lib(ru_render_core)
+target_link_libraries(ru_render_core PUBLIC
+    ru_core
+    ru_frostbite
+    ru_rhi
+    ru_interpolation
+)
+
+# Layer 4b-passes: WorldRenderer passes and post-processing pipeline
+add_library(ru_render_passes STATIC
+    src/display/ArOverlayFix.cpp
+    src/display/AutoExposureFix.cpp
+    src/display/DiaphragmDof.cpp
+    src/display/DynamicEnvmapOpt.cpp
+    src/display/HbaoTemporalFix.cpp
+    src/display/MotionBlur.cpp
+    src/display/OcclusionScaleFix.cpp
+    src/display/PlanarReflectionOpt.cpp
     src/display/ResampleFix.cpp
     src/display/SamplerBiasFix.cpp
     src/display/ShadowCascadeCache.cpp
@@ -268,8 +281,9 @@ add_library(ru_render STATIC
     src/display/WorldRenderPatches.cpp
     src/display/Gtao.cpp
 )
-ru_configure_static_lib(ru_render)
-target_link_libraries(ru_render PUBLIC
+ru_configure_static_lib(ru_render_passes)
+target_link_libraries(ru_render_passes PUBLIC
+    ru_render_core
     ru_core
     ru_frostbite
     ru_rhi
@@ -308,7 +322,8 @@ ru_configure_static_lib(ru_photomode)
 target_link_libraries(ru_photomode PUBLIC
     ru_core
     ru_frostbite
-    ru_render
+    ru_render_core
+    ru_render_passes
     ru_gameplay
     ru_input
     ru_interpolation
@@ -357,7 +372,8 @@ target_link_libraries(rivals_unleashed_asi PRIVATE
     ru_frostbite
     ru_rhi
     ru_window
-    ru_render
+    ru_render_core
+    ru_render_passes
     ru_audio
     ru_input
     ru_gameplay
@@ -451,6 +467,7 @@ add_custom_target(ru_check_layers
         -P "${CMAKE_SOURCE_DIR}/cmake/CheckLayerBoundaries.cmake"
     COMMENT "Checking CMake layer #include boundaries"
 )
+add_dependencies(dinput8 ru_check_layers)
 add_dependencies(rivals_unleashed_asi ru_check_layers)
 add_dependencies(rivals_profiler_asi ru_check_layers)
 

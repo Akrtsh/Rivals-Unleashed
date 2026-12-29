@@ -834,6 +834,7 @@ void ApplyEmitterRibbonPatches() {
             }
         },
         "EmitterInstance::simulate(ribbonEfNormTimeClamp)",
+        true,
         true);
 
     const bool build1NormOk = tx.AddMidInFunctionVerified(
@@ -845,6 +846,7 @@ void ApplyEmitterRibbonPatches() {
         sizeof(kSigRibbonBuilder1NormTime),
         &ClampBuilderRibbonNormTime,
         "RibbonBuilder::variant1(EfNormTimeClamp)",
+        true,
         true);
 
     const bool build2NormOk = tx.AddMidInFunctionVerified(
@@ -856,6 +858,7 @@ void ApplyEmitterRibbonPatches() {
         sizeof(kSigRibbonBuilder2NormTime),
         &ClampBuilderRibbonNormTime,
         "RibbonBuilder::variant2(EfNormTimeClamp)",
+        true,
         true);
 
     // Only extend ribbon UpdateAgeData lifetime when ALL THREE EfNormTime clamp hooks succeeded
@@ -883,6 +886,7 @@ void ApplyEmitterRibbonPatches() {
             }
         },
         "EmitterInstance::simulate(ribbonLifetime30Hz)",
+        true,
         true);
 
     bool turboFlagOk = false;
@@ -1230,14 +1234,14 @@ void ApplyHighFpsParticleFixes() {
     };
 
     const ru::hooks::MidHookSpec kParticleSpecs[] = {
-        {&g_emitterLifetimeFramesHook, kAddrEmitterLifetimeFrameSite, kAddrEmitterPostStepBegin, kAddrEmitterPostStepEnd, kSigLifetimeFrame, sizeof(kSigLifetimeFrame), &OnEmitterLifetimeFrameCountMid, "EmitterInstance::postStep(LifetimeFrameCount)", true},
-        {&g_ribbonBboxEmaHook, kAddrRibbonBboxEmaSite, kAddrRibbonSimulateFnBegin, kAddrRibbonSimEnd, kSigRibbonBboxEma, sizeof(kSigRibbonBboxEma), &OnEmitterBboxEmaMid<0x280>, "EmitterInstance::simulateRibbon(bboxEma)", true},
-        {&g_quadBboxEmaHook, kAddrQuadBboxEmaSite, kAddrQuadSimBegin, kAddrQuadSimEnd, kSigQuadMeshBboxEma, sizeof(kSigQuadMeshBboxEma), &OnEmitterBboxEmaMid<0x1E0>, "EmitterInstance::simulateQuad(bboxEma)", true},
-        {&g_meshBboxEmaHook, kAddrMeshBboxEmaSite, kAddrMeshSimBegin, kAddrMeshSimEnd, kSigQuadMeshBboxEma, sizeof(kSigQuadMeshBboxEma), &OnEmitterBboxEmaMid<0x2A0>, "EmitterInstance::simulateMesh(bboxEma)", true},
-        {&g_ribbonTurbWhiteNoiseHook, kAddrRibbonTurbWhiteSite, kAddrRibbonSimulateFnBegin, kAddrRibbonSimEnd, kSigRibbonTurbWhite, sizeof(kSigRibbonTurbWhite), &OnTurbulanceWhiteNoiseMid<0x280, 0xD0, false, 0xB90, 0x40, 0xBB0, kAddrRibbonTurbWhiteResume>, "EmitterInstance::simulateRibbon(PtTurbulanceNoise0)", true},
-        {&g_quadTurbWhiteNoiseHook, kAddrQuadTurbWhiteSite, kAddrQuadSimBegin, kAddrQuadSimEnd, kSigQuadTurbWhite, sizeof(kSigQuadTurbWhite), &OnTurbulanceWhiteNoiseMid<0x1E0, 0x0, true, 0xAE0, 0x0, 0xB10, kAddrQuadTurbWhiteResume>, "EmitterInstance::simulateQuad(PtTurbulanceNoise0)", true},
-        {&g_meshTurbWhiteNoiseHook, kAddrMeshTurbWhiteSite, kAddrMeshSimBegin, kAddrMeshSimEnd, kSigMeshTurbWhite, sizeof(kSigMeshTurbWhite), &OnTurbulanceWhiteNoiseMid<0x2A0, 0x20, false, 0xB10, 0x40, 0xB30, kAddrMeshTurbWhiteResume>, "EmitterInstance::simulateMesh(PtTurbulanceNoise0)", true},
-        {&g_motionStretchDispatchHook, kAddrMotionStretchSite, kAddrMotionStretchFnBegin, kAddrMotionStretchFnEnd, kSigMotionStretchDispatch, sizeof(kSigMotionStretchDispatch), &OnMotionStretchDispatchMid, "EmitterQuadRenderer::dispatchVisibleWorkers(MotionStretch)", true},
+        {&g_emitterLifetimeFramesHook, kAddrEmitterLifetimeFrameSite, kAddrEmitterPostStepBegin, kAddrEmitterPostStepEnd, kSigLifetimeFrame, sizeof(kSigLifetimeFrame), &OnEmitterLifetimeFrameCountMid, "EmitterInstance::postStep(LifetimeFrameCount)", true, true},
+        {&g_ribbonBboxEmaHook, kAddrRibbonBboxEmaSite, kAddrRibbonSimulateFnBegin, kAddrRibbonSimEnd, kSigRibbonBboxEma, sizeof(kSigRibbonBboxEma), &OnEmitterBboxEmaMid<0x280>, "EmitterInstance::simulateRibbon(bboxEma)", true, true},
+        {&g_quadBboxEmaHook, kAddrQuadBboxEmaSite, kAddrQuadSimBegin, kAddrQuadSimEnd, kSigQuadMeshBboxEma, sizeof(kSigQuadMeshBboxEma), &OnEmitterBboxEmaMid<0x1E0>, "EmitterInstance::simulateQuad(bboxEma)", true, true},
+        {&g_meshBboxEmaHook, kAddrMeshBboxEmaSite, kAddrMeshSimBegin, kAddrMeshSimEnd, kSigQuadMeshBboxEma, sizeof(kSigQuadMeshBboxEma), &OnEmitterBboxEmaMid<0x2A0>, "EmitterInstance::simulateMesh(bboxEma)", true, true},
+        {&g_ribbonTurbWhiteNoiseHook, kAddrRibbonTurbWhiteSite, kAddrRibbonSimulateFnBegin, kAddrRibbonSimEnd, kSigRibbonTurbWhite, sizeof(kSigRibbonTurbWhite), &OnTurbulanceWhiteNoiseMid<0x280, 0xD0, false, 0xB90, 0x40, 0xBB0, kAddrRibbonTurbWhiteResume>, "EmitterInstance::simulateRibbon(PtTurbulanceNoise0)", true, true},
+        {&g_quadTurbWhiteNoiseHook, kAddrQuadTurbWhiteSite, kAddrQuadSimBegin, kAddrQuadSimEnd, kSigQuadTurbWhite, sizeof(kSigQuadTurbWhite), &OnTurbulanceWhiteNoiseMid<0x1E0, 0x0, true, 0xAE0, 0x0, 0xB10, kAddrQuadTurbWhiteResume>, "EmitterInstance::simulateQuad(PtTurbulanceNoise0)", true, true},
+        {&g_meshTurbWhiteNoiseHook, kAddrMeshTurbWhiteSite, kAddrMeshSimBegin, kAddrMeshSimEnd, kSigMeshTurbWhite, sizeof(kSigMeshTurbWhite), &OnTurbulanceWhiteNoiseMid<0x2A0, 0x20, false, 0xB10, 0x40, 0xB30, kAddrMeshTurbWhiteResume>, "EmitterInstance::simulateMesh(PtTurbulanceNoise0)", true, true},
+        {&g_motionStretchDispatchHook, kAddrMotionStretchSite, kAddrMotionStretchFnBegin, kAddrMotionStretchFnEnd, kSigMotionStretchDispatch, sizeof(kSigMotionStretchDispatch), &OnMotionStretchDispatchMid, "EmitterQuadRenderer::dispatchVisibleWorkers(MotionStretch)", true, true},
     };
     const size_t installedParticles = ru::hooks::InstallMidHookTable(kParticleSpecs, sizeof(kParticleSpecs) / sizeof(kParticleSpecs[0]));
     ru::log::Debug(

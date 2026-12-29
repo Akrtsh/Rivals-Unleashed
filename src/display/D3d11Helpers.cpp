@@ -3,6 +3,7 @@
 
 #include "core/Callbacks.h"
 #include "core/Logger.h"
+#include "core/NoDestruct.h"
 #include "core/Time.h"
 
 #include <windows.h>
@@ -1902,6 +1903,220 @@ void BakeUvToPrevReprojRows(
     outY[3] = 0.0f;
     outZ[3] = 0.0f;
     outW[3] = 0.0f;
+}
+
+namespace {
+
+constexpr char kHlslBlitCopyPs[] = R"HLSL(
+Texture2D<float4> g_srcTex    : register(t0);
+SamplerState      g_linearCmp : register(s0);
+
+struct PsIn {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+float4 PS_Copy(PsIn input) : SV_TARGET {
+    return g_srcTex.SampleLevel(g_linearCmp, input.uv, 0.0f);
+}
+)HLSL";
+
+struct SharedBlitResources {
+    SRWLOCK              lock          = SRWLOCK_INIT;
+    ID3D11Device*        dev           = nullptr;
+    ID3D11VertexShader*  vs            = nullptr;
+    ID3D11PixelShader*   psCopy        = nullptr;
+    ID3D11SamplerState*  sampLinear    = nullptr;
+    FullscreenPassStates passStates{};
+    bool                 compileFailed = false;
+    bool                 cleanExitReg  = false;
+};
+
+ru::NoDestruct<SharedBlitResources> g_sharedBlit{};
+std::atomic<bool>                   g_sharedBlitShuttingDown{false};
+
+void ReleaseSharedBlitLocked(SharedBlitResources& r) noexcept {
+    r.passStates.Release();
+    SafeRelease(r.sampLinear);
+    SafeRelease(r.psCopy);
+    SafeRelease(r.vs);
+    SafeRelease(r.dev);
+    r.compileFailed = false;
+}
+
+void ShutdownSharedBlit() noexcept {
+    g_sharedBlitShuttingDown.store(true, std::memory_order_release);
+    AcquireSRWLockExclusive(&g_sharedBlit->lock);
+    ReleaseSharedBlitLocked(*g_sharedBlit);
+    ReleaseSRWLockExclusive(&g_sharedBlit->lock);
+}
+
+bool EnsureSharedBlitLocked(ID3D11Device* dev, SharedBlitResources& r) noexcept {
+    if (dev == nullptr) {
+        return false;
+    }
+    if (r.dev == dev && r.vs != nullptr && r.psCopy != nullptr &&
+        r.sampLinear != nullptr &&
+        r.passStates.rs != nullptr && r.passStates.dss != nullptr && r.passStates.bs != nullptr) {
+        return true;
+    }
+    if (r.dev == dev && r.compileFailed) {
+        return false;
+    }
+
+    ReleaseSharedBlitLocked(r);
+    dev->AddRef();
+    r.dev = dev;
+
+    if (!CompileAndCreateVertexShader(
+            dev, "D3d11Helpers", kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u,
+            "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", r.vs) ||
+        !CompileAndCreatePixelShader(
+            dev, "D3d11Helpers", kHlslBlitCopyPs, sizeof(kHlslBlitCopyPs) - 1u,
+            "Copy.hlsl", "PS_Copy", r.psCopy) ||
+        !CreateClampSampler(dev, true, r.sampLinear) ||
+        !r.passStates.Create(dev, false)) {
+        ReleaseSharedBlitLocked(r);
+        r.dev = dev;
+        dev->AddRef();
+        r.compileFailed = true;
+        return false;
+    }
+
+    if (!r.cleanExitReg) {
+        r.cleanExitReg = true;
+        ru::events::RegisterOnCleanExit(&ShutdownSharedBlit);
+    }
+    return true;
+}
+
+} // namespace
+
+bool BlitDisplayTexture(
+    ID3D11DeviceContext* d3dCtx,
+    ID3D11ShaderResourceView* srcSrv,
+    ID3D11RenderTargetView* dstRtv,
+    uint32_t width,
+    uint32_t height) noexcept {
+    if (g_sharedBlitShuttingDown.load(std::memory_order_acquire) ||
+        d3dCtx == nullptr || srcSrv == nullptr || dstRtv == nullptr ||
+        width < 16u || height < 16u) {
+        return false;
+    }
+
+    ID3D11Resource* srcRes = nullptr;
+    ID3D11Resource* dstRes = nullptr;
+    srcSrv->GetResource(&srcRes);
+    dstRtv->GetResource(&dstRes);
+    if (srcRes == nullptr || dstRes == nullptr) {
+        SafeRelease(srcRes);
+        SafeRelease(dstRes);
+        return false;
+    }
+
+    if (srcRes == dstRes) {
+        SafeRelease(srcRes);
+        SafeRelease(dstRes);
+        return true;
+    }
+
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    D3D11_TEXTURE2D_DESC dstDesc{};
+    const bool gotSrc2d = QueryTexture2DDesc(srcRes, srcDesc);
+    const bool gotDst2d = QueryTexture2DDesc(dstRes, dstDesc);
+
+    if (gotSrc2d && gotDst2d &&
+        srcDesc.Width == dstDesc.Width &&
+        srcDesc.Height == dstDesc.Height &&
+        srcDesc.Format == dstDesc.Format &&
+        srcDesc.SampleDesc.Count == dstDesc.SampleDesc.Count &&
+        srcDesc.MipLevels == dstDesc.MipLevels &&
+        srcDesc.ArraySize == dstDesc.ArraySize) {
+        d3dCtx->CopyResource(dstRes, srcRes);
+        SafeRelease(srcRes);
+        SafeRelease(dstRes);
+        return true;
+    }
+
+    ID3D11Device* dev = nullptr;
+    d3dCtx->GetDevice(&dev);
+    if (dev == nullptr) {
+        SafeRelease(srcRes);
+        SafeRelease(dstRes);
+        return false;
+    }
+
+    ID3D11VertexShader*      vs      = nullptr;
+    ID3D11PixelShader*       ps      = nullptr;
+    ID3D11SamplerState*      sampLin = nullptr;
+    ID3D11RasterizerState*   rs      = nullptr;
+    ID3D11DepthStencilState* dss     = nullptr;
+    ID3D11BlendState*        bs      = nullptr;
+    bool shadersReady = false;
+    {
+        AcquireSRWLockExclusive(&g_sharedBlit->lock);
+        if (!g_sharedBlitShuttingDown.load(std::memory_order_acquire)) {
+            shadersReady = EnsureSharedBlitLocked(dev, *g_sharedBlit);
+            if (shadersReady) {
+                vs      = g_sharedBlit->vs;
+                ps      = g_sharedBlit->psCopy;
+                sampLin = g_sharedBlit->sampLinear;
+                rs      = g_sharedBlit->passStates.rs;
+                dss     = g_sharedBlit->passStates.dss;
+                bs      = g_sharedBlit->passStates.bs;
+
+                vs->AddRef();
+                ps->AddRef();
+                sampLin->AddRef();
+                rs->AddRef();
+                dss->AddRef();
+                bs->AddRef();
+            }
+        }
+        ReleaseSRWLockExclusive(&g_sharedBlit->lock);
+    }
+    SafeRelease(dev);
+    if (!shadersReady) {
+        SafeRelease(srcRes);
+        SafeRelease(dstRes);
+        return false;
+    }
+
+    SavedGraphicsState<1u, 1u, 1u, 0u> saved{};
+    saved.Save(d3dCtx);
+
+    const D3D11_VIEWPORT vp = MakeViewport(width, height);
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    d3dCtx->PSSetShaderResources(0u, 1u, &nullSrv);
+
+    const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    d3dCtx->OMSetRenderTargets(1u, &dstRtv, nullptr);
+    d3dCtx->RSSetViewports(1u, &vp);
+    d3dCtx->RSSetState(rs);
+    d3dCtx->OMSetDepthStencilState(dss, 0u);
+    d3dCtx->OMSetBlendState(bs, blendFactor, 0xFFFFFFFFu);
+    d3dCtx->IASetInputLayout(nullptr);
+    d3dCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    d3dCtx->GSSetShader(nullptr, nullptr, 0u);
+    d3dCtx->HSSetShader(nullptr, nullptr, 0u);
+    d3dCtx->DSSetShader(nullptr, nullptr, 0u);
+    d3dCtx->VSSetShader(vs, nullptr, 0u);
+    d3dCtx->PSSetShader(ps, nullptr, 0u);
+    d3dCtx->PSSetSamplers(0u, 1u, &sampLin);
+    d3dCtx->PSSetShaderResources(0u, 1u, &srcSrv);
+    d3dCtx->Draw(3u, 0u);
+
+    saved.Restore(d3dCtx);
+
+    SafeRelease(bs);
+    SafeRelease(dss);
+    SafeRelease(rs);
+    SafeRelease(sampLin);
+    SafeRelease(ps);
+    SafeRelease(vs);
+    SafeRelease(srcRes);
+    SafeRelease(dstRes);
+    return true;
 }
 
 } // namespace ru::display

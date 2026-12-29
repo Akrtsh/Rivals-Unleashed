@@ -29,15 +29,10 @@ using ClientUpdateCallback        = void (*)(void* client);
 using ConfigChangedCallback       = void (*)(const ru::Config& cfg);
 using WorldRenderSyncCallback     = void (*)(const WorldRenderSyncEvent& evt);
 using PostProcessAoCallback       = void (*)(bool gtaoActive);
-using PreTransparentStageCallback = void (*)(
-    void* worldRenderer,
-    void* view,
-    void* renderCtx,
-    void* drawViewOutput);
 using VemUpdatePostCallback = void (*)(void* vem, const void* renderViewState);
 using WndProcObserver          = WndProcResult (*)(void* hwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam);
 using PresentSwapChainCallback = void (*)(void* swapChain, bool beforePresent);
-using MidHookWrapCallback      = void* (*)(uintptr_t target, void* origDetour, const char* label);
+using MidHookWrapCallback      = void* (*)(uintptr_t target, void* origDetour, const char* label, bool hotWorker);
 using HookRecordCallback       = void (*)(uint8_t kind, uintptr_t target, const char* label);
 using ScopedRegionWrapCallback    = void (*)(void (*fn)(void*), void* ctx);
 using ApplyWindowAndVSyncCallback = void (*)(uint32_t targetWidth, uint32_t targetHeight);
@@ -55,7 +50,7 @@ void RegisterPresentSwapChainObserver(PresentSwapChainCallback fn) noexcept;
 void DispatchPresentSwapChain(void* swapChain, bool beforePresent) noexcept;
 
 void SetMidHookWrapCallback(MidHookWrapCallback fn) noexcept;
-void* WrapMidHookIfObserved(uintptr_t target, void* origDetour, const char* label) noexcept;
+void* WrapMidHookIfObserved(uintptr_t target, void* origDetour, const char* label, bool hotWorker = false) noexcept;
 
 // Hook kinds: 0 = Inline, 1 = Mid, 2 = Vtable.
 void SetHookRecordCallback(HookRecordCallback fn) noexcept;
@@ -86,20 +81,6 @@ void DispatchPostProcessAoSync(bool gtaoActive) noexcept;
 // Listeners must be idempotent, non-recursive (never call Config::Update), and safe on UI/main threads.
 void RegisterOnConfigChanged(ConfigChangedCallback fn) noexcept;
 void DispatchConfigChanged(const ru::Config& cfg) noexcept;
-
-void RegisterOnPreTransparentBeforeRadial(PreTransparentStageCallback fn) noexcept;
-void DispatchPreTransparentBeforeRadial(
-    void* worldRenderer,
-    void* view,
-    void* renderCtx,
-    void* drawViewOutput) noexcept;
-
-void RegisterOnPreTransparentAfterRadial(PreTransparentStageCallback fn) noexcept;
-void DispatchPreTransparentAfterRadial(
-    void* worldRenderer,
-    void* view,
-    void* renderCtx,
-    void* drawViewOutput) noexcept;
 
 void RegisterOnVemUpdatePost(VemUpdatePostCallback fn) noexcept;
 void DispatchVemUpdatePost(void* vem, const void* renderViewState) noexcept;

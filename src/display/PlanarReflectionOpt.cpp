@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/PlanarReflectionOpt.h"
 #include "display/JitterController.h"
-#include "display/TemporalAa.h"
+#include "display/TemporalState.h"
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
