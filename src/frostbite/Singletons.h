@@ -106,8 +106,13 @@ inline bool QueryProfileOptionFloatSeh(
         return false;
     }
     using FnGetFloat = float(__fastcall*)(void* cat, const char* keyName, float fb);
-    outValue = reinterpret_cast<FnGetFloat>(kAddrGetFloat)(reinterpret_cast<void*>(catAddr), key, fallback);
-    return true;
+    __try {
+        outValue = reinterpret_cast<FnGetFloat>(kAddrGetFloat)(reinterpret_cast<void*>(catAddr), key, fallback);
+        return true;
+    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+        outValue = fallback;
+        return false;
+    }
 }
 
 inline bool QueryProfileOptionIntSeh(
@@ -141,22 +146,24 @@ inline bool QueryProfileOptionIntSeh(
         return false;
     }
     using FnGetInt = int32_t(__fastcall*)(void* cat, const char* keyName, int32_t fb);
-    outValue = reinterpret_cast<FnGetInt>(kAddrGetInt)(reinterpret_cast<void*>(catAddr), key, fallback);
-    return true;
+    __try {
+        outValue = reinterpret_cast<FnGetInt>(kAddrGetInt)(reinterpret_cast<void*>(catAddr), key, fallback);
+        return true;
+    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+        outValue = fallback;
+        return false;
+    }
 }
 
-// Resolves an EntityBus link target using a stack-allocated EntityBusLinkHandle and guarantees
-// the handle destructor runs via __try / __finally even if reading the target faults.
+// Inner helper for ResolveEntityBusLinkTargetSeh: guarantees EntityBusLinkHandle destruction
+// via __try / __finally even if reading the link target faults.
 template <typename InspectFn>
-inline bool ResolveEntityBusLinkTargetSeh(
+inline bool ResolveEntityBusLinkTargetInner(
     void* entityBus,
     const void* targetTypeInfo,
     const void* linkSpec,
     const void* busTypeInfo,
     InspectFn&& inspectTarget) noexcept {
-    if (entityBus == nullptr || linkSpec == nullptr) {
-        return false;
-    }
     constexpr uintptr_t kAddrCtor = 0x14020FCF0ULL;
     constexpr uintptr_t kAddrGet  = 0x140214830ULL;
     constexpr uintptr_t kAddrDtor = 0x140210E50ULL;
@@ -178,6 +185,26 @@ inline bool ResolveEntityBusLinkTargetSeh(
         }
     }
     return result;
+}
+
+// Resolves an EntityBus link target using a stack-allocated EntityBusLinkHandle, catching
+// any SEH access violation after the handle destructor finishes.
+template <typename InspectFn>
+inline bool ResolveEntityBusLinkTargetSeh(
+    void* entityBus,
+    const void* targetTypeInfo,
+    const void* linkSpec,
+    const void* busTypeInfo,
+    InspectFn&& inspectTarget) noexcept {
+    if (entityBus == nullptr || linkSpec == nullptr) {
+        return false;
+    }
+    __try {
+        return ResolveEntityBusLinkTargetInner(
+            entityBus, targetTypeInfo, linkSpec, busTypeInfo, inspectTarget);
+    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+        return false;
+    }
 }
 
 struct AllDriveSessionInfo {

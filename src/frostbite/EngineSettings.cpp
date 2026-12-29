@@ -120,7 +120,6 @@ ru::seh::FaultSite g_memFault{"EngineSettings::MemoryAccess"};
 ru::NoDestruct<SafetyHookInline> g_luaOptionSetFlushHook{};
 ru::NoDestruct<SafetyHookInline> g_settingsManagerApplyHook{};
 ru::NoDestruct<SafetyHookInline> g_consoleFlushCommandsHook{};
-std::atomic<uint32_t>            g_activeEngineSettingsCalls{0};
 
 std::atomic<uint32_t> g_vtSlotWaitFrames{12u};
 
@@ -2076,7 +2075,6 @@ void SyncResolutionScaleContainersOnly() {
 }
 
 bool __fastcall Hooked_LuaOptionSetFlush(void* self) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
     const bool flushed = g_luaOptionSetFlushHook->call<bool>(self);
     if (flushed) {
         SyncFrostbiteSettings(false, true);
@@ -2085,13 +2083,11 @@ bool __fastcall Hooked_LuaOptionSetFlush(void* self) {
 }
 
 void __fastcall Hooked_SettingsManagerApply(void* settingsMgr) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
     g_settingsManagerApplyHook->call<void>(settingsMgr);
     SyncFrostbiteSettings(false, true);
 }
 
 void __fastcall Hooked_ConsoleFlushCommands() {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
     g_consoleFlushCommandsHook->call<void>();
     SyncFrostbiteSettings(false, true);
 }

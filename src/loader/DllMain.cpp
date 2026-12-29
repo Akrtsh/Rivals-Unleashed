@@ -199,20 +199,21 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::RenderPipeline,    [](const Config&) { display::InstallHbaoTemporalFix(); } },
     { InitPhase::RenderPipeline,    [](const Config&) { display::InstallVehicleRenderFix(); } },
     { InitPhase::RenderPipeline,    [](const Config&) { display::InstallHudScalingFix(); } },
-    // Phase 5: Windowing, swapchain hub (also initializes Reflex/Anti-Lag 2 on device creation), input
+    // Phase 5: Low-latency hooks precede DisplayHub (which hooks CreateSwapChain), then input
+    { InitPhase::WindowAndLatency,  [](const Config&) { display::InstallLowLatencyCommon(); } },
+    { InitPhase::WindowAndLatency,  [](const Config&) { display::InstallAntiLag2(); } },
     { InitPhase::WindowAndLatency,  [](const Config&) { display::InstallDisplayHub(); } },
     { InitPhase::WindowAndLatency,  [](const Config&) { input::InstallRawInputFix(); } },
     { InitPhase::WindowAndLatency,  [](const Config&) { input::InstallMenuInputFix(); } },
-    { InitPhase::WindowAndLatency,  [](const Config&) { display::InstallLowLatencyCommon(); } },
-    { InitPhase::WindowAndLatency,  [](const Config&) { display::InstallAntiLag2(); } },
     // Phase 6: Photo Mode composition layers
     { InitPhase::OverlaysAndUi,     [](const Config&) { photomode::InstallPhotoModeEffects(); } },
     { InitPhase::OverlaysAndUi,     [](const Config&) { photomode::InstallPhotoModeWorld(); } },
     { InitPhase::OverlaysAndUi,     [](const Config&) { photomode::InstallPhotoModeUi(); } },
     { InitPhase::OverlaysAndUi,     [](const Config&) { photomode::InstallPhotoMode(); } },
     { InitPhase::OverlaysAndUi,     [](const Config&) { photomode::InstallPhotoModeCapture(); } },
-    // Phase 7: Thread-spawning subsystems (Discord IPC worker and WinRT/WGI MTA threads) run last
+    // Phase 7: Thread-spawning subsystems (hang watchdog, Discord IPC, WinRT/WGI) run last
     // so hook installation completes before extra background threads start.
+    { InitPhase::BackgroundWorkers, [](const Config&) { diag::StartHangDebuggerWatchdog(); } },
     { InitPhase::BackgroundWorkers, [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, nullptr); } },
     { InitPhase::BackgroundWorkers, [](const Config& cfg) { input::InstallImpulseTriggerFix(cfg.enableImpulseTriggers); } },
 };

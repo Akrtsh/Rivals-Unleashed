@@ -13,6 +13,7 @@ namespace {
 constexpr size_t kMaxFaultSites = 256u;
 std::atomic<FaultSite*> g_faultSites[kMaxFaultSites]{};
 std::atomic<size_t>     g_faultSiteCount{0};
+std::atomic<uint32_t>   g_droppedFaultSites{0};
 
 void RegisterFaultSite(FaultSite* site) noexcept {
     if (site == nullptr) {
@@ -25,6 +26,8 @@ void RegisterFaultSite(FaultSite* site) noexcept {
     const size_t idx = g_faultSiteCount.fetch_add(1u, std::memory_order_acq_rel);
     if (idx < kMaxFaultSites) {
         g_faultSites[idx].store(site, std::memory_order_release);
+    } else {
+        g_droppedFaultSites.fetch_add(1u, std::memory_order_relaxed);
     }
 }
 
@@ -68,6 +71,13 @@ void DumpFaultSummary() noexcept {
                 count,
                 site->lastCode.load(std::memory_order_acquire));
         }
+    }
+    const uint32_t dropped = g_droppedFaultSites.load(std::memory_order_acquire);
+    if (dropped > 0u) {
+        ru::log::Warn(
+            "SEH summary: %u additional fault site(s) exceeded capacity (%zu).",
+            dropped,
+            kMaxFaultSites);
     }
 }
 

@@ -600,10 +600,13 @@ bool ApplyVerifiedVarPatch(const HavokVarPatch& patch) {
 }
 
 
+std::atomic<bool> g_installed{false};
+
 } // namespace
 
 void InstallHavokPhysicsFix() {
-    if (!mem::IsMainExecutableRivalsX64()) {
+    if (!mem::IsMainExecutableRivalsX64() ||
+        g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 

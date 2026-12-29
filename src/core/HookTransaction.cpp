@@ -103,30 +103,66 @@ bool DrainActiveCalls(StripedCallCounter& counter, int maxWaitMs) noexcept {
     return counter.IsZero();
 }
 
+bool VerifyPrologueOrChainedJmp(
+    uintptr_t addr,
+    const uint8_t* expected,
+    size_t len,
+    const char* label) noexcept {
+    if (expected == nullptr || len == 0u || !ru::mem::IsMemoryReadable(addr, len)) {
+        return false;
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(addr);
+    if (std::memcmp(bytes, expected, len) == 0) {
+        return true;
+    }
+    // Accept an existing x64 SafetyHook JMP stub (E9 rel32 or FF 25 [rip+disp32]) when
+    // another subsystem hooked the same target earlier.
+    if (bytes[0] == 0xE9u || (len >= 2u && bytes[0] == 0xFFu && bytes[1] == 0x25u)) {
+        return true;
+    }
+    ru::log::Warn(
+        "HookTransaction: %s @ 0x%llX prologue mismatch (and no chained JMP stub).",
+        label ? label : "<unnamed>",
+        static_cast<unsigned long long>(addr));
+    return false;
+}
+
 void HookTransaction::SetDrainCounter(std::atomic<uint32_t>* counter, int maxWaitMs) noexcept {
-    m_drainU32     = counter;
-    m_drainI32     = nullptr;
-    m_drainStriped = nullptr;
-    m_drainMs      = maxWaitMs;
+    m_drainCount = 0u;
+    AddDrainCounter(counter, maxWaitMs);
 }
 
 void HookTransaction::SetDrainCounter(std::atomic<int>* counter, int maxWaitMs) noexcept {
-    m_drainI32     = counter;
-    m_drainU32     = nullptr;
-    m_drainStriped = nullptr;
-    m_drainMs      = maxWaitMs;
+    m_drainCount = 0u;
+    AddDrainCounter(counter, maxWaitMs);
 }
 
 void HookTransaction::SetDrainCounter(StripedCallCounter* counter, int maxWaitMs) noexcept {
-    m_drainStriped = counter;
-    m_drainU32     = nullptr;
-    m_drainI32     = nullptr;
-    m_drainMs      = maxWaitMs;
+    m_drainCount = 0u;
+    AddDrainCounter(counter, maxWaitMs);
+}
+
+void HookTransaction::AddDrainCounter(std::atomic<uint32_t>* counter, int maxWaitMs) noexcept {
+    if (counter != nullptr && m_drainCount < kMaxDrainCounters) {
+        m_drains[m_drainCount++] = DrainSpec{DrainKind::U32, counter, maxWaitMs};
+    }
+}
+
+void HookTransaction::AddDrainCounter(std::atomic<int>* counter, int maxWaitMs) noexcept {
+    if (counter != nullptr && m_drainCount < kMaxDrainCounters) {
+        m_drains[m_drainCount++] = DrainSpec{DrainKind::I32, counter, maxWaitMs};
+    }
+}
+
+void HookTransaction::AddDrainCounter(StripedCallCounter* counter, int maxWaitMs) noexcept {
+    if (counter != nullptr && m_drainCount < kMaxDrainCounters) {
+        m_drains[m_drainCount++] = DrainSpec{DrainKind::Striped, counter, maxWaitMs};
+    }
 }
 
 namespace {
 
-bool CreateAndEnableInlineHook(
+bool CreateDisabledInlineHook(
     ru::NoDestruct<SafetyHookInline>& slot,
     uintptr_t target,
     void* detour,
@@ -144,6 +180,17 @@ bool CreateAndEnableInlineHook(
         return false;
     }
     slot = std::move(*res);
+    return true;
+}
+
+bool CreateAndEnableInlineHook(
+    ru::NoDestruct<SafetyHookInline>& slot,
+    uintptr_t target,
+    void* detour,
+    const char* label) noexcept {
+    if (!CreateDisabledInlineHook(slot, target, detour, label)) {
+        return false;
+    }
     if (const auto enableRes = slot->enable(); !enableRes) {
         slot->reset();
         ru::log::Error(
@@ -192,7 +239,7 @@ bool HookTransaction::AddInline(
             label ? label : "<unnamed>");
         return false;
     }
-    if (!CreateAndEnableInlineHook(slot, target, detour, label)) {
+    if (!CreateDisabledInlineHook(slot, target, detour, label)) {
         return false;
     }
     Entry& e = m_entries[m_count++];
@@ -201,6 +248,7 @@ bool HookTransaction::AddInline(
     e.target           = target;
     e.label            = label;
     e.revertOnRollback = true;
+    e.liveEnabled      = false;
     return true;
 }
 
@@ -241,6 +289,7 @@ bool HookTransaction::AddMid(
     e.target           = target;
     e.label            = label;
     e.revertOnRollback = true;
+    e.liveEnabled      = true;
     return true;
 }
 
@@ -367,8 +416,10 @@ bool HookTransaction::AddVtablePatchVerified(
     e.kind             = Kind::Vtable;
     e.target           = slotAddr;
     e.origPtr          = prev;
+    e.outOrigPtr       = (prev != nullptr && prev != newFunc) ? outOrig : nullptr;
     e.label            = label;
     e.revertOnRollback = (prev != nullptr && prev != newFunc);
+    e.liveEnabled      = e.revertOnRollback;
     return true;
 }
 
@@ -411,6 +462,26 @@ void HookTransaction::Commit() noexcept {
     if (m_committed) {
         return;
     }
+    // Enable all staged inline hooks together at commit time.
+    for (size_t i = 0; i < m_count; ++i) {
+        Entry& e = m_entries[i];
+        if (e.kind == Kind::Inline && !e.liveEnabled) {
+            auto* slot = static_cast<ru::NoDestruct<SafetyHookInline>*>(e.slotPtr);
+            if (slot == nullptr || !**slot) {
+                Rollback();
+                return;
+            }
+            if (const auto enableRes = (*slot)->enable(); !enableRes) {
+                ru::log::Error(
+                    "HookTransaction: SafetyHookInline enable failed on Commit for %s @ 0x%llX; rolling back.",
+                    e.label ? e.label : "<unnamed>",
+                    static_cast<unsigned long long>(e.target));
+                Rollback();
+                return;
+            }
+            e.liveEnabled = true;
+        }
+    }
     m_committed = true;
     for (size_t i = 0; i < m_count; ++i) {
         const Entry& e = m_entries[i];
@@ -431,7 +502,7 @@ void HookTransaction::Commit() noexcept {
 }
 
 void HookTransaction::Rollback() noexcept {
-    bool anyHookReset = false;
+    bool anyLiveHookDisabled = false;
     for (size_t idx = m_count; idx > 0; --idx) {
         const Entry& e = m_entries[idx - 1u];
         if (!e.revertOnRollback) {
@@ -440,9 +511,9 @@ void HookTransaction::Rollback() noexcept {
         switch (e.kind) {
             case Kind::Inline: {
                 auto* slot = static_cast<ru::NoDestruct<SafetyHookInline>*>(e.slotPtr);
-                if (slot != nullptr && **slot) {
+                if (slot != nullptr && **slot && e.liveEnabled) {
                     (*slot)->disable();
-                    anyHookReset = true;
+                    anyLiveHookDisabled = true;
                 }
                 break;
             }
@@ -450,14 +521,17 @@ void HookTransaction::Rollback() noexcept {
                 auto* slot = static_cast<ru::NoDestruct<SafetyHookMid>*>(e.slotPtr);
                 if (slot != nullptr && **slot) {
                     (*slot)->disable();
-                    anyHookReset = true;
+                    anyLiveHookDisabled = true;
                 }
                 break;
             }
             case Kind::Vtable: {
                 if (e.target != 0 && e.origPtr != nullptr) {
                     (void)ru::mem::PatchVtableSlot(e.target, e.origPtr, nullptr);
-                    anyHookReset = true;
+                    if (e.outOrigPtr != nullptr) {
+                        *e.outOrigPtr = nullptr;
+                    }
+                    anyLiveHookDisabled = true;
                 }
                 break;
             }
@@ -471,24 +545,40 @@ void HookTransaction::Rollback() noexcept {
     }
 
     bool drained = true;
-    if (anyHookReset) {
-        if (m_drainU32 != nullptr) {
-            drained = DrainActiveCalls(*m_drainU32, m_drainMs);
-        } else if (m_drainI32 != nullptr) {
-            drained = DrainActiveCalls(*m_drainI32, m_drainMs);
-        } else if (m_drainStriped != nullptr) {
-            drained = DrainActiveCalls(*m_drainStriped, m_drainMs);
-        }
-        if (!drained) {
-            ru::log::Warn(
-                "HookTransaction: rollback drain timed out after %d ms; retaining disabled trampolines.",
-                m_drainMs);
+    if (anyLiveHookDisabled) {
+        if (m_drainCount == 0u) {
+            // No drain counter was bound for live hooks; retain disabled trampolines safely
+            // rather than freeing executable memory that another thread may still be inside.
+            drained = false;
+        } else {
+            for (size_t i = 0u; i < m_drainCount; ++i) {
+                const DrainSpec& d = m_drains[i];
+                bool ok = true;
+                if (d.kind == DrainKind::U32) {
+                    ok = DrainActiveCalls(*static_cast<std::atomic<uint32_t>*>(d.ptr), d.ms);
+                } else if (d.kind == DrainKind::I32) {
+                    ok = DrainActiveCalls(*static_cast<std::atomic<int>*>(d.ptr), d.ms);
+                } else {
+                    ok = DrainActiveCalls(*static_cast<StripedCallCounter*>(d.ptr), d.ms);
+                }
+                if (!ok) {
+                    drained = false;
+                }
+            }
+            if (!drained) {
+                ru::log::Warn("HookTransaction: rollback drain timed out; retaining disabled trampolines.");
+            }
         }
     }
 
     while (m_count > 0) {
         const Entry& e = m_entries[--m_count];
-        if (!e.revertOnRollback || !drained) {
+        if (!e.revertOnRollback) {
+            continue;
+        }
+        // Staged inline hooks that were never enabled can always be reset safely.
+        const bool safeToReset = drained || (e.kind == Kind::Inline && !e.liveEnabled);
+        if (!safeToReset) {
             continue;
         }
         if (e.kind == Kind::Inline) {

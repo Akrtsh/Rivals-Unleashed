@@ -784,6 +784,8 @@ void Config::SetIniPath(const std::filesystem::path& iniPath) {
 }
 
 void Config::Update(const Config& updated) {
+    static SRWLOCK g_configDispatchLock = SRWLOCK_INIT;
+    SrwExclusiveLock dispatchGuard(g_configDispatchLock);
     const Config sanitized = SanitizeConfig(updated);
     {
         SrwExclusiveLock lock(g_configLock);
@@ -862,6 +864,7 @@ void Config::FlushLoadDiagnostics() noexcept {
 }
 
 bool Config::Load(const std::filesystem::path& iniPath) {
+    SrwExclusiveLock saveGuard(g_saveLock);
     LoadContext loadCtx{};
 
     std::error_code ec;

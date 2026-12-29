@@ -1345,28 +1345,6 @@ void SetSkipIntroEnabled(bool enabled) {
     }
 }
 
-bool VerifyPrologueOrChainedJmp(
-    uintptr_t fnStart,
-    const uint8_t* expectedPrologue,
-    size_t prologueLen,
-    const char* label) noexcept {
-    if (ru::mem::VerifyBytesEqual(fnStart, expectedPrologue, prologueLen)) {
-        return true;
-    }
-    uint8_t head[2]{};
-    if (ru::mem::IsMemoryReadable(fnStart, 5u) && ru::mem::IsExecutableUnpacked()) {
-        std::memcpy(head, reinterpret_cast<const void*>(fnStart), sizeof(head));
-        const bool isNearJmp = (head[0] == 0xE9u);
-        const bool isAbsJmp  = (head[0] == 0xFFu && head[1] == 0x25u);
-        if (isNearJmp || isAbsJmp) {
-            log::Debug("IntroSkipFix: accepting chained JMP on %s @ 0x%llX.",
-                       label, static_cast<unsigned long long>(fnStart));
-            return true;
-        }
-    }
-    return false;
-}
-
 } // namespace
 
 void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
@@ -1453,11 +1431,11 @@ void InstallIntroSkipFix(bool skipIntro, bool /*skippableWithAnyKey*/) {
         !ru::mem::VerifyBytesEqual(kAddrPlayVideoOnMessage, kSigPlayVideoOnMessage, sizeof(kSigPlayVideoOnMessage)) ||
         !ru::mem::VerifyBytesEqual(kAddrPlayVideoDtor, kSigPlayVideoDtor, sizeof(kSigPlayVideoDtor)) ||
         !ru::mem::VerifyBytesEqual(kAddrPlayVideoPlay, kSigPlayVideoPlay, sizeof(kSigPlayVideoPlay)) ||
-        !ru::mem::VerifyBytesEqual(kAddrVideoSlotStopAndDone, kSigVideoSlotStopAndDone, sizeof(kSigVideoSlotStopAndDone)) ||
+        !ru::hooks::VerifyPrologueOrChainedJmp(kAddrVideoSlotStopAndDone, kSigVideoSlotStopAndDone, sizeof(kSigVideoSlotStopAndDone), "VideoSlot::stopAndFireDone") ||
         !ru::mem::VerifyBytesEqual(kAddrUISystemUpdate, kSigUISystemUpdate, sizeof(kSigUISystemUpdate)) ||
         !ru::mem::VerifyBytesEqual(kAddrRaceUISystemUpdate, kSigRaceUISystemUpdate, sizeof(kSigRaceUISystemUpdate)) ||
         !ru::mem::VerifyBytesEqual(kAddrEntityFireEvent, kSigEntityFireEvent, sizeof(kSigEntityFireEvent)) ||
-        !VerifyPrologueOrChainedJmp(kAddrInputCacheGetLevel, kSigInputCacheGetLevel, sizeof(kSigInputCacheGetLevel), "InputCache::getLevel")) {
+        !ru::hooks::VerifyPrologueOrChainedJmp(kAddrInputCacheGetLevel, kSigInputCacheGetLevel, sizeof(kSigInputCacheGetLevel), "InputCache::getLevel")) {
         g_hooksInstalled.store(false, std::memory_order_release);
         log::Warn("IntroSkipFix: Function prologue byte signature mismatch; aborting hooks.");
         return;

@@ -1288,6 +1288,10 @@ void FlushOrDiscardDeferredFgFallback(
     d3dCtx->OMSetRenderTargets(1u, &nullRtv, nullptr);
     ExecuteDeferredFgOnOrigTargetSeh(fg.dispatchList, dx11RenderCtx);
     saved.Restore(d3dCtx);
+    // Invalidate Frostbite's CPU-side cached PS/CS shadow pointers after restoring raw D3D11 state.
+    const auto ctxAddr = reinterpret_cast<uintptr_t>(dx11RenderCtx);
+    (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(ctxAddr + ru::frostbite::render::kOffDx11CtxCachedPS, 0ULL);
+    (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(ctxAddr + ru::frostbite::render::kOffDx11CtxCachedCS, 0ULL);
 }
 
 struct PreFinalPostHdrInputs {
@@ -1631,6 +1635,10 @@ void ReplayDeferredFgTransparentOnHdr(
         fg.origRts98);
 
     saved.Restore(fpIn.d3dCtx);
+    // Invalidate Frostbite's CPU-side cached PS/CS shadow pointers after restoring raw D3D11 state.
+    const auto ctxAddr = reinterpret_cast<uintptr_t>(dx11RenderCtx);
+    (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(ctxAddr + ru::frostbite::render::kOffDx11CtxCachedPS, 0ULL);
+    (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(ctxAddr + ru::frostbite::render::kOffDx11CtxCachedCS, 0ULL);
 }
 
 void RunFinalPostWithDisplayLdrProxies(

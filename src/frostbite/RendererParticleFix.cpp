@@ -340,9 +340,13 @@ constexpr uint8_t   kSigSmGroupMeshDeref[13]      = {
 constexpr uintptr_t kAddrDecalFlushBegin          = 0x1405B2C10ULL;
 constexpr uintptr_t kAddrDecalFlushEnd            = 0x1405B2D41ULL;
 constexpr uintptr_t kAddrDecalLockExcl            = 0x140131200ULL;
+constexpr uintptr_t kAddrDecalLockExclEnd         = 0x140131222ULL;
 constexpr uintptr_t kAddrDecalUnlockExcl          = 0x140131460ULL;
+constexpr uintptr_t kAddrDecalUnlockExclEnd       = 0x140131482ULL;
 constexpr uintptr_t kAddrDecalBucketDtor          = 0x14059A870ULL;
+constexpr uintptr_t kAddrDecalBucketDtorEnd       = 0x14059A97FULL;
 constexpr uintptr_t kAddrDecalArenaFree           = 0x140146AD0ULL;
+std::atomic<bool> g_installed{false};
 constexpr uint8_t   kSigDecalFlushProlog[16]      = {
     0x41, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7,
     0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
@@ -1124,7 +1128,8 @@ void InstallVfxPacingFixes() {
 } // namespace
 
 void InstallRendererParticleFix() {
-    if (!mem::IsMainExecutableRivalsX64()) {
+    if (!mem::IsMainExecutableRivalsX64() ||
+        g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
@@ -1155,82 +1160,84 @@ void InstallRendererParticleFix() {
     // 3 & 4. LightEffectEntity & Destruction QPC budget scaling
     InstallVfxPacingFixes();
 
-    // 2. PtTurbulance per-thread PerlinNoiseParams isolation (eliminates MT race on 0x1419F93F8..0x1419F9404)
-    const DWORD tlsIdx = TlsAlloc();
-    if (tlsIdx == TLS_OUT_OF_INDEXES) {
-        log::Warn("RendererParticleFix: TlsAlloc failed; PtTurbulance MT race fix skipped.");
-        return;
-    }
-    g_turbTlsIndex.store(tlsIdx, std::memory_order_release);
-
-    const bool pdataOk =
-        hooks::VerifyFunctionPdataContaining(kAddrRibbonPtTurbSite, kAddrRibbonSimBegin, kAddrRibbonSimEnd, "PtTurbulance(Ribbon)", true) &&
-        hooks::VerifyFunctionPdataContaining(kAddrQuadPtTurbSite, kAddrQuadSimBegin, kAddrQuadSimEnd, "PtTurbulance(QuadPoint)", true) &&
-        hooks::VerifyFunctionPdataContaining(kAddrMeshPtTurbSite, kAddrMeshSimBegin, kAddrMeshSimEnd, "PtTurbulance(Mesh)", true);
-
-    if (!pdataOk) {
-        g_turbTlsIndex.store(TLS_OUT_OF_INDEXES, std::memory_order_release);
-        TlsFree(tlsIdx);
-        log::Warn("RendererParticleFix: PtTurbulance .pdata verification failed; MT race fix skipped.");
-        return;
-    }
-
-    bool turbOk = false;
-    {
-        // Install the 3 PtTurbulance mid-hooks (tracked by g_activeTurbSetupCalls) BEFORE
-        // PerlinNoise3D::sample so any rollback only unwinds hooks covered by txTurb's drain counter.
-        ru::hooks::HookTransaction txTurb;
-        txTurb.SetDrainCounter(&g_activeTurbSetupCalls, 200);
-        turbOk =
-            txTurb.AddMidVerified(
-                g_ribbonPtTurbHook,
-                kAddrRibbonPtTurbSite,
-                kSigRibbonPtTurb,
-                sizeof(kSigRibbonPtTurb),
-                &OnRibbonPtTurbulanceMid,
-                "EmitterInstance::simulate(Ribbon PtTurbulance)") &&
-            txTurb.AddMidVerified(
-                g_quadPtTurbHook,
-                kAddrQuadPtTurbSite,
-                kSigQuadPtTurb,
-                sizeof(kSigQuadPtTurb),
-                &OnQuadPtTurbulanceMid,
-                "EmitterInstance::simulate(QuadPoint PtTurbulance)") &&
-            txTurb.AddMidVerified(
-                g_meshPtTurbHook,
-                kAddrMeshPtTurbSite,
-                kSigMeshPtTurb,
-                sizeof(kSigMeshPtTurb),
-                &OnMeshPtTurbulanceMid,
-                "EmitterInstance::simulate(Mesh PtTurbulance)") &&
-            txTurb.AddInlineVerified(
-                g_perlinSampleHook,
-                kAddrPerlinNoiseSample,
-                kAddrPerlinNoiseSampleEnd,
-                kSigPerlinNoiseSample,
-                sizeof(kSigPerlinNoiseSample),
-                reinterpret_cast<void*>(&hkPerlinNoiseSample),
-                "PerlinNoise3D::sample",
-                true);
-
-        if (turbOk) {
-            txTurb.Commit();
+    // 2. PtTurbulance per-thread PerlinNoiseParams isolation (eliminates MT race on 0x1419F93F8..0x1419F9404).
+    // Scoped in an isolated lambda so a failure here never skips the unrelated fixes below.
+    [&]() {
+        const DWORD tlsIdx = TlsAlloc();
+        if (tlsIdx == TLS_OUT_OF_INDEXES) {
+            log::Warn("RendererParticleFix: TlsAlloc failed; PtTurbulance MT race fix skipped.");
+            return;
         }
-    }
+        g_turbTlsIndex.store(tlsIdx, std::memory_order_release);
 
-    if (turbOk) {
-        log::Debug("RendererParticleFix: installed PtTurbulance per-thread noise isolation (Ribbon/QuadPoint/Mesh + PerlinNoise3D::sample).");
-    } else {
-        const bool setupDrained  = hooks::DrainActiveCalls(g_activeTurbSetupCalls, 250);
-        const bool perlinDrained = hooks::DrainActiveCalls(g_perlinSampleStripes, 250);
-        if (setupDrained && perlinDrained) {
-            const DWORD idxToFree = g_turbTlsIndex.exchange(TLS_OUT_OF_INDEXES, std::memory_order_acq_rel);
-            if (idxToFree != TLS_OUT_OF_INDEXES) {
-                TlsFree(idxToFree);
+        const bool pdataOk =
+            hooks::VerifyFunctionPdataContaining(kAddrRibbonPtTurbSite, kAddrRibbonSimBegin, kAddrRibbonSimEnd, "PtTurbulance(Ribbon)", true) &&
+            hooks::VerifyFunctionPdataContaining(kAddrQuadPtTurbSite, kAddrQuadSimBegin, kAddrQuadSimEnd, "PtTurbulance(QuadPoint)", true) &&
+            hooks::VerifyFunctionPdataContaining(kAddrMeshPtTurbSite, kAddrMeshSimBegin, kAddrMeshSimEnd, "PtTurbulance(Mesh)", true);
+
+        if (!pdataOk) {
+            g_turbTlsIndex.store(TLS_OUT_OF_INDEXES, std::memory_order_release);
+            TlsFree(tlsIdx);
+            log::Warn("RendererParticleFix: PtTurbulance .pdata verification failed; MT race fix skipped.");
+            return;
+        }
+
+        bool turbOk = false;
+        {
+            ru::hooks::HookTransaction txTurb;
+            txTurb.AddDrainCounter(&g_activeTurbSetupCalls, 200);
+            txTurb.AddDrainCounter(&g_perlinSampleStripes, 200);
+            turbOk =
+                txTurb.AddMidVerified(
+                    g_ribbonPtTurbHook,
+                    kAddrRibbonPtTurbSite,
+                    kSigRibbonPtTurb,
+                    sizeof(kSigRibbonPtTurb),
+                    &OnRibbonPtTurbulanceMid,
+                    "EmitterInstance::simulate(Ribbon PtTurbulance)") &&
+                txTurb.AddMidVerified(
+                    g_quadPtTurbHook,
+                    kAddrQuadPtTurbSite,
+                    kSigQuadPtTurb,
+                    sizeof(kSigQuadPtTurb),
+                    &OnQuadPtTurbulanceMid,
+                    "EmitterInstance::simulate(QuadPoint PtTurbulance)") &&
+                txTurb.AddMidVerified(
+                    g_meshPtTurbHook,
+                    kAddrMeshPtTurbSite,
+                    kSigMeshPtTurb,
+                    sizeof(kSigMeshPtTurb),
+                    &OnMeshPtTurbulanceMid,
+                    "EmitterInstance::simulate(Mesh PtTurbulance)") &&
+                txTurb.AddInlineVerified(
+                    g_perlinSampleHook,
+                    kAddrPerlinNoiseSample,
+                    kAddrPerlinNoiseSampleEnd,
+                    kSigPerlinNoiseSample,
+                    sizeof(kSigPerlinNoiseSample),
+                    reinterpret_cast<void*>(&hkPerlinNoiseSample),
+                    "PerlinNoise3D::sample",
+                    true);
+
+            if (turbOk) {
+                txTurb.Commit();
             }
         }
-        log::Warn("RendererParticleFix: PtTurbulance hook transaction rolled back.");
-    }
+
+        if (turbOk) {
+            log::Debug("RendererParticleFix: installed PtTurbulance per-thread noise isolation (Ribbon/QuadPoint/Mesh + PerlinNoise3D::sample).");
+        } else {
+            const bool setupDrained  = hooks::DrainActiveCalls(g_activeTurbSetupCalls, 250);
+            const bool perlinDrained = hooks::DrainActiveCalls(g_perlinSampleStripes, 250);
+            if (setupDrained && perlinDrained) {
+                const DWORD idxToFree = g_turbTlsIndex.exchange(TLS_OUT_OF_INDEXES, std::memory_order_acq_rel);
+                if (idxToFree != TLS_OUT_OF_INDEXES) {
+                    TlsFree(idxToFree);
+                }
+            }
+            log::Warn("RendererParticleFix: PtTurbulance hook transaction rolled back.");
+        }
+    }();
 
     // Guard NULL / expired weak-pointer dereferences on light/flare unspawn and StaticModelGroup teardown.
     auto installMidGuard = [](
@@ -1313,7 +1320,13 @@ void InstallRendererParticleFix() {
 
     // Replace O(N^2) DecalManager::flushDeferredDestroys erase loop with O(N + D log D) compaction.
     bool decalFlushOk = false;
-    if (hooks::VerifyFunctionPdataAndPrologue(
+    const bool decalHelpersOk =
+        hooks::VerifyFunctionPdata(kAddrDecalLockExcl, kAddrDecalLockExclEnd, "SrwLockExclusiveGuard::ctor", true) &&
+        hooks::VerifyFunctionPdata(kAddrDecalUnlockExcl, kAddrDecalUnlockExclEnd, "SrwLockExclusiveGuard::dtor", true) &&
+        hooks::VerifyFunctionPdata(kAddrDecalBucketDtor, kAddrDecalBucketDtorEnd, "DecalBucket::dtor", true) &&
+        mem::IsMemoryReadable(kAddrDecalArenaFree, 16u);
+    if (decalHelpersOk &&
+        hooks::VerifyFunctionPdataAndPrologue(
             kAddrDecalFlushBegin, kAddrDecalFlushEnd, kSigDecalFlushProlog, sizeof(kSigDecalFlushProlog),
             "DecalManager::flushDeferredDestroys")) {
         hooks::HookTransaction decalTx;

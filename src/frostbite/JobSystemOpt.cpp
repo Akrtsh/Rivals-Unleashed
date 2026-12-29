@@ -137,7 +137,7 @@ ru::NoDestruct<SafetyHookInline> g_waitForJobImplHook{};
 ru::NoDestruct<SafetyHookInline> g_eaMutexLockHook{};
 ru::NoDestruct<SafetyHookInline> g_priorityQueuePushHook{};
 ru::NoDestruct<SafetyHookInline> g_priorityQueueWakeHook{};
-std::atomic<uint32_t>            g_activeCalls{0u};
+ru::hooks::StripedCallCounter    g_activeCalls{};
 std::atomic<bool>                g_installed{false};
 std::atomic<uint32_t>            g_configuredWorkerCount{5u};
 std::atomic<uint32_t>            g_hwCpuCount{6u};
@@ -191,7 +191,7 @@ std::atomic<uint64_t>            g_selectiveWakeEpoch{0ULL}; // even = idle, odd
 std::atomic<uint32_t>            g_missedNeededMask{0u};     // bits 0..5 worker masks, bit 7 (0x80) = wake-all
 
 int32_t __fastcall Hooked_PriorityJobQueuePush(void* queueSelf, void* jobInstance) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeCalls);
     uint8_t jobMask = 0u;
     if (jobInstance != nullptr) {
         (void)ru::seh::SafeReadU8(reinterpret_cast<uintptr_t>(jobInstance) + 0x83ULL, jobMask);
@@ -218,7 +218,7 @@ int32_t __fastcall Hooked_PriorityJobQueuePush(void* queueSelf, void* jobInstanc
 }
 
 uint8_t __fastcall Hooked_PriorityJobQueueWakeWaiters(void* queueSelf) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeCalls);
     if (queueSelf == nullptr) {
         return 0u;
     }
@@ -376,7 +376,7 @@ uint8_t __fastcall Hooked_PriorityJobQueueWakeWaiters(void* queueSelf) noexcept 
 }
 
 int32_t __fastcall Hooked_EaMutexLock(void* mutex, const uint64_t* pTimeout) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeCalls);
     if (mutex == nullptr ||
         pTimeout == nullptr ||
         *pTimeout == UINT64_MAX ||
@@ -411,7 +411,7 @@ int32_t __fastcall Hooked_EaMutexLock(void* mutex, const uint64_t* pTimeout) noe
 }
 
 void __fastcall Hooked_WaitForJobImpl(void* jobHandle) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeCalls);
     using AcquireCtxFn = void*(__fastcall*)(void*);
     using IsDoneFn     = bool(__fastcall*)(void*);
     using TryRunOneFn  = bool(__fastcall*)(void*, uint32_t);
@@ -442,7 +442,7 @@ void __fastcall Hooked_WaitForJobImpl(void* jobHandle) noexcept {
 }
 
 void OnJobManagerAddWorkerMid(SafetyHookContext& ctx) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeCalls);
     const uintptr_t origRsp = ctx.rsp + ru::hooks::kSafetyHookMidRspShift;
     const uint32_t workerIdx = static_cast<uint32_t>(ctx.rbx & 0xFFFFFFFFULL);
     const uint32_t totalSlots = static_cast<uint32_t>(ctx.rsi & 0xFFFFFFFFULL);

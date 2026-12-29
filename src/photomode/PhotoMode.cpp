@@ -2715,13 +2715,13 @@ void InstallPhotoMode() noexcept {
         return;
     }
 
-    // 1. Verify InputCache::getLevel (0x14028AB50) .pdata bounds + 16-byte unpacked prologue
+    // 1. Verify InputCache::getLevel (0x14028AB50) .pdata bounds + unpacked prologue (or chained JMP)
     if (!ru::hooks::VerifyFunctionPdata(kAddrInputCacheGetLevel, kAddrInputCacheGetLevelEnd, "InputCache::getLevel", true) ||
-        !ru::mem::IsMemoryReadable(kAddrInputCacheGetLevel, sizeof(kSigInputCacheGetLevel)) ||
-        std::memcmp(
-            reinterpret_cast<const void*>(kAddrInputCacheGetLevel),
+        !ru::hooks::VerifyPrologueOrChainedJmp(
+            kAddrInputCacheGetLevel,
             kSigInputCacheGetLevel,
-            sizeof(kSigInputCacheGetLevel)) != 0) {
+            sizeof(kSigInputCacheGetLevel),
+            "InputCache::getLevel")) {
         g_installed.store(false, std::memory_order_release);
         ru::log::Warn("PhotoMode: InputCache::getLevel (0x14028AB50) .pdata/prologue mismatch; aborting install.");
         return;

@@ -58,11 +58,14 @@ public:
         for (size_t i = 0u; i < Capacity; ++i) {
             SlotT& s = m_slots[(start + i) & kMask];
             DWORD expected = 0u;
+            // Increment m_activeCount before claiming s.tid so concurrent Find() never skips
+            // scanning while a newly claimed slot is visible.
+            m_activeCount.fetch_add(1u, std::memory_order_acq_rel);
             if (s.tid.compare_exchange_strong(
                     expected, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                m_activeCount.fetch_add(1u, std::memory_order_release);
                 return &s;
             }
+            m_activeCount.fetch_sub(1u, std::memory_order_release);
             if (expected == tid) {
                 return &s;
             }
@@ -92,13 +95,18 @@ public:
         return nullptr;
     }
 
-    void Release(SlotT* slot) noexcept {
-        if (slot != nullptr) {
-            const DWORD prev = slot->tid.exchange(0u, std::memory_order_acq_rel);
-            if (prev != 0u) {
+    void Release(SlotT* slot, DWORD expectedTid) noexcept {
+        if (slot != nullptr && expectedTid != 0u) {
+            DWORD cur = expectedTid;
+            if (slot->tid.compare_exchange_strong(
+                    cur, 0u, std::memory_order_acq_rel, std::memory_order_acquire)) {
                 m_activeCount.fetch_sub(1u, std::memory_order_release);
             }
         }
+    }
+
+    void Release(SlotT* slot) noexcept {
+        Release(slot, GetCurrentThreadId());
     }
 
     SlotT* Data() noexcept { return m_slots; }

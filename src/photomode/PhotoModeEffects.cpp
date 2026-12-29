@@ -324,7 +324,7 @@ std::atomic<bool> g_lutHooksReady{false};
 std::atomic<bool> g_effectsActive{false};
 std::atomic<bool>      g_globalSpriteDofLogged{false};
 std::atomic<uintptr_t> g_lastAppliedSpriteDofGpps{0};
-std::atomic<int>       g_activeHookCalls{0};
+std::atomic<uint32_t>  g_activeHookCalls{0u};
 
 // Atomic fast-path fields read by render-thread hooks:
 std::atomic<int>   g_activeLutIndex{0};
@@ -345,7 +345,6 @@ float                   g_lastFocusDist = -1.0f;
 bool                    g_lastAfLocked = false;
 bool                    g_lastCapBusy = false;
 
-using ActiveHookCallGuard = ru::hooks::ScopedActiveCall<int>;
 ru::seh::FaultSite g_postProcessFault{"PhotoModeEffects::PostProcess"};
 
 // ============================================================================
@@ -967,7 +966,7 @@ void __fastcall Hooked_ColorGradingUpdater_Update(
     void* lutVecPtr,
     const void* colorTransformMat4,
     void* gpps) {
-    ActiveHookCallGuard guard(g_activeHookCalls);
+    ru::hooks::ScopedActiveCall<uint32_t> guard(g_activeHookCalls);
 
     uint32_t hashBefore = 0u;
     uint32_t idxBefore  = 0u;
@@ -1046,7 +1045,7 @@ bool WriteMappedLutSeh(uintptr_t outMappedAddr, const uint8_t* pixels) noexcept 
 }
 
 void OnCguColorCubeBlendLockMid(SafetyHookContext& ctx) noexcept {
-    ActiveHookCallGuard guard(g_activeHookCalls);
+    ru::hooks::ScopedActiveCall<uint32_t> guard(g_activeHookCalls);
 
     void* const tex = reinterpret_cast<void*>(static_cast<uintptr_t>(ctx.rbx));
     if (const uint8_t* pixels = LookupShippedLutPixels(tex); pixels != nullptr) {
@@ -1058,7 +1057,7 @@ void OnCguColorCubeBlendLockMid(SafetyHookContext& ctx) noexcept {
 }
 
 void OnCguWaitAndUnlockMid(SafetyHookContext& ctx) noexcept {
-    ActiveHookCallGuard guard(g_activeHookCalls);
+    ru::hooks::ScopedActiveCall<uint32_t> guard(g_activeHookCalls);
 
     uintptr_t texAddr = 0ULL;
     const uintptr_t nodeAddr = static_cast<uintptr_t>(ctx.rbx);
@@ -1070,7 +1069,7 @@ void OnCguWaitAndUnlockMid(SafetyHookContext& ctx) noexcept {
 }
 
 void OnVemUpdatePost(void* vem, const void* /*renderViewState*/) {
-    ActiveHookCallGuard guard(g_activeHookCalls);
+    ru::hooks::ScopedActiveCall<uint32_t> guard(g_activeHookCalls);
 
     // Apply Photo Mode World live GPU Car Wetness (ShaderParams) via single shared VEM hook.
     if (vem != nullptr) {
@@ -1203,6 +1202,7 @@ const char* GetTonemapMethodLabel(int tonemapMethod) noexcept {
 }
 
 void OnColorGradingLutCapMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> guard(g_activeHookCalls);
     // ColorGradingState::update_chunk2 copies r10d LUT entries into fixed 8-slot stack arrays.
     if (static_cast<uint32_t>(ctx.r10) > 8u) {
         ctx.r10 = 8u;
@@ -1210,6 +1210,7 @@ void OnColorGradingLutCapMid(SafetyHookContext& ctx) {
 }
 
 void OnColorGradingLutCopyCapMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> guard(g_activeHookCalls);
     // ColorGradingState::update_chunk3 reloads the unclamped LUT vector size from r14
     // and calls memcpy(NULL, r14, rsi) when ebx >= 9. Clamp ebx/rsi to the 8-slot inline buffer.
     if (static_cast<uint32_t>(ctx.rbx) > 8u) {

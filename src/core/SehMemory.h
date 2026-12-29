@@ -92,7 +92,7 @@ template <typename T>
 void WriteFieldSafe(uintptr_t fieldAddr, const T& value) noexcept {
     static_assert(std::is_trivially_copyable_v<T>, "WriteFieldSafe requires trivially copyable types");
     constexpr unsigned long kExceptionAccessViolation = 0xC0000005UL;
-    if (!IsPlausibleUserPtr(fieldAddr) || fieldAddr > (0x00007FFFFFFEFFFFULL - sizeof(T))) {
+    if (!IsPlausibleUserRange(fieldAddr, sizeof(T))) {
         return;
     }
     bool wroteDirect = false;

@@ -38,14 +38,22 @@ ru::seh::FaultSite g_memFault{"BlueprintPatcher::MemoryAccess"};
 // NOTE: Never install heuristic mid-hooks across [0x140230000..0x140247000]; functions like
 // 0x1402448A0 (EntityBus::release) write destructor vtables and run millions of times during
 // level streaming/unloading.
-constexpr uintptr_t kAddrFullEntityBusCtor                 = 0x1402335A0ULL; // .pdata 0x1402335A0..0x1402339BB
-constexpr uintptr_t kAddrEntityBusCreate                   = 0x140238630ULL; // .pdata 0x140238630..0x1402387A3
-constexpr uintptr_t kAddrFullEntityBusCreateHelper         = 0x140239220ULL; // .pdata 0x140239220..0x1402392C3
-constexpr uintptr_t kAddrBaseRefObjectCreate               = 0x1402B9900ULL; // .pdata 0x1402B9900..0x1402B992B
-constexpr uintptr_t kAddrLogicRefObjectCreate              = 0x1402B99E0ULL; // prolog=0x04
-constexpr uintptr_t kAddrWorldPartRefObjectCreate          = 0x1402B9AF0ULL; // prolog=0x06
-constexpr uintptr_t kAddrStreamedLogicRefObjectCreate      = 0x14040ACA0ULL; // .pdata 0x14040ACA0..0x14040ACCE
-constexpr uintptr_t kAddrStreamedWorldPartRefObjectCreate  = 0x14040AE30ULL; // .pdata 0x14040AE30..0x14040AE60
+constexpr uintptr_t kAddrFullEntityBusCtor                 = 0x1402335A0ULL;
+constexpr uintptr_t kAddrFullEntityBusCtorEnd              = 0x1402339BBULL;
+constexpr uintptr_t kAddrEntityBusCreate                   = 0x140238630ULL;
+constexpr uintptr_t kAddrEntityBusCreateEnd                = 0x1402387A3ULL;
+constexpr uintptr_t kAddrFullEntityBusCreateHelper         = 0x140239220ULL;
+constexpr uintptr_t kAddrFullEntityBusCreateHelperEnd      = 0x1402392C3ULL;
+constexpr uintptr_t kAddrBaseRefObjectCreate               = 0x1402B9900ULL;
+constexpr uintptr_t kAddrBaseRefObjectCreateEnd            = 0x1402B992BULL;
+constexpr uintptr_t kAddrLogicRefObjectCreate              = 0x1402B99E0ULL;
+constexpr uintptr_t kAddrLogicRefObjectCreateEnd           = 0x1402B9A2AULL;
+constexpr uintptr_t kAddrWorldPartRefObjectCreate          = 0x1402B9AF0ULL;
+constexpr uintptr_t kAddrWorldPartRefObjectCreateEnd       = 0x1402B9B1DULL;
+constexpr uintptr_t kAddrStreamedLogicRefObjectCreate      = 0x14040ACA0ULL;
+constexpr uintptr_t kAddrStreamedLogicRefObjectCreateEnd   = 0x14040ACCEULL;
+constexpr uintptr_t kAddrStreamedWorldPartRefObjectCreate  = 0x14040AE30ULL;
+constexpr uintptr_t kAddrStreamedWorldPartRefObjectCreateEnd = 0x14040AE60ULL;
 
 constexpr uint8_t kExpectedFullEntityBusProlog[15] = {
     0x48, 0x89, 0x54, 0x24, 0x10,
@@ -231,7 +239,6 @@ ru::NoDestruct<SafetyHookMid> g_streamedLogicRefObjCreateHook{};
 ru::NoDestruct<SafetyHookMid> g_streamedWorldPartRefObjCreateHook{};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_hooksInstalled{false};
-std::atomic<uint32_t> g_activeBlueprintHookCalls{0u};
 SRWLOCK g_installHooksLock = SRWLOCK_INIT;
 
 constexpr size_t kMaxPreInstantiateCallbacks = 8;
@@ -1575,7 +1582,7 @@ void TryInspectEntityFactoryParams(uintptr_t paramsAddr) {
 }
 
 void OnEntityBusCreate(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
+    // Installed independently per hook site (no multi-hook rollback drain required).
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1587,7 +1594,7 @@ void OnEntityBusCreate(SafetyHookContext& ctx) {
 }
 
 void OnFullEntityBusCreateHelper(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
+    // Installed independently per hook site (no multi-hook rollback drain required).
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1600,7 +1607,7 @@ void OnFullEntityBusCreateHelper(SafetyHookContext& ctx) {
 }
 
 void OnFullEntityBusCtor(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
+    // Installed independently per hook site (no multi-hook rollback drain required).
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1623,7 +1630,7 @@ void OnFullEntityBusCtor(SafetyHookContext& ctx) {
 }
 
 void OnReferenceObjectCreate(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintHookCalls);
+    // Installed independently per hook site (no multi-hook rollback drain required).
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1637,6 +1644,7 @@ void OnReferenceObjectCreate(SafetyHookContext& ctx) {
 
 bool TryInstallMidHook(
     uintptr_t targetAddr,
+    uintptr_t expectedEnd,
     safetyhook::MidHookFn callback,
     ru::NoDestruct<SafetyHookMid>& outHook,
     const char* label,
@@ -1647,11 +1655,10 @@ bool TryInstallMidHook(
                   label, static_cast<unsigned long long>(targetAddr));
         return false;
     }
-    if (!ru::hooks::VerifyFunctionPdata(targetAddr, targetAddr, label, false)) {
+    if (!ru::hooks::VerifyFunctionPdata(targetAddr, expectedEnd, label, true)) {
         return false;
     }
     ru::hooks::HookTransaction tx;
-    tx.SetDrainCounter(&g_activeBlueprintHookCalls, 200);
     if (!tx.AddMidVerified(outHook, targetAddr, expectedProlog, expectedPrologLen, callback, label)) {
         return false;
     }
@@ -1676,6 +1683,7 @@ void EnsurePreEntityBusHooksInstalled() {
         // Primary pre-EntityBus / ReferenceObject hooks (rewire DataBusData::m_propertyConnections BEFORE FullEntityBus/SubEntityBus sorts/copies it):
         anyHookInstalled |= TryInstallMidHook(
             kAddrEntityBusCreate,
+            kAddrEntityBusCreateEnd,
             &OnEntityBusCreate,
             g_entityBusCreateHook,
             "EntityBus::create",
@@ -1683,6 +1691,7 @@ void EnsurePreEntityBusHooksInstalled() {
             sizeof(kExpectedEntityBusCreateProlog));
         anyHookInstalled |= TryInstallMidHook(
             kAddrFullEntityBusCreateHelper,
+            kAddrFullEntityBusCreateHelperEnd,
             &OnFullEntityBusCreateHelper,
             g_fullEntityBusHelperHook,
             "EntityBus::createFullEntityBusHelper",
@@ -1690,6 +1699,7 @@ void EnsurePreEntityBusHooksInstalled() {
             sizeof(kExpectedFullEntityBusHelperProlog));
         anyHookInstalled |= TryInstallMidHook(
             kAddrFullEntityBusCtor,
+            kAddrFullEntityBusCtorEnd,
             &OnFullEntityBusCtor,
             g_fullEntityBusCtorHook,
             "FullEntityBus::FullEntityBus",
@@ -1697,6 +1707,7 @@ void EnsurePreEntityBusHooksInstalled() {
             sizeof(kExpectedFullEntityBusProlog));
         anyHookInstalled |= TryInstallMidHook(
             kAddrBaseRefObjectCreate,
+            kAddrBaseRefObjectCreateEnd,
             &OnReferenceObjectCreate,
             g_baseRefObjCreateHook,
             "ReferenceObjectData::create",
@@ -1704,6 +1715,7 @@ void EnsurePreEntityBusHooksInstalled() {
             sizeof(kExpectedBaseRefObjCreateProlog));
         anyHookInstalled |= TryInstallMidHook(
             kAddrLogicRefObjectCreate,
+            kAddrLogicRefObjectCreateEnd,
             &OnReferenceObjectCreate,
             g_logicRefObjCreateHook,
             "LogicReferenceObjectData::create",
@@ -1711,6 +1723,7 @@ void EnsurePreEntityBusHooksInstalled() {
             sizeof(kExpectedLogicRefObjCreateProlog));
         anyHookInstalled |= TryInstallMidHook(
             kAddrWorldPartRefObjectCreate,
+            kAddrWorldPartRefObjectCreateEnd,
             &OnReferenceObjectCreate,
             g_worldPartRefObjCreateHook,
             "WorldPartReferenceObjectData::create",
@@ -1718,6 +1731,7 @@ void EnsurePreEntityBusHooksInstalled() {
             sizeof(kExpectedWorldPartRefObjCreateProlog));
         anyHookInstalled |= TryInstallMidHook(
             kAddrStreamedLogicRefObjectCreate,
+            kAddrStreamedLogicRefObjectCreateEnd,
             &OnReferenceObjectCreate,
             g_streamedLogicRefObjCreateHook,
             "LogicReferenceObjectData::createStreamed",
@@ -1725,6 +1739,7 @@ void EnsurePreEntityBusHooksInstalled() {
             sizeof(kExpectedStreamedRefObjCreateProlog));
         anyHookInstalled |= TryInstallMidHook(
             kAddrStreamedWorldPartRefObjectCreate,
+            kAddrStreamedWorldPartRefObjectCreateEnd,
             &OnReferenceObjectCreate,
             g_streamedWorldPartRefObjCreateHook,
             "WorldPartReferenceObjectData::createStreamed",

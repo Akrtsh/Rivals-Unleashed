@@ -39,6 +39,14 @@ bool VerifyPrologueBytes(
     size_t len,
     const char* label) noexcept;
 
+// Verifies `len` readable bytes at `addr` match `expected`, or accepts an already-installed
+// x64 SafetyHook JMP stub (E9 rel32 or FF 25 [rip+disp32]) when another subsystem hooks first.
+bool VerifyPrologueOrChainedJmp(
+    uintptr_t addr,
+    const uint8_t* expected,
+    size_t len,
+    const char* label) noexcept;
+
 // Verifies both .pdata bounds and unpacked prologue bytes before hooking.
 bool VerifyFunctionPdataAndPrologue(
     uintptr_t fnStart,
@@ -184,7 +192,8 @@ bool DrainActiveCalls(StripedCallCounter& counter, int maxWaitMs = 200) noexcept
 // Rolls back all applied mutations in reverse order if Commit() is not called before destruction.
 class HookTransaction {
 public:
-    static constexpr size_t kMaxEntries = 32u;
+    static constexpr size_t kMaxEntries       = 32u;
+    static constexpr size_t kMaxDrainCounters = 4u;
 
     HookTransaction() noexcept = default;
     ~HookTransaction() noexcept {
@@ -196,10 +205,14 @@ public:
     HookTransaction(const HookTransaction&) = delete;
     HookTransaction& operator=(const HookTransaction&) = delete;
 
-    // Optional active-call counter drained on Rollback() after resetting SafetyHooks.
+    // Optional active-call counters drained on Rollback() after disabling live hooks.
+    // SetDrainCounter replaces any previously bound counters; AddDrainCounter appends up to kMaxDrainCounters.
     void SetDrainCounter(std::atomic<uint32_t>* counter, int maxWaitMs = 200) noexcept;
     void SetDrainCounter(std::atomic<int>* counter, int maxWaitMs = 200) noexcept;
     void SetDrainCounter(StripedCallCounter* counter, int maxWaitMs = 200) noexcept;
+    void AddDrainCounter(std::atomic<uint32_t>* counter, int maxWaitMs = 200) noexcept;
+    void AddDrainCounter(std::atomic<int>* counter, int maxWaitMs = 200) noexcept;
+    void AddDrainCounter(StripedCallCounter* counter, int maxWaitMs = 200) noexcept;
 
     bool AddInline(
         ru::NoDestruct<SafetyHookInline>& slot,
@@ -282,19 +295,31 @@ private:
         void*       slotPtr = nullptr;
         uintptr_t   target = 0;
         void*       origPtr = nullptr;
+        void**      outOrigPtr = nullptr;
         const char* label = nullptr;
         uint8_t     origBytes[32]{};
         size_t      byteLen = 0;
         bool        revertOnRollback = true;
+        bool        liveEnabled = false;
     };
 
-    Entry                  m_entries[kMaxEntries]{};
-    size_t                 m_count = 0;
-    bool                   m_committed = false;
-    std::atomic<uint32_t>* m_drainU32 = nullptr;
-    std::atomic<int>*      m_drainI32 = nullptr;
-    StripedCallCounter*    m_drainStriped = nullptr;
-    int                    m_drainMs = 200;
+    enum class DrainKind : uint8_t {
+        U32    = 0,
+        I32    = 1,
+        Striped = 2,
+    };
+
+    struct DrainSpec {
+        DrainKind kind = DrainKind::U32;
+        void*     ptr  = nullptr;
+        int       ms   = 200;
+    };
+
+    Entry     m_entries[kMaxEntries]{};
+    size_t    m_count = 0;
+    bool      m_committed = false;
+    DrainSpec m_drains[kMaxDrainCounters]{};
+    size_t    m_drainCount = 0;
 };
 
 } // namespace ru::hooks

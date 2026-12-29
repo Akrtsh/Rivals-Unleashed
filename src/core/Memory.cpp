@@ -222,14 +222,7 @@ namespace {
 
 SRWLOCK g_patchLock = SRWLOCK_INIT;
 
-} // namespace
-
-bool PatchBytes(uintptr_t address, const void* data, size_t size) {
-    if (address == 0 || !data || size == 0) {
-        return false;
-    }
-
-    ru::SrwExclusiveLock lock(g_patchLock);
+bool PatchBytesLocked(uintptr_t address, const void* data, size_t size) noexcept {
     DWORD oldProtect = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(address), size, PAGE_EXECUTE_READWRITE, &oldProtect)) {
         log::Error(
@@ -248,6 +241,17 @@ bool PatchBytes(uintptr_t address, const void* data, size_t size) {
     return true;
 }
 
+} // namespace
+
+bool PatchBytes(uintptr_t address, const void* data, size_t size) {
+    if (address == 0 || !data || size == 0) {
+        return false;
+    }
+
+    ru::SrwExclusiveLock lock(g_patchLock);
+    return PatchBytesLocked(address, data, size);
+}
+
 bool PatchBytesVerified(
     uintptr_t address,
     const void* expected,
@@ -255,27 +259,44 @@ bool PatchBytesVerified(
     size_t size,
     const char* label) {
     const char* tag = label ? label : "unnamed";
-    if (!IsMemoryReadable(address, size)) {
+    if (address == 0 || size == 0 || !IsMemoryReadable(address, size)) {
         log::Error("Memory: PatchBytesVerified [%s]: memory at 0x%llX is not readable", tag, static_cast<unsigned long long>(address));
         return false;
     }
 
-    const auto* cur = reinterpret_cast<const uint8_t*>(address);
-    if (expected && std::memcmp(cur, expected, size) == 0) {
-        const bool ok = PatchBytes(address, replacement, size);
-        if (ok) {
-            log::Debug("Memory: patched [%s] at 0x%llX (%zu bytes)", tag, static_cast<unsigned long long>(address), size);
+    // Hold g_patchLock across read-verify and patch write to eliminate TOCTOU races.
+    bool matchedExpected = false;
+    bool alreadyApplied  = false;
+    bool patchedOk       = false;
+    uint8_t mismatchSnap[32]{};
+    const size_t snapLen = (size < sizeof(mismatchSnap)) ? size : sizeof(mismatchSnap);
+    {
+        ru::SrwExclusiveLock lock(g_patchLock);
+        const auto* cur = reinterpret_cast<const uint8_t*>(address);
+        if (expected && std::memcmp(cur, expected, size) == 0) {
+            matchedExpected = true;
+            patchedOk = PatchBytesLocked(address, replacement, size);
+        } else if (replacement && std::memcmp(cur, replacement, size) == 0) {
+            alreadyApplied = true;
+        } else {
+            std::memcpy(mismatchSnap, cur, snapLen);
         }
-        return ok;
     }
 
-    if (replacement && std::memcmp(cur, replacement, size) == 0) {
+    if (matchedExpected) {
+        if (patchedOk) {
+            log::Debug("Memory: patched [%s] at 0x%llX (%zu bytes)", tag, static_cast<unsigned long long>(address), size);
+        }
+        return patchedOk;
+    }
+
+    if (alreadyApplied) {
         log::Debug("Memory: PatchBytesVerified [%s] at 0x%llX already applied", tag, static_cast<unsigned long long>(address));
         return true;
     }
 
-    const std::string actualHex = FormatHex(cur, size);
-    const std::string expectedHex = expected ? FormatHex(static_cast<const uint8_t*>(expected), size) : "<any>";
+    const std::string actualHex = FormatHex(mismatchSnap, snapLen);
+    const std::string expectedHex = expected ? FormatHex(static_cast<const uint8_t*>(expected), snapLen) : "<any>";
     log::Warn(
         "Memory: PatchBytesVerified [%s] mismatch at 0x%llX: expected [%s], found [%s]",
         tag,
@@ -428,12 +449,19 @@ bool IsMainExecutableRivalsX64() {
         return false;
     }
 
+    if (!IsMemoryReadable(base, sizeof(IMAGE_DOS_HEADER))) {
+        return false;
+    }
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
         return false;
     }
 
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<uintptr_t>(dos->e_lfanew));
+    const uintptr_t ntAddr = base + static_cast<uintptr_t>(dos->e_lfanew);
+    if (!IsMemoryReadable(ntAddr, sizeof(IMAGE_NT_HEADERS64))) {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(ntAddr);
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) {
         return false;
     }

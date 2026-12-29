@@ -29,7 +29,7 @@ namespace ru::diag {
 namespace {
 
 constexpr uintptr_t kNfsExeBase            = 0x140000000ULL;
-constexpr uintptr_t kNfsExeEnd             = 0x1420DD000ULL;
+constexpr uintptr_t kNfsExeEnd             = 0x1420BD000ULL;
 constexpr size_t    kMaxUnwindFrames       = 24;
 constexpr size_t    kRawStackScanWords     = 1024;
 constexpr double    kStallSecondsThreshold = 4.0;
@@ -38,7 +38,9 @@ constexpr size_t    kHotThreadMaxRetries   = 3;
 constexpr DWORD     kHotThreadRetryDelayMs = 3;
 
 std::atomic<bool>     g_installed{false};
+std::atomic<bool>     g_watchdogStartedOnce{false};
 std::atomic<bool>     g_watchdogActive{false};
+std::atomic<bool>     g_modulesRefreshed{false};
 std::atomic<uint64_t> g_presentCount{0};
 std::atomic<int64_t>  g_lastPresentQpc{0};
 std::atomic<uintptr_t> g_gameHwnd{0};
@@ -56,7 +58,7 @@ struct CachedModuleRange {
     char      name[32]{};
 };
 
-constexpr size_t  kMaxCachedModules = 8;
+constexpr size_t  kMaxCachedModules = 10;
 CachedModuleRange g_cachedModules[kMaxCachedModules]{};
 size_t            g_cachedModuleCount = 0;
 uintptr_t         g_ntdllBase         = 0;
@@ -68,13 +70,14 @@ void CacheKnownModuleRanges() noexcept {
         const char*    shortName;
         bool           isNtdll;
     } kModules[] = {
-        {L"ntdll.dll",           "ntdll.dll",          true},
-        {L"KERNELBASE.dll",      "KERNELBASE.dll",     false},
-        {L"kernel32.dll",        "kernel32.dll",       false},
-        {L"d3d11.dll",           "d3d11.dll",          false},
-        {L"dxgi.dll",            "dxgi.dll",           false},
-        {L"dinput8.dll",         "dinput8.dll",        false},
-        {L"RivalsUnleashed.asi", "RivalsUnleashed.asi",false},
+        {L"ntdll.dll",           "ntdll.dll",           true},
+        {L"KERNELBASE.dll",      "KERNELBASE.dll",      false},
+        {L"kernel32.dll",        "kernel32.dll",        false},
+        {L"d3d11.dll",           "d3d11.dll",           false},
+        {L"dxgi.dll",            "dxgi.dll",            false},
+        {L"dinput8.dll",         "dinput8.dll",         false},
+        {L"RivalsUnleashed.asi", "RivalsUnleashed.asi", false},
+        {L"RivalsProfiler.asi",  "RivalsProfiler.asi",  false},
     };
     g_cachedModuleCount = 0;
     for (const auto& m : kModules) {
@@ -924,11 +927,25 @@ void InstallHangDebugger() {
     (void)ru::time::QpcFreq();
 
     const bool crashHooked = InstallUnhandledCrashFilterHook();
+    if (crashHooked) {
+        log::Info("HangDebugger: crash handler active.");
+    }
+}
 
-    if (Config::Get().hangWatchdog) {
-        bool watchdogStarted = false;
-        {
-            ru::SrwExclusiveLock lock(g_watchdogLock);
+void StartHangDebuggerWatchdog() {
+    if (g_watchdogStartedOnce.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!Config::Get().hangWatchdog) {
+        return;
+    }
+
+    CacheKnownModuleRanges();
+
+    bool watchdogStarted = false;
+    {
+        ru::SrwExclusiveLock lock(g_watchdogLock);
+        if (!g_watchdogShutdownStarted) {
             g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (g_stopEvent) {
                 g_watchdogThread = CreateThread(nullptr, 0, &HangWatchdogThreadProc, nullptr, 0, nullptr);
@@ -941,18 +958,18 @@ void InstallHangDebugger() {
                 }
             }
         }
-        if (watchdogStarted) {
-            ru::events::RegisterOnCleanExit(&ShutdownHangDebugger);
-        }
-        log::Info(
-            "HangDebugger: active (stall watchdog=4.0s, crash handler=%s).",
-            crashHooked ? "on" : "off");
-    } else if (crashHooked) {
-        log::Info("HangDebugger: crash handler active (stall watchdog disabled).");
+    }
+    if (watchdogStarted) {
+        ru::events::RegisterOnCleanExit(&ShutdownHangDebugger);
+        log::Info("HangDebugger: stall watchdog active (threshold=4.0s).");
     }
 }
 
 void NotifyPresentFrame(void* hwnd) noexcept {
+    // Refresh cached module ranges once after D3D11/DXGI are guaranteed loaded.
+    if (!g_modulesRefreshed.exchange(true, std::memory_order_acq_rel)) {
+        CacheKnownModuleRanges();
+    }
     if (!g_watchdogActive.load(std::memory_order_relaxed)) {
         return;
     }

@@ -20,6 +20,11 @@
 
 namespace ru::ui::detail {
 
+// Lock order invariant across SettingsMenu*.cpp:
+//   g_blueprintCs (recursive CRITICAL_SECTION in SettingsMenuBlueprints.cpp)
+//     -> g_uiLock (SRWLOCK in SettingsMenuMod.cpp)
+// Never acquire g_blueprintCs while holding g_uiLock.
+
 // ============================================================================
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Vtables & Field Hashes
 // ============================================================================
