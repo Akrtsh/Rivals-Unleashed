@@ -181,6 +181,7 @@ struct SettingsReflectionCache {
     size_t offWrDynamicEnvmapLightingEnable    = 0x278ULL;
     size_t offWrPlanarReflectionEnable         = 0x2B1ULL;
     size_t offWrPlanarReflectionBlur           = 0x2B2ULL;
+    size_t offWrHalfResLensFlaresEnable        = 0x13CULL;
     size_t offPostProcessAaMode                = 0; // +0x244 (PostProcessAAMode / Int32)
     size_t offRenderScaleResampleMode          = 0; // +0x24C (ScaleResampleMode / Int32)
     size_t offRenderScaleResampleEnable        = 0; // +0x2BC (Boolean)
@@ -252,6 +253,7 @@ int32_t g_lastLoggedAaTarget        = -1;
 int     g_lastLoggedShadowMode      = -1; // -1=none, 0=stock, 1=unleashed
 int     g_lastLoggedReflectionMode  = -1; // -1=none, 0=stock, 1=unleashed
 bool    g_loggedEnvmapShadowResFix  = false;
+bool    g_loggedFullResLensFlares   = false;
 int     g_lastLoggedAoMode          = -1; // -1=none, 0=stock, 1=hbaofull, 2=gtao
 int32_t  g_lastLoggedMeshPoolTier   = -1;
 uint32_t g_lastLoggedMeshPoolKiB    = 0u;
@@ -615,6 +617,7 @@ constexpr SettingsFieldSpec kSettingsFieldSpecs[] = {
     { &SettingsReflectionCache::offWrDynamicEnvmapLightingEnable,kClassInfoWorldRenderSettings,     "WorldRenderSettings",       "DynamicEnvmapLightingEnable",                nullptr,             SettingsFieldKind::Bool,        0x278ULL },
     { &SettingsReflectionCache::offWrPlanarReflectionEnable,   kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "PlanarReflectionEnable",                     nullptr,             SettingsFieldKind::Bool,        0x2B1ULL },
     { &SettingsReflectionCache::offWrPlanarReflectionBlur,     kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "PlanarReflectionBlur",                       nullptr,             SettingsFieldKind::Bool,        0x2B2ULL },
+    { &SettingsReflectionCache::offWrHalfResLensFlaresEnable,  kClassInfoWorldRenderSettingsBase,   "WorldRenderSettingsBase",   "HalfResLensFlaresEnable",                    nullptr,             SettingsFieldKind::Bool,        0x13CULL },
     { &SettingsReflectionCache::offPostProcessAaMode,          kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "PostProcessAntialiasingMode",                "PostProcessAAMode", SettingsFieldKind::EnumOrInt32, 0x244ULL },
     { &SettingsReflectionCache::offRenderScaleResampleMode,    kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "RenderScaleResampleMode",                    "ScaleResampleMode", SettingsFieldKind::EnumOrInt32, 0x24CULL },
     { &SettingsReflectionCache::offRenderScaleResampleEnable,  kClassInfoWorldRenderSettings,       "WorldRenderSettings",       "RenderScaleResampleEnable",                  nullptr,             SettingsFieldKind::Bool,        0x2BCULL },
@@ -1373,6 +1376,18 @@ void ApplySettingsToContainer(
                     log::Debug("EngineSettings: set WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
                 } else {
                     log::Debug("EngineSettings: re-applied WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
+                }
+            }
+        }
+        if (g_settingsMeta.offWrHalfResLensFlaresEnable != 0) {
+            // Route all lens flares and lens dirt through full-res worldFgTransparent so they render
+            // cleanly at full resolution and can be deferred past post-AA motion blur and DoF.
+            auto* halfResFlaresPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offWrHalfResLensFlaresEnable);
+            if (*halfResFlaresPtr != 0u) {
+                *halfResFlaresPtr = 0u;
+                if (!g_loggedFullResLensFlares) {
+                    g_loggedFullResLensFlares = true;
+                    log::Debug("EngineSettings: disabled WorldRenderSettingsBase.HalfResLensFlaresEnable (routing flares to full-res foreground pass).");
                 }
             }
         }
