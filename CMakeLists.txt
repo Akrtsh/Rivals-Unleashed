@@ -163,6 +163,7 @@ add_library(ru_frostbite STATIC
     src/frostbite/Lz4FastDecoder.cpp
     src/frostbite/Lz4FastDecoderAsm.asm
     src/frostbite/EnlightenFix.cpp
+    src/frostbite/EntityModelAndDecalFix.cpp
     src/frostbite/HavokPhysicsFix.cpp
     src/frostbite/JobSystemOpt.cpp
     src/frostbite/MainStateObserver.cpp
