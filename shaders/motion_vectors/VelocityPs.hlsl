@@ -9,7 +9,16 @@ struct PSIn {
     float2 clipZW  : TEXCOORD2;
 };
 
+#if OUTPUT_TAG
+struct PSOut {
+    float2 mv  : SV_Target0;
+    float  tag : SV_Target1;
+};
+
+PSOut PS_VelocityTagOut(PSIn input) {
+#else
 float2 PS_VelocityOut(PSIn input) : SV_Target0 {
+#endif
 #if DEPTH_SHELL
     float zUnb = (abs(input.clipZW.y) > 1e-6f) ? (input.clipZW.x / input.clipZW.y) : 2.0f;
     float dz   = abs(ddx(zUnb)) + abs(ddy(zUnb));
@@ -27,6 +36,14 @@ float2 PS_VelocityOut(PSIn input) : SV_Target0 {
     }
     float2 currUv = input.currUvW.xy * rcp(input.currUvW.z);
     float2 prevUv = input.prevUvW.xy * rcp(input.prevUvW.z);
-    float2 mv = prevUv - currUv;
-    return all(isfinite(mv)) ? clamp(mv, -8.0f, 8.0f) : float2(0.0f, 0.0f);
+    float2 mv     = prevUv - currUv;
+    float2 outMv  = all(isfinite(mv)) ? clamp(mv, -8.0f, 8.0f) : float2(0.0f, 0.0f);
+#if OUTPUT_TAG
+    PSOut o;
+    o.mv  = outMv;
+    o.tag = 1.0f;
+    return o;
+#else
+    return outMv;
+#endif
 }

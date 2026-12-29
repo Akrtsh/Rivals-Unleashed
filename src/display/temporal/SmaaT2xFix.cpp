@@ -2,6 +2,7 @@
 #include "display/temporal/SmaaT2xFix.h"
 #include "display/rhi/D3d11Helpers.h"
 #include "display/temporal/MotionVectors.h"
+#include "shaders/CommonShaders.h"
 #include "shaders/PassShaders.h"
 
 #include "core/Callbacks.h"
@@ -581,7 +582,7 @@ const SmaaShaderSpec kSmaaShaders[] = {
     {"SmaaReproj_mov_stdz",  &shaders::kSmaaReprojMovingStdZPs, &SmaaResources::movingStdZPS},
     {"SmaaReproj_mov_revz",  &shaders::kSmaaReprojMovingRevZPs, &SmaaResources::movingRevZPS},
     {"SmaaReproj_static",    &shaders::kSmaaReprojStaticPs,     &SmaaResources::staticPS},
-    {"SmaaReproj_cut",       &shaders::kSmaaReprojCutPs,        &SmaaResources::cutPS},
+    {"SmaaReproj_cut",       &shaders::kBlitCopyPs,             &SmaaResources::cutPS},
 };
 
 std::shared_ptr<const SmaaResources> AcquireSmaaResources(

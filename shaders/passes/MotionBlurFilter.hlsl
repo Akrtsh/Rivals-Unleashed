@@ -64,30 +64,35 @@ float SoftDepthCompare(float zFront, float zBack, float invSoftZ) {
     return saturate(1.0f - (zFront - zBack) * invSoftZ);
 }
 
-float VelocityReachAlongDir(float2 v, float2 stepDir, bool trailing) {
-    float proj = dot(v, stepDir);
-    return trailing ? max(proj, 0.0f) : (0.5f * abs(proj));
-}
-
 float3 EvalBoundaryPair(
     float2 uv,
     float3 cCenter,
     float2 vCenter,
     float  zCenter,
     float  invSoftZ,
-    float2 stepVec,
+    float2 stepArg,
     float  stepLen,
     float2 stepDir,
     float  reachC,
-    bool   trailing,
     float  t) {
-    float  uPos   = g_centerBias + 0.5f * t;
-    float  uNeg   = g_centerBias - 0.5f * t;
-    float  dPxPos = abs(uPos) * stepLen;
-    float  dPxNeg = abs(uNeg) * stepLen;
-
-    float2 rawUvPos = uv + (uPos * stepVec) * g_rcpFrame;
-    float2 rawUvNeg = uv + (uNeg * stepVec) * g_rcpFrame;
+#if TRAILING_SHUTTER
+    float  uPos     = g_centerBias + 0.5f * t;
+    float  uNeg     = g_centerBias - 0.5f * t;
+    float  dPxPos   = abs(uPos) * stepLen;
+    float  dPxNeg   = abs(uNeg) * stepLen;
+    float2 rawUvPos = uv + (uPos * stepArg) * g_rcpFrame;
+    float2 rawUvNeg = uv + (uNeg * stepArg) * g_rcpFrame;
+    float  covPosC  = saturate((reachC - dPxPos) + 0.5f);
+    float  covNegC  = saturate((reachC - dPxNeg) + 0.5f);
+#else
+    float  dPxPos   = t * stepLen;
+    float  dPxNeg   = dPxPos;
+    float2 offUv    = t * stepArg;
+    float2 rawUvPos = uv + offUv;
+    float2 rawUvNeg = uv - offUv;
+    float  covPosC  = saturate((reachC - dPxPos) + 0.5f);
+    float  covNegC  = covPosC;
+#endif
     bool   inPos    = all(rawUvPos >= 0.0f) && all(rawUvPos <= 1.0f);
     bool   inNeg    = all(rawUvNeg >= 0.0f) && all(rawUvNeg <= 1.0f);
     float2 uvPos    = saturate(rawUvPos);
@@ -107,24 +112,27 @@ float3 EvalBoundaryPair(
     float velThresh  = 0.15f * reachC;
     float invVelSpan = rcp(max(0.35f * reachC, 1.0f));
 
-    float reachPos        = VelocityReachAlongDir(vPos, stepDir, trailing);
+#if TRAILING_SHUTTER
+    float reachPos = max(dot(vPos, stepDir), 0.0f);
+    float reachNeg = max(dot(vNeg, stepDir), 0.0f);
+#else
+    float reachPos = abs(dot(vPos, stepDir));
+    float reachNeg = abs(dot(vNeg, stepDir));
+#endif
     float fgPos           = SoftDepthCompare(zPos + fgMargin, zCenter, invSoftZ);
     float bgPos           = SoftDepthCompare(zCenter, zPos, invSoftZ);
     float bgStaticGatePos = saturate((zPos - bgStaticZ) * invSoftZ);
     float velMatchPos     = saturate((reachPos - velThresh) * invVelSpan);
     float effBgPos        = bgPos * max(velMatchPos, bgStaticGatePos);
     float covPosS         = saturate((reachPos - dPxPos) + 0.5f);
-    float covPosC         = saturate((reachC   - dPxPos) + 0.5f);
     float wPos            = inPos ? saturate(max(fgPos * covPosS, effBgPos * covPosC)) : 0.0f;
 
-    float reachNeg        = VelocityReachAlongDir(vNeg, stepDir, trailing);
     float fgNeg           = SoftDepthCompare(zNeg + fgMargin, zCenter, invSoftZ);
     float bgNeg           = SoftDepthCompare(zCenter, zNeg, invSoftZ);
     float bgStaticGateNeg = saturate((zNeg - bgStaticZ) * invSoftZ);
     float velMatchNeg     = saturate((reachNeg - velThresh) * invVelSpan);
     float effBgNeg        = bgNeg * max(velMatchNeg, bgStaticGateNeg);
     float covNegS         = saturate((reachNeg - dPxNeg) + 0.5f);
-    float covNegC         = saturate((reachC   - dPxNeg) + 0.5f);
     float wNeg            = inNeg ? saturate(max(fgNeg * covNegS, effBgNeg * covNegC)) : 0.0f;
 
     // Mirror the opposite valid sample when a moving surface is occluded by a closer or
@@ -134,75 +142,6 @@ float3 EvalBoundaryPair(
     float  minMirrorZ    = 0.45f * zCenter;
     bool   posOccludedBg = (!inPos || effBgPos < 0.5f) && (wPos < 0.5f) && (covPosC > 0.5f);
     bool   negOccludedBg = (!inNeg || effBgNeg < 0.5f) && (wNeg < 0.5f) && (covNegC > 0.5f);
-    bool   canMirrorNeg  = inNeg && (wNeg > 0.5f) &&
-                           ((effBgNeg > 0.5f) ||
-                            ((velMatchNeg > 0.5f) && (dot(vNeg, vCenter) > 0.0f) && (zNeg >= minMirrorZ)));
-    bool   canMirrorPos  = inPos && (wPos > 0.5f) &&
-                           ((effBgPos > 0.5f) ||
-                            ((velMatchPos > 0.5f) && (dot(vPos, vCenter) > 0.0f) && (zPos >= minMirrorZ)));
-    float3 fillPos       = (posOccludedBg && canMirrorNeg) ? cNeg : cCenter;
-    float3 fillNeg       = (negOccludedBg && canMirrorPos) ? cPos : cCenter;
-
-    return lerp(fillPos, cPos, wPos) + lerp(fillNeg, cNeg, wNeg);
-}
-
-// Specialized symmetric centered-shutter pair (centerBias == 0, dPxPos == dPxNeg).
-float3 EvalBoundaryPairCentered(
-    float2 uv,
-    float3 cCenter,
-    float2 vCenter,
-    float  zCenter,
-    float  invSoftZ,
-    float2 halfStepUv,
-    float  halfStepLen,
-    float2 halfStepDir,
-    float  reachC,
-    float  t) {
-    float  dPx      = t * halfStepLen;
-    float2 offUv    = t * halfStepUv;
-    float2 rawUvPos = uv + offUv;
-    float2 rawUvNeg = uv - offUv;
-    bool   inPos    = all(rawUvPos >= 0.0f) && all(rawUvPos <= 1.0f);
-    bool   inNeg    = all(rawUvNeg >= 0.0f) && all(rawUvNeg <= 1.0f);
-    float2 uvPos    = saturate(rawUvPos);
-    float2 uvNeg    = saturate(rawUvNeg);
-
-    float3 cPos  = ReadColor(g_hdrTex.SampleLevel(g_ptClamp, uvPos, 0.0f).rgb);
-    float3 cNeg  = ReadColor(g_hdrTex.SampleLevel(g_ptClamp, uvNeg, 0.0f).rgb);
-    float3 vzPos = g_halfVelDepthTex.SampleLevel(g_ptClamp, uvPos, 0.0f).xyz;
-    float3 vzNeg = g_halfVelDepthTex.SampleLevel(g_ptClamp, uvNeg, 0.0f).xyz;
-    float2 vPos  = vzPos.xy;
-    float  zPos  = vzPos.z;
-    float2 vNeg  = vzNeg.xy;
-    float  zNeg  = vzNeg.z;
-
-    float fgMargin   = clamp(0.02f * zCenter, 0.06f, 0.25f) * saturate(1.5f - reachC);
-    float bgStaticZ  = zCenter + max(0.35f * zCenter, 1.5f);
-    float velThresh  = 0.15f * reachC;
-    float invVelSpan = rcp(max(0.35f * reachC, 1.0f));
-
-    float covC            = saturate((reachC - dPx) + 0.5f);
-    float reachPos        = abs(dot(vPos, halfStepDir));
-    float fgPos           = SoftDepthCompare(zPos + fgMargin, zCenter, invSoftZ);
-    float bgPos           = SoftDepthCompare(zCenter, zPos, invSoftZ);
-    float bgStaticGatePos = saturate((zPos - bgStaticZ) * invSoftZ);
-    float velMatchPos     = saturate((reachPos - velThresh) * invVelSpan);
-    float effBgPos        = bgPos * max(velMatchPos, bgStaticGatePos);
-    float covPosS         = saturate((reachPos - dPx) + 0.5f);
-    float wPos            = inPos ? saturate(max(fgPos * covPosS, effBgPos * covC)) : 0.0f;
-
-    float reachNeg        = abs(dot(vNeg, halfStepDir));
-    float fgNeg           = SoftDepthCompare(zNeg + fgMargin, zCenter, invSoftZ);
-    float bgNeg           = SoftDepthCompare(zCenter, zNeg, invSoftZ);
-    float bgStaticGateNeg = saturate((zNeg - bgStaticZ) * invSoftZ);
-    float velMatchNeg     = saturate((reachNeg - velThresh) * invVelSpan);
-    float effBgNeg        = bgNeg * max(velMatchNeg, bgStaticGateNeg);
-    float covNegS         = saturate((reachNeg - dPx) + 0.5f);
-    float wNeg            = inNeg ? saturate(max(fgNeg * covNegS, effBgNeg * covC)) : 0.0f;
-
-    float  minMirrorZ    = 0.45f * zCenter;
-    bool   posOccludedBg = (!inPos || effBgPos < 0.5f) && (wPos < 0.5f) && (covC > 0.5f);
-    bool   negOccludedBg = (!inNeg || effBgNeg < 0.5f) && (wNeg < 0.5f) && (covC > 0.5f);
     bool   canMirrorNeg  = inNeg && (wNeg > 0.5f) &&
                            ((effBgNeg > 0.5f) ||
                             ((velMatchNeg > 0.5f) && (dot(vNeg, vCenter) > 0.0f) && (zNeg >= minMirrorZ)));
@@ -327,7 +266,7 @@ float4 PS_Tier2_Boundary(TileQuadVelOut input) : SV_Target0 {
         [loop]
 #endif
         for (uint k = 0u; k < PAIR_COUNT; ++k) {
-            accum += EvalBoundaryPairCentered(
+            accum += EvalBoundaryPair(
                 uv, cCenter, vC, zCenter, invSoftZ,
                 mainHalfUv, mainHalfLen, mainHalfDir, reachCMain,
                 (float(k) + j) * rcpPairs);
@@ -345,18 +284,18 @@ float4 PS_Tier2_Boundary(TileQuadVelOut input) : SV_Target0 {
         [loop]
 #endif
         for (uint k = 0u; k < PAIR_COUNT; k += 2u) {
-            accum += EvalBoundaryPairCentered(
+            accum += EvalBoundaryPair(
                 uv, cCenter, vC, zCenter, invSoftZ,
                 mainHalfUv, mainHalfLen, mainHalfDir, reachCMain,
                 (float(k) + j) * rcpPairs);
-            accum += EvalBoundaryPairCentered(
+            accum += EvalBoundaryPair(
                 uv, cCenter, vC, zCenter, invSoftZ,
                 altHalfUv, altHalfLen, altHalfDir, reachCAlt,
                 (float(k + 1u) + j) * rcpPairs);
         }
     }
 #else
-    float  reachCMain = VelocityReachAlongDir(vC, mainDir, true);
+    float  reachCMain = max(dot(vC, mainDir), 0.0f);
     float2 altVec     = splitDir ? vC : mainVec;
     float  altLen     = splitDir ? max(lenC, 1e-4f) : mainLen;
     float2 altDir     = splitDir ? (vC / altLen) : mainDir;
@@ -372,7 +311,6 @@ float4 PS_Tier2_Boundary(TileQuadVelOut input) : SV_Target0 {
             useAlt ? altLen : mainLen,
             useAlt ? altDir : mainDir,
             useAlt ? reachCAlt : reachCMain,
-            true,
             t);
     }
 #endif

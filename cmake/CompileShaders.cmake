@@ -416,7 +416,6 @@ function(ru_register_all_shaders)
     ru_shader_add(PassShaders kSmaaReprojMovingStdZPs  passes/SmaaT2xReprojection.hlsl main_moving_stdz ps_5_0)
     ru_shader_add(PassShaders kSmaaReprojMovingRevZPs  passes/SmaaT2xReprojection.hlsl main_moving_revz ps_5_0)
     ru_shader_add(PassShaders kSmaaReprojStaticPs      passes/SmaaT2xReprojection.hlsl main_static      ps_5_0)
-    ru_shader_add(PassShaders kSmaaReprojCutPs         passes/SmaaT2xReprojection.hlsl main_cut         ps_5_0)
 
     # TiledLights
     _ru_shader_emit_fxc(PassShaders kTiledLightsCs_0_bc passes/TiledLights.hlsl CS_DeferredPointLight cs_5_0 "TWO_UAV=0")
@@ -479,8 +478,8 @@ function(ru_register_all_shaders)
     ru_shader_add(ProfilerShaders kProfilerBufferViewerPs   profiler/BufferViewer.hlsl  PS_BufferViewer  ps_5_0)
     ru_shader_add(ProfilerShaders kProfilerMbTileOverlayVs  profiler/MbTileOverlay.hlsl VS_MbTileOverlay vs_5_0)
     ru_shader_add(ProfilerShaders kProfilerMbTileOverlayPs  profiler/MbTileOverlay.hlsl PS_MbTileOverlay ps_5_0)
-    _ru_shader_emit_fxc(ProfilerShaders kProfilerVelocityTagPs_0_bc profiler/VelocityTagPs.hlsl PS_VelocityTagOut ps_5_0 "DEPTH_SHELL=0")
-    _ru_shader_emit_fxc(ProfilerShaders kProfilerVelocityTagPs_1_bc profiler/VelocityTagPs.hlsl PS_VelocityTagOut ps_5_0 "DEPTH_SHELL=1")
+    _ru_shader_emit_fxc(ProfilerShaders kProfilerVelocityTagPs_0_bc motion_vectors/VelocityPs.hlsl PS_VelocityTagOut ps_5_0 "DEPTH_SHELL=0" "OUTPUT_TAG=1")
+    _ru_shader_emit_fxc(ProfilerShaders kProfilerVelocityTagPs_1_bc motion_vectors/VelocityPs.hlsl PS_VelocityTagOut ps_5_0 "DEPTH_SHELL=1" "OUTPUT_TAG=1")
     ru_shader_bundle_add_array(ProfilerShaders kProfilerVelocityTagPs "[2]"
         "{ { kProfilerVelocityTagPs_0_bc, sizeof(kProfilerVelocityTagPs_0_bc) }, { kProfilerVelocityTagPs_1_bc, sizeof(kProfilerVelocityTagPs_1_bc) } }")
     ru_shader_add(ProfilerShaders kProfilerHudVs profiler/HudOverlay.hlsl HudVS vs_5_0)

@@ -1,16 +1,9 @@
-Texture2D<float> g_sceneDepth : register(t0);
 #if HALF_RES
+#include "motion_vectors/ReactiveCommon.hlsli"
 SamplerState     g_linClamp   : register(s0);
-
-cbuffer ReactiveCB : register(b0) {
-    float2 g_rcpFullFrame;
-    float  g_diffGain;
-    float  g_diffThreshold;
-    float  g_maxClamp;
-    uint   g_isHalfRes;
-    float2 g_rPad;
-};
 #endif
+
+Texture2D<float> g_sceneDepth : register(t0);
 
 struct PSIn {
     float4 svPos  : SV_Position;

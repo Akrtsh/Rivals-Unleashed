@@ -1,35 +1,5 @@
 #include "passes/GtaoCommon.hlsli"
 
-cbuffer GtaoCB : register(b0) {
-    float2 g_focalLen;
-    float2 g_invFocalLen;
-    float2 g_resolution;
-    float2 g_invResolution;
-    float2 g_aoResolution;
-    float2 g_invAoResolution;
-    float4 g_viewAxisX;
-    float4 g_viewAxisY;
-    float4 g_viewAxisZ;
-    float  g_effectRadius;
-    float  g_maxScreenRadiusPx;
-    float  g_thickness;
-    float  g_thicknessDistScale;
-    float  g_normalBias;
-    float  g_powerExponent;
-    float  g_contrast;
-    float  g_multiBounceStrength;
-    float  g_mipBias;
-    float  g_depthSharpness;
-    uint2  g_fullResInt;
-    uint2  g_aoResInt;
-    float  g_maxThickness;
-    uint   g_discardSky;
-    uint   g_temporalActive;
-    uint   g_temporalFrameIndex;
-    uint   g_temporalReset;
-    float  g_temporalPad;
-};
-
 #if RU_GTAO_TEMPORAL
 #define GTAO_SLICE_COUNT  3
 #define GTAO_STEP_COUNT   4

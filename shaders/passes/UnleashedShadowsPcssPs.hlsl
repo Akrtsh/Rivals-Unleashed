@@ -98,35 +98,28 @@ float4 PS_FastC1_GatePcss(PSIn inp) : SV_Target0 {
     float  blockerEps = (1.15 * texelWorld) * invBoxZ;
     float  blockerSum = 0.0;
     int    blockerCnt = 0;
-    float2 bStep      = searchUv * 0.62;
+    float2 bStep = searchUv * 0.62;
 #if RU_TEMPORAL_TAA
     float  phi = TemporalIgnPhase(inp.svPos.xy) * 6.28318530718;
     float  sPhi, cPhi;
     sincos(phi, sPhi, cPhi);
     float2 bRotX = float2(cPhi, sPhi) * bStep;
     float2 bRotY = float2(-sPhi, cPhi) * bStep;
-    float  spZB  = sp.z - blockerEps;
-    [unroll] for (int by = -1; by <= 1; ++by) {
-        [unroll] for (int bx = -1; bx <= 1; ++bx) {
-            float2 off = (float)bx * bRotX + (float)by * bRotY;
-            float  zS  = g_shadowmapTexture.SampleLevel(g_pointClampSampler, sp.xy + off, 0.0);
-            bool   hit = (zS < spZB);
-            blockerSum += hit ? zS : 0.0;
-            blockerCnt += hit ? 1 : 0;
-        }
-    }
-#else
+#endif
     float spZB = sp.z - blockerEps;
     [unroll] for (int by = -1; by <= 1; ++by) {
         [unroll] for (int bx = -1; bx <= 1; ++bx) {
+#if RU_TEMPORAL_TAA
+            float2 off = (float)bx * bRotX + (float)by * bRotY;
+#else
             float2 off = float2((float)bx, (float)by) * bStep;
+#endif
             float  zS  = g_shadowmapTexture.SampleLevel(g_pointClampSampler, sp.xy + off, 0.0);
             bool   hit = (zS < spZB);
             blockerSum += hit ? zS : 0.0;
             blockerCnt += hit ? 1 : 0;
         }
     }
-#endif
 
     float minC1Px  = (g_sliceIndex == 0u) ? g_minFilterPx : max(g_minFilterPx, 2.25);
     float filterPx = minC1Px;

@@ -23,7 +23,6 @@ cbuffer FrameCB : register(b0)
     float4 gAfUvRect;        // (uMin, vMin, uMax, vMax) in [0..1]
     float4 gAfZRange;        // (zMinM, zMaxM, percentile, 0) strict linear-Z gate
     float4 gDofPerfParams;   // (tileDilateRadius [1..21], maxPyramidMip [0..4], skipNear, blendFloorPx)
-    float4 gTemporalParams;  // (temporalIgnPhase, temporalTaaActive [0 or 1], 0, 0)
 };
 
 cbuffer KernelCB : register(b1)
@@ -67,6 +66,14 @@ float3 SanitizeHdr(float3 c)
         c *= (128.0 / peak);
     }
     return c;
+}
+
+float2 ComputeCatsEyeOffset(float2 uv, float scale)
+{
+    float2 fromCenter = (uv - 0.5) * float2(gAspect, 1.0);
+    float  normR      = min(length(fromCenter) * 1.45, 1.0);
+    float2 dir        = (normR > 1e-4) ? normalize(fromCenter) : float2(0.0, 0.0);
+    return dir * (gCatsEyeStrength * normR * scale);
 }
 
 // ----------------------------------------------------------------------------
@@ -306,15 +313,8 @@ float4 PS_DiaphragmGatherFar(VSOut inp) : SV_Target0
     int   tapCount = (int)(gTapCount + 0.5);
     float maxLod   = gDofPerfParams.y;
 
-    float2 halfCeFar = float2(0.0, 0.0);
     bool   doCatsEye = (gCatsEyeStrength > 0.002);
-    if (doCatsEye)
-    {
-        float2 fromCenter = (inp.uv - 0.5) * float2(gAspect, 1.0);
-        float  normR = min(length(fromCenter) * 1.45, 1.0);
-        float2 dir   = (normR > 1e-4) ? normalize(fromCenter) : float2(0.0, 0.0);
-        halfCeFar    = dir * (gCatsEyeStrength * normR * 0.66);
-    }
+    float2 halfCeFar = doCatsEye ? ComputeCatsEyeOffset(inp.uv, 0.66) : float2(0.0, 0.0);
 
     float4 farAcc = float4(0.0, 0.0, 0.0, 0.0);
     float  tapSpacingPx = centerFarR * gRcpRingCount;
@@ -388,15 +388,8 @@ float4 PS_DiaphragmGatherNear(VSOut inp) : SV_Target0
     int   tapCount = (int)(gTapCount + 0.5);
     float maxLod   = gDofPerfParams.y;
 
-    float2 halfCeNear = float2(0.0, 0.0);
     bool   doCatsEye  = (gCatsEyeStrength > 0.002);
-    if (doCatsEye)
-    {
-        float2 fromCenter = (inp.uv - 0.5) * float2(gAspect, 1.0);
-        float  normR = min(length(fromCenter) * 1.45, 1.0);
-        float2 dir   = (normR > 1e-4) ? normalize(fromCenter) : float2(0.0, 0.0);
-        halfCeNear   = dir * (gCatsEyeStrength * normR * 1.32 * 0.275);
-    }
+    float2 halfCeNear = doCatsEye ? ComputeCatsEyeOffset(inp.uv, 1.32 * 0.275) : float2(0.0, 0.0);
 
     float4 nearAcc   = float4(0.0, 0.0, 0.0, 0.0);
     float  covSum    = 0.0;

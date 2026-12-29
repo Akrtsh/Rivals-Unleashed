@@ -137,9 +137,6 @@ struct alignas(16) GtaoCB {
     float resolution[2]{};
     float invResolution[2]{};
 
-    float aoResolution[2]{};
-    float invAoResolution[2]{};
-
     float viewAxisX[4]{};
     float viewAxisY[4]{};
     float viewAxisZ[4]{};
@@ -151,23 +148,18 @@ struct alignas(16) GtaoCB {
 
     float normalBias          = 0.0022f;
     float powerExponent       = 1.0f;
-    float contrast            = 1.25f;
     float multiBounceStrength = 0.85f;
-
-    float mipBias             = 0.5f;
     float depthSharpness      = 12.0f;
+
     uint32_t fullResInt[2]{};
-
     uint32_t aoResInt[2]{};
-    float maxThickness        = 0.55f;
-    uint32_t discardSky       = 1u;
 
+    uint32_t discardSky         = 1u;
     uint32_t temporalActive     = 0u;
     uint32_t temporalFrameIndex = 0u;
     uint32_t temporalReset      = 0u;
-    float    temporalPad        = 0.0f;
 };
-static_assert(sizeof(GtaoCB) == 176, "GtaoCB size mismatch");
+static_assert(sizeof(GtaoCB) == 144, "GtaoCB size mismatch");
 
 // ============================================================================
 // State & Hook Storage (Zero thread_local, Trivially Destructible Statics)
@@ -684,10 +676,6 @@ bool BuildGtaoConstantBuffers(
     gtaoCb.resolution[1]      = static_cast<float>(h);
     gtaoCb.invResolution[0]   = 1.0f / static_cast<float>(w);
     gtaoCb.invResolution[1]   = 1.0f / static_cast<float>(h);
-    gtaoCb.aoResolution[0]    = static_cast<float>(aoW);
-    gtaoCb.aoResolution[1]    = static_cast<float>(aoH);
-    gtaoCb.invAoResolution[0] = 1.0f / static_cast<float>(aoW);
-    gtaoCb.invAoResolution[1] = 1.0f / static_cast<float>(aoH);
 
     // Frostbite's HbaoDrawParams::viewMatrix transforms world vectors via col-dot (row-vector mul(N, M)).
     gtaoCb.viewAxisX[0] = in.viewMat[0]; gtaoCb.viewAxisX[1] = in.viewMat[4]; gtaoCb.viewAxisX[2] = in.viewMat[8];  gtaoCb.viewAxisX[3] = 0.0f;
@@ -698,16 +686,13 @@ bool BuildGtaoConstantBuffers(
     gtaoCb.maxScreenRadiusPx   = static_cast<float>(w) * 0.045f;
     gtaoCb.thickness           = 0.65f; // XeGTAO foreground thinOccluderCompensation (D.z > 0)
     gtaoCb.thicknessDistScale  = 0.78f; // XeGTAO falloffRange ratio of effectRadius
-    gtaoCb.maxThickness        = 0.0f;  // Unused; kept to preserve GtaoCB layout
     gtaoCb.normalBias          = 0.0010f;
     // Fold Frostbite's HbaoContrast + HbaoPowerExponent into a monotonic power curve (never linear
     // subtraction 1 - (1 - vis) * contrast, which clips valid cosine-weighted crevices to 0.0).
     const float normContrast   = std::clamp(rawContrast * 0.82f, 0.9f, 1.6f);
     const float clampedPower   = std::clamp(rawPower, 0.85f, 1.6f);
     gtaoCb.powerExponent       = std::clamp(clampedPower * (0.42f + 0.45f * normContrast), 0.85f, 1.02f);
-    gtaoCb.contrast            = normContrast;
     gtaoCb.multiBounceStrength = (in.gb1Srv != nullptr) ? 0.85f : 0.0f;
-    gtaoCb.mipBias             = 0.5f;
     gtaoCb.depthSharpness      = 12.0f;
     gtaoCb.fullResInt[0]        = w;
     gtaoCb.fullResInt[1]        = h;
@@ -717,7 +702,6 @@ bool BuildGtaoConstantBuffers(
     gtaoCb.temporalActive       = multiFrameTaa ? 1u : 0u;
     gtaoCb.temporalFrameIndex   = multiFrameTaa ? (temporalFrameIdx & 63u) : 0u;
     gtaoCb.temporalReset        = temporalReset ? 1u : 0u;
-    gtaoCb.temporalPad          = 0.0f;
     return true;
 }
 

@@ -71,10 +71,6 @@ float TemporalIgnPhase(float2 px) {
 #endif
 }
 
-float2 Rot2(float2 v, float s, float c) {
-    return float2(v.x * c - v.y * s, v.x * s + v.y * c);
-}
-
 static const float2 kBlocker10[10] = {
     float2( 0.0000000,  0.0000000), float2(-0.2855817,  0.2616163),
     float2( 0.0437129, -0.4980855), float2( 0.3599573,  0.4695005),

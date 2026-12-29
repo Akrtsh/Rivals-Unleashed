@@ -144,9 +144,8 @@ struct alignas(16) DofFrameCB {
     float afUvRect[4];       // (uMin, vMin, uMax, vMax) in [0..1]
     float afZRange[4];       // (zMinM, zMaxM, percentile [0.10..0.50], 0) strict depth gate for player car / subject
     float dofPerfParams[4];  // (tileDilateRadius [1..10], maxPyramidMip [0..4], skipNearField, blendFloorPx)
-    float temporalParams[4]; // (temporalIgnPhase, temporalTaaActive [0 or 1], 0, 0)
 };
-static_assert(sizeof(DofFrameCB) == 144, "DofFrameCB must match HLSL cb0");
+static_assert(sizeof(DofFrameCB) == 128, "DofFrameCB must match HLSL cb0");
 
 struct alignas(16) DofKernelCB {
     // Each tap: xy = normalized 7-blade diaphragm offset [-1..+1], z = Far weight (rim), w = Near weight (soft)
@@ -725,7 +724,7 @@ struct PreparedDofState {
     bool                      skipNearField = false;
     uint8_t                   pad[6]{};
 };
-static_assert(sizeof(PreparedDofState) == 176U, "PreparedDofState must stay 16-byte aligned");
+static_assert(sizeof(PreparedDofState) == 160U, "PreparedDofState must stay 16-byte aligned");
 
 PendingDofState  g_pendingDof{};
 PreparedDofState g_preparedDof{};
@@ -1836,11 +1835,6 @@ bool PrepareDeferredDofImpl(
     fcb.dofPerfParams[1] = static_cast<float>(maxMipNeeded);
     fcb.dofPerfParams[2] = skipNearField ? 1.0f : 0.0f;
     fcb.dofPerfParams[3] = blendFloorPx;
-
-    fcb.temporalParams[0] = 0.0f;
-    fcb.temporalParams[1] = 0.0f;
-    fcb.temporalParams[2] = 0.0f;
-    fcb.temporalParams[3] = 0.0f;
 
     // Rebuild & upload CPU-precomputed 7-blade cinema kernel ONLY when fStop (below f/8 clamp) or ring count changes.
     const float kernelCurveStop = (std::min)(effectiveFStop, 8.0f);

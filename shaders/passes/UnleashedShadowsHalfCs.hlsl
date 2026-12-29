@@ -97,42 +97,18 @@ void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float blockerSum = 0.0;
     int   blockerCnt = 0;
 #if RU_TEMPORAL_TAA
-    [unroll] for (int b = 0; b < 10; ++b) {
-        float2 k   = kBlocker10[b];
-        float2 off = k.x * bRotX + k.y * bRotY;
-        float  zS  = g_shadowmapTexture.SampleLevel(g_pointClampSampler, sp.xy + off, 0.0);
-        bool   hit = (zS < spZBlocker + min(dot(k, bDz), 0.0));
-        blockerSum += hit ? zS : 0.0;
-        blockerCnt += hit ? 1 : 0;
-    }
-    if (blockerCnt == 0) {
-        u_halfOut[halfPx] = float2(1.0, 0.0);
-        return;
-    }
-
-    float avgB     = blockerSum * rcp((float)blockerCnt);
-    float filterPx = clamp(max(0.0, (sp.z - avgB) * g_shadowBoxSize.z) * g_tanHalfSunAngle * (shadowRes * rcp(max(g_shadowBoxSize.x, 1.0))), g_minFilterPx, maxFPx);
-    float normF    = saturate(filterPx * rcp(maxFPx));
-    if (blockerCnt == 10 && filterPx <= clampedSearchPx * 0.72) {
-        u_halfOut[halfPx] = float2(0.0, normF);
-        return;
-    }
-
-    float2 filterUv = filterPx * invRes;
-    float2 fRotX    = float2(cPhi, sPhi) * filterUv;
-    float2 fRotY    = float2(-sPhi, cPhi) * filterUv;
-    float2 fDz      = float2(dot(fRotX, dz_duv), dot(fRotY, dz_duv));
-    float  spZPcf   = sp.z - slopeBiasZ;
-    float  acc      = 0.0;
-    [unroll] for (int p = 0; p < 14; ++p) {
-        float2 k   = kVogel14[p];
-        float2 off = k.x * fRotX + k.y * fRotY;
-        acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, spZPcf + min(dot(k, fDz), 0.0));
-    }
-    u_halfOut[halfPx] = float2(acc * (1.0 / 14.0), normF);
+    #define RU_HALF_BLOCKER_CNT 10
+    #define RU_HALF_BLOCKER_TBL kBlocker10
+    #define RU_HALF_PCF_CNT     14
+    #define RU_HALF_PCF_TBL     kVogel14
 #else
-    [unroll] for (int b = 0; b < 16; ++b) {
-        float2 k   = kBlocker16[b];
+    #define RU_HALF_BLOCKER_CNT 16
+    #define RU_HALF_BLOCKER_TBL kBlocker16
+    #define RU_HALF_PCF_CNT     24
+    #define RU_HALF_PCF_TBL     kVogel24
+#endif
+    [unroll] for (int b = 0; b < RU_HALF_BLOCKER_CNT; ++b) {
+        float2 k   = RU_HALF_BLOCKER_TBL[b];
         float2 off = k.x * bRotX + k.y * bRotY;
         float  zS  = g_shadowmapTexture.SampleLevel(g_pointClampSampler, sp.xy + off, 0.0);
         bool   hit = (zS < spZBlocker + min(dot(k, bDz), 0.0));
@@ -147,7 +123,7 @@ void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float avgB     = blockerSum * rcp((float)blockerCnt);
     float filterPx = clamp(max(0.0, (sp.z - avgB) * g_shadowBoxSize.z) * g_tanHalfSunAngle * (shadowRes * rcp(max(g_shadowBoxSize.x, 1.0))), g_minFilterPx, maxFPx);
     float normF    = saturate(filterPx * rcp(maxFPx));
-    if (blockerCnt == 16 && filterPx <= clampedSearchPx * 0.72) {
+    if (blockerCnt == RU_HALF_BLOCKER_CNT && filterPx <= clampedSearchPx * 0.72) {
         u_halfOut[halfPx] = float2(0.0, normF);
         return;
     }
@@ -158,13 +134,16 @@ void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float2 fDz      = float2(dot(fRotX, dz_duv), dot(fRotY, dz_duv));
     float  spZPcf   = sp.z - slopeBiasZ;
     float  acc      = 0.0;
-    [unroll] for (int p = 0; p < 24; ++p) {
-        float2 k   = kVogel24[p];
+    [unroll] for (int p = 0; p < RU_HALF_PCF_CNT; ++p) {
+        float2 k   = RU_HALF_PCF_TBL[p];
         float2 off = k.x * fRotX + k.y * fRotY;
         acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, spZPcf + min(dot(k, fDz), 0.0));
     }
-    u_halfOut[halfPx] = float2(acc * (1.0 / 24.0), normF);
-#endif
+    u_halfOut[halfPx] = float2(acc * (1.0 / (float)RU_HALF_PCF_CNT), normF);
+#undef RU_HALF_BLOCKER_CNT
+#undef RU_HALF_BLOCKER_TBL
+#undef RU_HALF_PCF_CNT
+#undef RU_HALF_PCF_TBL
 }
 
 [numthreads(8, 8, 1)]

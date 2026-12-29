@@ -128,44 +128,43 @@ float4 PS_ReprojectEnvFace(VSOut inp) : SV_Target0 {
     return g_rawColorCube.SampleLevel(g_linearClamp, dir, 0.0);
 }
 
+float4 Avg2x2Lds(uint x, uint y, uint step) {
+    return 0.25 * (g_lds[y][x] + g_lds[y][x + step] + g_lds[y + step][x] + g_lds[y + step][x + step]);
+}
+
 [numthreads(16, 16, 1)]
 void CS_DownsampleMips1To5(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint   faceIdx = GetFaceIdx(gid.z);
     uint2  p1      = gid.xy * 16u + gtid.xy;
-    float  invRes  = g_projAndRes.z;
-    float2 uv      = (float2(p1) * 2.0 + 1.0) * invRes;
+    float2 uv      = (float2(p1) * 2.0 + 1.0) * g_projAndRes.z;
     float4 m1      = g_srcMipArray.SampleLevel(g_linearClamp, float3(uv, float(faceIdx)), 0.0);
     g_outUav0[uint3(p1, faceIdx)] = m1;
     g_lds[gtid.y][gtid.x] = m1;
     GroupMemoryBarrierWithGroupSync();
 
     if ((gtid.x & 1u) == 0u && (gtid.y & 1u) == 0u) {
-        float4 v = 0.25 * (g_lds[gtid.y][gtid.x] + g_lds[gtid.y][gtid.x + 1u] +
-                           g_lds[gtid.y + 1u][gtid.x] + g_lds[gtid.y + 1u][gtid.x + 1u]);
+        float4 v = Avg2x2Lds(gtid.x, gtid.y, 1u);
         g_outUav1[uint3(gid.xy * 8u + (gtid.xy >> 1u), faceIdx)] = v;
         g_lds[gtid.y][gtid.x] = v;
     }
     GroupMemoryBarrierWithGroupSync();
 
     if ((gtid.x & 3u) == 0u && (gtid.y & 3u) == 0u) {
-        float4 v = 0.25 * (g_lds[gtid.y][gtid.x] + g_lds[gtid.y][gtid.x + 2u] +
-                           g_lds[gtid.y + 2u][gtid.x] + g_lds[gtid.y + 2u][gtid.x + 2u]);
+        float4 v = Avg2x2Lds(gtid.x, gtid.y, 2u);
         g_outUav2[uint3(gid.xy * 4u + (gtid.xy >> 2u), faceIdx)] = v;
         g_lds[gtid.y][gtid.x] = v;
     }
     GroupMemoryBarrierWithGroupSync();
 
     if ((gtid.x & 7u) == 0u && (gtid.y & 7u) == 0u) {
-        float4 v = 0.25 * (g_lds[gtid.y][gtid.x] + g_lds[gtid.y][gtid.x + 4u] +
-                           g_lds[gtid.y + 4u][gtid.x] + g_lds[gtid.y + 4u][gtid.x + 4u]);
+        float4 v = Avg2x2Lds(gtid.x, gtid.y, 4u);
         g_outUav3[uint3(gid.xy * 2u + (gtid.xy >> 3u), faceIdx)] = v;
         g_lds[gtid.y][gtid.x] = v;
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (gtid.x == 0u && gtid.y == 0u) {
-        float4 v = 0.25 * (g_lds[0][0] + g_lds[0][8] + g_lds[8][0] + g_lds[8][8]);
-        g_outUav4[uint3(gid.xy, faceIdx)] = v;
+        g_outUav4[uint3(gid.xy, faceIdx)] = Avg2x2Lds(0u, 0u, 8u);
     }
 }
 
@@ -179,8 +178,7 @@ void CS_DownsampleTail(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     float4 m1 = float4(0.0, 0.0, 0.0, 0.0);
     if (p1.x < d1 && p1.y < d1) {
-        float  invSrc = rcp(float(srcDim));
-        float2 uv     = (float2(p1) * 2.0 + 1.0) * invSrc;
+        float2 uv = (float2(p1) * 2.0 + 1.0) * rcp(float(srcDim));
         m1 = g_srcMipArray.SampleLevel(g_linearClamp, float3(uv, float(faceIdx)), 0.0);
         g_outUav0[uint3(p1, faceIdx)] = m1;
     }
@@ -191,8 +189,7 @@ void CS_DownsampleTail(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         uint  d2 = d1 >> 1u;
         uint2 p2 = gid.xy * 8u + (gtid.xy >> 1u);
         if ((gtid.x & 1u) == 0u && (gtid.y & 1u) == 0u && p2.x < d2 && p2.y < d2) {
-            float4 v = 0.25 * (g_lds[gtid.y][gtid.x] + g_lds[gtid.y][gtid.x + 1u] +
-                               g_lds[gtid.y + 1u][gtid.x] + g_lds[gtid.y + 1u][gtid.x + 1u]);
+            float4 v = Avg2x2Lds(gtid.x, gtid.y, 1u);
             g_outUav1[uint3(p2, faceIdx)] = v;
             g_lds[gtid.y][gtid.x] = v;
         }
@@ -202,8 +199,7 @@ void CS_DownsampleTail(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         uint  d3 = d1 >> 2u;
         uint2 p3 = gid.xy * 4u + (gtid.xy >> 2u);
         if ((gtid.x & 3u) == 0u && (gtid.y & 3u) == 0u && p3.x < d3 && p3.y < d3) {
-            float4 v = 0.25 * (g_lds[gtid.y][gtid.x] + g_lds[gtid.y][gtid.x + 2u] +
-                               g_lds[gtid.y + 2u][gtid.x] + g_lds[gtid.y + 2u][gtid.x + 2u]);
+            float4 v = Avg2x2Lds(gtid.x, gtid.y, 2u);
             g_outUav2[uint3(p3, faceIdx)] = v;
             g_lds[gtid.y][gtid.x] = v;
         }
@@ -213,8 +209,7 @@ void CS_DownsampleTail(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         uint  d4 = d1 >> 3u;
         uint2 p4 = gid.xy * 2u + (gtid.xy >> 3u);
         if ((gtid.x & 7u) == 0u && (gtid.y & 7u) == 0u && p4.x < d4 && p4.y < d4) {
-            float4 v = 0.25 * (g_lds[gtid.y][gtid.x] + g_lds[gtid.y][gtid.x + 4u] +
-                               g_lds[gtid.y + 4u][gtid.x] + g_lds[gtid.y + 4u][gtid.x + 4u]);
+            float4 v = Avg2x2Lds(gtid.x, gtid.y, 4u);
             g_outUav3[uint3(p4, faceIdx)] = v;
             g_lds[gtid.y][gtid.x] = v;
         }
@@ -224,8 +219,7 @@ void CS_DownsampleTail(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         uint  d5 = d1 >> 4u;
         uint2 p5 = gid.xy;
         if (gtid.x == 0u && gtid.y == 0u && p5.x < d5 && p5.y < d5) {
-            float4 v = 0.25 * (g_lds[0][0] + g_lds[0][8] + g_lds[8][0] + g_lds[8][8]);
-            g_outUav4[uint3(p5, faceIdx)] = v;
+            g_outUav4[uint3(p5, faceIdx)] = Avg2x2Lds(0u, 0u, 8u);
         }
     }
 }

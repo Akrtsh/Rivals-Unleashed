@@ -1,34 +1,4 @@
-cbuffer FrostbiteGlobals : register(b0) {
-    float3 g_cameraPos;
-    float  _pad0;
-    float2 g_invScreenSize;
-    float2 _pad1;
-    row_major float4x4 g_invViewProjMatrix;
-    row_major float4x4 g_viewToShadowMatrix;
-    float4 g_shadowmapHalfSizeAndInvHalfSize;
-    float4 g_shadowmapPoissonScale;
-    float4 g_shadowmapNoiseTilingFactor;
-    float3 g_shadowBoxSize;
-    float  _pad2;
-    float3 g_shadowBoxHalfSize;
-    float  _pad3;
-    float3 g_shadowFadeOffset;
-    float  g_shadowFadeSlope;
-    float3 g_lightDir;
-    float  _pad4;
-    row_major float4x4 g_shadowmapTransform;
-    uint4  g_shadowmapDimensions;
-};
-
-Texture2D<float> g_shadowmapTexture : register(t0);
-#if RU_HAS_TRANS_SLOT
-Texture2D<float4> g_transShadowmapTexture : register(t1);
-Texture2D<float>  g_depthTexture          : register(t2);
-SamplerState      g_transShadowmapSampler : register(s1);
-#else
-Texture2D<float>  g_depthTexture          : register(t1);
-#endif
-SamplerComparisonState g_shadowmapSampler : register(s0);
+#include "passes/UnleashedShadowsCommon.hlsli"
 
 float4 PS_StockTentFast(float4 svPos : SV_Position) : SV_Target0 {
     int2   px   = int2(svPos.xy);
@@ -39,9 +9,7 @@ float4 PS_StockTentFast(float4 svPos : SV_Position) : SV_Target0 {
     float3 rw   = rw4.xyz * rcp(rw4.w);
     float3 sp   = mul(g_shadowmapTransform, float4(rw, 1.0)).xyz;
 
-    float3 dist  = abs(sp * g_shadowBoxSize + g_shadowBoxHalfSize);
-    float3 fade  = saturate(dist * g_shadowFadeSlope + g_shadowFadeOffset);
-    float  alpha = min(fade.z, min(fade.x, fade.y));
+    float alpha = ComputeCascadeAlpha(sp);
     if (alpha <= 0.0) {
         discard;
     }

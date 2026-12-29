@@ -1,10 +1,4 @@
-cbuffer ViewCB : register(b0) {
-    column_major float4x4 g_currCrViewProjJit;
-    row_major    float4x4 g_currCrViewProjUnjit;
-    row_major    float4x4 g_prevCrViewProjUnjit;
-    float4                g_viewCurrCamPos;
-    float4                g_viewPrevCamPos;
-};
+#include "motion_vectors/StageBCommon.hlsli"
 
 #if EMITTER_MODE != 0
 cbuffer EmitterWorldCB : register(b1) {
@@ -26,22 +20,15 @@ struct VSIn {
 #endif
 };
 
-struct VSOut {
+struct EmitterVSOut {
     float4 svPos  : SV_Position;
     float2 clipZW : TEXCOORD0;
 };
 
-#if EMITTER_MODE == 1
-float3 Transform3x4(float3 p, float4 r0, float4 r1, float4 r2) {
-    float4 v = float4(p, 1.0f);
-    return float3(dot(v, r0), dot(v, r1), dot(v, r2));
-}
-#endif
-
-VSOut VS_EmitterReactiveStamp(VSIn input) {
+EmitterVSOut VS_EmitterReactiveStamp(VSIn input) {
 #if EMITTER_MODE == 0
     if (input.quadParams.x == 0.0f) {
-        VSOut dead;
+        EmitterVSOut dead;
         dead.svPos  = float4(0.0f, 0.0f, 0.0f, 0.0f);
         dead.clipZW = float2(0.0f, 0.0f);
         return dead;
@@ -53,7 +40,7 @@ VSOut VS_EmitterReactiveStamp(VSIn input) {
 #else
     precise float3 crPos = mul(float4(input.pos, 1.0f), g_currCrWorld).xyz;
 #endif
-    VSOut o;
+    EmitterVSOut o;
     o.svPos  = mul(float4(crPos, 1.0f), g_currCrViewProjJit);
     o.clipZW = o.svPos.zw;
     return o;
