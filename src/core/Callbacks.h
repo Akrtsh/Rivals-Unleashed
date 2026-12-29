@@ -34,6 +34,7 @@ using PreTransparentStageCallback = void (*)(
     void* view,
     void* renderCtx,
     void* drawViewOutput);
+using VemUpdatePostCallback = void (*)(void* vem, const void* renderViewState);
 using WndProcObserver          = WndProcResult (*)(void* hwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam);
 using PresentSwapChainCallback = void (*)(void* swapChain, bool beforePresent);
 using MidHookWrapCallback      = void* (*)(uintptr_t target, void* origDetour, const char* label);
@@ -99,6 +100,9 @@ void DispatchPreTransparentAfterRadial(
     void* view,
     void* renderCtx,
     void* drawViewOutput) noexcept;
+
+void RegisterOnVemUpdatePost(VemUpdatePostCallback fn) noexcept;
+void DispatchVemUpdatePost(void* vem, const void* renderViewState) noexcept;
 
 void RegisterWndProcObserver(WndProcObserver fn) noexcept;
 WndProcResult DispatchWndProcObservers(void* hwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam) noexcept;

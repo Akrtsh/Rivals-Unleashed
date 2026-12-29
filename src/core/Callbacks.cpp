@@ -58,6 +58,7 @@ constexpr size_t kMaxWorldRenderCallbacks      = 16u;
 constexpr size_t kMaxPostProcessCallbacks      = 16u;
 constexpr size_t kMaxConfigChangedCallbacks    = 24u;
 constexpr size_t kMaxPreTransparentCallbacks   = 8u;
+constexpr size_t kMaxVemUpdatePostCallbacks    = 8u;
 constexpr size_t kMaxWndProcObservers          = 8u;
 constexpr size_t kMaxCleanExitCallbacks        = 64u;
 constexpr size_t kMaxLifecycleCallbacks        = 8u;
@@ -71,6 +72,7 @@ CallbackList<PostProcessAoCallback, kMaxPostProcessCallbacks>              g_pos
 CallbackList<ConfigChangedCallback, kMaxConfigChangedCallbacks>            g_configChangedCallbacks{"ConfigChanged"};
 CallbackList<PreTransparentStageCallback, kMaxPreTransparentCallbacks>     g_preTransparentBeforeRadialCallbacks{"PreTransparentBeforeRadial"};
 CallbackList<PreTransparentStageCallback, kMaxPreTransparentCallbacks>     g_preTransparentAfterRadialCallbacks{"PreTransparentAfterRadial"};
+CallbackList<VemUpdatePostCallback, kMaxVemUpdatePostCallbacks>            g_vemUpdatePostCallbacks{"VemUpdatePost"};
 CallbackList<WndProcObserver, kMaxWndProcObservers>                        g_wndProcObservers{"WndProcObservers"};
 CallbackList<VoidCallback, kMaxCleanExitCallbacks>                         g_cleanExitCallbacks{"CleanExit"};
 CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_subsystemPreInitCallbacks{"SubsystemPreInit"};
@@ -237,6 +239,17 @@ void DispatchPreTransparentAfterRadial(
     g_preTransparentAfterRadialCallbacks.ForEach(
         [worldRenderer, view, renderCtx, drawViewOutput](PreTransparentStageCallback fn) {
             fn(worldRenderer, view, renderCtx, drawViewOutput);
+        });
+}
+
+void RegisterOnVemUpdatePost(VemUpdatePostCallback fn) noexcept {
+    g_vemUpdatePostCallbacks.Register(fn);
+}
+
+void DispatchVemUpdatePost(void* vem, const void* renderViewState) noexcept {
+    g_vemUpdatePostCallbacks.ForEach(
+        [vem, renderViewState](VemUpdatePostCallback fn) {
+            fn(vem, renderViewState);
         });
 }
 

@@ -10,6 +10,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "frostbite/RendererLayout.h"
+#include "frostbite/Singletons.h"
 
 #include <d3d11_1.h>
 #include <windows.h>
@@ -250,6 +251,12 @@ constexpr uint8_t kSigSkyRendererDrawCubemap[20]   = {
     0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24,
     0xE0, 0xEA, 0xFF, 0xFF,
 };
+constexpr size_t    kOffVeSkyGradientTex           = 0x0F10ULL;
+constexpr size_t    kOffVePanoramicTex             = 0x0F30ULL;
+constexpr size_t    kOffVePanoramicAlphaTex        = 0x0F50ULL;
+constexpr size_t    kOffVeCloudLayer0Tex           = 0x0F70ULL;
+constexpr size_t    kOffVeCloudLayer1Tex           = 0x0F78ULL;
+constexpr size_t    kOffVeCloudLayerMaskTex        = 0x0F80ULL;
 constexpr size_t    kOffVeStaticEnvmapTex0         = 0x0FF0ULL;
 constexpr size_t    kOffVeStaticEnvmapTex1         = 0x0FF8ULL;
 constexpr size_t    kOffVeStaticEnvmapTex2         = 0x1000ULL;
@@ -258,7 +265,47 @@ constexpr size_t    kOffVeSkyBlendTexCount         = 0x1038ULL;
 constexpr size_t    kOffVeSkyBlendVis0             = 0x103CULL;
 constexpr size_t    kOffVeSkyBlendVis1             = 0x1040ULL;
 constexpr size_t    kOffVeSkyGradBlend             = 0x1074ULL;
+constexpr size_t    kOffVeSkyEnvmapDirty           = 0x10F8ULL;
 constexpr ULONGLONG kSkyEnvmapDiagIntervalMs       = 5000ULL;
+
+// Verified NFS14.exe v1.4.0.0 x64 VisualEnvironmentManager::update (.pdata 0x1406F3F60..0x1406F5196):
+//   Clears ve->skyEnvmapDirty (+0x10F8) at 0x1406F3FCD and only memcmps Sky (+0x200),
+//   ProceduralSky (+0x310), and Enlighten (+0x0B0) at 0x1406F4FEB..0x1406F5035. It never compares
+//   the resolved sky/staticEnvmap texture pointers (+0x0F10..+0x1008), skyBlendTextureCount (+0x1038),
+//   or blend weights (+0x103C/+0x1040/+0x1074), and early returns in GameRenderer::createUpdateJob can
+//   drop a single-frame dirty bit before SkyEnvmap::draw runs. Compare the live VisualEnvironment
+//   against the last state actually baked by SkyEnvmap::draw and keep skyEnvmapDirty armed until
+//   SkyEnvmap::draw completes a bake with the updated inputs.
+constexpr uintptr_t kAddrVemUpdate                 = 0x1406F3F60ULL;
+constexpr uintptr_t kAddrVemUpdateEnd              = 0x1406F5196ULL;
+constexpr uint8_t kSigVemUpdate[16]                = {
+    0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x88,
+};
+constexpr size_t kOffVemVisualEnvironment          = 0x1150ULL;
+
+// Verified NFS14.exe v1.4.0.0 x64 SkyEnvmap::draw (root .pdata 0x1406E3F00..0x1406E3F88):
+//   On single-GPU systems, when m_dirtyFlag (+0xD0) == 1 and (++m_frameParityCounter) is even,
+//   SkyEnvmap::draw renders all 6 faces of m_skyEnvmapCube (radiosity=0), convolves the stale
+//   m_radiositySkyCube, and clears m_dirtyFlag = 0 without ever updating m_radiositySkyCube
+//   (radiosity=1). Track whether radiosity=1 already ran for the current dirty cycle; if an
+//   even-parity dirty flush clears m_dirtyFlag without a preceding radiosity=1 pass, run one
+//   odd-parity follow-up pass via m_forceUpdateGpuCount (+0xCC) = 1 so both cubemaps stay synced.
+constexpr uintptr_t kAddrSkyEnvmapDraw             = 0x1406E3F00ULL;
+constexpr uintptr_t kAddrSkyEnvmapDrawEnd          = 0x1406E3F88ULL;
+constexpr uint8_t kSigSkyEnvmapDraw[16]            = {
+    0x40, 0x53, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83,
+    0xEC, 0x40, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x0D,
+};
+constexpr size_t kOffSkyEnvmapRadiositySkyCube     = 0x0078ULL;
+constexpr size_t kOffSkyEnvmapRenderSettings       = 0x00C0ULL;
+constexpr size_t kOffSkyEnvmapNextFaceIndex        = 0x00C8ULL;
+constexpr size_t kOffSkyEnvmapForceUpdateGpuCount  = 0x00CCULL;
+constexpr size_t kOffSkyEnvmapDirtyFlag            = 0x00D0ULL;
+constexpr size_t kOffSkyEnvmapFrameParityCounter   = 0x00D4ULL;
+constexpr size_t kOffWrsSkyRadiosityConvolveEnable = 0x02BFULL;
+constexpr size_t kDx11DeviceGetCapsSlot            = 8u; // Dx11RenderDevice::getCaps (+0x40, returns DxDeviceCaps* at +0x338)
+constexpr size_t kOffDx11DeviceCapsGpuCount        = 0x000CULL;
 
 using FnGetPpsRadialBlurTex = void*(__fastcall*)(void* pps);
 using FnDrawRadialMotionBlur = void(__fastcall*)(
@@ -280,6 +327,27 @@ ru::NoDestruct<SafetyHookMid>    g_setupViewMbFlagHook{};
 ru::NoDestruct<SafetyHookMid>    g_drawRootViewPreTranspHook{};
 ru::NoDestruct<SafetyHookMid>    g_drawRootViewSmaaVelHook{};
 ru::NoDestruct<SafetyHookInline> g_skyRendererDrawCubemapHook{};
+ru::NoDestruct<SafetyHookInline> g_skyEnvmapDrawHook{};
+ru::NoDestruct<SafetyHookInline> g_vemUpdateHook{};
+
+struct SkyEnvmapTrackedState {
+    uintptr_t skyTex[6]{};          // +0x0F10, +0x0F30, +0x0F50, +0x0F70, +0x0F78, +0x0F80
+    uintptr_t staticEnvmapTex[4]{}; // +0x0FF0, +0x0FF8, +0x1000, +0x1008
+    uint32_t  blendCount = 0u;      // +0x1038
+    float     weights[3]{};         // +0x1074 (w0), +0x103C (w1), +0x1040 (w2)
+    bool      valid      = false;
+};
+
+struct SkyEnvmapTrackedPool {
+    SRWLOCK               lock = SRWLOCK_INIT;
+    SkyEnvmapTrackedState lastBaked{};
+    uintptr_t             lastRadiositySelf    = 0ULL;
+    uintptr_t             lastRadiosityCubeTex = 0ULL;
+    SkyEnvmapTrackedState lastRadiosityBaked{};
+    bool                  isMultiGpu           = false;
+};
+
+ru::NoDestruct<SkyEnvmapTrackedPool> g_skyEnvmapTracked{};
 
 struct RadialBlurViewScratch {
     ID3D11Device*             dev    = nullptr;
@@ -305,6 +373,7 @@ std::atomic<bool>      g_velTargetsSkipLogged{false};
 std::atomic<uint32_t>  g_activePatchCalls{0};
 std::atomic<ULONGLONG> g_lastSkyEnvmapRedWarnMs{0ULL};
 std::atomic<uint32_t>  g_lastSkyEnvmapRedSig{0u};
+std::atomic<bool>      g_vemSkyDirtyFixLogged{false};
 
 uint8_t ReadWorldRendererRoDepthFlagSeh(uintptr_t worldRendererAddr) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(worldRendererAddr)) {
@@ -900,6 +969,279 @@ void __fastcall Hooked_SkyRendererDrawCubemap(
     }
 }
 
+struct SkyEnvmapDrawSnapshot {
+    uintptr_t radiosityCubeTex     = 0ULL;
+    uint32_t  nextFaceIndex        = 0u;
+    uint32_t  forceUpdateGpuCount  = 0u;
+    uint32_t  frameParityCounter   = 0u;
+    uint8_t   dirtyFlag            = 0u;
+    uint8_t   radiosityConvolveEn  = 0u;
+    uint32_t  gpuCount             = 1u;
+    bool      valid                = false;
+};
+
+void ReadSkyEnvmapStateSeh(uintptr_t selfAddr, bool queryGpuCount, SkyEnvmapDrawSnapshot& out) noexcept {
+    out = SkyEnvmapDrawSnapshot{};
+    if (!ru::seh::IsPlausibleUserPtr(selfAddr)) {
+        return;
+    }
+    __try {
+        out.radiosityCubeTex    = *reinterpret_cast<const uintptr_t*>(selfAddr + kOffSkyEnvmapRadiositySkyCube);
+        out.nextFaceIndex       = *reinterpret_cast<const uint32_t*>(selfAddr + kOffSkyEnvmapNextFaceIndex);
+        out.forceUpdateGpuCount = *reinterpret_cast<const uint32_t*>(selfAddr + kOffSkyEnvmapForceUpdateGpuCount);
+        out.dirtyFlag           = *reinterpret_cast<const uint8_t*>(selfAddr + kOffSkyEnvmapDirtyFlag);
+        out.frameParityCounter  = *reinterpret_cast<const uint32_t*>(selfAddr + kOffSkyEnvmapFrameParityCounter);
+
+        const uintptr_t wrsAddr = *reinterpret_cast<const uintptr_t*>(selfAddr + kOffSkyEnvmapRenderSettings);
+        if (ru::seh::IsPlausibleUserPtr(wrsAddr)) {
+            out.radiosityConvolveEn = *reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsSkyRadiosityConvolveEnable);
+        }
+        if (queryGpuCount) {
+            void* dev = *reinterpret_cast<void* const*>(ru::frostbite::kGlobalDx11RenderDevice);
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(dev))) {
+                auto** vtbl = *reinterpret_cast<void***>(dev);
+                if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vtbl))) {
+                    using FnGetCaps = void*(__fastcall*)(void* device);
+                    auto fnGetCaps = reinterpret_cast<FnGetCaps>(vtbl[kDx11DeviceGetCapsSlot]);
+                    if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(fnGetCaps))) {
+                        void* caps = fnGetCaps(dev);
+                        if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(caps))) {
+                            out.gpuCount = *reinterpret_cast<const uint32_t*>(
+                                reinterpret_cast<uintptr_t>(caps) + kOffDx11DeviceCapsGpuCount);
+                        }
+                    }
+                }
+            }
+        }
+        out.valid = true;
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        out = SkyEnvmapDrawSnapshot{};
+    }
+}
+
+bool WriteSkyEnvmapForceUpdateCountSeh(uintptr_t selfAddr, uint32_t value) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(selfAddr)) {
+        return false;
+    }
+    __try {
+        *reinterpret_cast<uint32_t*>(selfAddr + kOffSkyEnvmapForceUpdateGpuCount) = value;
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
+void ReadSkyEnvmapTrackedStateSeh(uintptr_t veAddr, SkyEnvmapTrackedState& out) noexcept {
+    out = SkyEnvmapTrackedState{};
+    if (!ru::seh::IsPlausibleUserPtr(veAddr)) {
+        return;
+    }
+    __try {
+        const auto* ve = reinterpret_cast<const uint8_t*>(veAddr);
+        out.skyTex[0]          = *reinterpret_cast<const uintptr_t*>(ve + kOffVeSkyGradientTex);
+        out.skyTex[1]          = *reinterpret_cast<const uintptr_t*>(ve + kOffVePanoramicTex);
+        out.skyTex[2]          = *reinterpret_cast<const uintptr_t*>(ve + kOffVePanoramicAlphaTex);
+        out.skyTex[3]          = *reinterpret_cast<const uintptr_t*>(ve + kOffVeCloudLayer0Tex);
+        out.skyTex[4]          = *reinterpret_cast<const uintptr_t*>(ve + kOffVeCloudLayer1Tex);
+        out.skyTex[5]          = *reinterpret_cast<const uintptr_t*>(ve + kOffVeCloudLayerMaskTex);
+        out.staticEnvmapTex[0] = *reinterpret_cast<const uintptr_t*>(ve + kOffVeStaticEnvmapTex0);
+        out.staticEnvmapTex[1] = *reinterpret_cast<const uintptr_t*>(ve + kOffVeStaticEnvmapTex1);
+        out.staticEnvmapTex[2] = *reinterpret_cast<const uintptr_t*>(ve + kOffVeStaticEnvmapTex2);
+        out.staticEnvmapTex[3] = *reinterpret_cast<const uintptr_t*>(ve + kOffVeStaticEnvmapTex3);
+        out.blendCount         = *reinterpret_cast<const uint32_t*>(ve + kOffVeSkyBlendTexCount);
+        std::memcpy(&out.weights[0], ve + kOffVeSkyGradBlend, sizeof(float));
+        std::memcpy(&out.weights[1], ve + kOffVeSkyBlendVis0, sizeof(float));
+        std::memcpy(&out.weights[2], ve + kOffVeSkyBlendVis1, sizeof(float));
+        out.valid = true;
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        out = SkyEnvmapTrackedState{};
+    }
+}
+
+bool SkyEnvmapTrackedStateDiffers(
+    const SkyEnvmapTrackedState& a,
+    const SkyEnvmapTrackedState& b) noexcept {
+    if (!a.valid || !b.valid || a.blendCount != b.blendCount) {
+        return true;
+    }
+    for (size_t i = 0u; i < 6u; ++i) {
+        if (a.skyTex[i] != b.skyTex[i]) {
+            return true;
+        }
+    }
+    for (size_t i = 0u; i < 4u; ++i) {
+        if (a.staticEnvmapTex[i] != b.staticEnvmapTex[i]) {
+            return true;
+        }
+    }
+    constexpr float kWeightEps = 1e-4f;
+    for (size_t i = 0u; i < 3u; ++i) {
+        const bool fa = std::isfinite(a.weights[i]);
+        const bool fb = std::isfinite(b.weights[i]);
+        if (fa != fb || (fa && std::fabs(a.weights[i] - b.weights[i]) > kWeightEps)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SetVeSkyEnvmapDirtyIfClearSeh(uintptr_t veAddr, bool& outWasClear) noexcept {
+    outWasClear = false;
+    if (!ru::seh::IsPlausibleUserPtr(veAddr)) {
+        return false;
+    }
+    __try {
+        auto* flag = reinterpret_cast<uint8_t*>(veAddr + kOffVeSkyEnvmapDirty);
+        outWasClear = (*flag == 0u);
+        *flag = 1u;
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        outWasClear = false;
+        return false;
+    }
+}
+
+void __fastcall Hooked_VemUpdate(void* self, void* renderView) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
+    if (*g_vemUpdateHook) {
+        g_vemUpdateHook->fastcall<void>(self, renderView);
+    }
+
+    ru::events::DispatchVemUpdatePost(self, renderView);
+
+    const uintptr_t selfAddr = reinterpret_cast<uintptr_t>(self);
+    if (!ru::seh::IsPlausibleUserPtr(selfAddr)) {
+        return;
+    }
+    const uintptr_t veAddr = selfAddr + kOffVemVisualEnvironment;
+
+    SkyEnvmapTrackedState live{};
+    ReadSkyEnvmapTrackedStateSeh(veAddr, live);
+    if (!live.valid) {
+        return;
+    }
+
+    bool needsRedirty = false;
+    AcquireSRWLockShared(&g_skyEnvmapTracked->lock);
+    if (!g_skyEnvmapTracked->isMultiGpu && g_skyEnvmapTracked->lastBaked.valid) {
+        needsRedirty = SkyEnvmapTrackedStateDiffers(live, g_skyEnvmapTracked->lastBaked);
+    }
+    ReleaseSRWLockShared(&g_skyEnvmapTracked->lock);
+
+    if (needsRedirty) {
+        bool wasClear = false;
+        if (SetVeSkyEnvmapDirtyIfClearSeh(veAddr, wasClear) && wasClear &&
+            !g_vemSkyDirtyFixLogged.exchange(true, std::memory_order_relaxed)) {
+            log::Debug(
+                "WorldRenderPatches: VisualEnvironmentManager::update re-armed skyEnvmapDirty after texture/blend change (blendCount=%u, tex=[%u,%u,%u,%u], w=[%.3f,%.3f,%.3f]).",
+                live.blendCount,
+                live.staticEnvmapTex[0] != 0u ? 1u : 0u,
+                live.staticEnvmapTex[1] != 0u ? 1u : 0u,
+                live.staticEnvmapTex[2] != 0u ? 1u : 0u,
+                live.staticEnvmapTex[3] != 0u ? 1u : 0u,
+                static_cast<double>(live.weights[0]),
+                static_cast<double>(live.weights[1]),
+                static_cast<double>(live.weights[2]));
+        }
+    }
+}
+
+void __fastcall Hooked_SkyEnvmapDraw(void* self, void* renderContext, void* visualEnvironment) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
+    const uintptr_t selfAddr = reinterpret_cast<uintptr_t>(self);
+
+    SkyEnvmapDrawSnapshot before{};
+    ReadSkyEnvmapStateSeh(selfAddr, false, before);
+
+    if (*g_skyEnvmapDrawHook) {
+        g_skyEnvmapDrawHook->fastcall<void>(self, renderContext, visualEnvironment);
+    }
+
+    if (!before.valid || (before.dirtyFlag == 0u && before.forceUpdateGpuCount == 0u)) {
+        return;
+    }
+
+    SkyEnvmapDrawSnapshot after{};
+    ReadSkyEnvmapStateSeh(selfAddr, true, after);
+    if (!after.valid) {
+        return;
+    }
+
+    const uintptr_t veAddr = reinterpret_cast<uintptr_t>(visualEnvironment);
+    SkyEnvmapTrackedState curVe{};
+    ReadSkyEnvmapTrackedStateSeh(veAddr, curVe);
+
+    if (after.gpuCount > 1u) {
+        AcquireSRWLockExclusive(&g_skyEnvmapTracked->lock);
+        g_skyEnvmapTracked->isMultiGpu = true;
+        if (curVe.valid) {
+            g_skyEnvmapTracked->lastBaked = curVe;
+        }
+        g_skyEnvmapTracked->lastRadiositySelf    = 0ULL;
+        g_skyEnvmapTracked->lastRadiosityCubeTex = 0ULL;
+        g_skyEnvmapTracked->lastRadiosityBaked   = SkyEnvmapTrackedState{};
+        ReleaseSRWLockExclusive(&g_skyEnvmapTracked->lock);
+        return;
+    }
+
+    const bool bakedSkyCube =
+        (after.dirtyFlag == 0u) &&
+        (after.nextFaceIndex == 0u) &&
+        ((after.frameParityCounter & 1u) == 0u);
+    if (bakedSkyCube && curVe.valid) {
+        AcquireSRWLockExclusive(&g_skyEnvmapTracked->lock);
+        g_skyEnvmapTracked->isMultiGpu = false;
+        g_skyEnvmapTracked->lastBaked  = curVe;
+        ReleaseSRWLockExclusive(&g_skyEnvmapTracked->lock);
+    }
+
+    if (before.dirtyFlag == 0u || before.nextFaceIndex != 0u || before.radiosityConvolveEn == 0u) {
+        return;
+    }
+
+    if ((after.frameParityCounter & 1u) != 0u && after.dirtyFlag != 0u) {
+        // Odd-parity pass updated m_radiositySkyCube and left m_dirtyFlag armed for the next frame's
+        // even-parity sky cubemap pass. Record instance, backing cube texture, and VE inputs.
+        AcquireSRWLockExclusive(&g_skyEnvmapTracked->lock);
+        g_skyEnvmapTracked->lastRadiositySelf    = selfAddr;
+        g_skyEnvmapTracked->lastRadiosityCubeTex = after.radiosityCubeTex;
+        g_skyEnvmapTracked->lastRadiosityBaked   = curVe;
+        ReleaseSRWLockExclusive(&g_skyEnvmapTracked->lock);
+        return;
+    }
+
+    if ((after.frameParityCounter & 1u) == 0u &&
+        after.dirtyFlag == 0u &&
+        after.nextFaceIndex == 0u &&
+        after.forceUpdateGpuCount == 0u) {
+        bool needRadiosityFollowUp = true;
+        AcquireSRWLockExclusive(&g_skyEnvmapTracked->lock);
+        if (g_skyEnvmapTracked->lastRadiositySelf == selfAddr &&
+            g_skyEnvmapTracked->lastRadiosityCubeTex != 0ULL &&
+            g_skyEnvmapTracked->lastRadiosityCubeTex == after.radiosityCubeTex &&
+            curVe.valid &&
+            !SkyEnvmapTrackedStateDiffers(curVe, g_skyEnvmapTracked->lastRadiosityBaked)) {
+            needRadiosityFollowUp = false;
+        }
+        if (needRadiosityFollowUp) {
+            g_skyEnvmapTracked->lastRadiositySelf    = 0ULL;
+            g_skyEnvmapTracked->lastRadiosityCubeTex = 0ULL;
+            g_skyEnvmapTracked->lastRadiosityBaked   = SkyEnvmapTrackedState{};
+        }
+        ReleaseSRWLockExclusive(&g_skyEnvmapTracked->lock);
+
+        if (needRadiosityFollowUp && *g_skyEnvmapDrawHook &&
+            WriteSkyEnvmapForceUpdateCountSeh(selfAddr, 1u)) {
+            g_skyEnvmapDrawHook->fastcall<void>(self, renderContext, visualEnvironment);
+            AcquireSRWLockExclusive(&g_skyEnvmapTracked->lock);
+            g_skyEnvmapTracked->lastRadiositySelf    = selfAddr;
+            g_skyEnvmapTracked->lastRadiosityCubeTex = after.radiosityCubeTex;
+            g_skyEnvmapTracked->lastRadiosityBaked   = curVe;
+            ReleaseSRWLockExclusive(&g_skyEnvmapTracked->lock);
+        }
+    }
+}
+
 } // namespace
 
 void InstallWorldRenderPatches() noexcept {
@@ -1216,6 +1558,50 @@ void InstallWorldRenderPatches() noexcept {
         "WorldRenderPatches: SkyRenderer::drawCubemap fallback diagnostic=%d @ 0x%llX.",
         okSkyEnvmapDiag ? 1 : 0,
         static_cast<unsigned long long>(kAddrSkyRendererDrawCubemap));
+
+    bool okSkyEnvmapParityFix = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePatchCalls, 200u);
+        if (tx.AddInlineVerified(
+                g_skyEnvmapDrawHook,
+                kAddrSkyEnvmapDraw,
+                kAddrSkyEnvmapDrawEnd,
+                kSigSkyEnvmapDraw,
+                sizeof(kSigSkyEnvmapDraw),
+                reinterpret_cast<void*>(&Hooked_SkyEnvmapDraw),
+                "SkyEnvmap::draw (single-GPU radiosity parity fix)",
+                true)) {
+            tx.Commit();
+            okSkyEnvmapParityFix = true;
+        }
+    }
+    log::Debug(
+        "WorldRenderPatches: SkyEnvmap::draw single-GPU radiosity parity fix=%d @ 0x%llX.",
+        okSkyEnvmapParityFix ? 1 : 0,
+        static_cast<unsigned long long>(kAddrSkyEnvmapDraw));
+
+    bool okVemSkyDirtyFix = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePatchCalls, 200u);
+        if (tx.AddInlineVerified(
+                g_vemUpdateHook,
+                kAddrVemUpdate,
+                kAddrVemUpdateEnd,
+                kSigVemUpdate,
+                sizeof(kSigVemUpdate),
+                reinterpret_cast<void*>(&Hooked_VemUpdate),
+                "VisualEnvironmentManager::update (VEM post-dispatch and skyEnvmapDirty fix)",
+                true)) {
+            tx.Commit();
+            okVemSkyDirtyFix = true;
+        }
+    }
+    log::Debug(
+        "WorldRenderPatches: VisualEnvironmentManager::update skyEnvmapDirty fix=%d @ 0x%llX.",
+        okVemSkyDirtyFix ? 1 : 0,
+        static_cast<unsigned long long>(kAddrVemUpdate));
 }
 
 } // namespace ru::display

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "photomode/PhotoModeEffects.h"
 
+#include "core/Callbacks.h"
 #include "core/HookTransaction.h"
 #include "core/Locks.h"
 #include "core/Logger.h"
@@ -97,13 +98,6 @@ constexpr uint8_t   kSigCguUnlockLutMid[16]      = {
     0x45, 0x33, 0xC0,                   // xor r8d, r8d
     0x48, 0x8B, 0x01,                   // mov rax, [rcx]
     0xFF, 0x90, 0xC0, 0x00, 0x00, 0x00, // call qword ptr [rax+0xC0]
-};
-
-constexpr uintptr_t kAddrVemUpdateStates       = 0x1406F3F60ULL;
-constexpr uintptr_t kAddrVemUpdateStatesEnd    = 0x1406F5196ULL;
-constexpr uint8_t   kPrologueVemUpdateStates[16] = {
-    0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55,
-    0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x88
 };
 
 // VisualEnvironmentManager merged state offsets (vem + 0x1150 + subStateOffset):
@@ -323,7 +317,6 @@ ru::NoDestruct<SafetyHookMid>    g_colorGradingLutCapHook{};
 ru::NoDestruct<SafetyHookMid>    g_colorGradingLutCopyCapHook{};
 ru::NoDestruct<SafetyHookMid>    g_cguLockInputLutHook{};
 ru::NoDestruct<SafetyHookMid>    g_cguUnlockLutHook{};
-ru::NoDestruct<SafetyHookInline> g_vemUpdateStatesHook{};
 
 SRWLOCK g_effectsLock = SRWLOCK_INIT;
 std::atomic<bool> g_hooksInstalled{false};
@@ -1076,10 +1069,8 @@ void OnCguWaitAndUnlockMid(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void __fastcall Hooked_Vem_UpdateStates(void* vem, const void* renderViewState) {
+void OnVemUpdatePost(void* vem, const void* /*renderViewState*/) {
     ActiveHookCallGuard guard(g_activeHookCalls);
-
-    g_vemUpdateStatesHook->fastcall<void>(vem, renderViewState);
 
     // Apply Photo Mode World live GPU Car Wetness (ShaderParams) via single shared VEM hook.
     if (vem != nullptr) {
@@ -1314,16 +1305,12 @@ void InstallPhotoModeEffects() noexcept {
             okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0);
     }
 
-    const bool okVem = ru::hooks::InstallInlineHookVerified(
-        g_vemUpdateStatesHook, kAddrVemUpdateStates, kAddrVemUpdateStatesEnd,
-        kPrologueVemUpdateStates, sizeof(kPrologueVemUpdateStates),
-        reinterpret_cast<void*>(&Hooked_Vem_UpdateStates),
-        "VisualEnvironmentManager::updateStates");
+    ru::events::RegisterOnVemUpdatePost(&OnVemUpdatePost);
 
     g_hooksInstalled.store(true, std::memory_order_release);
     ru::log::Debug(
-        "PhotoModeEffects: installed hooks (cgu=%d cguLock=%d cguUnlock=%d vem=%d lutReady=%d).",
-        okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0, okVem ? 1 : 0,
+        "PhotoModeEffects: installed hooks (cgu=%d cguLock=%d cguUnlock=%d vemCb=1 lutReady=%d).",
+        okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0,
         g_lutHooksReady.load(std::memory_order_acquire) ? 1 : 0);
 
     // Apply global lossless SpriteDof 3-layer pyramid fix immediately if SettingsManager is already live.
@@ -1514,7 +1501,7 @@ void ApplyPhotoModeEffects(
             g_lastCapBusy   = capBusy;
         }
 
-        // Apply merged VEM overrides under g_effectsLock to serialize against Hooked_Vem_UpdateStates.
+        // Apply merged VEM overrides under g_effectsLock to serialize against OnVemUpdatePost.
         if (vem != nullptr) {
             if (restoreCleanExpLimit) {
                 RestoreVemTonemapExposureLimitsSeh(vem, &baseTm);

@@ -23,6 +23,7 @@ constexpr uintptr_t kGlobalProfileOptionsManager = 0x141D043A8ULL;
 constexpr uintptr_t kCachedClientSettingsAddr    = 0x141A4A8D0ULL;
 constexpr uintptr_t kGlobalDx11DisplayManager    = 0x141D37490ULL; // Dx11Renderer / screen table (+0x30 count, +0x38 Dx11Screen[stride 0xF0])
 constexpr uintptr_t kGlobalDx11RenderDevice      = 0x141D37498ULL; // Dx11RenderDevice*
+constexpr uintptr_t kGlobalDxShaderSystem        = 0x141D35818ULL; // DxShaderSystem*
 constexpr uintptr_t kGlobalLocalPlayerVehicle    = 0x141D89B58ULL; // ClientRaceVehicleEntity*
 constexpr uintptr_t kGlobalPrimaryWindowHwnd     = 0x1419F6108ULL; // Primary game HWND*
 constexpr uintptr_t kGlobalGameShutdownFlag      = 0x141A7A134ULL;
