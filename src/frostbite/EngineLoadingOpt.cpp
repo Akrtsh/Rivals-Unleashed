@@ -171,7 +171,9 @@ constexpr size_t    kOffMainClient            = 0x58ULL;
 constexpr size_t    kOffMainGameTime          = 0x68ULL;
 constexpr size_t    kOffServerLevel           = 0xD8ULL;
 constexpr size_t    kOffClientLevel           = 0x78ULL;
+constexpr size_t    kOffClientLevelSetupName  = 0x110ULL; // ClientLevel::m_levelSetup.m_name (const char*)
 constexpr size_t    kOffGameTimeKind          = 0x28ULL;
+constexpr float     kFrontEndTitleCapFps      = 30.0f;
 
 constexpr uintptr_t kAddrGameTimeMode0Wait         = 0x1403B76E2ULL;
 constexpr uintptr_t kAddrGameTimeMode4LoadingUncap = 0x1403B73A7ULL;
@@ -1331,13 +1333,23 @@ void FlushSkippedLoadingDeltas(SafetyHookContext& ctx, int64_t nowQpc, int64_t f
     g_skippedLoadingTicks = 0u;
 }
 
-void OnGameTimeMode0WaitMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
-    if (!g_engineLoadingOptEnabled.load(std::memory_order_acquire)) {
-        ru::state::SetMode0LoadingActive(false);
-        return;
+bool DetectFrontEndLevelActive(uintptr_t mainPtr) noexcept {
+    uintptr_t clientPtr   = 0ULL;
+    uintptr_t clientLevel = 0ULL;
+    if (!ru::seh::SafeReadPtr(mainPtr + kOffMainClient, clientPtr) ||
+        !ru::seh::IsPlausibleUserPtr(clientPtr) ||
+        !ru::seh::SafeReadPtr(clientPtr + kOffClientLevel, clientLevel) ||
+        !ru::seh::IsPlausibleUserPtr(clientLevel)) {
+        return false;
     }
 
+    char nameBuf[128]{};
+    return ru::seh::SafeReadCStrCopy(clientLevel + kOffClientLevelSetupName, nameBuf, sizeof(nameBuf)) &&
+           ru::mem::AsciiContainsIgnoreCase(nameBuf, "FrontEnd");
+}
+
+void OnGameTimeMode0WaitMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const auto selfAddr = static_cast<uintptr_t>(ctx.rsi);
     int32_t kind = -1;
     uintptr_t mainPtr = 0;
@@ -1346,6 +1358,15 @@ void OnGameTimeMode0WaitMid(SafetyHookContext& ctx) {
         !ru::seh::SafeReadPtr(kGlobalMainPtr, mainPtr) ||
         !ru::seh::IsPlausibleUserPtr(mainPtr) ||
         !ru::seh::SafeReadPtr(mainPtr + kOffMainGameTime, mainGameTime)) {
+        ru::state::SetMode0LoadingActive(false);
+        return;
+    }
+
+    if (selfAddr == mainGameTime) {
+        ru::state::SetFrontEndLevelActive(false);
+    }
+
+    if (!g_engineLoadingOptEnabled.load(std::memory_order_acquire)) {
         ru::state::SetMode0LoadingActive(false);
         return;
     }
@@ -1375,9 +1396,6 @@ void OnGameTimeMode0WaitMid(SafetyHookContext& ctx) {
 void OnGameTimeMode4LoadingUncapMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     ru::state::SetMode0LoadingActive(false);
-    if (!g_engineLoadingOptEnabled.load(std::memory_order_acquire)) {
-        return;
-    }
 
     const auto selfAddr = static_cast<uintptr_t>(ctx.rsi);
     uintptr_t mainPtr = 0;
@@ -1389,11 +1407,28 @@ void OnGameTimeMode4LoadingUncapMid(SafetyHookContext& ctx) {
         return;
     }
 
-    (void)RefreshLoadingMode();
-    if (ru::state::IsOpaqueLoadingOverlayActive()) {
-        // Set a very large MaxVariableFps target so waitForTargetFrameTime completes
-        // Timer::update and exits on the first pass while keeping 30 Hz stepAnchor wall-clocked.
-        ctx.xmm6.f32[0] = 100000.0f;
+    const bool isFrontEnd = DetectFrontEndLevelActive(mainPtr);
+    ru::state::SetFrontEndLevelActive(isFrontEnd);
+
+    const bool loadingOptEnabled = g_engineLoadingOptEnabled.load(std::memory_order_acquire);
+    if (loadingOptEnabled) {
+        (void)RefreshLoadingMode();
+        if (ru::state::IsOpaqueLoadingOverlayActive()) {
+            // Set a very large MaxVariableFps target so waitForTargetFrameTime completes
+            // Timer::update and exits on the first pass while keeping 30 Hz stepAnchor wall-clocked.
+            ctx.xmm6.f32[0] = 100000.0f;
+            return;
+        }
+    }
+
+    if (isFrontEnd) {
+        // Cap the idle FrontEnd title screen (30 FPS looping bootflow video) to 30 FPS via
+        // normal GameTime pacing rather than decoupled loading so CPU stays idle between frames.
+        // Intentionally independent of FastLoading (g_engineLoadingOptEnabled).
+        const float curMaxFps = ctx.xmm6.f32[0];
+        if (!std::isfinite(curMaxFps) || curMaxFps <= 0.0f || curMaxFps > kFrontEndTitleCapFps) {
+            ctx.xmm6.f32[0] = kFrontEndTitleCapFps;
+        }
     }
 }
 

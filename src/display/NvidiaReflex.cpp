@@ -192,6 +192,9 @@ std::atomic<FnDx11PresentScreens> g_origDx11PresentScreens{nullptr};
 bool       g_appliedStateValid    = false;
 ReflexMode g_appliedMode          = ReflexMode::Off;
 uint32_t   g_appliedMinIntervalUs = 0u;
+bool       g_loggedUserStateValid = false;
+ReflexMode g_loggedUserMode       = ReflexMode::Off;
+uint32_t   g_loggedUserMinIntervalUs = 0u;
 uint64_t   g_nextFrameId          = 0u;
 std::atomic<uint64_t> g_mainFrameId{0u};
 std::atomic<uint64_t> g_inputSampledFrameId{0u};
@@ -982,9 +985,18 @@ bool StepNvidiaReflexBeforeInput() noexcept {
         return false;
     }
 
-    const Config cfg               = Config::Get();
-    const ReflexMode wantMode      = cfg.nvidiaReflex;
-    const uint32_t wantMinIntervalUs = ResolveReflexMinIntervalUs(cfg);
+    const Config cfg                 = Config::Get();
+    const ReflexMode userMode        = cfg.nvidiaReflex;
+    const uint32_t userMinIntervalUs = ResolveReflexMinIntervalUs(cfg);
+    const bool capDisengaged         =
+        ru::state::IsLoadingVisualCapActive() || ru::state::IsFrontEndLevelActive();
+    const ReflexMode wantMode        = capDisengaged ? ReflexMode::Off : userMode;
+    const uint32_t wantMinIntervalUs = capDisengaged ? 0u : userMinIntervalUs;
+
+    const bool userConfigChanged =
+        !g_loggedUserStateValid ||
+        g_loggedUserMode != userMode ||
+        g_loggedUserMinIntervalUs != userMinIntervalUs;
 
     if (!g_appliedStateValid ||
         g_appliedMode != wantMode ||
@@ -997,26 +1009,37 @@ bool StepNvidiaReflexBeforeInput() noexcept {
         NvSetSleepModeParamsV1 params = BuildSleepModeParams(wantMode, wantMinIntervalUs);
         const int32_t status          = CallSetSleepModeSeh(g_setSleepMode, dev, &params);
         if (status == kNvApiOk) {
-            g_appliedStateValid    = true;
-            g_appliedMode          = wantMode;
-            g_appliedMinIntervalUs = wantMinIntervalUs;
+            const bool prevAppliedActive = g_appliedStateValid && (g_appliedMode != ReflexMode::Off);
+            g_appliedStateValid       = true;
+            g_appliedMode             = wantMode;
+            g_appliedMinIntervalUs    = wantMinIntervalUs;
+            g_loggedUserStateValid    = true;
+            g_loggedUserMode          = userMode;
+            g_loggedUserMinIntervalUs = userMinIntervalUs;
             if (wantMode == ReflexMode::Off) {
                 g_consecutiveSleepErrors.store(0u, std::memory_order_relaxed);
             }
-            if (wantMode != ReflexMode::Off) {
-                const unsigned int targetFps = ResolveDriverTargetFps(cfg);
-                if (wantMinIntervalUs == 0u || targetFps == 0u) {
-                    ru::log::Info(
-                        "NvidiaReflex: mode=%s (uncapped; Frostbite FPS cap bypassed).",
-                        DescribeReflexMode(wantMode));
+            if (userConfigChanged) {
+                if (userMode != ReflexMode::Off) {
+                    const unsigned int targetFps = ResolveDriverTargetFps(cfg);
+                    if (userMinIntervalUs == 0u || targetFps == 0u) {
+                        ru::log::Info(
+                            "NvidiaReflex: mode=%s (uncapped; Frostbite FPS cap bypassed).",
+                            DescribeReflexMode(userMode));
+                    } else {
+                        ru::log::Info(
+                            "NvidiaReflex: mode=%s (maxFPS=%u; using Reflex frame limiter).",
+                            DescribeReflexMode(userMode),
+                            targetFps);
+                    }
                 } else {
-                    ru::log::Info(
-                        "NvidiaReflex: mode=%s (maxFPS=%u; using Reflex frame limiter).",
-                        DescribeReflexMode(wantMode),
-                        targetFps);
+                    ru::log::Info("NvidiaReflex: mode=Off (restored Frostbite frame limiter).");
                 }
-            } else {
-                ru::log::Info("NvidiaReflex: mode=Off (restored Frostbite frame limiter).");
+            } else if (prevAppliedActive && capDisengaged) {
+                ru::log::Debug("NvidiaReflex: disengaged during loading or FrontEnd screen.");
+            } else if (!prevAppliedActive && wantMode != ReflexMode::Off) {
+                ru::log::Debug("NvidiaReflex: resumed (%s) after loading/FrontEnd screen.",
+                               DescribeReflexMode(wantMode));
             }
         } else {
             ru::log::Warn(
@@ -1034,6 +1057,13 @@ bool StepNvidiaReflexBeforeInput() noexcept {
             ru::frostbite::RequestImmediateSettingsSync();
             return false;
         }
+    }
+
+    if (capDisengaged) {
+        g_mainFrameId.store(0u, std::memory_order_release);
+        g_inputSampledFrameId.store(0u, std::memory_order_release);
+        SafeReleaseDeviceSeh(dev);
+        return false;
     }
 
     if (wantMode != ReflexMode::Off) {

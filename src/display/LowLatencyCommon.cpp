@@ -6,7 +6,6 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
-#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/EngineSettings.h"
 
@@ -66,20 +65,18 @@ void __fastcall Hooked_ClientUpdate(void* self, void* updateInfo) {
     LowLatencyPostSimFn postSimToCall[kMaxLowLatencyHandlers]{};
     size_t postSimCount = 0u;
 
-    if (!ru::state::IsLoadingVisualCapActive()) {
-        size_t n = g_clientUpdateCount.load(std::memory_order_acquire);
-        if (n > kMaxLowLatencyHandlers) {
-            n = kMaxLowLatencyHandlers;
-        }
-        for (size_t i = 0u; i < n; ++i) {
-            const LowLatencyPreInputFn preFn = g_clientUpdateSlots[i].preInput.load(std::memory_order_acquire);
-            if (preFn != nullptr && preFn()) {
-                const LowLatencyPostSimFn postFn = g_clientUpdateSlots[i].postSim.load(std::memory_order_acquire);
-                if (postFn != nullptr) {
-                    postSimToCall[postSimCount++] = postFn;
-                }
-                break;
+    size_t n = g_clientUpdateCount.load(std::memory_order_acquire);
+    if (n > kMaxLowLatencyHandlers) {
+        n = kMaxLowLatencyHandlers;
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        const LowLatencyPreInputFn preFn = g_clientUpdateSlots[i].preInput.load(std::memory_order_acquire);
+        if (preFn != nullptr && preFn()) {
+            const LowLatencyPostSimFn postFn = g_clientUpdateSlots[i].postSim.load(std::memory_order_acquire);
+            if (postFn != nullptr) {
+                postSimToCall[postSimCount++] = postFn;
             }
+            break;
         }
     }
 

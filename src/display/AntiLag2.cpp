@@ -172,7 +172,8 @@ void SyncAntiLag2StateOnRenderThread(IUnknown* pSwapChain) noexcept {
     const bool occluded           = g_presentOccluded.load(std::memory_order_acquire);
     const bool windowActive       = g_windowActive.load(std::memory_order_acquire);
     const bool foregroundActive   = !occluded && windowActive && ru::state::IsGameWindowForeground();
-    const bool loadingCap         = ru::state::IsLoadingVisualCapActive();
+    const bool loadingCap         =
+        ru::state::IsLoadingVisualCapActive() || ru::state::IsFrontEndLevelActive();
 
     const bool userConfigChanged =
         !g_loggedUserStateValid ||
@@ -280,7 +281,7 @@ void SyncAntiLag2StateOnRenderThread(IUnknown* pSwapChain) noexcept {
         } else if (prevAppliedEnabled && !wantEnabled) {
             ru::log::Debug(
                 loadingCap
-                    ? "AntiLag2: disengaged (eMode=2) during loading screen."
+                    ? "AntiLag2: disengaged (eMode=2) during loading or FrontEnd screen."
                     : "AntiLag2: disengaged (eMode=2) while window unfocused/occluded.");
         } else if (!prevAppliedEnabled && wantEnabled) {
             ru::log::Debug("AntiLag2: resumed (eMode=1, maxFPS=%u) on foreground return.", wantMaxFps);
@@ -313,7 +314,9 @@ void StepAntiLag2BeforeInput() noexcept {
         g_presentOccluded.load(std::memory_order_acquire) ||
         !g_windowActive.load(std::memory_order_acquire) ||
         !Config::Get().antiLag2 ||
-        !ru::state::IsGameWindowForeground()) {
+        !ru::state::IsGameWindowForeground() ||
+        ru::state::IsLoadingVisualCapActive() ||
+        ru::state::IsFrontEndLevelActive()) {
         return;
     }
 

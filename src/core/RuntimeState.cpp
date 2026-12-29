@@ -22,6 +22,7 @@ std::atomic<float>    g_smoothedFrameDelta{1.0f / 30.0f};
 std::atomic<bool>     g_loadingBurstWindowActive{true};
 std::atomic<bool>     g_mode0LoadingActive{false};
 std::atomic<bool>     g_opaqueLoadingOverlayActive{false};
+std::atomic<bool>     g_frontEndLevelActive{false};
 std::atomic<bool>     g_uiContextStateReady{false};
 std::atomic<bool>     g_inGarageOrHideout{false};
 std::atomic<bool>     g_drivingMenuOpen{false};
@@ -147,6 +148,14 @@ void SetOpaqueLoadingOverlayActive(bool active) noexcept {
 
 bool IsLoadingVisualCapActive() noexcept {
     return g_mode0LoadingActive.load(std::memory_order_acquire) || IsOpaqueLoadingOverlayActive();
+}
+
+bool IsFrontEndLevelActive() noexcept {
+    return g_frontEndLevelActive.load(std::memory_order_acquire);
+}
+
+void SetFrontEndLevelActive(bool active) noexcept {
+    g_frontEndLevelActive.store(active, std::memory_order_release);
 }
 
 bool IsUiContextStateReady() noexcept {
