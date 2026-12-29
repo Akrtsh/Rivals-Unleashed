@@ -1,13 +1,6 @@
-// SPDX-License-Identifier: MIT
-#pragma once
+#include "common/SanitizeHdr.hlsli"
+#include "common/Noise.hlsli"
 
-namespace ru::display::dof_detail {
-
-// ---------------------------------------------------------------------------
-// HLSL Shader Sources (7-Blade Real Cinema Prime Near + Far Diaphragm Bokeh)
-// ---------------------------------------------------------------------------
-
-inline constexpr char kDiaphragmDofHlsl[] = R"HLSL(
 cbuffer FrameCB : register(b0)
 {
     float2 gFullSize;
@@ -241,7 +234,7 @@ PyramidDownOut PS_DownsamplePyramid(VSOut inp)
     o.cocMip  = float2(nearRCovSum * 0.25, (farWSum > 0.5) ? (farRSum / farWSum) : 0.0);
     return o;
 }
-)HLSL" R"HLSL(
+
 // ----------------------------------------------------------------------------
 // Pass 2A/2B/2C: Tile Reduce + Dynamic Separable Near CoC Dilation (W/8 x H/8, R16_FLOAT)
 // Pass 2A reduces each 4x4 half-res block ONCE via 4 GatherRed ops; Passes 2B/2C dilate across
@@ -506,7 +499,7 @@ float4 PS_DiaphragmGatherNear(VSOut inp) : SV_Target0
     }
     return float4(0.0, 0.0, 0.0, 0.0);
 }
-)HLSL" R"HLSL(
+
 // ----------------------------------------------------------------------------
 // Pass 4: Soft 3x3 Tent Cleanup (Near Foreground ONLY, W/2 x H/2)
 // Far bokeh bypasses tent blur completely so 7-blade edges & glowing rims stay RAZOR-SHARP.
@@ -676,6 +669,3 @@ float4 PS_SampleFocusMeter(VSOut inp) : SV_Target0
 
     return float4(centerMedian, zoneAf, minSceneZ, 0.0);
 }
-)HLSL";
-
-} // namespace ru::display::dof_detail

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/MotionVectorsInternal.h"
-#include "display/MotionVectorsShaders.h"
-
-#include <string>
+#include "shaders/CommonShaders.h"
+#include "shaders/MotionVectorShaders.h"
 
 namespace ru::display::mv_detail {
 
@@ -12,7 +11,6 @@ ru::NoDestruct<DrawCaptureRegistry>  g_drawRegistry{};
 SRWLOCK                              g_gpuLock = SRWLOCK_INIT;
 ru::NoDestruct<ViewResourcePool>     g_viewPool{};
 ru::NoDestruct<ShaderAssets>         g_shaders{};
-std::atomic<bool>                    g_precompileStarted{false};
 std::atomic<bool>                    g_hasActiveResources{false};
 
 bool IsMotionVectorsActive() noexcept {
@@ -184,22 +182,22 @@ void ReleaseAllShaderAssets() noexcept {
     SafeRelease(g_shaders->psEmitterStampRtv);
     for (auto& p : g_shaders->vsComposite) {
         SafeRelease(p.vs);
-        SafeRelease(p.blob);
+        p.bytecode  = {};
         p.attempted = false;
     }
     for (auto& p : g_shaders->vsRigid) {
         SafeRelease(p.vs);
-        SafeRelease(p.blob);
+        p.bytecode  = {};
         p.attempted = false;
     }
     for (auto& p : g_shaders->vsSkinned) {
         SafeRelease(p.vs);
-        SafeRelease(p.blob);
+        p.bytecode  = {};
         p.attempted = false;
     }
     for (auto& p : g_shaders->vsEmitterStamp) {
         SafeRelease(p.vs);
-        SafeRelease(p.blob);
+        p.bytecode  = {};
         p.attempted = false;
     }
     SafeRelease(g_shaders->cbCamMv);
@@ -249,197 +247,56 @@ void ReleaseInactiveResources() noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Async Shader Precompilation & Creation (Uses D3d11Helpers Cache)
+// Shader Creation (Build-Time Precompiled DXBC)
 // ---------------------------------------------------------------------------
-
-void BuildCompositeMacros(uint32_t mask, D3D_SHADER_MACRO out[6]) noexcept {
-    out[0] = { "HAS_DEFORM",     (mask & 1u)  ? "1" : "0" };
-    out[1] = { "HAS_PARTS",      (mask & 2u)  ? "1" : "0" };
-    out[2] = { "HAS_INSTANCED",  (mask & 4u)  ? "1" : "0" };
-    out[3] = { "BONE_IDX_FLOAT", (mask & 8u)  ? "1" : "0" };
-    out[4] = { "HAS_PROC_ANIM",  (mask & 16u) ? "1" : "0" };
-    out[5] = { nullptr, nullptr };
-}
-
-void BuildRigidMacros(uint32_t mask, D3D_SHADER_MACRO out[3]) noexcept {
-    out[0] = { "HAS_INSTANCED", (mask & 1u) ? "1" : "0" };
-    out[1] = { "HAS_PROC_ANIM", (mask & 2u) ? "1" : "0" };
-    out[2] = { nullptr, nullptr };
-}
-
-void BuildSkinnedMacros(uint32_t mask, D3D_SHADER_MACRO out[6]) noexcept {
-    out[0] = { "HAS_BONES",      (mask & 1u)  ? "1" : "0" };
-    out[1] = { "HAS_BONES8",     (mask & 2u)  ? "1" : "0" };
-    out[2] = { "BONE_IDX_FLOAT", (mask & 4u)  ? "1" : "0" };
-    out[3] = { "HAS_PROC_ANIM",  (mask & 8u)  ? "1" : "0" };
-    out[4] = { "SINGLE_BONE",    (mask & 16u) ? "1" : "0" };
-    out[5] = { nullptr, nullptr };
-}
-
-bool IsValidCompositeMask(uint32_t mask) noexcept {
-    const bool hasDeform   = (mask & 1u) != 0u;
-    const bool hasParts    = (mask & 2u) != 0u;
-    const bool idxFloat    = (mask & 8u) != 0u;
-    const bool hasProcAnim = (mask & 16u) != 0u;
-    return !(hasDeform && hasProcAnim) && (hasParts || !idxFloat);
-}
-
-bool IsValidSkinnedMask(uint32_t mask) noexcept {
-    const bool hasBones   = (mask & 1u) != 0u;
-    const bool hasBones8  = (mask & 2u) != 0u;
-    const bool idxFloat   = (mask & 4u) != 0u;
-    const bool singleBone = (mask & 16u) != 0u;
-    return !((!hasBones && (hasBones8 || idxFloat || singleBone)) || (singleBone && hasBones8));
-}
-
-void StartAsyncShaderPrecompile() noexcept {
-    bool expected = false;
-    if (!g_precompileStarted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    auto prePlain = [](const char* src, size_t len, const char* name, const char* ep,
-                       const char* tgt, const D3D_SHADER_MACRO* defs = nullptr) noexcept {
-        PrecompileHlslShaderAsync("MotionVectors", src, len, name, ep, tgt, defs);
-    };
-    auto preStageB = [](const char* src, size_t len, const char* name, const char* ep,
-                        const D3D_SHADER_MACRO* defs) noexcept {
-        PrecompileHlslShaderWithPrefixAsync(
-            "MotionVectors", kHlslStageBCommon, sizeof(kHlslStageBCommon) - 1u,
-            src, len, name, ep, "vs_5_0", defs);
-    };
-
-    std::string reactivePrefix;
-    reactivePrefix.reserve(sizeof(kHlslSanitizeHdr) + sizeof(kHlslReactiveCommon));
-    reactivePrefix.append(kHlslSanitizeHdr, sizeof(kHlslSanitizeHdr) - 1u);
-    reactivePrefix.append(kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u);
-
-    prePlain(kHlslCameraMv, sizeof(kHlslCameraMv) - 1u, "CamMvVs.hlsl", "VS_CameraMotionVectors", "vs_5_0");
-    prePlain(kHlslCameraMv, sizeof(kHlslCameraMv) - 1u, "CamMvPs.hlsl", "PS_CameraMotionVectors", "ps_5_0");
-    for (uint32_t half = 0u; half < 2u; ++half) {
-        const D3D_SHADER_MACRO m[] = { {"HALF_RES", half ? "1" : "0"}, {nullptr, nullptr} };
-        PrecompileHlslShaderWithPrefixAsync(
-            "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
-            kHlslReactiveSnapCs, sizeof(kHlslReactiveSnapCs) - 1u, "ReactiveSnapCs.hlsl", "CS_ReactiveSnapshot", "cs_5_0", m);
-        PrecompileHlslShaderWithPrefixAsync(
-            "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
-            kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiff", "cs_5_0", m);
-        PrecompileHlslShaderWithPrefixAsync(
-            "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
-            kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiffAndSnap", "cs_5_0", m);
-        PrecompileHlslShaderWithPrefixAsync(
-            "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
-            kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveAccum", "cs_5_0", m);
-    }
-
-    for (uint32_t half = 0u; half < 2u; ++half) {
-        const D3D_SHADER_MACRO m[] = { {"HALF_RES", half ? "1" : "0"}, {nullptr, nullptr} };
-        prePlain(kHlslEmitterStampPs, sizeof(kHlslEmitterStampPs) - 1u, "EmitterStampPs.hlsl", "PS_EmitterReactiveStamp", "ps_5_0", m);
-    }
-    for (uint32_t mode = 0u; mode < kNumEmitterStampVsVariants; ++mode) {
-        const char* modeStr = (mode == 0u) ? "0" : ((mode == 1u) ? "1" : "2");
-        const D3D_SHADER_MACRO m[] = { {"EMITTER_MODE", modeStr}, {nullptr, nullptr} };
-        prePlain(kHlslEmitterStampVs, sizeof(kHlslEmitterStampVs) - 1u, "EmitterStampVs.hlsl", "VS_EmitterReactiveStamp", "vs_5_0", m);
-    }
-    for (uint32_t t = 0u; t < 2u; ++t) {
-        const D3D_SHADER_MACRO m[] = { {"DEPTH_SHELL", (t & 1u) ? "1" : "0"}, {nullptr, nullptr} };
-        prePlain(kHlslVelocityPs, sizeof(kHlslVelocityPs) - 1u, "VelocityPs.hlsl", "PS_VelocityOut", "ps_5_0", m);
-    }
-
-    D3D_SHADER_MACRO m6[6]{};
-    for (uint32_t mask = 0u; mask < kNumCompositeVsVariants; ++mask) {
-        if (!IsValidCompositeMask(mask)) continue;
-        BuildCompositeMacros(mask, m6);
-        preStageB(kHlslCompositeVs, sizeof(kHlslCompositeVs) - 1u, "CompositeVelocity.hlsl", "VS_CompositeVelocity", m6);
-    }
-    D3D_SHADER_MACRO m3[3]{};
-    for (uint32_t mask = 0u; mask < kNumRigidVsVariants; ++mask) {
-        BuildRigidMacros(mask, m3);
-        preStageB(kHlslRigidVs, sizeof(kHlslRigidVs) - 1u, "RigidVelocity.hlsl", "VS_RigidVelocity", m3);
-    }
-    for (uint32_t mask = 0u; mask < kNumSkinnedVsVariants; ++mask) {
-        if (!IsValidSkinnedMask(mask)) continue;
-        BuildSkinnedMacros(mask, m6);
-        preStageB(kHlslSkinnedVs, sizeof(kHlslSkinnedVs) - 1u, "SkinnedVelocity.hlsl", "VS_SkinnedVelocity", m6);
-    }
-}
 
 const ShaderAssets::VsBlobPair* EnsureVariantVs(
     ID3D11Device*             dev,
     ShaderAssets::VsBlobPair& p,
-    const char*               prefix,
-    size_t                    prefixLen,
-    const char*               src,
-    size_t                    len,
     const char*               name,
-    const char*               entry,
-    const D3D_SHADER_MACRO*   defs) noexcept {
+    ShaderBytecode            bc) noexcept {
     if (p.vs != nullptr) {
         return &p;
     }
-    if (p.attempted || dev == nullptr) {
+    if (p.attempted || dev == nullptr || !bc.Valid()) {
         return nullptr;
     }
     p.attempted = true;
-    if (CompileAndCreateVertexShaderWithPrefix(
-            dev, "MotionVectors", prefix, prefixLen, src, len, name, entry, p.vs, &p.blob, defs)) {
+    if (CreateVertexShader(dev, "MotionVectors", name, bc, p.vs)) {
+        p.bytecode = bc;
         return &p;
     }
     SafeRelease(p.vs);
-    SafeRelease(p.blob);
+    p.bytecode = {};
     return nullptr;
 }
 
 const ShaderAssets::VsBlobPair* EnsureCompositeVs(ID3D11Device* dev, uint32_t mask) noexcept {
-    if (mask >= kNumCompositeVsVariants || !IsValidCompositeMask(mask)) {
+    if (mask >= kNumCompositeVsVariants) {
         return nullptr;
     }
-    D3D_SHADER_MACRO m[6]{};
-    BuildCompositeMacros(mask, m);
-    return EnsureVariantVs(
-        dev, g_shaders->vsComposite[mask],
-        kHlslStageBCommon, sizeof(kHlslStageBCommon) - 1u,
-        kHlslCompositeVs, sizeof(kHlslCompositeVs) - 1u,
-        "CompositeVelocity.hlsl", "VS_CompositeVelocity", m);
+    return EnsureVariantVs(dev, g_shaders->vsComposite[mask], "VS_CompositeVelocity", shaders::kMvCompositeVs[mask]);
 }
 
 const ShaderAssets::VsBlobPair* EnsureRigidVs(ID3D11Device* dev, uint32_t mask) noexcept {
     if (mask >= kNumRigidVsVariants) {
         return nullptr;
     }
-    D3D_SHADER_MACRO m[3]{};
-    BuildRigidMacros(mask, m);
-    return EnsureVariantVs(
-        dev, g_shaders->vsRigid[mask],
-        kHlslStageBCommon, sizeof(kHlslStageBCommon) - 1u,
-        kHlslRigidVs, sizeof(kHlslRigidVs) - 1u,
-        "RigidVelocity.hlsl", "VS_RigidVelocity", m);
+    return EnsureVariantVs(dev, g_shaders->vsRigid[mask], "VS_RigidVelocity", shaders::kMvRigidVs[mask]);
 }
 
 const ShaderAssets::VsBlobPair* EnsureSkinnedVs(ID3D11Device* dev, uint32_t mask) noexcept {
-    if (mask >= kNumSkinnedVsVariants || !IsValidSkinnedMask(mask)) {
+    if (mask >= kNumSkinnedVsVariants) {
         return nullptr;
     }
-    D3D_SHADER_MACRO m[6]{};
-    BuildSkinnedMacros(mask, m);
-    return EnsureVariantVs(
-        dev, g_shaders->vsSkinned[mask],
-        kHlslStageBCommon, sizeof(kHlslStageBCommon) - 1u,
-        kHlslSkinnedVs, sizeof(kHlslSkinnedVs) - 1u,
-        "SkinnedVelocity.hlsl", "VS_SkinnedVelocity", m);
+    return EnsureVariantVs(dev, g_shaders->vsSkinned[mask], "VS_SkinnedVelocity", shaders::kMvSkinnedVs[mask]);
 }
 
 const ShaderAssets::VsBlobPair* EnsureEmitterStampVs(ID3D11Device* dev, uint32_t mode) noexcept {
     if (mode >= kNumEmitterStampVsVariants) {
         return nullptr;
     }
-    const char* modeStr = (mode == 0u) ? "0" : ((mode == 1u) ? "1" : "2");
-    const D3D_SHADER_MACRO m[] = { {"EMITTER_MODE", modeStr}, {nullptr, nullptr} };
-    return EnsureVariantVs(
-        dev, g_shaders->vsEmitterStamp[mode],
-        nullptr, 0u,
-        kHlslEmitterStampVs, sizeof(kHlslEmitterStampVs) - 1u,
-        "EmitterStampVs.hlsl", "VS_EmitterReactiveStamp", m);
+    return EnsureVariantVs(dev, g_shaders->vsEmitterStamp[mode], "VS_EmitterReactiveStamp", shaders::kMvEmitterStampVs[mode]);
 }
 
 bool EnsureShadersReady(ID3D11Device* dev) noexcept {
@@ -450,44 +307,19 @@ bool EnsureShadersReady(ID3D11Device* dev) noexcept {
         ReleaseAllShaderAssets();
     }
 
-    auto ps = [&](const char* src, size_t len, const char* name, const char* ep,
-                  ID3D11PixelShader*& out, const D3D_SHADER_MACRO* defs = nullptr) noexcept {
-        return CompileAndCreatePixelShader(dev, "MotionVectors", src, len, name, ep, out, defs);
-    };
-
-    const D3D_SHADER_MACRO mHalf0[]  = { {"HALF_RES", "0"}, {nullptr, nullptr} };
-    const D3D_SHADER_MACRO mHalf1[]  = { {"HALF_RES", "1"}, {nullptr, nullptr} };
-    const D3D_SHADER_MACRO mShell0[] = { {"DEPTH_SHELL", "0"}, {nullptr, nullptr} };
-    const D3D_SHADER_MACRO mShell1[] = { {"DEPTH_SHELL", "1"}, {nullptr, nullptr} };
-
-    std::string reactivePrefix;
-    reactivePrefix.reserve(sizeof(kHlslSanitizeHdr) + sizeof(kHlslReactiveCommon));
-    reactivePrefix.append(kHlslSanitizeHdr, sizeof(kHlslSanitizeHdr) - 1u);
-    reactivePrefix.append(kHlslReactiveCommon, sizeof(kHlslReactiveCommon) - 1u);
-
     bool ok = true;
-    ok = ok && CompileAndCreateVertexShader(
-        dev, "MotionVectors", kHlslCameraMv, sizeof(kHlslCameraMv) - 1u,
-        "CamMvVs.hlsl", "VS_CameraMotionVectors", g_shaders->vsCamMv);
-    ok = ok && ps(kHlslCameraMv, sizeof(kHlslCameraMv) - 1u, "CamMvPs.hlsl", "PS_CameraMotionVectors", g_shaders->psCamMv);
-    auto csReact = [&](const char* src, size_t len, const char* name, const char* ep,
-                       ID3D11ComputeShader*& out, const D3D_SHADER_MACRO* defs) noexcept {
-        return CompileAndCreateComputeShaderWithPrefix(
-            dev, "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
-            src, len, name, ep, out, defs);
-    };
-    ok = ok && csReact(kHlslReactiveSnapCs, sizeof(kHlslReactiveSnapCs) - 1u, "ReactiveSnapCs.hlsl", "CS_ReactiveSnapshot", g_shaders->csReactiveSnap[0], mHalf0);
-    ok = ok && csReact(kHlslReactiveSnapCs, sizeof(kHlslReactiveSnapCs) - 1u, "ReactiveSnapCs.hlsl", "CS_ReactiveSnapshot", g_shaders->csReactiveSnap[1], mHalf1);
-    ok = ok && csReact(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiff", g_shaders->csReactiveDiff[0], mHalf0);
-    ok = ok && csReact(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiff", g_shaders->csReactiveDiff[1], mHalf1);
-    ok = ok && csReact(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiffAndSnap", g_shaders->csReactiveDiffAndSnap[0], mHalf0);
-    ok = ok && csReact(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiffAndSnap", g_shaders->csReactiveDiffAndSnap[1], mHalf1);
-    (void)csReact(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveAccum", g_shaders->csReactiveAccum[0], mHalf0);
-    (void)csReact(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveAccum", g_shaders->csReactiveAccum[1], mHalf1);
-    ok = ok && ps(kHlslEmitterStampPs, sizeof(kHlslEmitterStampPs) - 1u, "EmitterStampPs.hlsl", "PS_EmitterReactiveStamp", g_shaders->psEmitterStampHalfRes, mHalf1);
-    ok = ok && ps(kHlslEmitterStampPs, sizeof(kHlslEmitterStampPs) - 1u, "EmitterStampPs.hlsl", "PS_EmitterReactiveStamp", g_shaders->psEmitterStampRtv, mHalf0);
-    ok = ok && ps(kHlslVelocityPs, sizeof(kHlslVelocityPs) - 1u, "VelocityPs.hlsl", "PS_VelocityOut", g_shaders->psVel[0], mShell0);
-    ok = ok && ps(kHlslVelocityPs, sizeof(kHlslVelocityPs) - 1u, "VelocityPs.hlsl", "PS_VelocityOut", g_shaders->psVel[1], mShell1);
+    ok = ok && CreateVertexShader(dev, "MotionVectors", "VS_CameraMotionVectors", shaders::kMvCamVs, g_shaders->vsCamMv);
+    ok = ok && CreatePixelShader(dev, "MotionVectors", "PS_CameraMotionVectors", shaders::kMvCamPs, g_shaders->psCamMv);
+    for (size_t i = 0u; i < 2u; ++i) {
+        ok = ok && CreateComputeShader(dev, "MotionVectors", "CS_ReactiveSnapshot", shaders::kMvReactiveSnapCs[i], g_shaders->csReactiveSnap[i]);
+        ok = ok && CreateComputeShader(dev, "MotionVectors", "CS_ReactiveDiff", shaders::kMvReactiveDiffCs[i], g_shaders->csReactiveDiff[i]);
+        ok = ok && CreateComputeShader(dev, "MotionVectors", "CS_ReactiveDiffAndSnap", shaders::kMvReactiveDiffAndSnapCs[i], g_shaders->csReactiveDiffAndSnap[i]);
+        (void)CreateComputeShader(dev, "MotionVectors", "CS_ReactiveAccum", shaders::kMvReactiveAccumCs[i], g_shaders->csReactiveAccum[i]);
+    }
+    ok = ok && CreatePixelShader(dev, "MotionVectors", "PS_EmitterReactiveStamp", shaders::kMvEmitterStampPs[1], g_shaders->psEmitterStampHalfRes);
+    ok = ok && CreatePixelShader(dev, "MotionVectors", "PS_EmitterReactiveStamp", shaders::kMvEmitterStampPs[0], g_shaders->psEmitterStampRtv);
+    ok = ok && CreatePixelShader(dev, "MotionVectors", "PS_VelocityOut", shaders::kMvVelocityPs[0], g_shaders->psVel[0]);
+    ok = ok && CreatePixelShader(dev, "MotionVectors", "PS_VelocityOut", shaders::kMvVelocityPs[1], g_shaders->psVel[1]);
 
     ok = ok && CreateDynamicConstantBuffer(dev, sizeof(CamMvCB), g_shaders->cbCamMv);
     ok = ok && CreateDynamicConstantBuffer(dev, sizeof(ReactiveCB), g_shaders->cbReactive);
@@ -528,15 +360,9 @@ bool EnsureShadersReady(ID3D11Device* dev) noexcept {
     }
 
     if (!g_shaders->typedR8UavLoadSupported) {
-        ok = ok && CompileAndCreateVertexShader(
-            dev, "MotionVectors", kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u,
-            "FullscreenVs.hlsl", "VS_FullscreenTriangle", g_shaders->vsFullscreen);
-        ok = ok && CompileAndCreatePixelShaderWithPrefix(
-            dev, "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
-            kHlslReactive, sizeof(kHlslReactive) - 1u, "ReactivePs.hlsl", "PS_ReactiveAccum", g_shaders->psReactiveAccum[0], mHalf0);
-        ok = ok && CompileAndCreatePixelShaderWithPrefix(
-            dev, "MotionVectors", reactivePrefix.data(), reactivePrefix.size(),
-            kHlslReactive, sizeof(kHlslReactive) - 1u, "ReactivePs.hlsl", "PS_ReactiveAccum", g_shaders->psReactiveAccum[1], mHalf1);
+        ok = ok && CreateVertexShader(dev, "MotionVectors", "VS_FullscreenTriangle", shaders::kFullscreenTriangleVs, g_shaders->vsFullscreen);
+        ok = ok && CreatePixelShader(dev, "MotionVectors", "PS_ReactiveAccum", shaders::kMvReactiveAccumPs[0], g_shaders->psReactiveAccum[0]);
+        ok = ok && CreatePixelShader(dev, "MotionVectors", "PS_ReactiveAccum", shaders::kMvReactiveAccumPs[1], g_shaders->psReactiveAccum[1]);
         if (ok) {
             D3D11_BLEND_DESC bsMaxDesc{};
             bsMaxDesc.RenderTarget[0].BlendEnable           = TRUE;
@@ -1414,7 +1240,7 @@ void EnqueueCapturedDraw(uintptr_t drawListAddr, CapturedDraw&& draw) noexcept {
 ID3D11InputLayout* GetOrCreateInputLayout(
     ID3D11Device*                  dev,
     uint64_t                       vsKey,
-    ID3DBlob*                      vsBlob,
+    ShaderBytecode                 vsBytecode,
     const GeometryDeclarationDesc& decl,
     uint64_t                       declHash,
     const char* const*             usageSemanticNames,
@@ -1452,7 +1278,7 @@ ID3D11InputLayout* GetOrCreateInputLayout(
         }
     }
 
-    if (elems.empty() || vsBlob == nullptr) {
+    if (elems.empty() || !vsBytecode.Valid()) {
         return nullptr;
     }
 
@@ -1460,8 +1286,8 @@ ID3D11InputLayout* GetOrCreateInputLayout(
     if (FAILED(dev->CreateInputLayout(
             elems.data(),
             static_cast<UINT>(elems.size()),
-            vsBlob->GetBufferPointer(),
-            vsBlob->GetBufferSize(),
+            vsBytecode.data,
+            vsBytecode.size,
             &il))) {
         return nullptr;
     }
@@ -1731,7 +1557,7 @@ void BindStageBVsIlAndDraw(
         return;
     }
     ID3D11InputLayout* il = GetOrCreateInputLayout(
-        dev, ilKey, vsPair->blob, sub.geomDecl, sub.declHash,
+        dev, ilKey, vsPair->bytecode, sub.geomDecl, sub.declHash,
         names.data(), semIdx.data(), usg.data(), cnt);
     BindSubsetStreamsAndDraw(ctx, pipeCache, sub, vsPair->vs, il, subPs);
 }
@@ -2843,7 +2669,7 @@ void StampOpaqueEmittersIntoReactiveBody(
                 continue;
             }
             ID3D11InputLayout* const il = GetOrCreateInputLayout(
-                v.dev, 0x400ULL + vsIdx, vsPair->blob, d.geomDecl, d.declHash,
+                v.dev, 0x400ULL + vsIdx, vsPair->bytecode, d.geomDecl, d.declHash,
                 names.data(), semIdx.data(), usg.data(), elemCnt);
             if (il == nullptr) {
                 continue;

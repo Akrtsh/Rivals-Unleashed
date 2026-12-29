@@ -8,6 +8,8 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "display/D3d11Helpers.h"
+#include "shaders/CommonShaders.h"
+#include "shaders/ProfilerShaders.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -41,259 +43,6 @@ enum class BufferViewMode : int {
     FsrDebugView         = 13, // Native FSR 3.x / FSR 4.x internal debug visualization
     Count                = 14,
 };
-
-constexpr char kBufferViewerHlsl[] = R"(
-cbuffer BufferViewerCB : register(b0) {
-    uint   gMode;
-    float  gMvScale;
-    float2 gDims;
-    uint   gSubMode;
-    uint   gHasSrv1;
-    float2 gJitterUvOffset;
-};
-
-Texture2D<float4> gTex0 : register(t0);
-Texture2D<float4> gTex1 : register(t1);
-SamplerState      gPointClamp  : register(s0);
-SamplerState      gLinearClamp : register(s1);
-
-struct VSIn {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
-
-float3 HsvToRgb(float3 hsv) {
-    float4 K = float4(1.0f, 2.0f / 3.0f, 1.0f / 3.0f, 3.0f);
-    float3 p = abs(frac(hsv.xxx + K.xyz) * 6.0f - K.www);
-    return hsv.z * lerp(K.xxx, saturate(p - K.xxx), hsv.y);
-}
-
-float3 MvToHsvColor(float2 mvUv, float2 dims) {
-    float2 mvPx = mvUv * dims;
-    float mag = length(mvPx);
-    if (mag <= 0.005f) {
-        return float3(0.0f, 0.0f, 0.0f);
-    }
-    float angle = atan2(mvPx.y, mvPx.x);
-    float hue = frac(angle * (1.0f / 6.28318530718f) + 1.0f);
-    float val = saturate(log2(1.0f + mag) * 0.20f);
-    return HsvToRgb(float3(hue, 0.95f, val));
-}
-
-float3 ReactiveHeatmap(float r) {
-    float t = saturate(r);
-    if (t < 0.005f) {
-        return float3(0.02f, 0.02f, 0.04f);
-    }
-    float3 c0 = float3(0.05f, 0.25f, 0.85f);
-    float3 c1 = float3(0.10f, 0.85f, 0.90f);
-    float3 c2 = float3(0.95f, 0.85f, 0.15f);
-    float3 c3 = float3(1.00f, 0.20f, 0.15f);
-    if (t < 0.33f) {
-        return lerp(c0, c1, t * 3.0f);
-    }
-    if (t < 0.66f) {
-        return lerp(c1, c2, (t - 0.33f) * 3.0f);
-    }
-    return lerp(c2, c3, (t - 0.66f) * 2.941176f);
-}
-
-float3 MatIdToColor(uint matId) {
-    if (matId == 0u) return float3(0.75f, 0.75f, 0.75f);
-    if (matId == 1u) return float3(0.25f, 0.85f, 0.95f);
-    if (matId == 2u) return float3(1.00f, 0.55f, 0.20f);
-    if (matId == 3u) return float3(0.95f, 0.25f, 0.85f);
-    if (matId == 4u) return float3(0.95f, 0.90f, 0.25f);
-    float t = saturate((float)(matId - 5u) * (1.0f / 250.0f));
-    return lerp(float3(0.10f, 0.42f, 0.16f), float3(0.45f, 0.98f, 0.35f), t);
-}
-
-bool IsSkyDepth(float2 uv) {
-    float rawD = gTex1.SampleLevel(gPointClamp, uv, 0.0f).x;
-    return asuint(rawD) >= 0x3F7FFFEFu;
-}
-
-float4 PS_BufferViewer(VSIn input) : SV_Target {
-    float4 s0 = gTex0.SampleLevel(gPointClamp, input.uv, 0.0f);
-    float3 rgb = float3(0.0f, 0.0f, 0.0f);
-    float alpha = 1.0f;
-    const float3 kSkyMaskColor = float3(0.03f, 0.04f, 0.06f);
-
-    if (gMode == 1u) {
-        rgb = MvToHsvColor(s0.xy, gDims);
-    } else if (gMode == 2u) {
-        float3 hsv = MvToHsvColor(s0.xy, gDims);
-        float tag = gTex1.SampleLevel(gPointClamp, input.uv, 0.0f).x;
-        if (tag > 0.5f) {
-            rgb = lerp(float3(1.0f, 0.28f, 0.12f), max(hsv, float3(0.35f, 0.12f, 0.10f)), 0.55f);
-        } else {
-            rgb = lerp(float3(0.05f, 0.08f, 0.14f), hsv * 0.45f, 0.60f);
-        }
-    } else if (gMode == 3u) {
-        float r = gTex0.SampleLevel(gLinearClamp, input.uv, 0.0f).x;
-        rgb = ReactiveHeatmap(r);
-    } else if (gMode == 5u) {
-        float ao = saturate(gTex0.SampleLevel(gLinearClamp, input.uv, 0.0f).x);
-        rgb = ao.xxx;
-    } else if (gMode == 6u) {
-        float z = s0.x;
-        float logZ = isfinite(z) ? saturate(log2(1.0f + max(z, 0.0f)) * (1.0f / 12.0f)) : 1.0f;
-        rgb = logZ.xxx;
-    } else if (gMode == 7u) {
-        rgb = IsSkyDepth(input.uv) ? kSkyMaskColor : s0.rgb;
-        if (input.uv.x < 0.22f && input.uv.y > 0.78f) {
-            float2 pipUv = float2(input.uv.x / 0.22f, (input.uv.y - 0.78f) / 0.22f);
-            float4 pipGb0 = gTex0.SampleLevel(gPointClamp, pipUv, 0.0f);
-            rgb = IsSkyDepth(pipUv) ? kSkyMaskColor : pipGb0.aaa;
-            if (input.uv.x > 0.218f || input.uv.y < 0.782f) {
-                rgb = float3(0.90f, 0.90f, 0.90f);
-            }
-        }
-    } else if (gMode == 8u) {
-        if (IsSkyDepth(input.uv)) {
-            rgb = kSkyMaskColor;
-        } else {
-            float3 linAlb = max(s0.rgb * s0.rgb, 1e-6f);
-            rgb = pow(linAlb, 1.0f / 2.2f);
-        }
-    } else if (gMode == 9u) {
-        if (IsSkyDepth(input.uv)) {
-            rgb = kSkyMaskColor;
-        } else {
-            uint matId = (uint)round(saturate(s0.w) * 255.0f);
-            float3 matCol = MatIdToColor(matId);
-            float ao = (matId == 3u) ? 1.0f : lerp(0.45f, 1.0f, saturate(s0.x));
-            rgb = matCol * ao;
-        }
-    } else if (gMode == 10u) {
-        if (IsSkyDepth(input.uv)) {
-            rgb = kSkyMaskColor;
-        } else {
-            float3 hdr = max(s0.rgb, 0.0f);
-            hdr = isfinite(hdr) ? hdr : float3(0.0f, 0.0f, 0.0f);
-            float3 tm = hdr / (1.0f + hdr);
-            rgb = pow(max(tm, 1e-6f), 1.0f / 2.2f);
-        }
-    } else if (gMode == 11u) {
-        float3 c = gTex0.SampleLevel(gLinearClamp, input.uv, 0.0f).rgb;
-        if (gSubMode == 1u) {
-            c = max(c, 0.0f);
-            c = all(isfinite(c)) ? c : float3(0.0f, 0.0f, 0.0f);
-            float3 tm = c / (1.0f + c);
-            rgb = pow(max(tm, 1e-6f), 1.0f / 2.2f);
-        } else {
-            rgb = saturate(c);
-        }
-    } else if (gMode == 12u) {
-        float2 uv1 = saturate(input.uv + gJitterUvOffset);
-        float3 a = gTex0.SampleLevel(gLinearClamp, input.uv, 0.0f).rgb;
-        float3 b = gTex1.SampleLevel(gLinearClamp, uv1, 0.0f).rgb;
-        if (gSubMode == 1u) {
-            a = max(a, 0.0f);
-            a = all(isfinite(a)) ? a : float3(0.0f, 0.0f, 0.0f);
-            a = pow(max(a / (1.0f + a), 1e-6f), 1.0f / 2.2f);
-            b = max(b, 0.0f);
-            b = all(isfinite(b)) ? b : float3(0.0f, 0.0f, 0.0f);
-            b = pow(max(b / (1.0f + b), 1e-6f), 1.0f / 2.2f);
-        } else {
-            a = saturate(a);
-            b = saturate(b);
-        }
-        float3 diff = abs(a - b);
-        float mag = max(diff.r, max(diff.g, diff.b));
-        float lumA = dot(a, float3(0.2126f, 0.7152f, 0.0722f));
-        float vis = smoothstep(0.015f, 0.20f, mag);
-        float3 heat = ReactiveHeatmap(saturate((mag - 0.015f) * 6.0f));
-        rgb = lerp((lumA * 0.18f).xxx, heat, vis);
-    }
-
-    return float4(saturate(rgb), alpha);
-}
-)";
-
-constexpr char kMbTileOverlayHlsl[] = R"(
-Buffer<uint> g_tileList : register(t0);
-
-cbuffer MbTileOverlayCB : register(b0) {
-    uint2  g_frameDims;
-    uint2  g_pad0;
-    float4 g_tileColor;
-};
-
-struct MbTileOut {
-    float4 svPos   : SV_Position;
-    float2 localUv : TEXCOORD0;
-};
-
-MbTileOut VS_MbTileOverlay(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
-    MbTileOut o;
-    uint packed = g_tileList[iid];
-    uint tx = packed & 0xFFFFu;
-    uint ty = packed >> 16u;
-    float x0 = float(tx * 16u);
-    float y0 = float(ty * 16u);
-    float x1 = float(min((tx + 1u) * 16u, g_frameDims.x));
-    float y1 = float(min((ty + 1u) * 16u, g_frameDims.y));
-    float2 px = float2(((vid & 1u) != 0u) ? x1 : x0, ((vid & 2u) != 0u) ? y1 : y0);
-    float2 uv = px / float2(g_frameDims);
-    o.svPos   = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
-    o.localUv = (px - float2(x0, y0)) * (1.0f / 16.0f);
-    return o;
-}
-
-float4 PS_MbTileOverlay(MbTileOut input) : SV_Target0 {
-    float3 rgb   = g_tileColor.rgb;
-    float  alpha = g_tileColor.a;
-    float2 dPx   = min(input.localUv, 1.0f - input.localUv) / max(fwidth(input.localUv), 1e-5f);
-    if (min(dPx.x, dPx.y) < 0.75f) {
-        rgb *= 0.45f;
-        alpha = max(alpha, 0.55f);
-    }
-    return float4(saturate(rgb), alpha);
-}
-)";
-
-constexpr char kHlslVelocityTagPs[] = R"(
-#if DEPTH_SHELL
-Texture2D<float> g_sceneDepth : register(t0);
-#endif
-
-struct PSIn {
-    float4 svPos   : SV_Position;
-    float3 currUvW : TEXCOORD0;
-    float3 prevUvW : TEXCOORD1;
-    float2 clipZW  : TEXCOORD2;
-};
-
-struct PSOut {
-    float2 mv  : SV_Target0;
-    float  tag : SV_Target1;
-};
-
-PSOut PS_VelocityTagOut(PSIn input) {
-#if DEPTH_SHELL
-    float zUnb = (abs(input.clipZW.y) > 1e-6f) ? (input.clipZW.x / input.clipZW.y) : 2.0f;
-    float dz   = abs(ddx(zUnb)) + abs(ddy(zUnb));
-    float zBuf = g_sceneDepth.Load(int3(int2(input.svPos.xy), 0));
-    if (asuint(zBuf) >= 0x3F7FFFEFu) {
-        discard;
-    }
-    float tol = clamp(max(4.0e-6f, 1.5f * dz), 4.0e-6f, 1.5e-4f);
-    if (abs(zUnb - zBuf) > tol) {
-        discard;
-    }
-#endif
-    if (abs(input.currUvW.z) < 1e-6f || abs(input.prevUvW.z) < 1e-6f) {
-        discard;
-    }
-    float2 currUv = input.currUvW.xy * rcp(input.currUvW.z);
-    float2 prevUv = input.prevUvW.xy * rcp(input.prevUvW.z);
-    PSOut o;
-    o.mv  = prevUv - currUv;
-    o.tag = 1.0f;
-    return o;
-}
-)";
 
 constexpr uint32_t kMbBucketCount = 9u;
 
@@ -427,13 +176,8 @@ ru::RuProfilerStageBTagTargets StageBTagDebugCallback(void* devPtr, uint32_t wid
         SafeRelease(g_psVelTag[1]);
         bool ok = true;
         for (uint32_t t = 0u; t < 2u && ok; ++t) {
-            const D3D_SHADER_MACRO m[] = {
-                {"DEPTH_SHELL", (t != 0u) ? "1" : "0"},
-                {nullptr, nullptr},
-            };
-            ok = ru::display::CompileAndCreatePixelShader(
-                dev, "BufferViewer", kHlslVelocityTagPs, sizeof(kHlslVelocityTagPs) - 1u,
-                "VelocityTagPs.hlsl", "PS_VelocityTagOut", g_psVelTag[t], m);
+            ok = ru::display::CreatePixelShader(
+                dev, "BufferViewer", "PS_VelocityTagOut", ru::shaders::kProfilerVelocityTagPs[t], g_psVelTag[t]);
         }
         if (!ok || g_psVelTag[0] == nullptr || g_psVelTag[1] == nullptr) {
             SafeRelease(g_psVelTag[0]);
@@ -510,21 +254,10 @@ bool EnsureResources(ID3D11Device* dev) noexcept {
     g_dev = dev;
     g_dev->AddRef();
 
-    const size_t srcLen = sizeof(kBufferViewerHlsl) - 1u;
-    const size_t mbLen  = sizeof(kMbTileOverlayHlsl) - 1u;
-    const size_t fsVsLen = sizeof(ru::display::kHlslFullscreenTriangleUvVs) - 1u;
-    if (!ru::display::CompileAndCreateVertexShader(
-            dev, "BufferViewer", ru::display::kHlslFullscreenTriangleUvVs, fsVsLen,
-            "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", g_vs) ||
-        !ru::display::CompileAndCreatePixelShader(
-            dev, "BufferViewer", kBufferViewerHlsl, srcLen,
-            "BufferViewer.hlsl", "PS_BufferViewer", g_ps) ||
-        !ru::display::CompileAndCreateVertexShader(
-            dev, "BufferViewer", kMbTileOverlayHlsl, mbLen,
-            "MbTileOverlay.hlsl", "VS_MbTileOverlay", g_vsMbTile) ||
-        !ru::display::CompileAndCreatePixelShader(
-            dev, "BufferViewer", kMbTileOverlayHlsl, mbLen,
-            "MbTileOverlay.hlsl", "PS_MbTileOverlay", g_psMbTile) ||
+    if (!ru::display::CreateVertexShader(dev, "BufferViewer", "VS_FullscreenTriangleUv", ru::shaders::kFullscreenTriangleUvVs, g_vs) ||
+        !ru::display::CreatePixelShader(dev, "BufferViewer", "PS_BufferViewer", ru::shaders::kProfilerBufferViewerPs, g_ps) ||
+        !ru::display::CreateVertexShader(dev, "BufferViewer", "VS_MbTileOverlay", ru::shaders::kProfilerMbTileOverlayVs, g_vsMbTile) ||
+        !ru::display::CreatePixelShader(dev, "BufferViewer", "PS_MbTileOverlay", ru::shaders::kProfilerMbTileOverlayPs, g_psMbTile) ||
         !ru::display::CreateDynamicConstantBuffer(dev, sizeof(BufferViewerCB), g_cb) ||
         !ru::display::CreateDynamicConstantBuffer(dev, sizeof(MbTileOverlayCB), g_cbMbTile)) {
         ReleaseResourcesLocked();

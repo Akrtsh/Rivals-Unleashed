@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "display/ResampleFix.h"
 #include "display/D3d11Helpers.h"
+#include "shaders/CommonShaders.h"
+#include "shaders/PassShaders.h"
 #include "display/JitterController.h"
 #include "display/RenderPipeline.h"
 #include "display/TemporalAa.h"
@@ -93,103 +95,6 @@ struct ResampleCB {
     float srcPerDstY   = 1.0f;
 };
 static_assert(sizeof(ResampleCB) == 16, "ResampleCB size mismatch");
-
-constexpr char kResampleHlsl[] = R"HLSL(
-Texture2D<float4> gSrcTex : register(t0);
-Texture2D<float4> gLutTex : register(t1);
-SamplerState      gLinearClamp : register(s0);
-
-cbuffer ResampleParams : register(b0)
-{
-    float rcpSrcWidth;
-    float rcpSrcHeight;
-    float srcPerDstX;
-    float srcPerDstY;
-};
-
-float4 PS_Resample4x4(float4 pos : SV_Position) : SV_Target
-{
-    float cx = pos.x * srcPerDstX - 0.5;
-    float cy = pos.y * srcPerDstY - 0.5;
-    float bx = floor(cx);
-    float by = floor(cy);
-
-    int ix = clamp((int)floor((cx - bx) * 256.0 + 0.5), 0, 256);
-    int iy = clamp((int)floor((cy - by) * 256.0 + 0.5), 0, 256);
-
-    float4 ox = gLutTex.Load(int3(ix, 0, 0));
-    float4 wx = gLutTex.Load(int3(ix, 1, 0));
-    float4 oy = gLutTex.Load(int3(iy, 2, 0));
-    float4 wy = gLutTex.Load(int3(iy, 3, 0));
-
-    float4 ux = (bx + ox + 0.5) * rcpSrcWidth;
-    float4 uy = (by + oy + 0.5) * rcpSrcHeight;
-
-    float3 row0 =
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.x, uy.x), 0).rgb * wx.x +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.y, uy.x), 0).rgb * wx.y +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.z, uy.x), 0).rgb * wx.z +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.w, uy.x), 0).rgb * wx.w;
-
-    float3 row1 =
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.x, uy.y), 0).rgb * wx.x +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.y, uy.y), 0).rgb * wx.y +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.z, uy.y), 0).rgb * wx.z +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.w, uy.y), 0).rgb * wx.w;
-
-    float3 row2 =
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.x, uy.z), 0).rgb * wx.x +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.y, uy.z), 0).rgb * wx.y +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.z, uy.z), 0).rgb * wx.z +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.w, uy.z), 0).rgb * wx.w;
-
-    float3 row3 =
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.x, uy.w), 0).rgb * wx.x +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.y, uy.w), 0).rgb * wx.y +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.z, uy.w), 0).rgb * wx.z +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.w, uy.w), 0).rgb * wx.w;
-
-    float3 acc = row0 * wy.x + row1 * wy.y + row2 * wy.z + row3 * wy.w;
-    return float4(saturate(acc), 1.0);
-}
-
-float4 PS_Resample3x3(float4 pos : SV_Position) : SV_Target
-{
-    float cx = pos.x * srcPerDstX - 0.5;
-    float cy = pos.y * srcPerDstY - 0.5;
-    float bx = floor(cx);
-    float by = floor(cy);
-
-    int ix = clamp((int)floor((cx - bx) * 256.0 + 0.5), 0, 256);
-    int iy = clamp((int)floor((cy - by) * 256.0 + 0.5), 0, 256);
-
-    float3 ox = gLutTex.Load(int3(ix, 0, 0)).xyz;
-    float3 wx = gLutTex.Load(int3(ix, 1, 0)).xyz;
-    float3 oy = gLutTex.Load(int3(iy, 2, 0)).xyz;
-    float3 wy = gLutTex.Load(int3(iy, 3, 0)).xyz;
-
-    float3 ux = (bx + ox + 0.5) * rcpSrcWidth;
-    float3 uy = (by + oy + 0.5) * rcpSrcHeight;
-
-    float3 row0 =
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.x, uy.x), 0).rgb * wx.x +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.y, uy.x), 0).rgb * wx.y +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.z, uy.x), 0).rgb * wx.z;
-
-    float3 row1 =
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.x, uy.y), 0).rgb * wx.x +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.y, uy.y), 0).rgb * wx.y +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.z, uy.y), 0).rgb * wx.z;
-
-    float3 row2 =
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.x, uy.z), 0).rgb * wx.x +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.y, uy.z), 0).rgb * wx.y +
-        gSrcTex.SampleLevel(gLinearClamp, float2(ux.z, uy.z), 0).rgb * wx.z;
-
-    float3 acc = row0 * wy.x + row1 * wy.y + row2 * wy.z;
-    return float4(saturate(acc), 1.0);
-}
-)HLSL";
 
 // ============================================================================
 // CPU Same-Sign Bilinear-Paired Scaled Windowed-Sinc LUT Builder
@@ -328,21 +233,6 @@ std::atomic<uint32_t>            g_activeHookCalls{0};
 
 ru::seh::FaultSite g_sehFaultSite{"ResampleFix::ExtractInputs"};
 
-struct ResampleShaderSpec {
-    const char* src;
-    size_t      srcLen;
-    const char* sourceName;
-    const char* entryPoint;
-    const char* profile;
-    size_t      slot; // 0 = vs, 1 = ps4x4, 2 = ps3x3
-};
-
-constexpr ResampleShaderSpec kResampleShaders[3] = {
-    {kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1, "FullscreenTriangle.hlsl",     "VS_FullscreenTriangle", "vs_5_0", 0u},
-    {kResampleHlsl,             sizeof(kResampleHlsl) - 1,             "ResampleFixSignedBilin.hlsl", "PS_Resample4x4",        "ps_5_0", 1u},
-    {kResampleHlsl,             sizeof(kResampleHlsl) - 1,             "ResampleFixSignedBilin.hlsl", "PS_Resample3x3",        "ps_5_0", 2u},
-};
-
 struct ResampleStaticResources {
     ID3D11VertexShader*  vs          = nullptr;
     ID3D11PixelShader*   ps4x4       = nullptr;
@@ -402,18 +292,10 @@ uint32_t g_lastLoggedDstH = 0;
 
 std::shared_ptr<ResampleStaticResources> CreateStaticResources(ID3D11Device* device) noexcept {
     auto s = std::make_shared<ResampleStaticResources>();
-    for (const auto& spec : kResampleShaders) {
-        const bool ok = (spec.slot == 0u)
-            ? CompileAndCreateVertexShader(
-                  device, "ResampleFix", spec.src, spec.srcLen,
-                  spec.sourceName, spec.entryPoint, s->vs)
-            : CompileAndCreatePixelShader(
-                  device, "ResampleFix", spec.src, spec.srcLen,
-                  spec.sourceName, spec.entryPoint,
-                  (spec.slot == 1u) ? s->ps4x4 : s->ps3x3);
-        if (!ok) {
-            return nullptr;
-        }
+    if (!CreateVertexShader(device, "ResampleFix", "VS_FullscreenTriangle", shaders::kFullscreenTriangleVs, s->vs) ||
+        !CreatePixelShader(device, "ResampleFix", "PS_Resample4x4", shaders::kResample4x4Ps, s->ps4x4) ||
+        !CreatePixelShader(device, "ResampleFix", "PS_Resample3x3", shaders::kResample3x3Ps, s->ps3x3)) {
+        return nullptr;
     }
     if (!CreateDynamicConstantBuffer(device, sizeof(ResampleCB), s->cb0) ||
         !CreateClampSampler(device, true, s->linearClamp) ||
@@ -1029,14 +911,6 @@ void InstallResampleFix() noexcept {
     tx.Commit();
 
     ru::events::RegisterOnCleanExit(&ShutdownResampleFix);
-
-    const bool resHighPrio = (std::fabs(GetEffectiveRenderScale(Config::Get()) - 1.0f) > 0.001f);
-    for (const auto& spec : kResampleShaders) {
-        PrecompileHlslShaderAsync(
-            "ResampleFix", spec.src, spec.srcLen,
-            spec.sourceName, spec.entryPoint, spec.profile,
-            nullptr, kD3dCompileOptLevel3, resHighPrio);
-    }
 
     log::Debug("ResampleFix: hooked PostProcessSystem::drawRenderScaleResampleLanczos @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawRenderScaleResampleLanczos));

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "display/ArOverlayFix.h"
 #include "display/D3d11Helpers.h"
+#include "shaders/CommonShaders.h"
+#include "shaders/PassShaders.h"
 
 #include "core/Callbacks.h"
 #include "core/Config.h"
@@ -126,21 +128,6 @@ struct ArDepthResampleResources {
 using FnRenderContextGetViewport     = const FrostbiteShaderViewport*(__fastcall*)(void* renderCtx);
 using FnRenderViewSetJitterOffset    = void(__fastcall*)(void* renderView, const float* jitterXY);
 using FnRenderViewUpdateMatrices     = void(__fastcall*)(void* renderView);
-
-constexpr const char kArDepthResamplePsHlsl[] = R"HLSL(
-cbuffer ArDepthResampleCb : register(b0) {
-    float2 invOutSize;
-    float2 srcSize;
-    float2 uvJitterDelta;
-    int2   maxSrcTexel;
-};
-Texture2D<float> srcDepthTex : register(t0);
-float main(float4 pos : SV_Position) : SV_Depth {
-    float2 uv = pos.xy * invOutSize + uvJitterDelta;
-    int2 tc = clamp(int2(uv * srcSize), int2(0, 0), maxSrcTexel);
-    return srcDepthTex.Load(int3(tc, 0));
-}
-)HLSL";
 
 ru::NoDestruct<SafetyHookInline> g_drawArOverlaysHook{};
 ru::NoDestruct<SafetyHookMid>    g_uiBillboardDirNormHook{};
@@ -323,16 +310,8 @@ std::shared_ptr<const ArDepthResampleResources> AcquireArDepthResampleResources(
     auto res = std::make_shared<ArDepthResampleResources>();
     res->device = device;
     const bool ok =
-        CompileAndCreateVertexShader(
-            device, "ArOverlayFix",
-            kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u,
-            "FullscreenTriangle.hlsl", "VS_FullscreenTriangle",
-            res->vs) &&
-        CompileAndCreatePixelShader(
-            device, "ArOverlayFix",
-            kArDepthResamplePsHlsl, sizeof(kArDepthResamplePsHlsl) - 1u,
-            "ArDepthResamplePS.hlsl", "main",
-            res->ps) &&
+        CreateVertexShader(device, "ArOverlayFix", "VS_FullscreenTriangle", shaders::kFullscreenTriangleVs, res->vs) &&
+        CreatePixelShader(device, "ArOverlayFix", "ArDepthResamplePS", shaders::kArDepthResamplePs, res->ps) &&
         CreateDynamicConstantBuffer(device, sizeof(ArDepthResampleCb), res->cb) &&
         CreateDepthStencilState(device, true, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_ALWAYS, res->dsState) &&
         CreateCullNoneRasterizerState(device, true, res->rsState);
@@ -759,13 +738,6 @@ void InstallArOverlayFix() {
         static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlaysEnd),
         okUpdateMatrices ? 1 : 0,
         okSetJitterOffset ? 1 : 0);
-
-    const Config& cfg = Config::Get();
-    const bool arHighPrio = (cfg.resolutionScale != 100 || cfg.antiAliasing == AntiAliasingMode::SmaaT2x);
-    PrecompileHlslShaderAsync("ArOverlayFix", kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u,
-                              "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", "vs_5_0", nullptr, kD3dCompileOptLevel3, arHighPrio);
-    PrecompileHlslShaderAsync("ArOverlayFix", kArDepthResamplePsHlsl, sizeof(kArDepthResamplePsHlsl) - 1,
-                              "ArDepthResamplePS.hlsl", "main", "ps_5_0", nullptr, kD3dCompileOptLevel3, arHighPrio);
 
     InstallUiBillboardNanGuard();
 }

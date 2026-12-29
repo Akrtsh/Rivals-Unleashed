@@ -2,8 +2,8 @@
 #include "display/MotionBlur.h"
 #include "display/RenderPipeline.h"
 #include "display/D3d11Helpers.h"
-#include "display/MotionBlurShaders.h"
 #include "display/MotionVectors.h"
+#include "shaders/PassShaders.h"
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
@@ -30,7 +30,6 @@
 namespace ru::display {
 namespace {
 
-using namespace ru::display::mb_detail;
 using ru::mem::SafeRelease;
 
 // Verified engine structure offsets.
@@ -224,7 +223,6 @@ ru::seh::FaultSite           g_mbFault{"MotionBlur::MemoryAccess"};
 
 std::atomic<bool>     g_installed{false};
 std::atomic<bool>     g_shuttingDown{false};
-std::atomic<bool>     g_precompileStarted{false};
 std::atomic<bool>     g_loggedFirstDraw{false};
 std::atomic<bool>     g_shadersCompiled{false};
 std::atomic<bool>     g_hasDeferredPending[kMaxViews]{};
@@ -233,85 +231,8 @@ SRWLOCK                   g_pmMbLock = SRWLOCK_INIT;
 PhotoModeMotionBlurParams g_pmMbParams{};
 
 // ---------------------------------------------------------------------------
-// Shader Precompilation & Resource Lifecycle
+// Shader & Resource Lifecycle
 // ---------------------------------------------------------------------------
-
-constexpr D3D_SHADER_MACRO kMacrosTileM0R0[] = { {"RADIAL_BLUR", "0"}, {"MV_RES_MODE", "0"}, {nullptr, nullptr} };
-constexpr D3D_SHADER_MACRO kMacrosTileM0R1[] = { {"RADIAL_BLUR", "1"}, {"MV_RES_MODE", "0"}, {nullptr, nullptr} };
-constexpr D3D_SHADER_MACRO kMacrosTileM1R0[] = { {"RADIAL_BLUR", "0"}, {"MV_RES_MODE", "1"}, {nullptr, nullptr} };
-constexpr D3D_SHADER_MACRO kMacrosTileM2R0[] = { {"RADIAL_BLUR", "0"}, {"MV_RES_MODE", "2"}, {nullptr, nullptr} };
-constexpr const D3D_SHADER_MACRO* kTileMinMaxMacros[4] = {
-    kMacrosTileM0R0, kMacrosTileM0R1, kMacrosTileM1R0, kMacrosTileM2R0
-};
-constexpr const char* kTileMinMaxNames[4] = {
-    "MB_TileMinMax_R0_M0", "MB_TileMinMax_R1_M0", "MB_TileMinMax_R0_M1", "MB_TileMinMax_R0_M2"
-};
-constexpr D3D_SHADER_MACRO kMacrosTier0[] = { {"RADIAL_BLUR", "0"}, {"TRAILING_SHUTTER", "0"}, {nullptr, nullptr} };
-
-constexpr const char* kPairCountStrs[4] = { "2u", "4u", "6u", "8u" };
-constexpr const char* kTier1Names[4][2] = {
-    { "MB_Tier1_P2_R0", "MB_Tier1_P2_R1" },
-    { "MB_Tier1_P4_R0", "MB_Tier1_P4_R1" },
-    { "MB_Tier1_P6_R0", "MB_Tier1_P6_R1" },
-    { "MB_Tier1_P8_R0", "MB_Tier1_P8_R1" },
-};
-constexpr const char* kTier2Names[4][2][2] = {
-    { { "MB_Tier2_P2_R0_T0", "MB_Tier2_P2_R0_T1" }, { "MB_Tier2_P2_R1_T0", "MB_Tier2_P2_R1_T1" } },
-    { { "MB_Tier2_P4_R0_T0", "MB_Tier2_P4_R0_T1" }, { "MB_Tier2_P4_R1_T0", "MB_Tier2_P4_R1_T1" } },
-    { { "MB_Tier2_P6_R0_T0", "MB_Tier2_P6_R0_T1" }, { "MB_Tier2_P6_R1_T0", "MB_Tier2_P6_R1_T1" } },
-    { { "MB_Tier2_P8_R0_T0", "MB_Tier2_P8_R0_T1" }, { "MB_Tier2_P8_R1_T0", "MB_Tier2_P8_R1_T1" } },
-};
-
-void FillFilterMacros(size_t pairIdx, size_t radIdx, size_t trailIdx, D3D_SHADER_MACRO out[4]) noexcept {
-    out[0] = { "RADIAL_BLUR",      radIdx   ? "1" : "0" };
-    out[1] = { "PAIR_COUNT",       kPairCountStrs[pairIdx] };
-    out[2] = { "TRAILING_SHUTTER", trailIdx ? "1" : "0" };
-    out[3] = { nullptr, nullptr };
-}
-
-std::string BuildMotionBlurCommonPrefix() {
-    std::string prefix;
-    prefix.reserve(
-        sizeof(kHlslSanitizeHdr) +
-        sizeof(kHlslInterleavedGradientNoise) +
-        sizeof(kHlslMotionBlurCommon));
-    prefix.append(kHlslSanitizeHdr, sizeof(kHlslSanitizeHdr) - 1u);
-    prefix.append(kHlslInterleavedGradientNoise, sizeof(kHlslInterleavedGradientNoise) - 1u);
-    prefix.append(kHlslMotionBlurCommon, sizeof(kHlslMotionBlurCommon) - 1u);
-    return prefix;
-}
-
-void StartAsyncShaderPrecompile() noexcept {
-    bool expected = false;
-    if (!g_precompileStarted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    const std::string commonPrefix = BuildMotionBlurCommonPrefix();
-    auto pre = [&](const char* src, size_t len, const char* name, const char* ep,
-                   const char* tgt, const D3D_SHADER_MACRO* defs, bool high) noexcept {
-        PrecompileHlslShaderWithPrefixAsync(
-            "MotionBlur", commonPrefix.data(), commonPrefix.size(),
-            src, len, name, ep, tgt, defs, kD3dCompileOptLevel3, high);
-    };
-
-    pre(kHlslMotionBlurTileMinMaxCs, sizeof(kHlslMotionBlurTileMinMaxCs) - 1u, kTileMinMaxNames[0], "CS_TileMinMax", "cs_5_0", kTileMinMaxMacros[0], true);
-    pre(kHlslMotionBlurTileMinMaxCs, sizeof(kHlslMotionBlurTileMinMaxCs) - 1u, kTileMinMaxNames[2], "CS_TileMinMax", "cs_5_0", kTileMinMaxMacros[2], true);
-    pre(kHlslMotionBlurTileMinMaxCs, sizeof(kHlslMotionBlurTileMinMaxCs) - 1u, kTileMinMaxNames[3], "CS_TileMinMax", "cs_5_0", kTileMinMaxMacros[3], true);
-    pre(kHlslMotionBlurScatter, sizeof(kHlslMotionBlurScatter) - 1u, "MB_ScatterVS", "VS_VelocityScatter", "vs_5_0", nullptr, true);
-    pre(kHlslMotionBlurScatter, sizeof(kHlslMotionBlurScatter) - 1u, "MB_ScatterPS", "PS_VelocityScatter", "ps_5_0", nullptr, true);
-    pre(kHlslMotionBlurTileClassifyCs, sizeof(kHlslMotionBlurTileClassifyCs) - 1u, "MB_TileClassify", "CS_TileClassify", "cs_5_0", nullptr, true);
-    pre(kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u, "MB_TileQuadVS", "VS_TileQuad", "vs_5_0", kMacrosTier0, true);
-    pre(kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u, "MB_TileQuadVelVS", "VS_TileQuadVel", "vs_5_0", kMacrosTier0, true);
-    pre(kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u, "MB_Tier0_Copy", "PS_Tier0_Copy", "ps_5_0", kMacrosTier0, true);
-
-    D3D_SHADER_MACRO defs[4]{};
-    for (size_t p = 0u; p < 4u; ++p) {
-        FillFilterMacros(p, 0u, 0u, defs);
-        pre(kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u, kTier1Names[p][0], "PS_Tier1_Uniform", "ps_5_0", defs, true);
-        pre(kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u, kTier2Names[p][0][0], "PS_Tier2_Boundary", "ps_5_0", defs, true);
-    }
-}
 
 void ReleasePendingMotionBlurLocked(PerViewResources& v) noexcept {
     SafeRelease(v.pending.mvSrv);
@@ -338,48 +259,29 @@ void ReleaseViewResourcesLocked(
 }
 
 bool EnsureVariantShadersLocked(
-    ID3D11Device*      dev,
-    ShaderAssets&      s,
-    const std::string& commonPrefix,
-    size_t             tileCsIdx,
-    size_t             radIdx,
-    size_t             trailIdx) noexcept {
+    ID3D11Device* dev,
+    ShaderAssets& s,
+    size_t        tileCsIdx,
+    size_t        radIdx,
+    size_t        trailIdx) noexcept {
     if (s.csTileMinMax[tileCsIdx] == nullptr) {
-        if (!CompileAndCreateComputeShaderWithPrefix(
-                dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
-                kHlslMotionBlurTileMinMaxCs, sizeof(kHlslMotionBlurTileMinMaxCs) - 1u,
-                kTileMinMaxNames[tileCsIdx], "CS_TileMinMax", s.csTileMinMax[tileCsIdx], kTileMinMaxMacros[tileCsIdx])) {
+        if (!CreateComputeShader(dev, "MotionBlur", "CS_TileMinMax", shaders::kMbTileMinMaxCs[tileCsIdx], s.csTileMinMax[tileCsIdx])) {
             return false;
         }
     }
     if (s.psTier0Copy == nullptr) {
-        if (!CompileAndCreatePixelShaderWithPrefix(
-                dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
-                kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u,
-                "MB_Tier0_Copy", "PS_Tier0_Copy",
-                s.psTier0Copy, kMacrosTier0)) {
+        if (!CreatePixelShader(dev, "MotionBlur", "PS_Tier0_Copy", shaders::kMbTier0CopyPs, s.psTier0Copy)) {
             return false;
         }
     }
-    D3D_SHADER_MACRO defs[4]{};
     for (size_t p = 0u; p < 4u; ++p) {
         if (s.psTier1[p][radIdx] == nullptr) {
-            FillFilterMacros(p, radIdx, 0u, defs);
-            if (!CompileAndCreatePixelShaderWithPrefix(
-                    dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
-                    kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u,
-                    kTier1Names[p][radIdx], "PS_Tier1_Uniform",
-                    s.psTier1[p][radIdx], defs)) {
+            if (!CreatePixelShader(dev, "MotionBlur", "PS_Tier1_Uniform", shaders::kMbTier1Ps[p][radIdx], s.psTier1[p][radIdx])) {
                 return false;
             }
         }
         if (s.psTier2[p][radIdx][trailIdx] == nullptr) {
-            FillFilterMacros(p, radIdx, trailIdx, defs);
-            if (!CompileAndCreatePixelShaderWithPrefix(
-                    dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
-                    kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u,
-                    kTier2Names[p][radIdx][trailIdx], "PS_Tier2_Boundary",
-                    s.psTier2[p][radIdx][trailIdx], defs)) {
+            if (!CreatePixelShader(dev, "MotionBlur", "PS_Tier2_Boundary", shaders::kMbTier2Ps[p][radIdx][trailIdx], s.psTier2[p][radIdx][trailIdx])) {
                 return false;
             }
         }
@@ -393,9 +295,8 @@ bool EnsureShadersReadyLocked(
     size_t                         tileCsIdx,
     size_t                         radIdx,
     size_t                         trailIdx) noexcept {
-    const std::string commonPrefix = BuildMotionBlurCommonPrefix();
     if (g_mb->shaders && g_mb->shaders->compiled && g_mb->shaders->dev == dev) {
-        return EnsureVariantShadersLocked(dev, *g_mb->shaders, commonPrefix, tileCsIdx, radIdx, trailIdx);
+        return EnsureVariantShadersLocked(dev, *g_mb->shaders, tileCsIdx, radIdx, trailIdx);
     }
 
     outStale = std::move(g_mb->shaders);
@@ -407,29 +308,13 @@ bool EnsureShadersReadyLocked(
     auto created = std::make_shared<ShaderAssets>();
     ShaderAssets& s = *created;
 
-    auto cs = [&](const char* src, size_t len, const char* name, const char* ep,
-                  const D3D_SHADER_MACRO* defs, ID3D11ComputeShader*& out) noexcept {
-        return CompileAndCreateComputeShaderWithPrefix(
-            dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
-            src, len, name, ep, out, defs);
-    };
-    auto vs = [&](const char* src, size_t len, const char* name, const char* ep,
-                  const D3D_SHADER_MACRO* defs, ID3D11VertexShader*& out) noexcept {
-        return CompileAndCreateVertexShaderWithPrefix(
-            dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
-            src, len, name, ep, out, nullptr, defs);
-    };
-
     bool ok = true;
-    ok = ok && vs(kHlslMotionBlurScatter, sizeof(kHlslMotionBlurScatter) - 1u, "MB_ScatterVS", "VS_VelocityScatter", nullptr, s.vsScatter);
-    ok = ok && CompileAndCreatePixelShaderWithPrefix(
-        dev, "MotionBlur", commonPrefix.data(), commonPrefix.size(),
-        kHlslMotionBlurScatter, sizeof(kHlslMotionBlurScatter) - 1u,
-        "MB_ScatterPS", "PS_VelocityScatter", s.psScatter, nullptr);
-    ok = ok && cs(kHlslMotionBlurTileClassifyCs, sizeof(kHlslMotionBlurTileClassifyCs) - 1u, "MB_TileClassify", "CS_TileClassify", nullptr, s.csTileClassify);
-    ok = ok && vs(kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u, "MB_TileQuadVS", "VS_TileQuad", kMacrosTier0, s.vsTileQuad);
-    ok = ok && vs(kHlslMotionBlurFilter, sizeof(kHlslMotionBlurFilter) - 1u, "MB_TileQuadVelVS", "VS_TileQuadVel", kMacrosTier0, s.vsTileQuadVel);
-    ok = ok && EnsureVariantShadersLocked(dev, s, commonPrefix, tileCsIdx, radIdx, trailIdx);
+    ok = ok && CreateVertexShader(dev, "MotionBlur", "VS_VelocityScatter", shaders::kMbScatterVs, s.vsScatter);
+    ok = ok && CreatePixelShader(dev, "MotionBlur", "PS_VelocityScatter", shaders::kMbScatterPs, s.psScatter);
+    ok = ok && CreateComputeShader(dev, "MotionBlur", "CS_TileClassify", shaders::kMbTileClassifyCs, s.csTileClassify);
+    ok = ok && CreateVertexShader(dev, "MotionBlur", "VS_TileQuad", shaders::kMbTileQuadVs, s.vsTileQuad);
+    ok = ok && CreateVertexShader(dev, "MotionBlur", "VS_TileQuadVel", shaders::kMbTileQuadVelVs, s.vsTileQuadVel);
+    ok = ok && EnsureVariantShadersLocked(dev, s, tileCsIdx, radIdx, trailIdx);
 
     ok = ok && CreateDynamicConstantBuffer(dev, sizeof(MotionBlurCB), s.cbParams);
     if (ok) {
@@ -786,7 +671,6 @@ void InstallMotionBlur() {
     if (!g_installed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return;
     }
-    StartAsyncShaderPrecompile();
     RegisterPreTransparentBeforeRadial([](void* wr, void* view, void* renderCtx, void* /*drawViewOut*/) {
         CaptureMotionBlurForView(wr, view, renderCtx);
     });

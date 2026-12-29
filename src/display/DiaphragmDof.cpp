@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "display/DiaphragmDof.h"
-#include "display/DiaphragmDofShaders.h"
 #include "display/D3d11Helpers.h"
+#include "shaders/CommonShaders.h"
+#include "shaders/PassShaders.h"
 #include "display/MotionVectors.h"
 #include "display/RenderPipeline.h"
 #include "display/VehicleObbHelper.h"
@@ -32,8 +33,6 @@
 namespace ru::display {
 
 namespace {
-
-using dof_detail::kDiaphragmDofHlsl;
 
 // ============================================================================
 // Verified NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000) Addresses & Layout
@@ -550,7 +549,7 @@ struct DofPsSpec {
     ID3D11PixelShader**  dst;
 };
 
-constexpr DofPsSpec kDofPsSpecs[] = {
+constexpr DofPsSpec kDofPsSpecs[12] = {
     {"PS_Copy",                &g_psCopy},
     {"PS_Prefilter",           &g_psPrefilter},
     {"PS_Prefilter_FarOnly",   &g_psPrefilterFarOnly},
@@ -564,14 +563,6 @@ constexpr DofPsSpec kDofPsSpecs[] = {
     {"PS_Composite",           &g_psComposite},
     {"PS_SampleFocusMeter",    &g_psFocusMeter},
 };
-
-std::string BuildDofHlslPrefix() {
-    std::string prefix;
-    prefix.reserve(sizeof(kHlslSanitizeHdr) + sizeof(kHlslInterleavedGradientNoise));
-    prefix.append(kHlslSanitizeHdr, sizeof(kHlslSanitizeHdr) - 1u);
-    prefix.append(kHlslInterleavedGradientNoise, sizeof(kHlslInterleavedGradientNoise) - 1u);
-    return prefix;
-}
 
 bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     if (!device) {
@@ -597,20 +588,11 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         return false;
     };
 
-    if (!CompileAndCreateVertexShader(
-            device, "DiaphragmDof",
-            kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u,
-            "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv",
-            g_vsFullscreen)) {
+    if (!CreateVertexShader(device, "DiaphragmDof", "VS_FullscreenTriangleUv", shaders::kFullscreenTriangleUvVs, g_vsFullscreen)) {
         return failCompile();
     }
-    const std::string hlslPrefix = BuildDofHlslPrefix();
-    for (const auto& s : kDofPsSpecs) {
-        if (!CompileAndCreatePixelShaderWithPrefix(
-                device, "DiaphragmDof",
-                hlslPrefix.data(), hlslPrefix.size(),
-                kDiaphragmDofHlsl, sizeof(kDiaphragmDofHlsl) - 1u,
-                "DiaphragmDof.hlsl", s.entry, *s.dst)) {
+    for (size_t i = 0u; i < std::size(kDofPsSpecs); ++i) {
+        if (!CreatePixelShader(device, "DiaphragmDof", kDofPsSpecs[i].entry, shaders::kDofPs[i], *kDofPsSpecs[i].dst)) {
             return failCompile();
         }
     }
@@ -2253,15 +2235,6 @@ void InstallDiaphragmDof() noexcept {
     });
     log::Debug("DiaphragmDof: hooked SpriteDof @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawSpriteDof));
-
-    PrecompileHlslShaderAsync("DiaphragmDof", kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u,
-                              "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", "vs_5_0", nullptr, kD3dCompileOptLevel3, false);
-    const std::string hlslPrefix = BuildDofHlslPrefix();
-    for (const auto& s : kDofPsSpecs) {
-        PrecompileHlslShaderWithPrefixAsync("DiaphragmDof", hlslPrefix.data(), hlslPrefix.size(),
-                                            kDiaphragmDofHlsl, sizeof(kDiaphragmDofHlsl) - 1u,
-                                            "DiaphragmDof.hlsl", s.entry, "ps_5_0", nullptr, kD3dCompileOptLevel3, false);
-    }
 }
 
 void SetDiaphragmDofPhotoParams(const DiaphragmDofPhotoParams& params) noexcept {

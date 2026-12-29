@@ -4,6 +4,7 @@
 #include "core/Callbacks.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
+#include "shaders/CommonShaders.h"
 
 #include <windows.h>
 
@@ -15,46 +16,27 @@ namespace ru::display {
 namespace {
 
 template <typename ShaderT, typename CreateFn>
-bool CompileAndCreateShaderImpl(
+bool CreateShaderImpl(
     ID3D11Device* dev,
     const char* logTag,
-    const char* prefix,
-    size_t prefixLen,
-    const char* body,
-    size_t bodyLen,
-    const char* sourceName,
-    const char* entryPoint,
-    const char* target,
+    const char* debugName,
+    ShaderBytecode bytecode,
     ShaderT*& outShader,
-    ID3DBlob** outBlob,
-    const D3D_SHADER_MACRO* defines,
-    uint32_t flags,
     CreateFn&& createFn) noexcept {
     outShader = nullptr;
-    if (outBlob != nullptr) {
-        *outBlob = nullptr;
-    }
-    if (dev == nullptr) {
+    if (dev == nullptr || !bytecode.Valid()) {
         return false;
     }
-    ID3DBlob* blob = nullptr;
-    const bool compiled = (prefix != nullptr && prefixLen > 0u)
-        ? CompileHlslShaderWithPrefix(logTag, prefix, prefixLen, body, bodyLen, sourceName, entryPoint, target, blob, defines, flags)
-        : CompileHlslShader(logTag, body, bodyLen, sourceName, entryPoint, target, blob, defines, flags);
-    if (!compiled) {
-        return false;
-    }
-    const bool ok = SUCCEEDED(createFn(dev, blob->GetBufferPointer(), blob->GetBufferSize(), &outShader)) &&
-                    (outShader != nullptr);
-    if (ok && outBlob != nullptr) {
-        *outBlob = blob;
-    } else {
-        SafeRelease(blob);
-    }
-    if (!ok) {
+    const HRESULT hr = createFn(dev, bytecode.data, bytecode.size, &outShader);
+    if (FAILED(hr) || outShader == nullptr) {
         SafeRelease(outShader);
+        log::Error("%s: failed to create shader '%s' (hr=0x%08lX).",
+                   logTag != nullptr ? logTag : "D3d11Helpers",
+                   debugName != nullptr ? debugName : "<unnamed>",
+                   static_cast<unsigned long>(hr));
+        return false;
     }
-    return ok;
+    return true;
 }
 
 bool CreateTex2dWithFlags(
@@ -82,111 +64,40 @@ bool CreateTex2dWithFlags(
 
 } // namespace
 
-bool CompileAndCreateVertexShader(
+bool CreateVertexShader(
     ID3D11Device* dev,
     const char* logTag,
-    const char* source,
-    size_t sourceLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11VertexShader*& outVs,
-    ID3DBlob** outBlob,
-    const D3D_SHADER_MACRO* defines,
-    uint32_t flags) noexcept {
-    return CompileAndCreateShaderImpl(
-        dev, logTag, nullptr, 0u, source, sourceLen, sourceName, entryPoint, "vs_5_0", outVs, outBlob, defines, flags,
+    const char* debugName,
+    ShaderBytecode bytecode,
+    ID3D11VertexShader*& outVs) noexcept {
+    return CreateShaderImpl(
+        dev, logTag, debugName, bytecode, outVs,
         [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11VertexShader** out) {
             return d->CreateVertexShader(bc, sz, nullptr, out);
         });
 }
 
-bool CompileAndCreateVertexShaderWithPrefix(
+bool CreatePixelShader(
     ID3D11Device* dev,
     const char* logTag,
-    const char* prefix,
-    size_t prefixLen,
-    const char* body,
-    size_t bodyLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11VertexShader*& outVs,
-    ID3DBlob** outBlob,
-    const D3D_SHADER_MACRO* defines,
-    uint32_t flags) noexcept {
-    return CompileAndCreateShaderImpl(
-        dev, logTag, prefix, prefixLen, body, bodyLen, sourceName, entryPoint, "vs_5_0", outVs, outBlob, defines, flags,
-        [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11VertexShader** out) {
-            return d->CreateVertexShader(bc, sz, nullptr, out);
-        });
-}
-
-bool CompileAndCreatePixelShader(
-    ID3D11Device* dev,
-    const char* logTag,
-    const char* source,
-    size_t sourceLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11PixelShader*& outPs,
-    const D3D_SHADER_MACRO* defines,
-    uint32_t flags) noexcept {
-    return CompileAndCreateShaderImpl(
-        dev, logTag, nullptr, 0u, source, sourceLen, sourceName, entryPoint, "ps_5_0", outPs, nullptr, defines, flags,
+    const char* debugName,
+    ShaderBytecode bytecode,
+    ID3D11PixelShader*& outPs) noexcept {
+    return CreateShaderImpl(
+        dev, logTag, debugName, bytecode, outPs,
         [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11PixelShader** out) {
             return d->CreatePixelShader(bc, sz, nullptr, out);
         });
 }
 
-bool CompileAndCreatePixelShaderWithPrefix(
+bool CreateComputeShader(
     ID3D11Device* dev,
     const char* logTag,
-    const char* prefix,
-    size_t prefixLen,
-    const char* body,
-    size_t bodyLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11PixelShader*& outPs,
-    const D3D_SHADER_MACRO* defines,
-    uint32_t flags) noexcept {
-    return CompileAndCreateShaderImpl(
-        dev, logTag, prefix, prefixLen, body, bodyLen, sourceName, entryPoint, "ps_5_0", outPs, nullptr, defines, flags,
-        [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11PixelShader** out) {
-            return d->CreatePixelShader(bc, sz, nullptr, out);
-        });
-}
-
-bool CompileAndCreateComputeShader(
-    ID3D11Device* dev,
-    const char* logTag,
-    const char* source,
-    size_t sourceLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11ComputeShader*& outCs,
-    const D3D_SHADER_MACRO* defines,
-    uint32_t flags) noexcept {
-    return CompileAndCreateShaderImpl(
-        dev, logTag, nullptr, 0u, source, sourceLen, sourceName, entryPoint, "cs_5_0", outCs, nullptr, defines, flags,
-        [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11ComputeShader** out) {
-            return d->CreateComputeShader(bc, sz, nullptr, out);
-        });
-}
-
-bool CompileAndCreateComputeShaderWithPrefix(
-    ID3D11Device* dev,
-    const char* logTag,
-    const char* prefix,
-    size_t prefixLen,
-    const char* body,
-    size_t bodyLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11ComputeShader*& outCs,
-    const D3D_SHADER_MACRO* defines,
-    uint32_t flags) noexcept {
-    return CompileAndCreateShaderImpl(
-        dev, logTag, prefix, prefixLen, body, bodyLen, sourceName, entryPoint, "cs_5_0", outCs, nullptr, defines, flags,
+    const char* debugName,
+    ShaderBytecode bytecode,
+    ID3D11ComputeShader*& outCs) noexcept {
+    return CreateShaderImpl(
+        dev, logTag, debugName, bytecode, outCs,
         [](ID3D11Device* d, const void* bc, SIZE_T sz, ID3D11ComputeShader** out) {
             return d->CreateComputeShader(bc, sz, nullptr, out);
         });
@@ -496,20 +407,6 @@ void BakeUvToPrevReprojRows(
 
 namespace {
 
-constexpr char kHlslBlitCopyPs[] = R"HLSL(
-Texture2D<float4> g_srcTex    : register(t0);
-SamplerState      g_linearCmp : register(s0);
-
-struct PsIn {
-    float4 pos : SV_POSITION;
-    float2 uv  : TEXCOORD0;
-};
-
-float4 PS_Copy(PsIn input) : SV_TARGET {
-    return g_srcTex.SampleLevel(g_linearCmp, input.uv, 0.0f);
-}
-)HLSL";
-
 struct SharedBlitResources {
     SRWLOCK              lock          = SRWLOCK_INIT;
     ID3D11Device*        dev           = nullptr;
@@ -557,12 +454,8 @@ bool EnsureSharedBlitLocked(ID3D11Device* dev, SharedBlitResources& r) noexcept 
     dev->AddRef();
     r.dev = dev;
 
-    if (!CompileAndCreateVertexShader(
-            dev, "D3d11Helpers", kHlslFullscreenTriangleUvVs, sizeof(kHlslFullscreenTriangleUvVs) - 1u,
-            "FullscreenTriangleUv.hlsl", "VS_FullscreenTriangleUv", r.vs) ||
-        !CompileAndCreatePixelShader(
-            dev, "D3d11Helpers", kHlslBlitCopyPs, sizeof(kHlslBlitCopyPs) - 1u,
-            "Copy.hlsl", "PS_Copy", r.psCopy) ||
+    if (!CreateVertexShader(dev, "D3d11Helpers", "VS_FullscreenTriangleUv", shaders::kFullscreenTriangleUvVs, r.vs) ||
+        !CreatePixelShader(dev, "D3d11Helpers", "PS_Copy", shaders::kBlitCopyPs, r.psCopy) ||
         !CreateClampSampler(dev, true, r.sampLinear) ||
         !r.passStates.Create(dev, false)) {
         ReleaseSharedBlitLocked(r);

@@ -122,10 +122,9 @@ add_library(ru_core STATIC
 ru_configure_static_lib(ru_core)
 target_link_libraries(ru_core PUBLIC ru_core_base)
 
-# Shared D3D11/HLSL helper library (zero Frostbite/feature dependencies; linked by profiler too)
+# Shared D3D11 helper library (zero Frostbite/feature dependencies; linked by profiler too)
 add_library(ru_d3d11_util STATIC
     src/display/D3d11Helpers.cpp
-    src/display/D3d11ShaderCache.cpp
 )
 ru_configure_static_lib(ru_d3d11_util)
 target_link_libraries(ru_d3d11_util PUBLIC
@@ -245,7 +244,6 @@ add_library(ru_render_core STATIC
     src/display/MotionVectorsCapture.cpp
     src/display/MotionVectorsGpu.cpp
     src/display/MotionVectorsInternal.h
-    src/display/MotionVectorsShaders.h
     src/display/RenderPipeline.cpp
     src/display/RenderPipeline.h
     src/display/TemporalState.cpp
@@ -462,6 +460,10 @@ set_target_properties(rivals_profiler_asi PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
     PDB_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
 )
+
+# Build-time HLSL compilation via Windows SDK fxc.exe (/Fh)
+include(cmake/CompileShaders.cmake)
+ru_register_all_shaders()
 
 # Enforce target-to-target #include boundaries on every build.
 add_custom_target(ru_check_layers

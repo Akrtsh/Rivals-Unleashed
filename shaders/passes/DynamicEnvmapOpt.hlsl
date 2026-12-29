@@ -1,13 +1,3 @@
-// SPDX-License-Identifier: MIT
-#pragma once
-
-namespace ru::display::envmap_opt_detail {
-
-// ---------------------------------------------------------------------------
-// Embedded HLSL: Depth-Guided Parallax Reprojection & Single-Pass Mipgen
-// ---------------------------------------------------------------------------
-
-inline constexpr char kHlslEnvOpt[] = R"HLSL(
 cbuffer EnvOptCB : register(b0) {
     float4 g_projAndRes;   // x = Kz (far/(far-near)), y = -Kw (near*far/(far-near)), z = invRes, w = 0
     uint4  g_tailParams;   // x = srcMipSize, y = numOutMips, z = activeFace, w = 0
@@ -239,6 +229,3 @@ void CS_DownsampleTail(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         }
     }
 }
-)HLSL";
-
-} // namespace ru::display::envmap_opt_detail

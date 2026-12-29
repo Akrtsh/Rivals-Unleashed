@@ -1364,7 +1364,6 @@ void SetMvConsumerActive(MvConsumer consumer, bool active) noexcept {
     if (active) {
         g_hasActiveResources.store(true, std::memory_order_release);
         g_consumerMask.fetch_or(bit, std::memory_order_acq_rel);
-        StartAsyncShaderPrecompile();
     } else {
         g_consumerMask.fetch_and(~bit, std::memory_order_acq_rel);
     }
@@ -1528,8 +1527,6 @@ void InstallMotionVectors() {
     if (!g_installed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return;
     }
-
-    StartAsyncShaderPrecompile();
 
     struct MidPdataSite {
         uintptr_t   addr;

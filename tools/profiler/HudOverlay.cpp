@@ -10,6 +10,7 @@
 #include "core/NoDestruct.h"
 #include "core/Time.h"
 #include "display/D3d11Helpers.h"
+#include "shaders/ProfilerShaders.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -54,43 +55,6 @@ constexpr Color kColDim     = Rgba(0x5E6775, 1.00f);
 constexpr Color kColGood    = Rgba(0x4ADE80, 1.00f);
 constexpr Color kColWarn    = Rgba(0xFBBF24, 1.00f);
 constexpr Color kColBad     = Rgba(0xF87171, 1.00f);
-
-constexpr char kHudShaderSource[] = R"(
-struct VSIn {
-    float2 pos    : POSITION;
-    float2 uv     : TEXCOORD0;
-    float4 col    : COLOR0;
-    float2 params : TEXCOORD1;
-};
-struct PSIn {
-    float4 pos    : SV_POSITION;
-    float2 uv     : TEXCOORD0;
-    float4 col    : COLOR0;
-    float2 params : TEXCOORD1;
-};
-Texture2D<float> gFont : register(t0);
-SamplerState gSamp : register(s0);
-
-PSIn HudVS(VSIn v) {
-    PSIn o;
-    o.pos    = float4(v.pos, 0.0, 1.0);
-    o.uv     = v.uv;
-    o.col    = v.col;
-    o.params = v.params;
-    return o;
-}
-
-float4 HudPS(PSIn p) : SV_Target {
-    if (p.params.y < 0.5) {
-        return float4(p.col.rgb, p.col.a * gFont.Sample(gSamp, p.uv));
-    }
-    if (p.params.y < 1.5) {
-        return p.col;
-    }
-    float cov = saturate(0.5 + p.params.x - abs(p.uv.y));
-    return float4(p.col.rgb, p.col.a * cov);
-}
-)";
 
 struct HudVertex {
     float x, y;
@@ -454,11 +418,8 @@ bool EnsureResources(ID3D11Device* dev, float uiScale) noexcept {
     g_device = dev;
     g_device->AddRef();
 
-    ID3DBlob* vsBlob = nullptr;
-    const size_t srcLen = sizeof(kHudShaderSource) - 1u;
-    if (!ru::display::CompileAndCreateVertexShader(dev, "ProfilerHud", kHudShaderSource, srcLen, "HudOverlay.hlsl", "HudVS", g_vs, &vsBlob) ||
-        !ru::display::CompileAndCreatePixelShader(dev, "ProfilerHud", kHudShaderSource, srcLen, "HudOverlay.hlsl", "HudPS", g_ps)) {
-        SafeRelease(vsBlob);
+    if (!ru::display::CreateVertexShader(dev, "ProfilerHud", "HudVS", ru::shaders::kProfilerHudVs, g_vs) ||
+        !ru::display::CreatePixelShader(dev, "ProfilerHud", "HudPS", ru::shaders::kProfilerHudPs, g_ps)) {
         ReleasePipelineResourcesLocked();
         g_initFailed = true;
         return false;
@@ -470,8 +431,7 @@ bool EnsureResources(ID3D11Device* dev, float uiScale) noexcept {
         { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT,       0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0 },
     };
-    const HRESULT hr = dev->CreateInputLayout(desc, 4, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &g_layout);
-    SafeRelease(vsBlob);
+    const HRESULT hr = dev->CreateInputLayout(desc, 4, ru::shaders::kProfilerHudVs.data, ru::shaders::kProfilerHudVs.size, &g_layout);
     if (FAILED(hr) || !BakeFontAtlas(dev, uiScale)) {
         ReleasePipelineResourcesLocked();
         g_initFailed = true;

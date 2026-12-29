@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "display/DynamicEnvmapOpt.h"
 #include "display/D3d11Helpers.h"
-#include "display/DynamicEnvmapOptShaders.h"
+#include "shaders/CommonShaders.h"
+#include "shaders/PassShaders.h"
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
@@ -205,21 +206,6 @@ using ScopedD3D11State = ScopedD3dState<SavedGraphicsState<
 // Minimal OM + CS state guard for compute-only mipgen dispatches.
 using ScopedEnvComputeState = ScopedD3dState<SavedCsState<1u, 5u, 1u, 1u, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT>>;
 
-struct EnvShaderSpec {
-    const char* src;
-    size_t      srcLen;
-    const char* sourceName;
-    const char* entryPoint;
-    const char* target;
-};
-
-constexpr EnvShaderSpec kEnvOptShaders[4] = {
-    {kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u, "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", "vs_5_0"},
-    {envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u, "DynamicEnvmapOpt.hlsl", "PS_ReprojectEnvFace",   "ps_5_0"},
-    {envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u, "DynamicEnvmapOpt.hlsl", "CS_DownsampleMips1To5", "cs_5_0"},
-    {envmap_opt_detail::kHlslEnvOpt, sizeof(envmap_opt_detail::kHlslEnvOpt) - 1u, "DynamicEnvmapOpt.hlsl", "CS_DownsampleTail",     "cs_5_0"},
-};
-
 struct EnvStaticResources {
     ID3D11VertexShader*      vs          = nullptr;
     ID3D11PixelShader*       ps          = nullptr;
@@ -395,26 +381,10 @@ void ReleaseAllD3dResourcesLocked(EnvD3dSnapshot& outStale) noexcept {
 std::shared_ptr<EnvStaticResources> CreateStaticResources(ID3D11Device* dev) noexcept {
     auto s = std::make_shared<EnvStaticResources>();
     const bool ok =
-        CompileAndCreateVertexShader(
-            dev, "DynamicEnvmapOpt",
-            kEnvOptShaders[0].src, kEnvOptShaders[0].srcLen,
-            kEnvOptShaders[0].sourceName, kEnvOptShaders[0].entryPoint,
-            s->vs) &&
-        CompileAndCreatePixelShader(
-            dev, "DynamicEnvmapOpt",
-            kEnvOptShaders[1].src, kEnvOptShaders[1].srcLen,
-            kEnvOptShaders[1].sourceName, kEnvOptShaders[1].entryPoint,
-            s->ps) &&
-        CompileAndCreateComputeShader(
-            dev, "DynamicEnvmapOpt",
-            kEnvOptShaders[2].src, kEnvOptShaders[2].srcLen,
-            kEnvOptShaders[2].sourceName, kEnvOptShaders[2].entryPoint,
-            s->csMips1To5) &&
-        CompileAndCreateComputeShader(
-            dev, "DynamicEnvmapOpt",
-            kEnvOptShaders[3].src, kEnvOptShaders[3].srcLen,
-            kEnvOptShaders[3].sourceName, kEnvOptShaders[3].entryPoint,
-            s->csTail) &&
+        CreateVertexShader(dev, "DynamicEnvmapOpt", "VS_FullscreenTriangle", shaders::kFullscreenTriangleVs, s->vs) &&
+        CreatePixelShader(dev, "DynamicEnvmapOpt", "PS_ReprojectEnvFace", shaders::kEnvOptReprojectPs, s->ps) &&
+        CreateComputeShader(dev, "DynamicEnvmapOpt", "CS_DownsampleMips1To5", shaders::kEnvOptDownsampleMips1To5Cs, s->csMips1To5) &&
+        CreateComputeShader(dev, "DynamicEnvmapOpt", "CS_DownsampleTail", shaders::kEnvOptDownsampleTailCs, s->csTail) &&
         CreateDynamicConstantBuffer(dev, sizeof(EnvOptCB), s->cb) &&
         CreateClampSampler(dev, true, s->linearClamp) &&
         CreateClampSampler(dev, false, s->pointClamp) &&
@@ -1678,10 +1648,6 @@ void InstallDynamicEnvmapOpt() noexcept {
             targetPatchTx.Rollback();
             log::Warn("DynamicEnvmapOpt: cubemap target bind/mip patch verification failed; rolled back.");
         }
-    }
-
-    for (const auto& s : kEnvOptShaders) {
-        PrecompileHlslShaderAsync("DynamicEnvmapOpt", s.src, s.srcLen, s.sourceName, s.entryPoint, s.target);
     }
 
     log::Debug("DynamicEnvmapOpt: armed 3 sides/frame (half-rate) amortization + depth-guided cubemap parallax reprojection.");

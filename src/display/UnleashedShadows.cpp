@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "display/UnleashedShadows.h"
-#include "display/UnleashedShadowsShaders.h"
 #include "display/D3d11Helpers.h"
 #include "display/TemporalState.h"
+#include "shaders/PassShaders.h"
 
 #include "core/Config.h"
 #include "core/HookTransaction.h"
@@ -28,13 +28,6 @@
 
 namespace ru::display {
 namespace {
-
-using shadows_detail::kPcssCommonHlsl;
-using shadows_detail::kPcssHalfCsHlsl;
-using shadows_detail::kPcssPixelShadersHlsl;
-using shadows_detail::kPcssSolidBorderCsHlsl;
-using shadows_detail::kPcssTileCsHlsl;
-using shadows_detail::kStockTentFastHlsl;
 
 // ============================================================================
 // Verified NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000) Addresses & Offsets
@@ -370,128 +363,11 @@ std::shared_ptr<ShadowC0Targets> CreateIntermediateTargets(ID3D11Device* dev, ui
     return t;
 }
 
-bool CreateShadowPS(
-    ID3D11Device* dev,
-    const char* src,
-    size_t srcLen,
-    const char* entry,
-    bool hasTransSlot,
-    bool temporalTaa,
-    ID3D11PixelShader*& outPs) noexcept {
-    const D3D_SHADER_MACRO defines[3] = {
-        {"RU_HAS_TRANS_SLOT", hasTransSlot ? "1" : "0"},
-        {"RU_TEMPORAL_TAA", temporalTaa ? "1" : "0"},
-        {nullptr, nullptr},
-    };
-    return CompileAndCreatePixelShader(dev, "UnleashedShadows", src, srcLen, entry, entry, outPs, defines);
-}
-
-std::string BuildPcssCommonPrefix() {
-    std::string prefix;
-    prefix.reserve(sizeof(kHlslInterleavedGradientNoise) + sizeof(kPcssCommonHlsl));
-    prefix.append(kHlslInterleavedGradientNoise, sizeof(kHlslInterleavedGradientNoise) - 1u);
-    prefix.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1u);
-    return prefix;
-}
-
-bool CreateShadowCS(
-    ID3D11Device* dev,
-    const std::string& pcssPrefix,
-    const char* body,
-    size_t bodyLen,
-    const char* entry,
-    bool hasTransSlot,
-    bool temporalTaa,
-    ID3D11ComputeShader*& outCs) noexcept {
-    const D3D_SHADER_MACRO defines[3] = {
-        {"RU_HAS_TRANS_SLOT", hasTransSlot ? "1" : "0"},
-        {"RU_TEMPORAL_TAA", temporalTaa ? "1" : "0"},
-        {nullptr, nullptr},
-    };
-    return CompileAndCreateComputeShaderWithPrefix(
-        dev, "UnleashedShadows",
-        pcssPrefix.data(), pcssPrefix.size(),
-        body, bodyLen, entry, entry, outCs, defines);
-}
-
-struct ShadowShaderSpec {
-    const char* body;
-    size_t      bodyLen;
-    const char* entry;
-    const char* target;
-    bool        hasCommonPrefix;
-    bool        hasTransSlot;
-    bool        temporalTaa;
-};
-
-constexpr ShadowShaderSpec kStockShadowSpecs[] = {
-    {kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1u, "PS_StockTentFast", "ps_5_0", false, false, false},
-    {kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1u, "PS_StockTentFast", "ps_5_0", false, true,  false},
-};
-
-constexpr ShadowShaderSpec kPcssShadowSpecs[] = {
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC3_1Tap",       "ps_5_0", true, false, false},
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC3_1Tap",       "ps_5_0", true, true,  false},
-    {kPcssTileCsHlsl,       sizeof(kPcssTileCsHlsl) - 1u,       "CS_ClassifyQtr5_Core", "cs_5_0", true, false, false},
-    {kPcssTileCsHlsl,       sizeof(kPcssTileCsHlsl) - 1u,       "CS_ClassifyQtr5_Core", "cs_5_0", true, true,  false},
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC2_4Tap",       "ps_5_0", true, false, false},
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC2_4Tap",       "ps_5_0", true, false, true },
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC2_4Tap",       "ps_5_0", true, true,  false},
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC2_4Tap",       "ps_5_0", true, true,  true },
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC1_GatePcss",   "ps_5_0", true, false, false},
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC1_GatePcss",   "ps_5_0", true, false, true },
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC1_GatePcss",   "ps_5_0", true, true,  false},
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC1_GatePcss",   "ps_5_0", true, true,  true },
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_C0_Reconstruct",    "ps_5_0", true, false, false},
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_C0_Reconstruct",    "ps_5_0", true, false, true },
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_C0_Reconstruct",    "ps_5_0", true, true,  false},
-    {kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_C0_Reconstruct",    "ps_5_0", true, true,  true },
-    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfPcss",       "cs_5_0", true, false, false},
-    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfPcss",       "cs_5_0", true, false, true },
-    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfPcss",       "cs_5_0", true, true,  false},
-    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfPcss",       "cs_5_0", true, true,  true },
-    {kPcssTileCsHlsl,       sizeof(kPcssTileCsHlsl) - 1u,       "CS_DilateTile3x3_Core","cs_5_0", true, false, false},
-    {kPcssSolidBorderCsHlsl,sizeof(kPcssSolidBorderCsHlsl) - 1u,"CS_C0_SolidBorder",    "cs_5_0", true, false, false},
-    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfBilateral",  "cs_5_0", true, false, false},
-    {kPcssHalfCsHlsl,       sizeof(kPcssHalfCsHlsl) - 1u,       "CS_C0_HalfBilateral",  "cs_5_0", true, false, true },
-};
-
-void PrecompileShadowSpecsAsync(const ShadowShaderSpec* specs, size_t count) noexcept {
-    const std::string pcssPrefix = BuildPcssCommonPrefix();
-    for (size_t i = 0u; i < count; ++i) {
-        const auto& s = specs[i];
-        const D3D_SHADER_MACRO defines[3] = {
-            {"RU_HAS_TRANS_SLOT", s.hasTransSlot ? "1" : "0"},
-            {"RU_TEMPORAL_TAA", s.temporalTaa ? "1" : "0"},
-            {nullptr, nullptr},
-        };
-        if (s.hasCommonPrefix) {
-            PrecompileHlslShaderWithPrefixAsync(
-                "UnleashedShadows",
-                pcssPrefix.data(), pcssPrefix.size(),
-                s.body, s.bodyLen, s.entry, s.entry, s.target, defines, kD3dCompileOptLevel3, true);
-        } else {
-            PrecompileHlslShaderAsync(
-                "UnleashedShadows",
-                s.body, s.bodyLen, s.entry, s.entry, s.target, defines, kD3dCompileOptLevel3, true);
-        }
-    }
-}
-
-void PrecompileStockShadowShadersAsync() noexcept {
-    PrecompileShadowSpecsAsync(kStockShadowSpecs, std::size(kStockShadowSpecs));
-}
-
-void PrecompilePcssShadowShadersAsync() noexcept {
-    PrecompileShadowSpecsAsync(kPcssShadowSpecs, std::size(kPcssShadowSpecs));
-}
-
 std::shared_ptr<ShadowCoreResources> CreateCoreResources(ID3D11Device* dev) noexcept {
     auto c = std::make_shared<ShadowCoreResources>();
     bool ok = true;
     for (int t = 0; t < 2 && ok; ++t) {
-        ok = CreateShadowPS(dev, kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1u,
-                            "PS_StockTentFast", t != 0, false, c->psStockFast[t]);
+        ok = CreatePixelShader(dev, "UnleashedShadows", "PS_StockTentFast", shaders::kShadowStockTentFastPs[t], c->psStockFast[t]);
     }
     ok = ok && CreateDynamicConstantBuffer(dev, sizeof(PcssParamsCB), c->cbParams);
     ok = ok && CreateClampSampler(dev, false, c->pointClamp);
@@ -500,36 +376,21 @@ std::shared_ptr<ShadowCoreResources> CreateCoreResources(ID3D11Device* dev) noex
 
 std::shared_ptr<ShadowPcssShaders> CreatePcssShaders(ID3D11Device* dev) noexcept {
     auto p = std::make_shared<ShadowPcssShaders>();
-    const std::string pcssPrefix = BuildPcssCommonPrefix();
-    auto psWithCommon = [&](const char* body, size_t len, const char* entry, bool hasTrans, bool temp, ID3D11PixelShader*& out) {
-        const D3D_SHADER_MACRO defines[3] = {
-            {"RU_HAS_TRANS_SLOT", hasTrans ? "1" : "0"},
-            {"RU_TEMPORAL_TAA", temp ? "1" : "0"},
-            {nullptr, nullptr},
-        };
-        return CompileAndCreatePixelShaderWithPrefix(
-            dev, "UnleashedShadows",
-            pcssPrefix.data(), pcssPrefix.size(),
-            body, len, entry, entry, out, defines);
-    };
-
     bool ok = true;
     for (int t = 0; t < 2 && ok; ++t) {
-        const bool hasTrans = (t != 0);
-        ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC3_1Tap", hasTrans, false, p->psFastC3[t]);
-        ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1u, "CS_ClassifyQtr5_Core", hasTrans, false, p->csClassify[t]);
+        ok = ok && CreatePixelShader(dev, "UnleashedShadows", "PS_FastC3_1Tap", shaders::kShadowFastC3Ps[t], p->psFastC3[t]);
+        ok = ok && CreateComputeShader(dev, "UnleashedShadows", "CS_ClassifyQtr5_Core", shaders::kShadowClassifyCs[t], p->csClassify[t]);
         for (int tm = 0; tm < 2 && ok; ++tm) {
-            const bool temporalTaa = (tm != 0);
-            ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC2_4Tap", hasTrans, temporalTaa, p->psFastC2[t][tm]);
-            ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_FastC1_GatePcss", hasTrans, temporalTaa, p->psFastC1[t][tm]);
-            ok = ok && psWithCommon(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1u, "PS_C0_Reconstruct", hasTrans, temporalTaa, p->psReconstruct[t][tm]);
-            ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfPcss", hasTrans, temporalTaa, p->csHalfPcss[t][tm]);
+            ok = ok && CreatePixelShader(dev, "UnleashedShadows", "PS_FastC2_4Tap", shaders::kShadowFastC2Ps[t][tm], p->psFastC2[t][tm]);
+            ok = ok && CreatePixelShader(dev, "UnleashedShadows", "PS_FastC1_GatePcss", shaders::kShadowFastC1Ps[t][tm], p->psFastC1[t][tm]);
+            ok = ok && CreatePixelShader(dev, "UnleashedShadows", "PS_C0_Reconstruct", shaders::kShadowReconstructPs[t][tm], p->psReconstruct[t][tm]);
+            ok = ok && CreateComputeShader(dev, "UnleashedShadows", "CS_C0_HalfPcss", shaders::kShadowHalfPcssCs[t][tm], p->csHalfPcss[t][tm]);
         }
     }
-    ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1u, "CS_DilateTile3x3_Core", false, false, p->csDilate);
-    ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssSolidBorderCsHlsl, sizeof(kPcssSolidBorderCsHlsl) - 1u, "CS_C0_SolidBorder", false, false, p->csSolidBorder);
-    ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfBilateral", false, false, p->csHalfBilat[0]);
-    ok = ok && CreateShadowCS(dev, pcssPrefix, kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1u, "CS_C0_HalfBilateral", false, true, p->csHalfBilat[1]);
+    ok = ok && CreateComputeShader(dev, "UnleashedShadows", "CS_DilateTile3x3_Core", shaders::kShadowDilateCs, p->csDilate);
+    ok = ok && CreateComputeShader(dev, "UnleashedShadows", "CS_C0_SolidBorder", shaders::kShadowSolidBorderCs, p->csSolidBorder);
+    ok = ok && CreateComputeShader(dev, "UnleashedShadows", "CS_C0_HalfBilateral", shaders::kShadowHalfBilatCs[0], p->csHalfBilat[0]);
+    ok = ok && CreateComputeShader(dev, "UnleashedShadows", "CS_C0_HalfBilateral", shaders::kShadowHalfBilatCs[1], p->csHalfBilat[1]);
     return ok ? p : nullptr;
 }
 
@@ -1163,9 +1024,6 @@ void OnDrawShadowAccumSliceMid(SafetyHookContext& ctx) {
 
 void SetUnleashedShadowsEnabled(bool enabled) noexcept {
     g_enabled.store(enabled, std::memory_order_release);
-    if (enabled && g_installed.load(std::memory_order_acquire)) {
-        PrecompilePcssShadowShadersAsync();
-    }
 }
 
 } // namespace
@@ -1242,11 +1100,6 @@ void InstallUnleashedShadows() noexcept {
         return;
     }
     tx.Commit();
-
-    PrecompileStockShadowShadersAsync();
-    if (enabled) {
-        PrecompilePcssShadowShadersAsync();
-    }
 
     log::Debug("UnleashedShadows: hooked LightRenderer::drawShadowAccumSlice @ 0x%llX (enabled=%d, c0Compute=%d).",
               static_cast<unsigned long long>(kAddrDrawShadowAccumMid),

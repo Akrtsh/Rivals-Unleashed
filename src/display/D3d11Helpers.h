@@ -13,42 +13,17 @@
 
 namespace ru::display {
 
-constexpr uint32_t kD3dCompileOptLevel3 = (1U << 15); // D3DCOMPILE_OPTIMIZATION_LEVEL3
-
 using ru::mem::SafeRelease;
 
-inline constexpr char kHlslFullscreenTriangleVs[] = R"(
-float4 VS_FullscreenTriangle(uint vid : SV_VertexID) : SV_Position {
-    float2 uv = float2((vid << 1u) & 2u, vid & 2u);
-    return float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
-}
-)";
+// Precompiled DXBC shader bytecode span emitted at build time by fxc.exe (/Fh).
+struct ShaderBytecode {
+    const uint8_t* data = nullptr;
+    size_t         size = 0u;
 
-inline constexpr char kHlslFullscreenTriangleUvVs[] = R"(
-struct RuVsFullscreenOut {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
+    constexpr bool Valid() const noexcept {
+        return data != nullptr && size > 0u;
+    }
 };
-RuVsFullscreenOut VS_FullscreenTriangleUv(uint vid : SV_VertexID) {
-    RuVsFullscreenOut o;
-    o.uv  = float2((vid << 1u) & 2u, vid & 2u);
-    o.pos = float4(o.uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
-    return o;
-}
-)";
-
-inline constexpr char kHlslSanitizeHdr[] = R"(
-float3 RuSanitizeHdr(float3 c, float maxVal) {
-    c = (isfinite(c)) ? c : 0.0f;
-    return clamp(c, 0.0f, maxVal);
-}
-)";
-
-inline constexpr char kHlslInterleavedGradientNoise[] = R"(
-float RuInterleavedGradientNoise(float2 pixelPos) {
-    return frac(52.9829189f * frac(dot(pixelPos, float2(0.06711056f, 0.00583715f))));
-}
-)";
 
 inline D3D11_VIEWPORT MakeViewport(uint32_t width, uint32_t height) noexcept {
     D3D11_VIEWPORT vp{};
@@ -230,130 +205,27 @@ struct SavedConstantBuffers {
     }
 };
 
-// Compiles an HLSL shader using the persistent DXBC disk/memory cache.
-bool CompileHlslShader(
-    const char* logTag,
-    const char* source,
-    size_t sourceLen,
-    const char* sourceName,
-    const char* entryPoint,
-    const char* target,
-    ID3DBlob*& outBlob,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3) noexcept;
-
-bool CompileHlslShaderWithPrefix(
-    const char* logTag,
-    const char* prefix,
-    size_t prefixLen,
-    const char* body,
-    size_t bodyLen,
-    const char* sourceName,
-    const char* entryPoint,
-    const char* target,
-    ID3DBlob*& outBlob,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3) noexcept;
-
-// Enqueues an HLSL shader for background precompilation into the in-memory DXBC cache.
-void PrecompileHlslShaderAsync(
-    const char* logTag,
-    const char* source,
-    size_t sourceLen,
-    const char* sourceName,
-    const char* entryPoint,
-    const char* target,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3,
-    bool highPriority = true) noexcept;
-
-void PrecompileHlslShaderWithPrefixAsync(
-    const char* logTag,
-    const char* prefix,
-    size_t prefixLen,
-    const char* body,
-    size_t bodyLen,
-    const char* sourceName,
-    const char* entryPoint,
-    const char* target,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3,
-    bool highPriority = true) noexcept;
-
-// Shader compile + D3D11 create helpers.
-bool CompileAndCreateVertexShader(
+// Create D3D11 shaders directly from build-time precompiled DXBC bytecode.
+bool CreateVertexShader(
     ID3D11Device* dev,
     const char* logTag,
-    const char* source,
-    size_t sourceLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11VertexShader*& outVs,
-    ID3DBlob** outBlob = nullptr,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3) noexcept;
+    const char* debugName,
+    ShaderBytecode bytecode,
+    ID3D11VertexShader*& outVs) noexcept;
 
-bool CompileAndCreateVertexShaderWithPrefix(
+bool CreatePixelShader(
     ID3D11Device* dev,
     const char* logTag,
-    const char* prefix,
-    size_t prefixLen,
-    const char* body,
-    size_t bodyLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11VertexShader*& outVs,
-    ID3DBlob** outBlob = nullptr,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3) noexcept;
+    const char* debugName,
+    ShaderBytecode bytecode,
+    ID3D11PixelShader*& outPs) noexcept;
 
-bool CompileAndCreatePixelShader(
+bool CreateComputeShader(
     ID3D11Device* dev,
     const char* logTag,
-    const char* source,
-    size_t sourceLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11PixelShader*& outPs,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3) noexcept;
-
-bool CompileAndCreatePixelShaderWithPrefix(
-    ID3D11Device* dev,
-    const char* logTag,
-    const char* prefix,
-    size_t prefixLen,
-    const char* body,
-    size_t bodyLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11PixelShader*& outPs,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3) noexcept;
-
-bool CompileAndCreateComputeShader(
-    ID3D11Device* dev,
-    const char* logTag,
-    const char* source,
-    size_t sourceLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11ComputeShader*& outCs,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3) noexcept;
-
-bool CompileAndCreateComputeShaderWithPrefix(
-    ID3D11Device* dev,
-    const char* logTag,
-    const char* prefix,
-    size_t prefixLen,
-    const char* body,
-    size_t bodyLen,
-    const char* sourceName,
-    const char* entryPoint,
-    ID3D11ComputeShader*& outCs,
-    const D3D_SHADER_MACRO* defines = nullptr,
-    uint32_t flags = kD3dCompileOptLevel3) noexcept;
+    const char* debugName,
+    ShaderBytecode bytecode,
+    ID3D11ComputeShader*& outCs) noexcept;
 
 // Dynamic constant buffer creation & upload helpers.
 bool CreateDynamicConstantBuffer(

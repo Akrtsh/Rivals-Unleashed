@@ -282,7 +282,7 @@ struct alignas(16) CamMvCB {
     float    pad[2]{};
 };
 
-struct alignas(16) ReactiveCB {
+struct ReactiveCB {
     float    rcpFullFrame[2]{};
     float    diffGain        = 4.0f;
     float    diffThreshold   = 0.02f;
@@ -1067,6 +1067,7 @@ constexpr size_t kNumEmitterStampVsVariants = 3u;
 struct ShaderAssets {
     bool                      compiled                = false;
     bool                      typedR8UavLoadSupported = false;
+    bool                      hasCachedReactiveCb     = false;
     ID3D11Device*             dev                     = nullptr;
 
     ID3D11VertexShader*       vsFullscreen              = nullptr;
@@ -1083,7 +1084,7 @@ struct ShaderAssets {
 
     struct VsBlobPair {
         ID3D11VertexShader* vs        = nullptr;
-        ID3DBlob*           blob      = nullptr;
+        ShaderBytecode      bytecode{};
         bool                attempted = false;
     };
     VsBlobPair                vsComposite[kNumCompositeVsVariants]{};
@@ -1094,7 +1095,6 @@ struct ShaderAssets {
     ID3D11Buffer*             cbCamMv           = nullptr;
     ID3D11Buffer*             cbReactive        = nullptr;
     ReactiveCB                cachedReactiveCb{};
-    bool                      hasCachedReactiveCb = false;
     ID3D11Buffer*             cbView            = nullptr;
     ID3D11Buffer*             cbComposite       = nullptr;
     ID3D11Buffer*             cbCompositeSmall  = nullptr;
@@ -1142,7 +1142,6 @@ extern ru::NoDestruct<DrawCaptureRegistry>  g_drawRegistry;
 extern SRWLOCK                              g_gpuLock;
 extern ru::NoDestruct<ViewResourcePool>     g_viewPool;
 extern ru::NoDestruct<ShaderAssets>         g_shaders;
-extern std::atomic<bool>                    g_precompileStarted;
 extern std::atomic<bool>                    g_hasActiveResources;
 
 // Shared capture-tracking globals (defined in MotionVectorsCapture.cpp).
@@ -1172,7 +1171,6 @@ void PublishViewStatusAtomic(uint32_t viewIndex, bool valid, bool historyReset, 
 void ClearPrevTransformMap(std::unordered_map<uint64_t, PrevTransformEntry>& m) noexcept;
 void EraseStalePrevTransforms(std::unordered_map<uint64_t, PrevTransformEntry>& m, uint32_t curF) noexcept;
 void ReleaseInactiveResources() noexcept;
-void StartAsyncShaderPrecompile() noexcept;
 bool EnsureShadersReady(ID3D11Device* dev) noexcept;
 bool EnsurePerViewTargets(PerViewResources& v, ID3D11Device* dev, uint32_t width, uint32_t height, bool needReactiveTex, bool allowPingPong) noexcept;
 bool EnsurePausedMbTarget(PerViewResources& v, ID3D11Device* dev, uint32_t width, uint32_t height) noexcept;

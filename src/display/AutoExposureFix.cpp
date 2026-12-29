@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/AutoExposureFix.h"
 #include "display/D3d11Helpers.h"
+#include "shaders/PassShaders.h"
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
@@ -128,146 +129,6 @@ struct StagingResult {
     float pad;
 };
 static_assert(sizeof(StagingResult) == 16, "StagingResult size mismatch");
-
-constexpr char kAutoExposureReduce1Hlsl[] = R"HLSL(
-// Pass 1: Full-coverage 16x16 strided FP32 luminance reduction (Rec.709).
-// Visits 100% of pixels inside [gRectMin, gRectMax) with warp-coalesced loads,
-// guarding against NaN/Inf/negative HDR values before log(lum + 1e-5).
-
-Texture2D<float4>          gHdrTex     : register(t0);
-RWStructuredBuffer<float2> gPartialOut : register(u0);
-
-cbuffer AutoExposureParams : register(b0)
-{
-    uint   gRectMinX;
-    uint   gRectMinY;
-    uint   gRectMaxX;
-    uint   gRectMaxY;
-
-    float3 gLumaWeightsScaled;
-    uint   gUseLogAverage;
-
-    uint   gPartialCount;
-    uint   gRowStride;
-    uint2  gPad;
-};
-
-groupshared float gsSum[256];
-groupshared float gsCount[256];
-
-bool IsFiniteF32(float x)
-{
-    return (asuint(x) & 0x7F800000u) != 0x7F800000u;
-}
-
-[numthreads(16, 16, 1)]
-void CS_LogLumaReduce1(
-    uint3 gid  : SV_GroupID,
-    uint3 gtid : SV_GroupThreadID,
-    uint  gidx : SV_GroupIndex)
-{
-    float localSum   = 0.0f;
-    float localCount = 0.0f;
-
-    const uint startX = gRectMinX + gid.x * 16u + gtid.x;
-    const uint startY = gRectMinY + gid.y * 16u + gtid.y;
-    const uint stepY  = 256u;
-
-    for (uint y = startY; y < gRectMaxY; y += stepY)
-    {
-        for (uint x = startX; x < gRectMaxX; x += 256u)
-        {
-            float3 rgb = gHdrTex.Load(int3(x, y, 0)).rgb;
-            if (IsFiniteF32(rgb.r) && IsFiniteF32(rgb.g) && IsFiniteF32(rgb.b))
-            {
-                rgb = max(rgb, 0.0f);
-                float lum = dot(rgb, gLumaWeightsScaled);
-                if (IsFiniteF32(lum))
-                {
-                    localSum   += (gUseLogAverage != 0u) ? log(lum + 1e-5f) : lum;
-                    localCount += 1.0f;
-                }
-            }
-        }
-    }
-
-    gsSum[gidx]   = localSum;
-    gsCount[gidx] = localCount;
-    GroupMemoryBarrierWithGroupSync();
-
-    [unroll]
-    for (uint stride = 128u; stride > 0u; stride >>= 1u)
-    {
-        if (gidx < stride)
-        {
-            gsSum[gidx]   += gsSum[gidx + stride];
-            gsCount[gidx] += gsCount[gidx + stride];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    if (gidx == 0u)
-    {
-        gPartialOut[gid.y * 16u + gid.x] = float2(gsSum[0], gsCount[0]);
-    }
-}
-)HLSL";
-
-constexpr char kAutoExposureReduce2Hlsl[] = R"HLSL(
-// Pass 2: Reduces the 256 partial group sums into a single 16-byte FP32 result.
-
-StructuredBuffer<float2>   gPartialIn : register(t0);
-RWStructuredBuffer<float4> gFinalOut  : register(u0);
-
-cbuffer AutoExposureParams : register(b0)
-{
-    uint   gRectMinX;
-    uint   gRectMinY;
-    uint   gRectMaxX;
-    uint   gRectMaxY;
-
-    float3 gLumaWeightsScaled;
-    uint   gUseLogAverage;
-
-    uint   gPartialCount;
-    uint3  gPad;
-};
-
-groupshared float gsSum[256];
-groupshared float gsCount[256];
-
-bool IsFiniteF32(float x)
-{
-    return (asuint(x) & 0x7F800000u) != 0x7F800000u;
-}
-
-[numthreads(256, 1, 1)]
-void CS_LogLumaReduce2(uint gidx : SV_GroupIndex)
-{
-    float2 p = (gidx < gPartialCount) ? gPartialIn[gidx] : float2(0.0f, 0.0f);
-    gsSum[gidx]   = IsFiniteF32(p.x) ? p.x : 0.0f;
-    gsCount[gidx] = IsFiniteF32(p.y) ? p.y : 0.0f;
-    GroupMemoryBarrierWithGroupSync();
-
-    [unroll]
-    for (uint stride = 128u; stride > 0u; stride >>= 1u)
-    {
-        if (gidx < stride)
-        {
-            gsSum[gidx]   += gsSum[gidx + stride];
-            gsCount[gidx] += gsCount[gidx + stride];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    if (gidx == 0u)
-    {
-        float totalCount = gsCount[0];
-        float meanVal    = (totalCount > 0.5f) ? (gsSum[0] / totalCount) : 0.0f;
-        gFinalOut[0]     = float4(meanVal, totalCount, (float)gUseLogAverage, 0.0f);
-    }
-}
-)HLSL";
 
 // ============================================================================
 // GPU & Per-View State (Zero thread_local, Zero Dynamic Global Destructors)
@@ -435,16 +296,8 @@ bool EnsureGpuResourcesLocked(ID3D11Device* dev) noexcept {
 
     ReleaseGpuResourcesLocked();
 
-    if (!CompileAndCreateComputeShader(
-            dev, "AutoExposureFix",
-            kAutoExposureReduce1Hlsl, std::strlen(kAutoExposureReduce1Hlsl),
-            "AutoExposureReduce1.hlsl", "CS_LogLumaReduce1",
-            g_gpu.csReduce1) ||
-        !CompileAndCreateComputeShader(
-            dev, "AutoExposureFix",
-            kAutoExposureReduce2Hlsl, std::strlen(kAutoExposureReduce2Hlsl),
-            "AutoExposureReduce2.hlsl", "CS_LogLumaReduce2",
-            g_gpu.csReduce2)) {
+    if (!CreateComputeShader(dev, "AutoExposureFix", "CS_LogLumaReduce1", shaders::kAutoExposureReduce1Cs, g_gpu.csReduce1) ||
+        !CreateComputeShader(dev, "AutoExposureFix", "CS_LogLumaReduce2", shaders::kAutoExposureReduce2Cs, g_gpu.csReduce2)) {
         ReleaseGpuResourcesLocked();
         dev->AddRef();
         g_gpu.device        = dev;
@@ -1160,11 +1013,6 @@ void InstallAutoExposureFix() noexcept {
     g_installed.store(true, std::memory_order_release);
     tx.Commit();
     ru::events::RegisterOnCleanExit(&ShutdownAutoExposureFix);
-
-    PrecompileHlslShaderAsync("AutoExposureFix", kAutoExposureReduce1Hlsl, std::strlen(kAutoExposureReduce1Hlsl),
-                              "AutoExposureReduce1.hlsl", "CS_LogLumaReduce1", "cs_5_0");
-    PrecompileHlslShaderAsync("AutoExposureFix", kAutoExposureReduce2Hlsl, std::strlen(kAutoExposureReduce2Hlsl),
-                              "AutoExposureReduce2.hlsl", "CS_LogLumaReduce2", "cs_5_0");
 
     ru::log::Debug(
         "AutoExposureFix: Installed full-coverage CS metering, exponential adaptation, camera-cut reset, and tryMap guard (tryMap=%d).",

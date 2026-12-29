@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "display/Gtao.h"
 #include "display/D3d11Helpers.h"
-#include "display/GtaoShaders.h"
 #include "display/MotionVectors.h"
 #include "display/TemporalState.h"
+#include "shaders/CommonShaders.h"
+#include "shaders/PassShaders.h"
 
 #include "core/Callbacks.h"
 #include "core/Config.h"
@@ -208,46 +209,6 @@ struct CapturedViewGBuffer {
 SRWLOCK g_captureLock = SRWLOCK_INIT;
 CapturedViewGBuffer g_capturedView{};
 
-constexpr D3D_SHADER_MACRO kMacrosGtaoStatic[] = {
-    { "RU_GTAO_TEMPORAL", "0" },
-    { nullptr, nullptr },
-};
-constexpr D3D_SHADER_MACRO kMacrosGtaoTemporal[] = {
-    { "RU_GTAO_TEMPORAL", "1" },
-    { nullptr, nullptr },
-};
-
-struct GtaoShaderSpec {
-    const char*             prefix;
-    size_t                  prefixLen;
-    const char*             src;
-    size_t                  srcLen;
-    const char*             sourceName;
-    const char*             entryPoint;
-    const char*             target;
-    const D3D_SHADER_MACRO* defines;
-};
-
-constexpr GtaoShaderSpec kGtaoShaders[7] = {
-    {nullptr, 0u, kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u,
-     "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", "vs_5_0", nullptr},
-    {gtao_detail::kHlslGtaoCommon, sizeof(gtao_detail::kHlslGtaoCommon) - 1u,
-     gtao_detail::kHlslGtaoPrefilterCs, sizeof(gtao_detail::kHlslGtaoPrefilterCs) - 1u,
-     "CS_GtaoPrefilterDepth", "CS_GtaoPrefilterDepth", "cs_5_0", nullptr},
-    {gtao_detail::kHlslGtaoCommon, sizeof(gtao_detail::kHlslGtaoCommon) - 1u,
-     gtao_detail::kHlslGtaoMainCs, sizeof(gtao_detail::kHlslGtaoMainCs) - 1u,
-     "CS_GtaoMain_Static", "CS_GtaoMain", "cs_5_0", kMacrosGtaoStatic},
-    {gtao_detail::kHlslGtaoCommon, sizeof(gtao_detail::kHlslGtaoCommon) - 1u,
-     gtao_detail::kHlslGtaoMainCs, sizeof(gtao_detail::kHlslGtaoMainCs) - 1u,
-     "CS_GtaoMain_Temporal", "CS_GtaoMain", "cs_5_0", kMacrosGtaoTemporal},
-    {nullptr, 0u, gtao_detail::kHlslGtaoDenoiseCs, sizeof(gtao_detail::kHlslGtaoDenoiseCs) - 1u,
-     "CS_GtaoDenoise_Static", "CS_GtaoDenoise", "cs_5_0", kMacrosGtaoStatic},
-    {nullptr, 0u, gtao_detail::kHlslGtaoDenoiseCs, sizeof(gtao_detail::kHlslGtaoDenoiseCs) - 1u,
-     "CS_GtaoDenoise_Temporal", "CS_GtaoDenoise", "cs_5_0", kMacrosGtaoTemporal},
-    {nullptr, 0u, gtao_detail::kHlslGtaoCompositePs, sizeof(gtao_detail::kHlslGtaoCompositePs) - 1u,
-     "PS_GtaoComposite", "PS_GtaoComposite", "ps_5_0", nullptr},
-};
-
 struct GtaoStaticResources {
     ID3D11VertexShader*       vs                = nullptr;
     ID3D11ComputeShader*      csPrefilter       = nullptr;
@@ -356,44 +317,13 @@ void ReleaseAllD3DResourcesLocked(
 std::shared_ptr<GtaoStaticResources> CreateStaticResources(ID3D11Device* dev) noexcept {
     auto s = std::make_shared<GtaoStaticResources>();
     const bool okShaders =
-        CompileAndCreateVertexShader(
-            dev, "Gtao",
-            kGtaoShaders[0].src, kGtaoShaders[0].srcLen,
-            kGtaoShaders[0].sourceName, kGtaoShaders[0].entryPoint,
-            s->vs) &&
-        CompileAndCreateComputeShaderWithPrefix(
-            dev, "Gtao",
-            kGtaoShaders[1].prefix, kGtaoShaders[1].prefixLen,
-            kGtaoShaders[1].src, kGtaoShaders[1].srcLen,
-            kGtaoShaders[1].sourceName, kGtaoShaders[1].entryPoint,
-            s->csPrefilter) &&
-        CompileAndCreateComputeShaderWithPrefix(
-            dev, "Gtao",
-            kGtaoShaders[2].prefix, kGtaoShaders[2].prefixLen,
-            kGtaoShaders[2].src, kGtaoShaders[2].srcLen,
-            kGtaoShaders[2].sourceName, kGtaoShaders[2].entryPoint,
-            s->csMain, kGtaoShaders[2].defines) &&
-        CompileAndCreateComputeShaderWithPrefix(
-            dev, "Gtao",
-            kGtaoShaders[3].prefix, kGtaoShaders[3].prefixLen,
-            kGtaoShaders[3].src, kGtaoShaders[3].srcLen,
-            kGtaoShaders[3].sourceName, kGtaoShaders[3].entryPoint,
-            s->csMainTemporal, kGtaoShaders[3].defines) &&
-        CompileAndCreateComputeShader(
-            dev, "Gtao",
-            kGtaoShaders[4].src, kGtaoShaders[4].srcLen,
-            kGtaoShaders[4].sourceName, kGtaoShaders[4].entryPoint,
-            s->csDenoise, kGtaoShaders[4].defines) &&
-        CompileAndCreateComputeShader(
-            dev, "Gtao",
-            kGtaoShaders[5].src, kGtaoShaders[5].srcLen,
-            kGtaoShaders[5].sourceName, kGtaoShaders[5].entryPoint,
-            s->csDenoiseTemporal, kGtaoShaders[5].defines) &&
-        CompileAndCreatePixelShader(
-            dev, "Gtao",
-            kGtaoShaders[6].src, kGtaoShaders[6].srcLen,
-            kGtaoShaders[6].sourceName, kGtaoShaders[6].entryPoint,
-            s->psComposite);
+        CreateVertexShader(dev, "Gtao", "VS_FullscreenTriangle", shaders::kFullscreenTriangleVs, s->vs) &&
+        CreateComputeShader(dev, "Gtao", "CS_GtaoPrefilterDepth", shaders::kGtaoPrefilterCs, s->csPrefilter) &&
+        CreateComputeShader(dev, "Gtao", "CS_GtaoMain_Static", shaders::kGtaoMainCs[0], s->csMain) &&
+        CreateComputeShader(dev, "Gtao", "CS_GtaoMain_Temporal", shaders::kGtaoMainCs[1], s->csMainTemporal) &&
+        CreateComputeShader(dev, "Gtao", "CS_GtaoDenoise_Static", shaders::kGtaoDenoiseCs[0], s->csDenoise) &&
+        CreateComputeShader(dev, "Gtao", "CS_GtaoDenoise_Temporal", shaders::kGtaoDenoiseCs[1], s->csDenoiseTemporal) &&
+        CreatePixelShader(dev, "Gtao", "PS_GtaoComposite", shaders::kGtaoCompositePs, s->psComposite);
     bool ok =
         okShaders &&
         CreateDynamicConstantBuffer(dev, sizeof(PrefilterCB), s->cbPrefilter) &&
@@ -1328,18 +1258,6 @@ void InstallGtao() noexcept {
         } else {
             lazyTx.Rollback();
             log::Warn("Gtao: lazy HbaoSystem deferral verification failed; stock targets will stay allocated.");
-        }
-    }
-
-    for (const auto& s : kGtaoShaders) {
-        if (s.prefix != nullptr) {
-            PrecompileHlslShaderWithPrefixAsync("Gtao", s.prefix, s.prefixLen, s.src, s.srcLen,
-                                                s.sourceName, s.entryPoint, s.target,
-                                                s.defines, kD3dCompileOptLevel3, enabled);
-        } else {
-            PrecompileHlslShaderAsync("Gtao", s.src, s.srcLen,
-                                      s.sourceName, s.entryPoint, s.target,
-                                      s.defines, kD3dCompileOptLevel3, enabled);
         }
     }
 
