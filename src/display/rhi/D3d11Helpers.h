@@ -54,7 +54,8 @@ template <UINT MaxRtvs = 3u>
 inline void CopyResourceWithOmUnbind(
     ID3D11DeviceContext* ctx,
     ID3D11Resource* dst,
-    ID3D11Resource* src) noexcept {
+    ID3D11Resource* src,
+    bool copySubresource0Only = false) noexcept {
     if (ctx == nullptr || dst == nullptr || src == nullptr) {
         return;
     }
@@ -63,7 +64,11 @@ inline void CopyResourceWithOmUnbind(
     ID3D11RenderTargetView* nullRtvs[MaxRtvs]{};
     ctx->OMGetRenderTargets(MaxRtvs, prevRtvs, &prevDsv);
     ctx->OMSetRenderTargets(MaxRtvs, nullRtvs, nullptr);
-    ctx->CopyResource(dst, src);
+    if (copySubresource0Only) {
+        ctx->CopySubresourceRegion(dst, 0u, 0u, 0u, 0u, src, 0u, nullptr);
+    } else {
+        ctx->CopyResource(dst, src);
+    }
     ctx->OMSetRenderTargets(MaxRtvs, prevRtvs, prevDsv);
     for (UINT i = 0u; i < MaxRtvs; ++i) {
         SafeRelease(prevRtvs[i]);

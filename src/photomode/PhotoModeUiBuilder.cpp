@@ -64,62 +64,28 @@ void ConsiderHarvestedFont(void* fontPtr, const char* fontName, HarvestedHudReso
         out.fontFallback = fontPtr;
     }
 
-    auto tryRank = [](void*& dst, int& bestRank, int rank, void* candidate) noexcept {
-        if (rank < bestRank) {
-            bestRank = rank;
-            dst      = candidate;
-        }
+    struct FontRule {
+        void* HarvestedHudResources::*dst;
+        int   HarvestedHudResources::*rank;
+        const char*                   candidates[4];
     };
-
-    // Tier 4: 45pt/40pt $FFDIN + DropShadow (Header Breadcrumb Title & Selected Row Label)
-    if (ContainsIgnoreCase(fontName, "FrontEndTitle")) {
-        tryRank(out.fontTitle, out.rankTitle, 0, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "NotificationTitle")) {
-        tryRank(out.fontTitle, out.rankTitle, 1, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "EasyDrive_Header")) {
-        tryRank(out.fontTitle, out.rankTitle, 2, fontPtr);
-    }
-
-    // Tier 3: 32pt $FFDIN + DropShadow (NotificationMessage has LetterSpacing=0.0 matching FrontEndSubtitle; beats EasyDrive_Header LetterSpacing=1.0)
-    if (ContainsIgnoreCase(fontName, "FrontEndSubtitle")) {
-        tryRank(out.fontSubtitle, out.rankSubtitle, 0, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "NotificationMessage")) {
-        tryRank(out.fontSubtitle, out.rankSubtitle, 1, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "EasyDrive_Header")) {
-        tryRank(out.fontSubtitle, out.rankSubtitle, 2, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "SubObjective")) {
-        tryRank(out.fontSubtitle, out.rankSubtitle, 3, fontPtr);
-    }
-
-    // Tier 2: 26pt $FFDIN + DropShadow
-    if (ContainsIgnoreCase(fontName, "SubObjective")) {
-        tryRank(out.fontValue, out.rankValue, 0, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "FrontEndButtons")) {
-        tryRank(out.fontValue, out.rankValue, 1, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "EventFontShadow24pt")) {
-        tryRank(out.fontValue, out.rankValue, 2, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "RacerFont24pt")) {
-        tryRank(out.fontValue, out.rankValue, 3, fontPtr);
-    }
-
-    // Tier 1: 24pt $FFDIN + DropShadow (Exact shipped MenuOverlayWidget Footer Prompt Font & Selected Slider Value)
-    if (ContainsIgnoreCase(fontName, "FrontEndButtons")) {
-        tryRank(out.fontPrompt, out.rankPrompt, 0, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "EventFontShadow24pt")) {
-        tryRank(out.fontPrompt, out.rankPrompt, 1, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "SubObjective")) {
-        tryRank(out.fontPrompt, out.rankPrompt, 2, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "RacerFont24pt")) {
-        tryRank(out.fontPrompt, out.rankPrompt, 3, fontPtr);
-    }
-
-    // Tier 0: 16pt $FFDIN crisp (Compass Numerals, Scale Caps, Pure Black PC Keycap Text)
-    if (ContainsIgnoreCase(fontName, "RacerFont16pt")) {
-        tryRank(out.fontSmall, out.rankSmall, 0, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "HudUnits")) {
-        tryRank(out.fontSmall, out.rankSmall, 1, fontPtr);
-    } else if (ContainsIgnoreCase(fontName, "FrontEndButtons")) {
-        tryRank(out.fontSmall, out.rankSmall, 2, fontPtr);
+    static constexpr FontRule kRules[] = {
+        { &HarvestedHudResources::fontTitle,    &HarvestedHudResources::rankTitle,    { "FrontEndTitle",    "NotificationTitle",   "EasyDrive_Header",    nullptr } },
+        { &HarvestedHudResources::fontSubtitle, &HarvestedHudResources::rankSubtitle, { "FrontEndSubtitle", "NotificationMessage", "EasyDrive_Header",    "SubObjective" } },
+        { &HarvestedHudResources::fontValue,    &HarvestedHudResources::rankValue,    { "SubObjective",     "FrontEndButtons",     "EventFontShadow24pt", "RacerFont24pt" } },
+        { &HarvestedHudResources::fontPrompt,   &HarvestedHudResources::rankPrompt,   { "FrontEndButtons",  "EventFontShadow24pt", "SubObjective",        "RacerFont24pt" } },
+        { &HarvestedHudResources::fontSmall,    &HarvestedHudResources::rankSmall,    { "RacerFont16pt",    "HudUnits",            "FrontEndButtons",     nullptr } },
+    };
+    for (const auto& rule : kRules) {
+        for (int rank = 0; rank < 4 && rule.candidates[rank] != nullptr; ++rank) {
+            if (ContainsIgnoreCase(fontName, rule.candidates[rank])) {
+                if (rank < out.*(rule.rank)) {
+                    out.*(rule.rank) = rank;
+                    out.*(rule.dst)  = fontPtr;
+                }
+                break;
+            }
+        }
     }
 }
 

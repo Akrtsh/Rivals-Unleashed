@@ -784,87 +784,29 @@ void SetLetterBoxMode(
 }
 
 void HideAllPhotoModeLayersExceptToastAndFlash() noexcept {
-    // Layer 1: Guides & Scrims
     SetLetterBoxMode(g_layout.letterBox, CompositionGuide::Off, false, 1920.0f, 1080.0f);
-    for (int id : g_layout.gridLines) SetSlotVisible(id, false);
-    SetSlotVisible(g_layout.headerFade, false);
-    SetSlotVisible(g_layout.footerFade, false);
-    SetSlotVisible(g_layout.drawerLeftFade, false);
-
-    // Layer 2: Header, Paginator, Combined Visual Optical Compass, Status & Reticle
-    SetSlotVisible(g_layout.headerRule, false);
-    SetSlotVisible(g_layout.headerRuleFall, false);
-    SetSlotVisible(g_layout.headerTitle, false);
-    SetSlotVisible(g_layout.headerLbBg, false);
-    SetSlotVisible(g_layout.headerLbText, false);
-    SetSlotVisible(g_layout.headerLbIcon, false);
-    for (int id : g_layout.headerTabPips) SetSlotVisible(id, false);
-    SetSlotVisible(g_layout.headerTabHi, false);
-    SetSlotVisible(g_layout.headerRbBg, false);
-    SetSlotVisible(g_layout.headerRbText, false);
-    SetSlotVisible(g_layout.headerRbIcon, false);
-
-    SetSlotVisible(g_layout.compassBackdrop, false);
-    SetSlotVisible(g_layout.compassTopRule, false);
-    SetSlotVisible(g_layout.compassBotRule, false);
-    SetSlotVisible(g_layout.compassSpine, false);
-    SetSlotVisible(g_layout.compassFocalFlash, false);
-    SetSlotVisible(g_layout.compassApertureFlash, false);
-    SetSlotVisible(g_layout.compassIrisBar, false);
-    SetSlotVisible(g_layout.compassIrisLeftCap, false);
-    SetSlotVisible(g_layout.compassIrisRightCap, false);
-    SetSlotVisible(g_layout.compassFocalUnit, false);
-    SetSlotVisible(g_layout.compassFocalGlow, false);
-    SetSlotVisible(g_layout.compassFocalNeedle, false);
-    for (int i = 0; i < PhotoModeUiViewModel::kPrimeCount; ++i) {
-        SetSlotVisible(g_layout.compassPrimeTicks[i], false);
-        SetSlotVisible(g_layout.compassPrimeLabels[i], false);
+    const int kPreserved[] = {
+        g_layout.toastBg, g_layout.toastTopShadow, g_layout.toastBotShadow,
+        g_layout.toastTopLine, g_layout.toastBotLine, g_layout.toastFlash,
+        g_layout.toastText, g_layout.shutterFlash,
+    };
+    const int slotCount = static_cast<int>(g_slotCount.load(std::memory_order_acquire));
+    for (int i = 0; i < slotCount; ++i) {
+        bool keep = false;
+        for (int p : kPreserved) {
+            if (i == p) {
+                keep = true;
+                break;
+            }
+        }
+        if (!keep) {
+            SetSlotVisible(i, false);
+        }
     }
-    SetSlotVisible(g_layout.compassApertureUnit, false);
-    SetSlotVisible(g_layout.compassApertureGlow, false);
-    SetSlotVisible(g_layout.compassApertureNeedle, false);
-    for (int i = 0; i < kApertureCount; ++i) {
-        SetSlotVisible(g_layout.compassApertureTicks[i], false);
-        SetSlotVisible(g_layout.compassApertureLabels[i], false);
-    }
-    SetSlotVisible(g_layout.compassFocusText, false);
-    SetSlotVisible(g_layout.compassEvText, false);
-
-    SetSlotVisible(g_layout.statusModeText, false);
-    SetSlotVisible(g_layout.statusStateText, false);
-    for (int id : g_layout.reticleCorners) { SetSlotVisible(id, false); SetSlotColor(id, kColorWhite, 0.0f); }
-    SetSlotVisible(g_layout.reticleCenterDot, false);
+    for (int id : g_layout.reticleCorners) SetSlotColor(id, kColorWhite, 0.0f);
     SetSlotColor(g_layout.reticleCenterDot, kColorWhite, 0.0f);
-    for (int id : g_layout.horizonRef) { SetSlotVisible(id, false); SetSlotColor(id, kColorWhite, 0.0f); }
-    for (int id : g_layout.horizonBars) { SetSlotVisible(id, false); SetSlotColor(id, kColorWhite, 0.0f); }
-
-    // Layer 3: Borderless Settings List
-    SetChromaticPanelVisible(g_layout.drawerSel, false);
-    SetSlotVisible(g_layout.drawerSelFlash, false);
-    SetSlotVisible(g_layout.drawerSelLabel, false);
-    SetSlotVisible(g_layout.drawerSelLeftArrow, false);
-    SetSlotVisible(g_layout.drawerSelRightArrow, false);
-    SetSlotVisible(g_layout.drawerSelSliderTrack, false);
-    SetSlotVisible(g_layout.drawerSelSliderFill, false);
-    SetSlotVisible(g_layout.drawerSelSliderZeroTick, false);
-    SetSlotVisible(g_layout.drawerSelSliderVal, false);
-    SetSlotVisible(g_layout.drawerScrollUp, false);
-    SetSlotVisible(g_layout.drawerScrollDown, false);
-    for (const auto& r : g_layout.drawerRows) {
-        SetSlotVisible(r.label, false);
-        SetSlotVisible(r.value, false);
-        SetSlotVisible(r.lockIcon, false);
-    }
-
-    // Layer 4: Footer & Prompts
-    SetSlotVisible(g_layout.footerRule, false);
-    SetSlotVisible(g_layout.footerRuleFall, false);
-    for (int i = 0; i < PhotoModeUiLayout::kPromptCount; ++i) {
-        SetSlotVisible(g_layout.promptKeyBg[i], false);
-        SetSlotVisible(g_layout.promptKeyText[i], false);
-        SetSlotVisible(g_layout.promptKeyIcon[i], false);
-        SetSlotVisible(g_layout.promptLabelText[i], false);
-    }
+    for (int id : g_layout.horizonRef) SetSlotColor(id, kColorWhite, 0.0f);
+    for (int id : g_layout.horizonBars) SetSlotColor(id, kColorWhite, 0.0f);
 }
 
 void ApplyToastAndShutterFlash(
@@ -924,46 +866,57 @@ float ComputeFrameDeltaSeconds(int64_t nowQpc) noexcept {
     return dt;
 }
 
-void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
-    if (g_pendingShutterFlash.exchange(false, std::memory_order_acq_rel)) {
-        g_anim.shutterFlashAlpha = 0.62f;
+void DecayExp(float& val, float rate, float dt) noexcept {
+    if (val > 0.001f) {
+        val *= std::exp(-rate * dt);
+        if (val < 0.004f) {
+            val = 0.0f;
+        }
     }
-    // Auto-fire camera shutter flash right when capture completes (hideAllForCapture true -> false)
-    if (g_anim.wasHideAllForCapture && !vm.hideAllForCapture) {
+}
+
+void StepToward(float& val, float target, float smooth, float eps) noexcept {
+    val += (target - val) * smooth;
+    if (std::fabs(target - val) < eps) {
+        val = target;
+    }
+}
+
+void ResetUiAnimSessionFields(float selTimer, float focusPulse, float focusActivity) noexcept {
+    g_anim.hudProgress               = 0.0f;
+    g_anim.drawerProgress            = 0.0f;
+    g_anim.selAnimTimer              = selTimer;
+    g_anim.bgAnimClock               = 0.0f;
+    g_anim.compassFocalInit          = false;
+    g_anim.compassFocalFlashAlpha    = 0.0f;
+    g_anim.compassApertureInit       = false;
+    g_anim.compassApertureFlashAlpha = 0.0f;
+    g_anim.focusLockPulse            = focusPulse;
+    g_anim.focusTagActivity          = focusActivity;
+    g_anim.evActivity                = 0.0f;
+    g_anim.focusQuietTimer           = 1.0f;
+    g_anim.focusPendingLock          = false;
+}
+
+void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
+    if (g_pendingShutterFlash.exchange(false, std::memory_order_acq_rel) ||
+        (g_anim.wasHideAllForCapture && !vm.hideAllForCapture)) {
         g_anim.shutterFlashAlpha = 0.62f;
     }
     g_anim.wasHideAllForCapture = vm.hideAllForCapture;
-
-    if (g_anim.shutterFlashAlpha > 0.001f) {
-        g_anim.shutterFlashAlpha *= std::exp(-12.0f * dt);
-        if (g_anim.shutterFlashAlpha < 0.004f) {
-            g_anim.shutterFlashAlpha = 0.0f;
-        }
-    }
+    DecayExp(g_anim.shutterFlashAlpha, 12.0f, dt);
 
     if (!vm.active) {
-        g_anim.wasActive                 = false;
-        g_anim.wasDrawerShown            = false;
-        g_anim.hudProgress               = 0.0f;
-        g_anim.drawerProgress            = 0.0f;
-        g_anim.selAnimTimer              = 1.0f;
-        g_anim.bgAnimClock               = 0.0f;
-        g_anim.compassFocalInit          = false;
-        g_anim.compassFocalFlashAlpha    = 0.0f;
-        g_anim.compassApertureInit       = false;
-        g_anim.compassApertureFlashAlpha = 0.0f;
-        g_anim.focusLockPulse            = 0.0f;
-        g_anim.focusTagActivity          = 0.0f;
-        g_anim.evActivity                = 0.0f;
-        g_anim.focusQuietTimer           = 1.0f;
-        g_anim.focusPendingLock          = false;
-        g_anim.lastTab                   = -1;
-        g_anim.lastSelectedRow           = -1;
-        g_anim.lastPrimeIndex            = -1;
-        g_anim.lastApertureIndex         = -1;
-        g_anim.lastFocusDist             = -1.0f;
-        g_anim.lastAfLocked              = false;
-        g_anim.lastExposureEv            = 0.0f;
+        g_anim.wasActive          = false;
+        g_anim.wasDrawerShown     = false;
+        ResetUiAnimSessionFields(1.0f, 0.0f, 0.0f);
+        g_anim.lastTab            = -1;
+        g_anim.lastSelectedRow    = -1;
+        g_anim.lastPrimeIndex     = -1;
+        g_anim.lastApertureIndex  = -1;
+        g_anim.lastFocusDist      = -1.0f;
+        g_anim.lastAfLocked       = false;
+        g_anim.lastExposureEv     = 0.0f;
         return;
     }
 
@@ -977,57 +930,35 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
     const int selIdx       = (totalRows > 0) ? std::clamp(vm.selectedRowIndex, 0, totalRows - 1) : 0;
 
     if (justEntered) {
-        g_anim.hudProgress               = 0.0f;
-        g_anim.drawerProgress            = 0.0f;
-        g_anim.selAnimTimer              = 0.0f;
-        g_anim.bgAnimClock               = 0.0f;
-        g_anim.compassFocalInit          = false;
-        g_anim.compassFocalFlashAlpha    = 0.0f;
-        g_anim.compassApertureInit       = false;
-        g_anim.compassApertureFlashAlpha = 0.0f;
-        g_anim.focusLockPulse            = 0.75f; // Crisp optical acquire pulse on Photo Mode entry
-        g_anim.focusTagActivity          = 0.85f;
-        g_anim.evActivity                = 0.0f;
-        g_anim.focusQuietTimer           = 1.0f;
-        g_anim.focusPendingLock          = false;
-        g_anim.lastTab                   = curTab;
-        g_anim.lastSelectedRow           = selIdx;
-        g_anim.lastPrimeIndex            = primeIdx;
-        g_anim.lastApertureIndex         = apIdx;
-        g_anim.lastFocusDist             = vm.focusDistanceMeters;
-        g_anim.lastFocusMode             = vm.focusMode;
-        g_anim.lastAfLocked              = vm.afLocked;
-        g_anim.lastExposureEv            = vm.exposureEv;
+        ResetUiAnimSessionFields(0.0f, 0.75f, 0.85f);
+        g_anim.lastTab           = curTab;
+        g_anim.lastSelectedRow   = selIdx;
+        g_anim.lastPrimeIndex    = primeIdx;
+        g_anim.lastApertureIndex = apIdx;
+        g_anim.lastFocusDist     = vm.focusDistanceMeters;
+        g_anim.lastFocusMode     = vm.focusMode;
+        g_anim.lastAfLocked      = vm.afLocked;
+        g_anim.lastExposureEv    = vm.exposureEv;
     }
 
     // Master HUD chrome fade/slide (180ms open, 140ms hide)
     const bool wantHud = !vm.hideUi;
-    if (wantHud) {
-        g_anim.hudProgress = std::min(1.0f, g_anim.hudProgress + dt / 0.18f);
-    } else {
-        g_anim.hudProgress = std::max(0.0f, g_anim.hudProgress - dt / 0.14f);
-    }
+    g_anim.hudProgress = wantHud
+        ? std::min(1.0f, g_anim.hudProgress + dt / 0.18f)
+        : std::max(0.0f, g_anim.hudProgress - dt / 0.14f);
 
     // Left borderless settings list open/close transition (180ms open, 140ms close)
     const bool wantDrawer = wantHud && vm.showEffectsDrawer;
-    bool restartSelectionSeq = false;
-    if (wantDrawer && !g_anim.wasDrawerShown) {
-        restartSelectionSeq = true;
-    }
+    bool restartSelectionSeq = wantDrawer && !g_anim.wasDrawerShown;
     g_anim.wasDrawerShown = wantDrawer;
-    if (wantDrawer) {
-        g_anim.drawerProgress = std::min(1.0f, g_anim.drawerProgress + dt / 0.18f);
-    } else {
-        g_anim.drawerProgress = std::max(0.0f, g_anim.drawerProgress - dt / 0.14f);
-    }
+    g_anim.drawerProgress = wantDrawer
+        ? std::min(1.0f, g_anim.drawerProgress + dt / 0.18f)
+        : std::max(0.0f, g_anim.drawerProgress - dt / 0.14f);
 
     // Crisp vanilla tab switch & row switch: ZERO sliding, ZERO paginator/page-swap animation.
     // Every selection change restarts the exact shipped 500ms UIMenuButtonBackground unfold/recoil + 4 looping tracks at t = 0.
-    if (curTab != g_anim.lastTab) {
+    if (curTab != g_anim.lastTab || selIdx != g_anim.lastSelectedRow) {
         g_anim.lastTab         = curTab;
-        g_anim.lastSelectedRow = selIdx;
-        restartSelectionSeq    = true;
-    } else if (selIdx != g_anim.lastSelectedRow) {
         g_anim.lastSelectedRow = selIdx;
         restartSelectionSeq    = true;
     }
@@ -1040,7 +971,6 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
         g_anim.bgAnimClock  = std::fmod(g_anim.bgAnimClock + dt, 24.0f); // LCM(1s, 3s, 8s) = 24s continuous loop.
     }
 
-    // Combined Visual Optical Compass: detect Focal Length (D-Pad Up/Down or drawer) & Aperture (D-Pad Left/Right or drawer) changes.
     if (g_anim.lastPrimeIndex >= 0 && primeIdx != g_anim.lastPrimeIndex) {
         g_anim.compassFocalFlashAlpha = 0.90f;
     }
@@ -1051,11 +981,6 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
     }
     g_anim.lastApertureIndex = apIdx;
 
-    // Mirrorless optical focus-lock feedback:
-    //   - Mode switch (Auto <-> Car <-> Manual) or AF-L toggle: immediate crisp contraction + frost glint
-    //   - Auto/Car panning (distance changing): brighten micro focus tag & arm lock confirmation; fire crisp lock contraction when settled (~85ms)
-    //   - AF-L recompose (planar Z changing while orbiting/panning): calmly brighten distance readout without re-hunting pulse
-    //   - Manual Focus adjusting: immediate live tactile response & bright distance readout
     const float focusDistDelta =
         (g_anim.lastFocusDist > 0.0f) ? std::fabs(vm.focusDistanceMeters - g_anim.lastFocusDist) : 0.0f;
     const bool focusModeChanged = (vm.focusMode != g_anim.lastFocusMode) ||
@@ -1096,38 +1021,19 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
     }
     g_anim.lastExposureEv = vm.exposureEv;
 
-    if (g_anim.compassFocalFlashAlpha > 0.001f) {
-        g_anim.compassFocalFlashAlpha *= std::exp(-8.5f * dt);
-        if (g_anim.compassFocalFlashAlpha < 0.004f) g_anim.compassFocalFlashAlpha = 0.0f;
-    }
-    if (g_anim.compassApertureFlashAlpha > 0.001f) {
-        g_anim.compassApertureFlashAlpha *= std::exp(-8.5f * dt);
-        if (g_anim.compassApertureFlashAlpha < 0.004f) g_anim.compassApertureFlashAlpha = 0.0f;
-    }
-    if (g_anim.focusLockPulse > 0.001f) {
-        g_anim.focusLockPulse *= std::exp(-7.2f * dt);
-        if (g_anim.focusLockPulse < 0.004f) g_anim.focusLockPulse = 0.0f;
-    }
-    if (g_anim.focusTagActivity > 0.001f) {
-        g_anim.focusTagActivity *= std::exp(-1.8f * dt);
-        if (g_anim.focusTagActivity < 0.004f) g_anim.focusTagActivity = 0.0f;
-    }
-    if (g_anim.evActivity > 0.001f) {
-        g_anim.evActivity *= std::exp(-2.2f * dt);
-        if (g_anim.evActivity < 0.004f) g_anim.evActivity = 0.0f;
-    }
+    DecayExp(g_anim.compassFocalFlashAlpha,    8.5f, dt);
+    DecayExp(g_anim.compassApertureFlashAlpha, 8.5f, dt);
+    DecayExp(g_anim.focusLockPulse,            7.2f, dt);
+    DecayExp(g_anim.focusTagActivity,          1.8f, dt);
+    DecayExp(g_anim.evActivity,                2.2f, dt);
 
-    // Smooth damped compass needle & iris bar glide (exp(-24 * dt))
     const float compassSmooth = ExpSmoothFactor(24.0f, dt);
     const float targetFocalX  = static_cast<float>(primeIdx - 5) * kCompassFocalPitch;
     if (!g_anim.compassFocalInit) {
         g_anim.compassFocalSmoothX = targetFocalX;
         g_anim.compassFocalInit    = true;
     } else {
-        g_anim.compassFocalSmoothX += (targetFocalX - g_anim.compassFocalSmoothX) * compassSmooth;
-        if (std::fabs(targetFocalX - g_anim.compassFocalSmoothX) < 0.08f) {
-            g_anim.compassFocalSmoothX = targetFocalX;
-        }
+        StepToward(g_anim.compassFocalSmoothX, targetFocalX, compassSmooth, 0.08f);
     }
 
     const float targetApX   = static_cast<float>(apIdx - 4) * kCompassAperturePitch;
@@ -1138,14 +1044,8 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
         g_anim.compassApertureIrisSmoothW = targetIrisW;
         g_anim.compassApertureInit        = true;
     } else {
-        g_anim.compassApertureSmoothX     += (targetApX - g_anim.compassApertureSmoothX) * compassSmooth;
-        g_anim.compassApertureIrisSmoothW += (targetIrisW - g_anim.compassApertureIrisSmoothW) * compassSmooth;
-        if (std::fabs(targetApX - g_anim.compassApertureSmoothX) < 0.08f) {
-            g_anim.compassApertureSmoothX = targetApX;
-        }
-        if (std::fabs(targetIrisW - g_anim.compassApertureIrisSmoothW) < 0.2f) {
-            g_anim.compassApertureIrisSmoothW = targetIrisW;
-        }
+        StepToward(g_anim.compassApertureSmoothX, targetApX, compassSmooth, 0.08f);
+        StepToward(g_anim.compassApertureIrisSmoothW, targetIrisW, compassSmooth, 0.2f);
     }
 }
 
@@ -1942,20 +1842,26 @@ bool IsPhotoModeScreenEntitySeh(const void* screenRenderEnt) noexcept {
     return false;
 }
 
-void ClearStalePersistentPhotoEntity(void* staleEnt) noexcept {
+void DetachPhotoScreenEntity(void* ent, bool clearPersistentPtr) noexcept {
+    const bool isPersistent = (ent == g_persistentPhotoEntity.load(std::memory_order_acquire));
     LockScreenState();
-    void* expectedPers = staleEnt;
-    const bool clearedPers =
-        g_persistentPhotoEntity.compare_exchange_strong(expectedPers, nullptr, std::memory_order_acq_rel);
-    void* expectedActive = staleEnt;
-    const bool clearedActive =
-        g_photoModeScreenEntity.compare_exchange_strong(expectedActive, nullptr, std::memory_order_acq_rel);
-    if (clearedPers || clearedActive) {
+    bool cleared = isPersistent;
+    if (clearPersistentPtr) {
+        void* expectedPers = ent;
+        cleared |= g_persistentPhotoEntity.compare_exchange_strong(expectedPers, nullptr, std::memory_order_acq_rel);
+    }
+    void* expectedActive = ent;
+    cleared |= g_photoModeScreenEntity.compare_exchange_strong(expectedActive, nullptr, std::memory_order_acq_rel);
+    if (cleared) {
         g_persistentScreenReady.store(false, std::memory_order_release);
         g_hasFullHarvestedResources.store(false, std::memory_order_release);
         ClearAllLiveEntities();
     }
     UnlockScreenState();
+}
+
+void ClearStalePersistentPhotoEntity(void* staleEnt) noexcept {
+    DetachPhotoScreenEntity(staleEnt, true);
 }
 
 void LogSkippedScreenEnable(const char* scope, const void* ent, const char* reason) noexcept {
@@ -1998,123 +1904,74 @@ bool CanCreateUiScreenOnEnableSeh(
         *outBlueprintName = nullptr;
     }
 
+    auto fail = [&](const char* reason, bool terminal) noexcept -> bool {
+        outReason = reason;
+        outTerminalEntity = terminal;
+        return false;
+    };
+
     const auto entAddr = reinterpret_cast<uintptr_t>(screenRenderEnt);
     if (!IsPlausibleUserPtr(entAddr)) {
-        outReason = "invalidEntityPtr";
-        outTerminalEntity = true;
-        return false;
+        return fail("invalidEntityPtr", true);
     }
 
     if (g_entityFactoryFlagVerified.load(std::memory_order_acquire)) {
         uint8_t factoryActive = 0;
         if (!SafeReadU8(kGlobalEntityFactoryActive, factoryActive) || factoryActive == 0) {
-            outReason = "entityFactoryInactive";
-            return false;
+            return fail("entityFactoryInactive", false);
         }
     }
 
     if (requireExpectedVtable) {
         uintptr_t vft = 0;
         if (!SafeReadPtr(entAddr, vft) || vft != kVtableClientUIScreenRenderEntity) {
-            outReason = "badVtable";
-            outTerminalEntity = true;
-            return false;
+            return fail("badVtable", true);
         }
     }
 
     uint32_t flags = 0;
     if (!SafeReadU32(entAddr + 0x18, flags)) {
-        outReason = requireExpectedVtable ? "unreadableFlags" : "entityPendingDestroy";
-        outTerminalEntity = true;
-        return false;
+        return fail(requireExpectedVtable ? "unreadableFlags" : "entityPendingDestroy", true);
     }
     if ((flags & kEntityFlagPendingDestroy) != 0) {
-        outReason = "entityPendingDestroy";
-        outTerminalEntity = true;
-        return false;
+        return fail("entityPendingDestroy", true);
     }
 
     // Check owner and sublevel teardown bits before requireInitialized so teardown
     // of a deinited entity is always classified as terminal.
     uintptr_t entityBus = 0;
-    if (!SafeReadPtr(entAddr + 0x20, entityBus) || !IsPlausibleUserPtr(entityBus)) {
-        outReason = "nullEntityBus";
-        outTerminalEntity = true;
-        return false;
-    }
-    uintptr_t owner = 0;
-    if (!SafeReadPtr(entityBus + 0x00, owner) || !IsPlausibleUserPtr(owner)) {
-        outReason = "nullOwner";
-        outTerminalEntity = true;
-        return false;
-    }
-    uint8_t ownerSiblingLo = 0;
-    if (!SafeReadU8(owner + 0x30, ownerSiblingLo) || (ownerSiblingLo & 1U) != 0) {
-        outReason = "ownerDestroying";
-        outTerminalEntity = true;
-        return false;
-    }
-    uintptr_t subLevel = 0;
-    if (!SafeReadPtr(owner + 0x38, subLevel) || !IsPlausibleUserPtr(subLevel)) {
-        outReason = "nullSubLevel";
-        outTerminalEntity = true;
-        return false;
-    }
-    uint8_t subLevelSiblingLo = 0;
-    if (!SafeReadU8(subLevel + 0x30, subLevelSiblingLo) || (subLevelSiblingLo & 1U) != 0) {
-        outReason = "subLevelDestroying";
-        outTerminalEntity = true;
-        return false;
-    }
+    uintptr_t owner     = 0;
+    uintptr_t subLevel  = 0;
+    uint8_t   lo        = 0;
+    if (!SafeReadPtr(entAddr + 0x20, entityBus) || !IsPlausibleUserPtr(entityBus)) return fail("nullEntityBus", true);
+    if (!SafeReadPtr(entityBus + 0x00, owner) || !IsPlausibleUserPtr(owner))       return fail("nullOwner", true);
+    if (!SafeReadU8(owner + 0x30, lo) || (lo & 1U) != 0)                           return fail("ownerDestroying", true);
+    if (!SafeReadPtr(owner + 0x38, subLevel) || !IsPlausibleUserPtr(subLevel))     return fail("nullSubLevel", true);
+    if (!SafeReadU8(subLevel + 0x30, lo) || (lo & 1U) != 0)                        return fail("subLevelDestroying", true);
 
     if (checkProxySubLevel) {
         // Match EntityBus::getSubLevel(proxyBus) checked by ClientEntityFactory::createFromBlueprint.
         uintptr_t proxySubLevel = 0;
-        if (!SafeReadPtr(subLevel + 0x38, proxySubLevel) || !IsPlausibleUserPtr(proxySubLevel)) {
-            outReason = "nullProxySubLevel";
-            outTerminalEntity = true;
-            return false;
-        }
-        uint8_t proxySubLevelSiblingLo = 0;
-        if (!SafeReadU8(proxySubLevel + 0x30, proxySubLevelSiblingLo) || (proxySubLevelSiblingLo & 1U) != 0) {
-            outReason = "proxySubLevelDestroying";
-            outTerminalEntity = true;
-            return false;
-        }
+        if (!SafeReadPtr(subLevel + 0x38, proxySubLevel) || !IsPlausibleUserPtr(proxySubLevel)) return fail("nullProxySubLevel", true);
+        if (!SafeReadU8(proxySubLevel + 0x30, lo) || (lo & 1U) != 0)                            return fail("proxySubLevelDestroying", true);
     }
 
     if (requireInitialized && (flags & kEntityFlagInitialized) == 0) {
-        outReason = "entityNotInitialized";
-        return false;
+        return fail("entityNotInitialized", false);
     }
 
     uintptr_t dataPtr = 0;
-    if (!SafeReadPtr(entAddr + 0x28, dataPtr) || !IsPlausibleUserPtr(dataPtr)) {
-        outReason = "nullData";
-        outTerminalEntity = true;
-        return false;
-    }
-    if (expectedData != nullptr && reinterpret_cast<const void*>(dataPtr) != expectedData) {
-        outReason = "dataMismatch";
-        outTerminalEntity = true;
-        return false;
-    }
+    if (!SafeReadPtr(entAddr + 0x28, dataPtr) || !IsPlausibleUserPtr(dataPtr)) return fail("nullData", true);
+    if (expectedData != nullptr && reinterpret_cast<const void*>(dataPtr) != expectedData) return fail("dataMismatch", true);
+
     uintptr_t screenDataPtr = 0;
-    if (!SafeReadPtr(dataPtr + 0x90, screenDataPtr) || !IsPlausibleUserPtr(screenDataPtr)) {
-        outReason = "nullScreenData";
-        outTerminalEntity = true;
-        return false;
-    }
+    if (!SafeReadPtr(dataPtr + 0x90, screenDataPtr) || !IsPlausibleUserPtr(screenDataPtr)) return fail("nullScreenData", true);
 
     uintptr_t bpPtr = reinterpret_cast<uintptr_t>(blueprintOverride);
     if (blueprintOverride == nullptr) {
-        if (!SafeReadPtr(dataPtr + 0x18, bpPtr) || !IsPlausibleUserPtr(bpPtr)) {
-            outReason = "nullBlueprint";
-            return false;
-        }
+        if (!SafeReadPtr(dataPtr + 0x18, bpPtr) || !IsPlausibleUserPtr(bpPtr)) return fail("nullBlueprint", false);
     } else if (!IsPlausibleUserPtr(bpPtr)) {
-        outReason = "nullBlueprint";
-        return false;
+        return fail("nullBlueprint", false);
     }
 
     if (outBlueprintName != nullptr) {
@@ -2126,8 +1983,7 @@ bool CanCreateUiScreenOnEnableSeh(
 
     uintptr_t rootObjPtr = 0;
     if (!SafeReadPtr(bpPtr + 0x40, rootObjPtr) || !IsPlausibleUserPtr(rootObjPtr)) {
-        outReason = "nullRootWidgetObject";
-        return false;
+        return fail("nullRootWidgetObject", false);
     }
 
     return true;
@@ -2161,17 +2017,7 @@ void* __fastcall Hooked_ScreenRenderDtor(void* self, uint32_t flags) {
     if (!g_shuttingDown.load(std::memory_order_acquire) && self) {
         const bool isPersistent = (self == g_persistentPhotoEntity.load(std::memory_order_acquire));
         if (isPersistent || IsPhotoModeScreenEntitySeh(self)) {
-            LockScreenState();
-            void* expectedPers = self;
-            (void)g_persistentPhotoEntity.compare_exchange_strong(expectedPers, nullptr, std::memory_order_acq_rel);
-            void* expectedActive = self;
-            if (g_photoModeScreenEntity.compare_exchange_strong(expectedActive, nullptr, std::memory_order_acq_rel) ||
-                isPersistent) {
-                g_persistentScreenReady.store(false, std::memory_order_release);
-                g_hasFullHarvestedResources.store(false, std::memory_order_release);
-                ClearAllLiveEntities();
-            }
-            UnlockScreenState();
+            DetachPhotoScreenEntity(self, true);
         }
     }
     return g_screenDtorHook->call<void*>(self, flags);
@@ -2380,16 +2226,7 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
     const bool isPhotoScreen = IsPhotoModeScreenEntitySeh(self);
     if (pendingDestroy != 0) {
         if (isPhotoScreen) {
-            const bool isPersistent = (self == g_persistentPhotoEntity.load(std::memory_order_acquire));
-            LockScreenState();
-            void* expected = self;
-            if (g_photoModeScreenEntity.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel) ||
-                isPersistent) {
-                g_persistentScreenReady.store(false, std::memory_order_release);
-                g_hasFullHarvestedResources.store(false, std::memory_order_release);
-                ClearAllLiveEntities();
-            }
-            UnlockScreenState();
+            DetachPhotoScreenEntity(self, false);
         }
         g_screenRenderHook->call<void>(self);
         return;
@@ -2468,16 +2305,7 @@ void __fastcall Hooked_ScreenRenderDestroyScreen(void* self) {
         uint8_t inRender = 0;
         (void)SafeReadU8(reinterpret_cast<uintptr_t>(self) + 0x49, inRender);
         if (inRender == 0) {
-            const bool isPersistent = (self == g_persistentPhotoEntity.load(std::memory_order_acquire));
-            LockScreenState();
-            void* expected = self;
-            if (g_photoModeScreenEntity.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel) ||
-                isPersistent) {
-                g_persistentScreenReady.store(false, std::memory_order_release);
-                g_hasFullHarvestedResources.store(false, std::memory_order_release);
-                ClearAllLiveEntities();
-            }
-            UnlockScreenState();
+            DetachPhotoScreenEntity(self, false);
         }
     }
 

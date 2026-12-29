@@ -383,6 +383,17 @@ bool AcquirePostAaSurface(
     return true;
 }
 
+template <typename T>
+struct ScopedCom {
+    T* ptr = nullptr;
+    ~ScopedCom() noexcept { ru::mem::SafeRelease(ptr); }
+    void Reset() noexcept { ru::mem::SafeRelease(ptr); }
+    T* operator->() const noexcept { return ptr; }
+    explicit operator bool() const noexcept { return ptr != nullptr; }
+    T** Out() noexcept { Reset(); return &ptr; }
+    void** OutVoid() noexcept { Reset(); return reinterpret_cast<void**>(&ptr); }
+};
+
 uint32_t GetSupportedBytesPerPixel(DXGI_FORMAT fmt) noexcept {
     switch (fmt) {
         case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -434,66 +445,57 @@ bool CheckVramBudgetForTarget(
         return true;
     }
 
-    ID3D11Device* d3dDev = nullptr;
-    d3dCtx->GetDevice(&d3dDev);
+    ScopedCom<ID3D11Device> d3dDev;
+    d3dCtx->GetDevice(d3dDev.Out());
     if (!d3dDev) {
         outReason = "ID3D11Device unavailable";
         return false;
     }
 
-    IDXGIDevice* dxgiDev = nullptr;
-    IDXGIAdapter* dxgiAdapter = nullptr;
-    bool ok = false;
-
-    if (SUCCEEDED(d3dDev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))) && dxgiDev) {
-        if (SUCCEEDED(dxgiDev->GetAdapter(&dxgiAdapter)) && dxgiAdapter) {
-            constexpr uint64_t kTransientSafetyMargin = 128ULL * 1024ULL * 1024ULL;
-
-            IDXGIAdapter3* adapter3 = nullptr;
-            if (SUCCEEDED(dxgiAdapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) && adapter3) {
-                DXGI_QUERY_VIDEO_MEMORY_INFO memInfo{};
-                if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0U, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memInfo)) &&
-                    memInfo.Budget > 0ULL) {
-                    const uint64_t headroom = (memInfo.Budget > memInfo.CurrentUsage)
-                        ? (memInfo.Budget - memInfo.CurrentUsage)
-                        : 0ULL;
-                    outAvailMb = headroom / (1024ULL * 1024ULL);
-                    if (headroom >= estBytes + kTransientSafetyMargin) {
-                        ok = true;
-                    } else {
-                        outReason = "insufficient DXGI local VRAM headroom";
-                    }
-                }
-                adapter3->Release();
-            }
-
-            if (!ok && outReason[0] == '\0') {
-                DXGI_ADAPTER_DESC desc{};
-                if (SUCCEEDED(dxgiAdapter->GetDesc(&desc)) && desc.DedicatedVideoMemory > 0) {
-                    const uint64_t dedicated = static_cast<uint64_t>(desc.DedicatedVideoMemory);
-                    const uint64_t conservativeCap = (dedicated * 60ULL) / 100ULL;
-                    outAvailMb = dedicated / (1024ULL * 1024ULL);
-                    if ((estBytes + 256ULL * 1024ULL * 1024ULL) <= dedicated && estBytes <= conservativeCap) {
-                        ok = true;
-                    } else {
-                        outReason = "exceeds conservative DedicatedVideoMemory cap";
-                    }
-                } else {
-                    outReason = "DXGI adapter VRAM query unavailable";
-                }
-            }
-
-            dxgiAdapter->Release();
-        } else {
-            outReason = "IDXGIAdapter unavailable";
-        }
-        dxgiDev->Release();
-    } else {
+    ScopedCom<IDXGIDevice> dxgiDev;
+    if (FAILED(d3dDev->QueryInterface(__uuidof(IDXGIDevice), dxgiDev.OutVoid())) || !dxgiDev) {
         outReason = "IDXGIDevice unavailable";
+        return false;
     }
 
-    d3dDev->Release();
-    return ok;
+    ScopedCom<IDXGIAdapter> dxgiAdapter;
+    if (FAILED(dxgiDev->GetAdapter(dxgiAdapter.Out())) || !dxgiAdapter) {
+        outReason = "IDXGIAdapter unavailable";
+        return false;
+    }
+
+    constexpr uint64_t kTransientSafetyMargin = 128ULL * 1024ULL * 1024ULL;
+    ScopedCom<IDXGIAdapter3> adapter3;
+    if (SUCCEEDED(dxgiAdapter->QueryInterface(__uuidof(IDXGIAdapter3), adapter3.OutVoid())) && adapter3) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO memInfo{};
+        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0U, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memInfo)) &&
+            memInfo.Budget > 0ULL) {
+            const uint64_t headroom = (memInfo.Budget > memInfo.CurrentUsage)
+                ? (memInfo.Budget - memInfo.CurrentUsage)
+                : 0ULL;
+            outAvailMb = headroom / (1024ULL * 1024ULL);
+            if (headroom >= estBytes + kTransientSafetyMargin) {
+                return true;
+            }
+            outReason = "insufficient DXGI local VRAM headroom";
+            return false;
+        }
+    }
+
+    DXGI_ADAPTER_DESC desc{};
+    if (SUCCEEDED(dxgiAdapter->GetDesc(&desc)) && desc.DedicatedVideoMemory > 0) {
+        const uint64_t dedicated = static_cast<uint64_t>(desc.DedicatedVideoMemory);
+        const uint64_t conservativeCap = (dedicated * 60ULL) / 100ULL;
+        outAvailMb = dedicated / (1024ULL * 1024ULL);
+        if ((estBytes + 256ULL * 1024ULL * 1024ULL) <= dedicated && estBytes <= conservativeCap) {
+            return true;
+        }
+        outReason = "exceeds conservative DedicatedVideoMemory cap";
+        return false;
+    }
+
+    outReason = "DXGI adapter VRAM query unavailable";
+    return false;
 }
 
 // Selects the highest safe temporary resolution scale <= requestedScale (stepping 2.0 -> 1.5 -> current scale on VRAM/dim limits).
@@ -563,9 +565,9 @@ bool EnqueueReadbackJobOnRenderThread(
         return false;
     }
 
-    ID3D11Texture2D* srcTex = nullptr;
+    ScopedCom<ID3D11Texture2D> srcTex;
     D3D11_TEXTURE2D_DESC desc{};
-    if (!AcquirePostAaSurface(info, srcTex, desc)) {
+    if (!AcquirePostAaSurface(info, srcTex.ptr, desc)) {
         return false;
     }
 
@@ -573,14 +575,12 @@ bool EnqueueReadbackJobOnRenderThread(
     if (bpp == 0U) {
         log::Error("PhotoModeCapture: unsupported DXGI_FORMAT=%u for %ux%u capture.",
                    static_cast<unsigned>(desc.Format), desc.Width, desc.Height);
-        srcTex->Release();
         return false;
     }
 
-    ID3D11Device* d3dDev = nullptr;
-    info.d3dCtx->GetDevice(&d3dDev);
+    ScopedCom<ID3D11Device> d3dDev;
+    info.d3dCtx->GetDevice(d3dDev.Out());
     if (!d3dDev) {
-        srcTex->Release();
         return false;
     }
 
@@ -591,65 +591,28 @@ bool EnqueueReadbackJobOnRenderThread(
     stagingDesc.ArraySize          = 1U;
     stagingDesc.Format             = desc.Format;
     stagingDesc.SampleDesc.Count   = 1U;
-    stagingDesc.SampleDesc.Quality = 0U;
     stagingDesc.Usage              = D3D11_USAGE_STAGING;
-    stagingDesc.BindFlags          = 0U;
     stagingDesc.CPUAccessFlags     = D3D11_CPU_ACCESS_READ;
-    stagingDesc.MiscFlags          = 0U;
 
-    ID3D11Texture2D* stagingTex = nullptr;
-    const HRESULT hrCreate = d3dDev->CreateTexture2D(&stagingDesc, nullptr, &stagingTex);
-    d3dDev->Release();
+    ScopedCom<ID3D11Texture2D> stagingTex;
+    const HRESULT hrCreate = d3dDev->CreateTexture2D(&stagingDesc, nullptr, stagingTex.Out());
+    d3dDev.Reset();
     if (FAILED(hrCreate) || !stagingTex) {
         log::Error("PhotoModeCapture: CreateTexture2D(STAGING %ux%u fmt=%u) failed (hr=0x%08lX).",
                    desc.Width, desc.Height, static_cast<unsigned>(desc.Format),
                    static_cast<unsigned long>(hrCreate));
-        srcTex->Release();
         return false;
     }
 
-    // Unbind active OM RTVs if srcTex is currently bound so AMD DX11 never executes CopyResource
-    // from an actively bound render target before Map(READ), then restore OM immediately after.
-    ID3D11RenderTargetView* savedRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    ID3D11DepthStencilView* savedDsv = nullptr;
-    info.d3dCtx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRtvs, &savedDsv);
-    bool srcWasBoundAsRtv = false;
-    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-        if (!savedRtvs[i]) continue;
-        ID3D11Resource* rtvRes = nullptr;
-        savedRtvs[i]->GetResource(&rtvRes);
-        if (rtvRes == static_cast<ID3D11Resource*>(srcTex)) {
-            srcWasBoundAsRtv = true;
-        }
-        if (rtvRes) rtvRes->Release();
-        if (srcWasBoundAsRtv) break;
-    }
-    if (srcWasBoundAsRtv) {
-        info.d3dCtx->OMSetRenderTargets(0, nullptr, nullptr);
-    }
-
-    if (desc.MipLevels == 1U && desc.ArraySize == 1U) {
-        info.d3dCtx->CopyResource(stagingTex, srcTex);
-    } else {
-        info.d3dCtx->CopySubresourceRegion(stagingTex, 0U, 0U, 0U, 0U, srcTex, 0U, nullptr);
-    }
-    if (srcWasBoundAsRtv) {
-        info.d3dCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRtvs, savedDsv);
-    }
-    if (savedDsv) savedDsv->Release();
-    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-        if (savedRtvs[i]) {
-            savedRtvs[i]->Release();
-            savedRtvs[i] = nullptr;
-        }
-    }
-    srcTex->Release();
+    // Unbind active OM RTVs around CopyResource so AMD DX11 never copies from a live bound RT.
+    ru::display::CopyResourceWithOmUnbind<D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT>(
+        info.d3dCtx, stagingTex.ptr, srcTex.ptr, desc.MipLevels != 1U || desc.ArraySize != 1U);
+    srcTex.Reset();
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    const HRESULT hrMap = info.d3dCtx->Map(stagingTex, 0U, D3D11_MAP_READ, 0U, &mapped);
+    const HRESULT hrMap = info.d3dCtx->Map(stagingTex.ptr, 0U, D3D11_MAP_READ, 0U, &mapped);
     if (FAILED(hrMap) || !mapped.pData) {
         log::Error("PhotoModeCapture: Map(STAGING) failed (hr=0x%08lX).", static_cast<unsigned long>(hrMap));
-        stagingTex->Release();
         return false;
     }
 
@@ -657,8 +620,7 @@ bool EnqueueReadbackJobOnRenderThread(
     if (static_cast<size_t>(mapped.RowPitch) < rowBytes) {
         log::Error("PhotoModeCapture: mapped RowPitch (%u) < rowBytes (%zu).",
                    mapped.RowPitch, rowBytes);
-        info.d3dCtx->Unmap(stagingTex, 0U);
-        stagingTex->Release();
+        info.d3dCtx->Unmap(stagingTex.ptr, 0U);
         return false;
     }
     const size_t totalBytes = rowBytes * static_cast<size_t>(desc.Height);
@@ -684,9 +646,8 @@ bool EnqueueReadbackJobOnRenderThread(
                 rowBytes);
         }
 
-        info.d3dCtx->Unmap(stagingTex, 0U);
-        stagingTex->Release();
-        stagingTex = nullptr;
+        info.d3dCtx->Unmap(stagingTex.ptr, 0U);
+        stagingTex.Reset();
 
         {
             ru::SrwExclusiveLock lock(g_queueLock);
@@ -704,8 +665,7 @@ bool EnqueueReadbackJobOnRenderThread(
         ok = true;
     } catch (...) {
         if (stagingTex) {
-            info.d3dCtx->Unmap(stagingTex, 0U);
-            stagingTex->Release();
+            info.d3dCtx->Unmap(stagingTex.ptr, 0U);
         }
         log::Error("PhotoModeCapture: out of host memory allocating %zu MB readback buffer.",
                    totalBytes / (1024U * 1024U));
@@ -1679,6 +1639,19 @@ void OnPreResampleCapture(
             ru::state::SetPhotoModeCaptureBusy(false);
         };
 
+        auto enterTemporalConverge = [&](uint32_t minAdvanceFrames, bool setBusy) noexcept {
+            g_targetW = info.wInt;
+            g_targetH = info.hInt;
+            g_warmupStartFrameCount = info.frameCount;
+            g_t2xMinAdvanceFrames = minAdvanceFrames;
+            g_phaseFramesElapsed = 0U;
+            g_phase = CapturePhase::WaitingT2xConverge;
+            g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
+            if (setBusy) {
+                ru::state::SetPhotoModeCaptureBusy(true);
+            }
+        };
+
         switch (g_phase) {
             case CapturePhase::Idle:
                 break;
@@ -1703,26 +1676,10 @@ void OnPreResampleCapture(
                     g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
                     ru::state::SetPhotoModeCaptureBusy(true);
                 } else if (ru::display::IsMultiFrameTaaActive()) {
-                    g_targetW = info.wInt;
-                    g_targetH = info.hInt;
-                    g_warmupStartFrameCount = info.frameCount;
-                    g_t2xMinAdvanceFrames = (std::clamp)(ru::display::GetTemporalPeriod(), 4U, 16U);
-                    g_phaseFramesElapsed = 0U;
-                    g_phase = CapturePhase::WaitingT2xConverge;
-                    g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
-                    ru::state::SetPhotoModeCaptureBusy(true);
+                    enterTemporalConverge((std::clamp)(ru::display::GetTemporalPeriod(), 4U, 16U), true);
                 } else if (info.aaMode == 5) {
-                    // No resize + SMAA T2x: wait 2 frames so both RGSS halves share snapshot state
-                    // (Frame K+1 renders phase A with frozen camera, hidden HUD, and 6-ring captureBoost DoF;
-                    // Frame K+2 blends phase B 50/50 with Frame K+1 without pulling pre-freeze Frame K).
-                    g_targetW = info.wInt;
-                    g_targetH = info.hInt;
-                    g_warmupStartFrameCount = info.frameCount;
-                    g_t2xMinAdvanceFrames = 2U;
-                    g_phaseFramesElapsed = 0U;
-                    g_phase = CapturePhase::WaitingT2xConverge;
-                    g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
-                    ru::state::SetPhotoModeCaptureBusy(true);
+                    // No resize + SMAA T2x: wait 2 frames so both RGSS halves share snapshot state.
+                    enterTemporalConverge(2U, true);
                 } else {
                     // No resize + non-temporal AA: wait 1 full settled frame so Dx11Render sees
                     // frozen camera, hidden HUD, shutter SFX, and DiaphragmDof 6-ring captureBoost.
@@ -1753,24 +1710,11 @@ void OnPreResampleCapture(
                                   info.wInt, info.hInt, g_targetW, g_targetH);
                     }
                     if (ru::display::IsMultiFrameTaaActive()) {
-                        g_targetW = info.wInt;
-                        g_targetH = info.hInt;
-                        g_warmupStartFrameCount = info.frameCount;
-                        g_t2xMinAdvanceFrames = (std::clamp)(ru::display::GetTemporalPeriod(), 4U, 16U);
-                        g_phaseFramesElapsed = 0U;
-                        g_phase = CapturePhase::WaitingT2xConverge;
-                        g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
+                        enterTemporalConverge((std::clamp)(ru::display::GetTemporalPeriod(), 4U, 16U), false);
                     } else if (info.aaMode == 5) {
                         // Frame K at bumped scale has isCameraCut=1 in SmaaT2xFix -> wait for Frame K+1 (full 0.50/0.50 RGSS merge).
-                        g_targetW = info.wInt;
-                        g_targetH = info.hInt;
-                        g_warmupStartFrameCount = info.frameCount;
-                        g_t2xMinAdvanceFrames = 1U;
-                        g_phaseFramesElapsed = 0U;
-                        g_phase = CapturePhase::WaitingT2xConverge;
-                        g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
+                        enterTemporalConverge(1U, false);
                     } else {
-                        // Bumped scale + non-temporal AA: capture Frame K immediately, then restore scale.
                         finishCapture();
                     }
                 }

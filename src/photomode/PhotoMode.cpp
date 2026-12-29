@@ -198,9 +198,9 @@ ru::NoDestruct<PhotoModeCamera>  g_camera;
 
 std::atomic<bool>             g_installed{false};
 std::atomic<FnXInputGetState> g_origXInputGetState{nullptr};
-std::atomic<FnEnterWorldCreate> g_origEnterWorldCreate{nullptr};
-std::atomic<FnEnterWorldDeinit> g_origEnterWorldDeinit{nullptr};
-std::atomic<FnEnterWorldDtor>   g_origEnterWorldDtor{nullptr};
+std::atomic<void*> g_origEnterWorldCreate{nullptr};
+std::atomic<void*> g_origEnterWorldDeinit{nullptr};
+std::atomic<void*> g_origEnterWorldDtor{nullptr};
 std::atomic<bool>               g_enterWorldIntroActive{false};
 std::atomic<uint32_t>         g_activeHookCalls{0};
 
@@ -881,45 +881,18 @@ uint8_t GetConfiguredKeyboardToggleDik() noexcept {
 }
 
 bool IsInternalPhotoModeHotkey(uint8_t dik) noexcept {
-    switch (dik) {
-        case kDikEscape:
-        case kDik1:
-        case kDik2:
-        case kDik3:
-        case kDikMinus:
-        case kDikEquals:
-        case kDikBack:
-        case kDikTab:
-        case kDikQ:
-        case kDikW:
-        case kDikE:
-        case kDikP:
-        case kDikLBracket:
-        case kDikRBracket:
-        case kDikReturn:
-        case kDikLControl:
-        case kDikA:
-        case kDikS:
-        case kDikD:
-        case kDikF:
-        case kDikLShift:
-        case kDikZ:
-        case kDikX:
-        case kDikC:
-        case kDikV:
-        case kDikRShift:
-        case kDikLAlt:
-        case kDikSpace:
-        case kDikUp:
-        case kDikPrior:
-        case kDikLeft:
-        case kDikRight:
-        case kDikDown:
-        case kDikNext:
+    static constexpr uint8_t kInternalHotkeys[] = {
+        kDikEscape, kDik1, kDik2, kDik3, kDikMinus, kDikEquals, kDikBack, kDikTab,
+        kDikQ, kDikW, kDikE, kDikP, kDikLBracket, kDikRBracket, kDikReturn, kDikLControl,
+        kDikA, kDikS, kDikD, kDikF, kDikLShift, kDikZ, kDikX, kDikC, kDikV, kDikRShift,
+        kDikLAlt, kDikSpace, kDikUp, kDikPrior, kDikLeft, kDikRight, kDikDown, kDikNext,
+    };
+    for (uint8_t k : kInternalHotkeys) {
+        if (k == dik) {
             return true;
-        default:
-            return false;
+        }
     }
+    return false;
 }
 
 float ApplyStickDeadzone(SHORT rawVal, float deadzone = 0.16f) noexcept {
@@ -1043,41 +1016,32 @@ float StepManualFocusDistance(float dist, int dir) noexcept {
     if (dir == 0) {
         return d;
     }
+    struct FocusBand {
+        float lo;
+        float hi;
+        float step;
+    };
+    static constexpr FocusBand kBands[] = {
+        { 0.30f,   0.50f,  0.05f },
+        { 0.50f,   5.0f,   0.25f },
+        { 5.0f,   15.0f,   0.5f  },
+        { 15.0f,  40.0f,   1.0f  },
+        { 40.0f, 100.0f,   5.0f  },
+        { 100.0f,500.0f,  25.0f  },
+    };
     constexpr float kEps = 1e-4f;
-    if (dir > 0) {
-        if (d < 0.50f - kEps) {
-            return std::min(0.50f, (std::floor(d / 0.05f + kEps) + 1.0f) * 0.05f);
+    for (const auto& b : kBands) {
+        if (dir > 0) {
+            if (d < b.hi - kEps || b.hi >= 500.0f) {
+                return std::min(b.hi, (std::floor(d / b.step + kEps) + 1.0f) * b.step);
+            }
+        } else {
+            if (d <= b.hi + kEps || b.hi >= 500.0f) {
+                return std::max(b.lo, (std::ceil(d / b.step - kEps) - 1.0f) * b.step);
+            }
         }
-        if (d < 5.0f - kEps) {
-            return std::min(5.0f, (std::floor(d / 0.25f + kEps) + 1.0f) * 0.25f);
-        }
-        if (d < 15.0f - kEps) {
-            return std::min(15.0f, (std::floor(d / 0.5f + kEps) + 1.0f) * 0.5f);
-        }
-        if (d < 40.0f - kEps) {
-            return std::min(40.0f, (std::floor(d / 1.0f + kEps) + 1.0f) * 1.0f);
-        }
-        if (d < 100.0f - kEps) {
-            return std::min(100.0f, (std::floor(d / 5.0f + kEps) + 1.0f) * 5.0f);
-        }
-        return std::min(500.0f, (std::floor(d / 25.0f + kEps) + 1.0f) * 25.0f);
     }
-    if (d <= 0.50f + kEps) {
-        return std::max(0.30f, (std::ceil(d / 0.05f - kEps) - 1.0f) * 0.05f);
-    }
-    if (d <= 5.0f + kEps) {
-        return std::max(0.50f, (std::ceil(d / 0.25f - kEps) - 1.0f) * 0.25f);
-    }
-    if (d <= 15.0f + kEps) {
-        return std::max(5.0f, (std::ceil(d / 0.5f - kEps) - 1.0f) * 0.5f);
-    }
-    if (d <= 40.0f + kEps) {
-        return std::max(15.0f, (std::ceil(d / 1.0f - kEps) - 1.0f) * 1.0f);
-    }
-    if (d <= 100.0f + kEps) {
-        return std::max(40.0f, (std::ceil(d / 5.0f - kEps) - 1.0f) * 5.0f);
-    }
-    return std::max(100.0f, (std::ceil(d / 25.0f - kEps) - 1.0f) * 25.0f);
+    return d;
 }
 
 // Steps Time of Day in crisp 15-minute (0.25h) detents strictly clamped to [00:00, 23:45] (96 stops, no wrap).
@@ -1181,6 +1145,79 @@ void StepResettableFloat(float& val, float resetVal, float minV, float maxV, flo
 bool IsSirensRowVisible() noexcept { return g_isPlayerCop; }
 bool IsAeroRowVisible() noexcept { return g_playerAeroCaps.hasActiveAero; }
 
+template <typename S, int S::*Field, S* State, int MaxIdx, const char* (*LabelFn)(int) noexcept, const char* (*RowLabelFn)() noexcept, int ResetIdx = -1, bool (*VisFn)() noexcept = nullptr>
+constexpr DrawerRowDesc MakeIndexRow() noexcept {
+    return {
+        VisFn,
+        [](int dir, bool accept) noexcept {
+            if constexpr (VisFn != nullptr) {
+                if (!VisFn()) return;
+            }
+            if constexpr (ResetIdx >= 0) {
+                if (accept) { State->*Field = ResetIdx; return; }
+            }
+            (void)accept;
+            (void)StepClampedIndex(State->*Field, 0, MaxIdx, dir);
+        },
+        [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
+            const int idx = fb::clamp(State->*Field, 0, MaxIdx);
+            FillSelectorRow(row, RowLabelFn(), LabelFn(idx), true, idx > 0, idx < MaxIdx);
+        },
+        false
+    };
+}
+
+template <typename S, bool S::*Field, S* State, const char* (*LabelFn)() noexcept, const char* (*TrueLabel)() noexcept, const char* (*FalseLabel)() noexcept>
+constexpr DrawerRowDesc MakeBoolRow() noexcept {
+    return {
+        nullptr,
+        [](int dir, bool) noexcept { (void)StepClampedBool(State->*Field, dir); },
+        [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
+            const bool v = State->*Field;
+            FillSelectorRow(row, LabelFn(), v ? TrueLabel() : FalseLabel(), true, v, !v);
+        },
+        false
+    };
+}
+
+template <typename S, float S::*Field, S* State, const char* (*LabelFn)() noexcept, int MaxPct = 100, bool Resettable = false, bool MarkWeather = false>
+constexpr DrawerRowDesc MakePercentRow() noexcept {
+    return {
+        nullptr,
+        [](int dir, bool accept) noexcept {
+            constexpr float kMax = static_cast<float>(MaxPct) * 0.01f;
+            if constexpr (Resettable) {
+                StepResettableFloat(State->*Field, 1.0f, 0.0f, kMax, 0.05f, dir, accept);
+            } else {
+                (void)accept;
+                const bool changed = StepDiscreteFloat(State->*Field, 0.0f, kMax, 0.05f, dir);
+                if constexpr (MarkWeather) {
+                    if (changed) g_worldState.overrideWeather = true;
+                }
+            }
+        },
+        [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
+            constexpr float kInvMax = 100.0f / static_cast<float>(MaxPct);
+            FillPercentSlider(row, LabelFn(), State->*Field, State->*Field * kInvMax);
+        },
+        false
+    };
+}
+
+template <float PhotoModeEffectsState::*Field, const char* (*LabelFn)() noexcept>
+constexpr DrawerRowDesc MakeCenteredRow() noexcept {
+    return {
+        nullptr,
+        [](int dir, bool accept) noexcept { StepResettableFloat(g_effectsState.*Field, 1.0f, 0.5f, 1.5f, 0.05f, dir, accept); },
+        [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
+            FillCenteredPercentSlider(row, LabelFn(), g_effectsState.*Field);
+        },
+        false
+    };
+}
+
+#define RU_PM_LIT(str) ([]() noexcept -> const char* { return str; })
+
 constexpr DrawerRowDesc kCameraRows[] = {
     {nullptr,
      [](int dir, bool) noexcept {
@@ -1211,27 +1248,8 @@ constexpr DrawerRowDesc kCameraRows[] = {
          std::snprintf(val, sizeof(val), "%+.0f deg", ctx.cam->rollDegrees);
          FillSliderRow(row, "ID_RU_PHOTO_MODE_ROLL", ctx.cam->rollDegrees / 90.0f, val, true);
      }},
-    {nullptr,
-     [](int dir, bool) noexcept {
-         (void)StepClampedIndex(g_effectsState.fStopIndex, 0, kFStopCount - 1, dir);
-     },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         const int idx = fb::clamp(g_effectsState.fStopIndex, 0, kFStopCount - 1);
-         FillSelectorRow(row, "ID_RU_PHOTO_MODE_APERTURE", GetFStopLabel(idx), true, idx > 0, idx < kFStopCount - 1);
-     }},
-    {nullptr,
-     [](int dir, bool accept) noexcept {
-         if (accept) {
-             g_effectsState.shutterSpeedIndex = kDefaultShutterSpeedIndex;
-         } else {
-             (void)StepClampedIndex(g_effectsState.shutterSpeedIndex, 0, kShutterSpeedCount - 1, dir);
-         }
-     },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         const int idx = fb::clamp(g_effectsState.shutterSpeedIndex, 0, kShutterSpeedCount - 1);
-         FillSelectorRow(row, "ID_RU_PHOTO_MODE_SHUTTER", GetShutterSpeedLabel(idx), true,
-                         idx > 0, idx < kShutterSpeedCount - 1);
-     }},
+    MakeIndexRow<PhotoModeEffectsState, &PhotoModeEffectsState::fStopIndex, &g_effectsState, kFStopCount - 1, &GetFStopLabel, RU_PM_LIT("ID_RU_PHOTO_MODE_APERTURE")>(),
+    MakeIndexRow<PhotoModeEffectsState, &PhotoModeEffectsState::shutterSpeedIndex, &g_effectsState, kShutterSpeedCount - 1, &GetShutterSpeedLabel, RU_PM_LIT("ID_RU_PHOTO_MODE_SHUTTER"), kDefaultShutterSpeedIndex>(),
     {nullptr,
      [](int dir, bool) noexcept {
          const float prevFocusDist = ResolveLiveFocusDistanceMeters(g_camera->GetTelemetry());
@@ -1276,36 +1294,14 @@ constexpr DrawerRowDesc kCameraRows[] = {
          }
          FillSliderRow(row, "ID_RU_PHOTO_MODE_FOCUS_DIST", logNorm, val, false, isManual);
      }},
-    {nullptr,
-     [](int dir, bool) noexcept { (void)StepDiscreteFloat(g_effectsState.vignette, 0.0f, 1.0f, 0.05f, dir); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillPercentSlider(row, "ID_RU_PHOTO_MODE_VIGNETTE", g_effectsState.vignette, g_effectsState.vignette);
-     }},
-    {nullptr,
-     [](int dir, bool) noexcept { (void)StepDiscreteFloat(g_effectsState.filmGrain, 0.0f, 1.0f, 0.05f, dir); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillPercentSlider(row, "ID_RU_PHOTO_MODE_FILM_GRAIN", g_effectsState.filmGrain, g_effectsState.filmGrain);
-     }},
-    {nullptr,
-     [](int dir, bool) noexcept { (void)StepDiscreteFloat(g_effectsState.chromaticAberration, 0.0f, 1.0f, 0.05f, dir); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillPercentSlider(row, "ID_RU_PHOTO_MODE_CHROMATIC_AB", g_effectsState.chromaticAberration, g_effectsState.chromaticAberration);
-     }},
-    {nullptr,
-     [](int dir, bool) noexcept { (void)StepClampedBool(g_effectsState.lensFlare, dir); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillSelectorRow(row, "ID_RU_PHOTO_MODE_LENS_FLARE", g_effectsState.lensFlare ? "On" : "Off", true,
-                         g_effectsState.lensFlare, !g_effectsState.lensFlare);
-     }},
+    MakePercentRow<PhotoModeEffectsState, &PhotoModeEffectsState::vignette, &g_effectsState, RU_PM_LIT("ID_RU_PHOTO_MODE_VIGNETTE")>(),
+    MakePercentRow<PhotoModeEffectsState, &PhotoModeEffectsState::filmGrain, &g_effectsState, RU_PM_LIT("ID_RU_PHOTO_MODE_FILM_GRAIN")>(),
+    MakePercentRow<PhotoModeEffectsState, &PhotoModeEffectsState::chromaticAberration, &g_effectsState, RU_PM_LIT("ID_RU_PHOTO_MODE_CHROMATIC_AB")>(),
+    MakeBoolRow<PhotoModeEffectsState, &PhotoModeEffectsState::lensFlare, &g_effectsState, RU_PM_LIT("ID_RU_PHOTO_MODE_LENS_FLARE"), RU_PM_LIT("On"), RU_PM_LIT("Off")>(),
 };
 
 constexpr DrawerRowDesc kColorRows[] = {
-    {nullptr,
-     [](int dir, bool) noexcept { (void)StepClampedIndex(g_effectsState.lutIndex, 0, kTotalLutSlotCount - 1, dir); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         const int idx = fb::clamp(g_effectsState.lutIndex, 0, kTotalLutSlotCount - 1);
-         FillSelectorRow(row, "ID_RU_PHOTO_MODE_LUT", GetLutDisplayName(idx), true, idx > 0, idx < kTotalLutSlotCount - 1);
-     }},
+    MakeIndexRow<PhotoModeEffectsState, &PhotoModeEffectsState::lutIndex, &g_effectsState, kTotalLutSlotCount - 1, &GetLutDisplayName, RU_PM_LIT("ID_RU_PHOTO_MODE_LUT")>(),
     {nullptr,
      [](int dir, bool) noexcept {
          if (g_effectsState.lutIndex > 0) (void)StepDiscreteFloat(g_effectsState.lutStrength, 0.0f, 1.0f, 0.05f, dir);
@@ -1329,49 +1325,13 @@ constexpr DrawerRowDesc kColorRows[] = {
                               static_cast<float>(kDefaultExposureEvIndex);
          FillSliderRow(row, "ID_RU_PHOTO_MODE_EXPOSURE", evNorm, GetExposureEvLabel(ctx.evIdx), true);
      }},
-    {nullptr,
-     [](int dir, bool) noexcept {
-         if (dir != 0) {
-             const int curSlot  = fb::clamp(g_effectsState.tonemapMethod, 0, kPhotoModeTonemapCount - 1);
-             const int nextSlot = fb::clamp(curSlot + dir, 0, kPhotoModeTonemapCount - 1);
-             if (nextSlot != curSlot) g_effectsState.tonemapMethod = nextSlot;
-         }
-     },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         const int slot = fb::clamp(g_effectsState.tonemapMethod, 0, kPhotoModeTonemapCount - 1);
-         FillSelectorRow(row, "ID_RU_PHOTO_MODE_TONEMAPPER", GetTonemapMethodLabel(slot), true,
-                         slot > 0, slot < (kPhotoModeTonemapCount - 1));
-     }},
-    {nullptr,
-     [](int dir, bool accept) noexcept { StepResettableFloat(g_effectsState.bloom, 1.0f, 0.0f, 2.0f, 0.05f, dir, accept); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillPercentSlider(row, "ID_RU_PHOTO_MODE_BLOOM", g_effectsState.bloom, g_effectsState.bloom * 0.5f);
-     }},
-    {nullptr,
-     [](int dir, bool accept) noexcept { StepResettableFloat(g_effectsState.saturation, 1.0f, 0.0f, 2.0f, 0.05f, dir, accept); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillPercentSlider(row, "ID_RU_PHOTO_MODE_SATURATION", g_effectsState.saturation, g_effectsState.saturation * 0.5f);
-     }},
-    {nullptr,
-     [](int dir, bool accept) noexcept { StepResettableFloat(g_effectsState.contrast, 1.0f, 0.5f, 1.5f, 0.05f, dir, accept); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillCenteredPercentSlider(row, "ID_RU_PHOTO_MODE_CONTRAST", g_effectsState.contrast);
-     }},
-    {nullptr,
-     [](int dir, bool accept) noexcept { StepResettableFloat(g_effectsState.redTint, 1.0f, 0.5f, 1.5f, 0.05f, dir, accept); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillCenteredPercentSlider(row, "ID_RU_PHOTO_MODE_TINT_R", g_effectsState.redTint);
-     }},
-    {nullptr,
-     [](int dir, bool accept) noexcept { StepResettableFloat(g_effectsState.greenTint, 1.0f, 0.5f, 1.5f, 0.05f, dir, accept); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillCenteredPercentSlider(row, "ID_RU_PHOTO_MODE_TINT_G", g_effectsState.greenTint);
-     }},
-    {nullptr,
-     [](int dir, bool accept) noexcept { StepResettableFloat(g_effectsState.blueTint, 1.0f, 0.5f, 1.5f, 0.05f, dir, accept); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillCenteredPercentSlider(row, "ID_RU_PHOTO_MODE_TINT_B", g_effectsState.blueTint);
-     }},
+    MakeIndexRow<PhotoModeEffectsState, &PhotoModeEffectsState::tonemapMethod, &g_effectsState, kPhotoModeTonemapCount - 1, &GetTonemapMethodLabel, RU_PM_LIT("ID_RU_PHOTO_MODE_TONEMAPPER")>(),
+    MakePercentRow<PhotoModeEffectsState, &PhotoModeEffectsState::bloom, &g_effectsState, RU_PM_LIT("ID_RU_PHOTO_MODE_BLOOM"), 200, true>(),
+    MakePercentRow<PhotoModeEffectsState, &PhotoModeEffectsState::saturation, &g_effectsState, RU_PM_LIT("ID_RU_PHOTO_MODE_SATURATION"), 200, true>(),
+    MakeCenteredRow<&PhotoModeEffectsState::contrast, RU_PM_LIT("ID_RU_PHOTO_MODE_CONTRAST")>(),
+    MakeCenteredRow<&PhotoModeEffectsState::redTint, RU_PM_LIT("ID_RU_PHOTO_MODE_TINT_R")>(),
+    MakeCenteredRow<&PhotoModeEffectsState::greenTint, RU_PM_LIT("ID_RU_PHOTO_MODE_TINT_G")>(),
+    MakeCenteredRow<&PhotoModeEffectsState::blueTint, RU_PM_LIT("ID_RU_PHOTO_MODE_TINT_B")>(),
     {nullptr,
      [](int dir, bool accept) noexcept { StepResettableFloat(g_effectsState.hue, 0.0f, -180.0f, 180.0f, 5.0f, dir, accept); },
      [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
@@ -1433,51 +1393,14 @@ constexpr DrawerRowDesc kWorldRows[] = {
          FormatTimeOfDay(g_worldState.todHours, val);
          FillSliderRow(row, "ID_RU_PHOTO_MODE_TOD", fb::clamp(g_worldState.todHours, 0.0f, kMaxTodHours) / kMaxTodHours, val);
      }},
-    {nullptr,
-     [](int dir, bool) noexcept { if (StepDiscreteFloat(g_worldState.rain, 0.0f, 1.0f, 0.05f, dir)) g_worldState.overrideWeather = true; },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillPercentSlider(row, "Rain", g_worldState.rain, g_worldState.rain);
-     }},
-    {nullptr,
-     [](int dir, bool) noexcept { if (StepDiscreteFloat(g_worldState.snow, 0.0f, 1.0f, 0.05f, dir)) g_worldState.overrideWeather = true; },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillPercentSlider(row, "Snow", g_worldState.snow, g_worldState.snow);
-     }},
-    {nullptr,
-     [](int dir, bool) noexcept { if (StepDiscreteFloat(g_worldState.carWetness, 0.0f, 1.0f, 0.05f, dir)) g_worldState.overrideWeather = true; },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillPercentSlider(row, "Car Wetness", g_worldState.carWetness, g_worldState.carWetness);
-     }},
-    {nullptr,
-     [](int dir, bool) noexcept { (void)StepClampedBool(g_worldState.showDriver, dir); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         FillSelectorRow(row, "ID_RU_PHOTO_MODE_DRIVER", g_worldState.showDriver ? "Visible" : "Hidden", true,
-                         g_worldState.showDriver, !g_worldState.showDriver);
-     }},
-    {nullptr,
-     [](int dir, bool) noexcept { (void)StepClampedIndex(g_worldState.headlightsMode, 0, 2, dir); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         const int idx = fb::clamp(g_worldState.headlightsMode, 0, 2);
-         FillSelectorRow(row, "Headlights", GetLightModeLabel(idx), true, idx > 0, idx < 2);
-     }},
-    {nullptr,
-     [](int dir, bool) noexcept { (void)StepClampedIndex(g_worldState.brakeLightsMode, 0, 2, dir); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         const int idx = fb::clamp(g_worldState.brakeLightsMode, 0, 2);
-         FillSelectorRow(row, "Brake Lights", GetLightModeLabel(idx), true, idx > 0, idx < 2);
-     }},
-    {nullptr,
-     [](int dir, bool) noexcept { (void)StepClampedIndex(g_worldState.hazardsMode, 0, 2, dir); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         const int idx = fb::clamp(g_worldState.hazardsMode, 0, 2);
-         FillSelectorRow(row, "Hazard Lights", GetLightModeLabel(idx), true, idx > 0, idx < 2);
-     }},
-    {&IsSirensRowVisible,
-     [](int dir, bool) noexcept { if (g_isPlayerCop) (void)StepClampedIndex(g_worldState.sirensMode, 0, 2, dir); },
-     [](const DrawerRowContext&, PhotoModeUiRow& row) noexcept {
-         const int idx = fb::clamp(g_worldState.sirensMode, 0, 2);
-         FillSelectorRow(row, "Sirens", GetLightModeLabel(idx), true, idx > 0, idx < 2);
-     }},
+    MakePercentRow<PhotoModeWorldState, &PhotoModeWorldState::rain, &g_worldState, RU_PM_LIT("Rain"), 100, false, true>(),
+    MakePercentRow<PhotoModeWorldState, &PhotoModeWorldState::snow, &g_worldState, RU_PM_LIT("Snow"), 100, false, true>(),
+    MakePercentRow<PhotoModeWorldState, &PhotoModeWorldState::carWetness, &g_worldState, RU_PM_LIT("Car Wetness"), 100, false, true>(),
+    MakeBoolRow<PhotoModeWorldState, &PhotoModeWorldState::showDriver, &g_worldState, RU_PM_LIT("ID_RU_PHOTO_MODE_DRIVER"), RU_PM_LIT("Visible"), RU_PM_LIT("Hidden")>(),
+    MakeIndexRow<PhotoModeWorldState, &PhotoModeWorldState::headlightsMode, &g_worldState, 2, &GetLightModeLabel, RU_PM_LIT("Headlights")>(),
+    MakeIndexRow<PhotoModeWorldState, &PhotoModeWorldState::brakeLightsMode, &g_worldState, 2, &GetLightModeLabel, RU_PM_LIT("Brake Lights")>(),
+    MakeIndexRow<PhotoModeWorldState, &PhotoModeWorldState::hazardsMode, &g_worldState, 2, &GetLightModeLabel, RU_PM_LIT("Hazard Lights")>(),
+    MakeIndexRow<PhotoModeWorldState, &PhotoModeWorldState::sirensMode, &g_worldState, 2, &GetLightModeLabel, RU_PM_LIT("Sirens"), -1, &IsSirensRowVisible>(),
     {&IsAeroRowVisible,
      [](int dir, bool) noexcept {
          if (g_playerAeroCaps.hasActiveAero) {
@@ -1528,6 +1451,8 @@ constexpr DrawerRowDesc kWorldRows[] = {
      },
      true},
 };
+
+#undef RU_PM_LIT
 
 void GetTabRows(PhotoModeTab tab, const DrawerRowDesc*& outRows, size_t& outCount) noexcept {
     switch (tab) {
@@ -1991,9 +1916,9 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
 
 void* __fastcall Hooked_EnterWorldCreate(void* creator, void* initInfo) {
     ru::hooks::ScopedActiveCall<uint32_t> callGuard(g_activeHookCalls);
-    const FnEnterWorldCreate orig = g_origEnterWorldCreate.load(std::memory_order_acquire);
-    void* created                 = orig ? orig(creator, initInfo) : nullptr;
-    const auto entityAddr         = reinterpret_cast<uintptr_t>(created);
+    const auto orig       = reinterpret_cast<FnEnterWorldCreate>(g_origEnterWorldCreate.load(std::memory_order_acquire));
+    void* created         = orig ? orig(creator, initInfo) : nullptr;
+    const auto entityAddr = reinterpret_cast<uintptr_t>(created);
     if (entityAddr != 0ULL && IsEnterWorldVtableSeh(entityAddr)) {
         TrackEnterWorldEntity(entityAddr);
     }
@@ -2003,7 +1928,7 @@ void* __fastcall Hooked_EnterWorldCreate(void* creator, void* initInfo) {
 void __fastcall Hooked_EnterWorldDeinit(void* self, const void* deinitInfo) {
     ru::hooks::ScopedActiveCall<uint32_t> callGuard(g_activeHookCalls);
     UntrackEnterWorldEntity(reinterpret_cast<uintptr_t>(self));
-    if (const FnEnterWorldDeinit orig = g_origEnterWorldDeinit.load(std::memory_order_acquire)) {
+    if (const auto orig = reinterpret_cast<FnEnterWorldDeinit>(g_origEnterWorldDeinit.load(std::memory_order_acquire))) {
         orig(self, deinitInfo);
     }
 }
@@ -2011,91 +1936,40 @@ void __fastcall Hooked_EnterWorldDeinit(void* self, const void* deinitInfo) {
 void* __fastcall Hooked_EnterWorldDtor(void* self, uint32_t flags) {
     ru::hooks::ScopedActiveCall<uint32_t> callGuard(g_activeHookCalls);
     UntrackEnterWorldEntity(reinterpret_cast<uintptr_t>(self));
-    if (const FnEnterWorldDtor orig = g_origEnterWorldDtor.load(std::memory_order_acquire)) {
+    if (const auto orig = reinterpret_cast<FnEnterWorldDtor>(g_origEnterWorldDtor.load(std::memory_order_acquire))) {
         return orig(self, flags);
     }
     return self;
 }
 
 bool InstallEnterWorldIntroHooks() noexcept {
-    auto verifyTarget = [](uintptr_t slotAddr,
-                           uintptr_t expectedTarget,
-                           uintptr_t fnBegin,
-                           uintptr_t fnEnd,
-                           const uint8_t (&sig)[16]) -> bool {
-        if (!ru::mem::IsMemoryReadable(slotAddr, sizeof(uintptr_t)) ||
-            !ru::hooks::VerifyFunctionPdata(fnBegin, fnEnd, "PhotoMode(EnterWorld)", true) ||
-            !ru::mem::IsMemoryReadable(fnBegin, sizeof(sig)) ||
-            std::memcmp(reinterpret_cast<const void*>(fnBegin), sig, sizeof(sig)) != 0) {
-            return false;
-        }
-        return *reinterpret_cast<const uintptr_t*>(slotAddr) == expectedTarget;
+    const ru::hooks::VerifyTargetSpec kTargets[] = {
+        { kAddrEnterWorldCreate, 0, kAddrEnterWorldCreateEnd, kSigEnterWorldCreate, sizeof(kSigEnterWorldCreate), "EnterWorld::create",   true, false },
+        { kAddrEnterWorldDtor,   0, kAddrEnterWorldDtorEnd,   kSigEnterWorldDtor,   sizeof(kSigEnterWorldDtor),   "EnterWorld::dtor",     true, false },
+        { kAddrEnterWorldDeinit, 0, kAddrEnterWorldDeinitEnd, kSigEnterWorldDeinit, sizeof(kSigEnterWorldDeinit), "EnterWorld::onDeinit", true, false },
     };
-
-    if (!ru::mem::IsMemoryReadable(kVtableEnterWorldCreator, sizeof(uintptr_t) * 2u) ||
-        !ru::mem::IsMemoryReadable(kVtableEnterWorldEntity, sizeof(uintptr_t) * 17u) ||
-        *reinterpret_cast<const uintptr_t*>(kVtableEnterWorldCreator) != kExpectedEnterWorldCreator0 ||
-        *reinterpret_cast<const uintptr_t*>(kVtableEnterWorldEntity) != kExpectedEnterWorldEntity0 ||
-        !verifyTarget(
-            kVtableSlotEnterWorldCreate,
-            kAddrEnterWorldCreate,
-            kAddrEnterWorldCreate,
-            kAddrEnterWorldCreateEnd,
-            kSigEnterWorldCreate) ||
-        !verifyTarget(
-            kVtableSlotEnterWorldDtor,
-            kAddrEnterWorldDtor,
-            kAddrEnterWorldDtor,
-            kAddrEnterWorldDtorEnd,
-            kSigEnterWorldDtor) ||
-        !verifyTarget(
-            kVtableSlotEnterWorldDeinit,
-            kAddrEnterWorldDeinit,
-            kAddrEnterWorldDeinit,
-            kAddrEnterWorldDeinitEnd,
-            kSigEnterWorldDeinit)) {
+    uintptr_t vtCreator0 = 0;
+    uintptr_t vtEntity0  = 0;
+    if (!ru::seh::SafeReadPtr(kVtableEnterWorldCreator, vtCreator0) || vtCreator0 != kExpectedEnterWorldCreator0 ||
+        !ru::seh::SafeReadPtr(kVtableEnterWorldEntity, vtEntity0) || vtEntity0 != kExpectedEnterWorldEntity0 ||
+        !ru::hooks::VerifyTargetTable(kTargets, std::size(kTargets))) {
         ru::log::Warn("PhotoMode: EnterWorld widget vtable/.pdata signature mismatch; intro Pause guard inactive.");
         return false;
     }
 
-    g_origEnterWorldCreate.store(reinterpret_cast<FnEnterWorldCreate>(kAddrEnterWorldCreate), std::memory_order_release);
-    g_origEnterWorldDeinit.store(reinterpret_cast<FnEnterWorldDeinit>(kAddrEnterWorldDeinit), std::memory_order_release);
-    g_origEnterWorldDtor.store(reinterpret_cast<FnEnterWorldDtor>(kAddrEnterWorldDtor), std::memory_order_release);
-
-    void* origCreate = nullptr;
-    void* origDeinit = nullptr;
-    void* origDtor   = nullptr;
+    const ru::hooks::VtablePatchSpec kPatches[] = {
+        { kVtableSlotEnterWorldCreate, kAddrEnterWorldCreate, reinterpret_cast<void*>(&Hooked_EnterWorldCreate), nullptr, "EnterWorld::create",   &g_origEnterWorldCreate },
+        { kVtableSlotEnterWorldDeinit, kAddrEnterWorldDeinit, reinterpret_cast<void*>(&Hooked_EnterWorldDeinit), nullptr, "EnterWorld::onDeinit", &g_origEnterWorldDeinit },
+        { kVtableSlotEnterWorldDtor,   kAddrEnterWorldDtor,   reinterpret_cast<void*>(&Hooked_EnterWorldDtor),   nullptr, "EnterWorld::dtor",     &g_origEnterWorldDtor },
+    };
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
-    if (!tx.AddVtablePatch(
-            kVtableSlotEnterWorldCreate,
-            reinterpret_cast<void*>(&Hooked_EnterWorldCreate),
-            &origCreate,
-            "EnterWorld::create") ||
-        !tx.AddVtablePatch(
-            kVtableSlotEnterWorldDeinit,
-            reinterpret_cast<void*>(&Hooked_EnterWorldDeinit),
-            &origDeinit,
-            "EnterWorld::onDeinit") ||
-        !tx.AddVtablePatch(
-            kVtableSlotEnterWorldDtor,
-            reinterpret_cast<void*>(&Hooked_EnterWorldDtor),
-            &origDtor,
-            "EnterWorld::dtor")) {
+    if (!tx.AddVtablePatchTable(kPatches, std::size(kPatches))) {
         tx.Rollback();
-        if (g_activeHookCalls.load(std::memory_order_acquire) == 0u) {
-            g_origEnterWorldCreate.store(nullptr, std::memory_order_release);
-            g_origEnterWorldDeinit.store(nullptr, std::memory_order_release);
-            g_origEnterWorldDtor.store(nullptr, std::memory_order_release);
-        }
         ru::log::Warn("PhotoMode: failed to patch EnterWorld widget vtable slots; intro Pause guard inactive.");
         return false;
     }
     tx.Commit();
-
-    if (origCreate) g_origEnterWorldCreate.store(reinterpret_cast<FnEnterWorldCreate>(origCreate), std::memory_order_release);
-    if (origDeinit) g_origEnterWorldDeinit.store(reinterpret_cast<FnEnterWorldDeinit>(origDeinit), std::memory_order_release);
-    if (origDtor) g_origEnterWorldDtor.store(reinterpret_cast<FnEnterWorldDtor>(origDtor), std::memory_order_release);
     return true;
 }
 

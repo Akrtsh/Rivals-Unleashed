@@ -160,6 +160,28 @@ inline void* FindComponentByVtableSeh(void* entity, uintptr_t expectedVtable) no
     void* comp = nullptr;
     return (CollectComponentsByVtableSeh(entity, expectedVtable, &comp, 1) == 1) ? comp : nullptr;
 }
+inline bool ReadUpdaterSpanUnchecked(
+    uintptr_t updaterGlobalAddr,
+    void* const*& outBegin,
+    ptrdiff_t& outCount,
+    ptrdiff_t maxCount = 64) noexcept {
+    outBegin = nullptr;
+    outCount = 0;
+    const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(updaterGlobalAddr);
+    if (!ru::seh::IsPlausibleUserPtr(updater)) {
+        return false;
+    }
+    const auto* u8 = reinterpret_cast<const uint8_t*>(updater);
+    auto* const begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
+    auto* const end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) ||
+        end <= begin || (end - begin) > maxCount) {
+        return false;
+    }
+    outBegin = begin;
+    outCount = end - begin;
+    return true;
+}
 void* GetLocalPlayerVehicleSeh() noexcept;
 
 // ============================================================================

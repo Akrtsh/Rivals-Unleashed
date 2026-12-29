@@ -1003,21 +1003,45 @@ void OnVemUpdatePost(void* vem, const void* /*renderViewState*/) {
     }
 }
 
-float GetShutterSpeedBlurScale(int shutterSpeedIndex) noexcept {
-    static constexpr std::array<float, kShutterSpeedCount> kScales = {
-        0.0f, 0.125f, 0.25f, 0.50f, 1.0f, 1.75f, 2.50f, 3.50f
-    };
-    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
-    return kScales[static_cast<size_t>(idx)];
+struct ShutterSpeedSpec {
+    float       blurScale;
+    float       maxBlurScale;
+    uint32_t    denominator;
+    const char* label;
+};
+
+constexpr std::array<ShutterSpeedSpec, kShutterSpeedCount> kShutterSpecs = {{
+    { 0.0f,   0.0f,    0u, "Off"     },
+    { 0.125f, 1.0f, 1000u, "1/1000s" },
+    { 0.25f,  1.0f,  500u, "1/500s"  },
+    { 0.50f,  1.0f,  250u, "1/250s"  },
+    { 1.0f,   1.0f,  125u, "1/125s"  },
+    { 1.75f,  1.50f,  60u, "1/60s"   },
+    { 2.50f,  2.00f,  30u, "1/30s"   },
+    { 3.50f,  2.50f,  15u, "1/15s"   },
+}};
+
+const ShutterSpeedSpec& GetShutterSpec(int idx) noexcept {
+    return kShutterSpecs[static_cast<size_t>((std::clamp)(idx, 0, kShutterSpeedCount - 1))];
 }
 
-float GetShutterSpeedMaxBlurScale(int shutterSpeedIndex) noexcept {
-    static constexpr std::array<float, kShutterSpeedCount> kMaxScales = {
-        0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.50f, 2.00f, 2.50f
-    };
-    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
-    return kMaxScales[static_cast<size_t>(idx)];
+struct FStopSpec {
+    float       value;
+    const char* label;
+};
+
+constexpr std::array<FStopSpec, kFStopCount> kFStopSpecs = {{
+    { 1.4f, "f/1.4" }, { 2.0f, "f/2.0" }, { 2.8f, "f/2.8" },
+    { 4.0f, "f/4.0" }, { 5.6f, "f/5.6" }, { 8.0f, "f/8.0" },
+    { 11.0f, "f/11" }, { 16.0f, "f/16" }, { 22.0f, "f/22" },
+}};
+
+const FStopSpec& GetFStopSpec(int idx) noexcept {
+    return kFStopSpecs[static_cast<size_t>((std::clamp)(idx, 0, kFStopCount - 1))];
 }
+
+float GetShutterSpeedBlurScale(int idx) noexcept    { return GetShutterSpec(idx).blurScale; }
+float GetShutterSpeedMaxBlurScale(int idx) noexcept { return GetShutterSpec(idx).maxBlurScale; }
 
 } // namespace
 
@@ -1025,37 +1049,10 @@ float GetShutterSpeedMaxBlurScale(int shutterSpeedIndex) noexcept {
 // Public Helpers & Lifecycle API
 // ============================================================================
 
-float GetFStopValue(int fStopIndex) noexcept {
-    static constexpr std::array<float, kFStopCount> kFStops = {
-        1.4f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11.0f, 16.0f, 22.0f
-    };
-    const int idx = (std::clamp)(fStopIndex, 0, kFStopCount - 1);
-    return kFStops[static_cast<size_t>(idx)];
-}
-
-const char* GetFStopLabel(int fStopIndex) noexcept {
-    static constexpr std::array<const char*, kFStopCount> kLabels = {
-        "f/1.4", "f/2.0", "f/2.8", "f/4.0", "f/5.6", "f/8.0", "f/11", "f/16", "f/22"
-    };
-    const int idx = (std::clamp)(fStopIndex, 0, kFStopCount - 1);
-    return kLabels[static_cast<size_t>(idx)];
-}
-
-uint32_t GetShutterSpeedDenominator(int shutterSpeedIndex) noexcept {
-    static constexpr std::array<uint32_t, kShutterSpeedCount> kDenoms = {
-        0u, 1000u, 500u, 250u, 125u, 60u, 30u, 15u
-    };
-    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
-    return kDenoms[static_cast<size_t>(idx)];
-}
-
-const char* GetShutterSpeedLabel(int shutterSpeedIndex) noexcept {
-    static constexpr std::array<const char*, kShutterSpeedCount> kLabels = {
-        "Off", "1/1000s", "1/500s", "1/250s", "1/125s", "1/60s", "1/30s", "1/15s"
-    };
-    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
-    return kLabels[static_cast<size_t>(idx)];
-}
+float GetFStopValue(int idx) noexcept              { return GetFStopSpec(idx).value; }
+const char* GetFStopLabel(int idx) noexcept        { return GetFStopSpec(idx).label; }
+uint32_t GetShutterSpeedDenominator(int idx) noexcept { return GetShutterSpec(idx).denominator; }
+const char* GetShutterSpeedLabel(int idx) noexcept { return GetShutterSpec(idx).label; }
 
 const char* GetFocusModeLabel(PhotoModeFocusMode mode) noexcept {
     switch (mode) {

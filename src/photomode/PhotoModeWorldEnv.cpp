@@ -201,20 +201,13 @@ using FnFloatTrackEvaluate     = float(__fastcall*)(void* curveEvaluator, float 
 
 uint8_t* FindTodGlobalTimeEntitySeh() noexcept {
     __try {
-        // ClientTimeOfDayGlobalTimeEntity::ctor (0x140773000) / onInit (0x14077A150) unconditionally
-        // register the active instance into ClientTimeOfDayGlobalTimeEntityUpdater->m_instances (+0x18..+0x20).
-        const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodGlobalTimeUpdater);
-        if (ru::seh::IsPlausibleUserPtr(updater)) {
-            const auto* u8 = reinterpret_cast<const uint8_t*>(updater);
-            const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
-            const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) &&
-                end > begin && (end - begin) <= 64) {
-                void* inst = begin[0];
-                if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(inst)) &&
-                    *reinterpret_cast<const uintptr_t*>(inst) == kVtClientTodGlobalTimeEntity) {
-                    return static_cast<uint8_t*>(inst);
-                }
+        void* const* begin = nullptr;
+        ptrdiff_t n = 0;
+        if (ReadUpdaterSpanUnchecked(kGlobalTodGlobalTimeUpdater, begin, n, 64)) {
+            void* inst = begin[0];
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(inst)) &&
+                *reinterpret_cast<const uintptr_t*>(inst) == kVtClientTodGlobalTimeEntity) {
+                return static_cast<uint8_t*>(inst);
             }
         }
         return nullptr;
@@ -225,21 +218,15 @@ uint8_t* FindTodGlobalTimeEntitySeh() noexcept {
 
 uint8_t* FindFirstTodEntitySeh() noexcept {
     __try {
-        const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodEntityUpdater);
-        if (ru::seh::IsPlausibleUserPtr(updater)) {
-            const auto* u8 = reinterpret_cast<const uint8_t*>(updater);
-            const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
-            const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) &&
-                end > begin && (end - begin) <= 64) {
-                const ptrdiff_t n = end - begin;
-                for (ptrdiff_t i = 0; i < n; ++i) {
-                    auto* inst = static_cast<uint8_t*>(begin[i]);
-                    if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(inst)) &&
-                        *reinterpret_cast<const uintptr_t*>(inst) == kVtClientTodEntity &&
-                        inst[kOffTodEntEnabled] != 0) {
-                        return inst;
-                    }
+        void* const* begin = nullptr;
+        ptrdiff_t n = 0;
+        if (ReadUpdaterSpanUnchecked(kGlobalTodEntityUpdater, begin, n, 64)) {
+            for (ptrdiff_t i = 0; i < n; ++i) {
+                auto* inst = static_cast<uint8_t*>(begin[i]);
+                if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(inst)) &&
+                    *reinterpret_cast<const uintptr_t*>(inst) == kVtClientTodEntity &&
+                    inst[kOffTodEntEnabled] != 0) {
+                    return inst;
                 }
             }
         }
@@ -340,19 +327,13 @@ void DisableTodEntryVe(uint8_t* todEnt, uint8_t* entry) noexcept {
 int CollectTodEntitiesSeh(uintptr_t outAddrs[kMaxTrackedTodEntities]) noexcept {
     int count = 0;
     __try {
-        const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodEntityUpdater);
-        if (!ru::seh::IsPlausibleUserPtr(updater)) {
+        void* const* begin = nullptr;
+        ptrdiff_t n = 0;
+        if (!ReadUpdaterSpanUnchecked(kGlobalTodEntityUpdater, begin, n, 64)) {
             return 0;
         }
-        const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
-        const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
-        const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) ||
-            end <= begin || (end - begin) > 64) {
-            return 0;
-        }
-        for (auto* it = begin; it < end && count < static_cast<int>(kMaxTrackedTodEntities); ++it) {
-            const uintptr_t addr = reinterpret_cast<uintptr_t>(*it);
+        for (ptrdiff_t i = 0; i < n && count < static_cast<int>(kMaxTrackedTodEntities); ++i) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(begin[i]);
             if (ru::seh::IsPlausibleUserPtr(addr)) {
                 outAddrs[count++] = addr;
             }
@@ -1380,19 +1361,13 @@ bool IsTodEntityAliveInUpdaterSeh(uintptr_t entityAddr) noexcept {
         return false;
     }
     __try {
-        const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodEntityUpdater);
-        if (!ru::seh::IsPlausibleUserPtr(updater)) {
+        void* const* begin = nullptr;
+        ptrdiff_t n = 0;
+        if (!ReadUpdaterSpanUnchecked(kGlobalTodEntityUpdater, begin, n, 64)) {
             return false;
         }
-        const auto* u8 = reinterpret_cast<const uint8_t*>(updater);
-        const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
-        const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) ||
-            end <= begin || (end - begin) > 64) {
-            return false;
-        }
-        for (auto* it = begin; it < end; ++it) {
-            if (reinterpret_cast<uintptr_t>(*it) == entityAddr) {
+        for (ptrdiff_t i = 0; i < n; ++i) {
+            if (reinterpret_cast<uintptr_t>(begin[i]) == entityAddr) {
                 return true;
             }
         }

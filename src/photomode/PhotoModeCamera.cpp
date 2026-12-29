@@ -588,23 +588,36 @@ void PhotoModeCamera::ResolveOrbitCollision(fb::Vec3& inOutPivot, fb::Vec3& inOu
         return;
     }
 
+    auto computePullback = [](
+        const fb::Vec3& origin,
+        const fb::Vec3& dir,
+        float sweepLen,
+        const NativeRayCastHit& hit,
+        float minDist,
+        fb::Vec3* outNormal = nullptr) noexcept -> fb::Vec3 {
+        fb::Vec3 n = NormalizeVec3(hit.m_normal, fb::Vec3(-dir.x, -dir.y, -dir.z));
+        if (DotVec3(n, dir) > 0.0f) {
+            n = fb::Vec3(-n.x, -n.y, -n.z);
+        }
+        const float pullDist = std::max(minDist, hit.m_lambda * sweepLen - kCollisionClearance);
+        fb::Vec3 resolved    = origin + dir * pullDist;
+        const float normalClear = DotVec3(resolved - hit.m_position, n);
+        if (normalClear < kCollisionClearance) {
+            resolved += n * (kCollisionClearance - normalClear);
+        }
+        if (outNormal != nullptr) {
+            *outNormal = n;
+        }
+        return resolved;
+    };
+
     // 1. If the orbit pivot is panned away from the car anchor, keep the pivot itself out of solid walls/ground.
     const fb::Vec3 panDelta = inOutPivot - m_anchorPos;
     const float    panLen   = panDelta.length();
     if (panLen > 1e-3f && std::isfinite(panLen)) {
         NativeRayCastHit panHit{};
         if (CastStaticWorldRay(rayCaster, queryFn, m_anchorPos, inOutPivot, panHit)) {
-            const fb::Vec3 panDir = panDelta * (1.0f / panLen);
-            fb::Vec3       n      = NormalizeVec3(panHit.m_normal, fb::Vec3(-panDir.x, -panDir.y, -panDir.z));
-            if (DotVec3(n, panDir) > 0.0f) {
-                n = fb::Vec3(-n.x, -n.y, -n.z);
-            }
-            const float pullDist = std::max(0.0f, panHit.m_lambda * panLen - kCollisionClearance);
-            inOutPivot           = m_anchorPos + panDir * pullDist;
-            const float normalClear = DotVec3(inOutPivot - panHit.m_position, n);
-            if (normalClear < kCollisionClearance) {
-                inOutPivot += n * (kCollisionClearance - normalClear);
-            }
+            inOutPivot = computePullback(m_anchorPos, panDelta * (1.0f / panLen), panLen, panHit, 0.0f);
         }
     }
 
@@ -612,21 +625,9 @@ void PhotoModeCamera::ResolveOrbitCollision(fb::Vec3& inOutPivot, fb::Vec3& inOu
     const fb::Vec3 rayDelta = inOutCamPos - inOutPivot;
     const float    rayLen   = rayDelta.length();
     if (rayLen > 1e-3f && std::isfinite(rayLen)) {
-        const fb::Vec3   rayDir = rayDelta * (1.0f / rayLen);
         NativeRayCastHit hit{};
         if (CastStaticWorldRay(rayCaster, queryFn, inOutPivot, inOutCamPos, hit)) {
-            fb::Vec3 n = NormalizeVec3(hit.m_normal, fb::Vec3(-rayDir.x, -rayDir.y, -rayDir.z));
-            if (DotVec3(n, rayDir) > 0.0f) {
-                n = fb::Vec3(-n.x, -n.y, -n.z);
-            }
-            const float hitDist  = hit.m_lambda * rayLen;
-            const float pullDist = std::max(0.05f, hitDist - kCollisionClearance);
-            fb::Vec3    resolved = inOutPivot + rayDir * pullDist;
-            const float normalClear = DotVec3(resolved - hit.m_position, n);
-            if (normalClear < kCollisionClearance) {
-                resolved += n * (kCollisionClearance - normalClear);
-            }
-            inOutCamPos = resolved;
+            inOutCamPos = computePullback(inOutPivot, rayDelta * (1.0f / rayLen), rayLen, hit, 0.05f);
         }
     }
 
@@ -668,8 +669,7 @@ void PhotoModeCamera::ResolveFreeFlyCollision(
                 n = fb::Vec3(-n.x, -n.y, -n.z);
             }
 
-            const float hitDist    = hit.m_lambda * sweepLen;
-            const float stopDist   = std::max(0.0f, hitDist - kCollisionClearance);
+            const float stopDist   = std::max(0.0f, hit.m_lambda * sweepLen - kCollisionClearance);
             fb::Vec3    contactPos = prevSafePos + moveDir * stopDist;
             const float clearDist  = DotVec3(contactPos - hit.m_position, n);
             if (clearDist < kCollisionClearance) {

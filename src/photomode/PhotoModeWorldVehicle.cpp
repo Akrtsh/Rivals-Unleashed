@@ -328,24 +328,33 @@ void FireLightOffWithSubComps(uint8_t* comp, uint32_t eventHash) noexcept {
     }
 }
 
-void SetHeadlightsEventRaw(uint8_t* lc, bool wantOn) noexcept {
-    if (wantOn && lc[kOffLightFlagHeadlights] == 0u) {
-        reinterpret_cast<FnCompFireEvent>(kAddrCompFireEventOn)(lc, kEvHeadlightsOn);
-        lc[kOffLightFlagHeadlights] = 1u;
-    } else if (!wantOn && lc[kOffLightFlagHeadlights] != 0u) {
-        FireLightOffWithSubComps(lc, kEvHeadlightsOff);
-        lc[kOffLightFlagHeadlights] = 0u;
+void ToggleLightFlagRaw(
+    uint8_t* lc,
+    size_t flagOff,
+    bool wantOn,
+    uint32_t evOn,
+    uint32_t evOff,
+    bool offWithSubComps = false) noexcept {
+    uint8_t& flag = lc[flagOff];
+    if (wantOn && flag == 0u) {
+        reinterpret_cast<FnCompFireEvent>(kAddrCompFireEventOn)(lc, evOn);
+        flag = 1u;
+    } else if (!wantOn && flag != 0u) {
+        if (offWithSubComps) {
+            FireLightOffWithSubComps(lc, evOff);
+        } else {
+            reinterpret_cast<FnCompFireEvent>(kAddrCompFireEventOn)(lc, evOff);
+        }
+        flag = 0u;
     }
 }
 
+void SetHeadlightsEventRaw(uint8_t* lc, bool wantOn) noexcept {
+    ToggleLightFlagRaw(lc, kOffLightFlagHeadlights, wantOn, kEvHeadlightsOn, kEvHeadlightsOff, true);
+}
+
 void SetTailLightsEventRaw(uint8_t* lc, bool wantOn) noexcept {
-    if (wantOn && lc[kOffLightFlagTailLights] == 0u) {
-        reinterpret_cast<FnCompFireEvent>(kAddrCompFireEventOn)(lc, kEvTailLightsOn);
-        lc[kOffLightFlagTailLights] = 1u;
-    } else if (!wantOn && lc[kOffLightFlagTailLights] != 0u) {
-        FireLightOffWithSubComps(lc, kEvTailLightsOff);
-        lc[kOffLightFlagTailLights] = 0u;
-    }
+    ToggleLightFlagRaw(lc, kOffLightFlagTailLights, wantOn, kEvTailLightsOn, kEvTailLightsOff, true);
 }
 
 void SetBrakeLightsEventRaw(uint8_t* lc, bool wantOn) noexcept {
@@ -364,51 +373,17 @@ void SetBrakeLightsEventRaw(uint8_t* lc, bool wantOn) noexcept {
 }
 
 void SetReverseFlaresEventRaw(uint8_t* lc, bool wantL, bool wantR) noexcept {
-    auto fireOn = reinterpret_cast<FnCompFireEvent>(kAddrCompFireEventOn);
-    if (wantL && lc[kOffLightFlagReverseL] == 0u) {
-        fireOn(lc, kEvReverseFlareLeftOn);
-        lc[kOffLightFlagReverseL] = 1u;
-    } else if (!wantL && lc[kOffLightFlagReverseL] != 0u) {
-        fireOn(lc, kEvReverseFlareLeftOff);
-        lc[kOffLightFlagReverseL] = 0u;
-    }
-    if (wantR && lc[kOffLightFlagReverseR] == 0u) {
-        fireOn(lc, kEvReverseFlareRightOn);
-        lc[kOffLightFlagReverseR] = 1u;
-    } else if (!wantR && lc[kOffLightFlagReverseR] != 0u) {
-        fireOn(lc, kEvReverseFlareRightOff);
-        lc[kOffLightFlagReverseR] = 0u;
-    }
+    ToggleLightFlagRaw(lc, kOffLightFlagReverseL, wantL, kEvReverseFlareLeftOn,  kEvReverseFlareLeftOff);
+    ToggleLightFlagRaw(lc, kOffLightFlagReverseR, wantR, kEvReverseFlareRightOn, kEvReverseFlareRightOff);
 }
 
 void SetSirenBarEventRaw(uint8_t* lc, int idx, bool wantOn) noexcept {
-    auto fireOn = reinterpret_cast<FnCompFireEvent>(kAddrCompFireEventOn);
-    uint8_t& flag = lc[kOffLightFlagSirenBarBase + static_cast<size_t>(idx)];
-    if (wantOn && flag == 0u) {
-        fireOn(lc, kEvSirenBarOn[idx]);
-        flag = 1u;
-    } else if (!wantOn && flag != 0u) {
-        fireOn(lc, kEvSirenBarOff[idx]);
-        flag = 0u;
-    }
+    ToggleLightFlagRaw(lc, kOffLightFlagSirenBarBase + static_cast<size_t>(idx), wantOn, kEvSirenBarOn[idx], kEvSirenBarOff[idx]);
 }
 
 void SetSirenBlinkersEventRaw(uint8_t* lc, bool wantL, bool wantR) noexcept {
-    auto fireOn = reinterpret_cast<FnCompFireEvent>(kAddrCompFireEventOn);
-    if (wantL && lc[kOffLightFlagSirenBlinkerL] == 0u) {
-        fireOn(lc, kEvSirenBlinkerLOn);
-        lc[kOffLightFlagSirenBlinkerL] = 1u;
-    } else if (!wantL && lc[kOffLightFlagSirenBlinkerL] != 0u) {
-        fireOn(lc, kEvSirenBlinkerLOff);
-        lc[kOffLightFlagSirenBlinkerL] = 0u;
-    }
-    if (wantR && lc[kOffLightFlagSirenBlinkerR] == 0u) {
-        fireOn(lc, kEvSirenBlinkerROn);
-        lc[kOffLightFlagSirenBlinkerR] = 1u;
-    } else if (!wantR && lc[kOffLightFlagSirenBlinkerR] != 0u) {
-        fireOn(lc, kEvSirenBlinkerROff);
-        lc[kOffLightFlagSirenBlinkerR] = 0u;
-    }
+    ToggleLightFlagRaw(lc, kOffLightFlagSirenBlinkerL, wantL, kEvSirenBlinkerLOn, kEvSirenBlinkerLOff);
+    ToggleLightFlagRaw(lc, kOffLightFlagSirenBlinkerR, wantR, kEvSirenBlinkerROn, kEvSirenBlinkerROff);
 }
 
 void RunLiveLightPostPhysicsSyncSeh(
@@ -601,19 +576,13 @@ int SnapshotVehicleValueTrackersSeh(void* carBus, AeroSnapshot* out) noexcept {
     }
     int count = 0;
     __try {
-        const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalClientValTrackUpdater);
-        if (!ru::seh::IsPlausibleUserPtr(updater)) {
+        void* const* begin = nullptr;
+        ptrdiff_t n = 0;
+        if (!ReadUpdaterSpanUnchecked(kGlobalClientValTrackUpdater, begin, n, 4096)) {
             return 0;
         }
-        const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
-        const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
-        const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) ||
-            end <= begin || (end - begin) > 4096) {
-            return 0;
-        }
-        for (auto* it = begin; it < end && count < kMaxAeroTrackers; ++it) {
-            auto* ent = static_cast<uint8_t*>(*it);
+        for (ptrdiff_t i = 0; i < n && count < kMaxAeroTrackers; ++i) {
+            auto* ent = static_cast<uint8_t*>(begin[i]);
             if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(ent))) {
                 continue;
             }
@@ -682,23 +651,17 @@ int SyncVehicleValueTrackersSeh(void* carBus, const AeroSnapshot* restoreSnap) n
     }
     int updated = 0;
     __try {
-        const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalClientValTrackUpdater);
-        if (!ru::seh::IsPlausibleUserPtr(updater)) {
-            return 0;
-        }
-        const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
-        const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
-        const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) ||
-            end <= begin || (end - begin) > 4096) {
+        void* const* begin = nullptr;
+        ptrdiff_t n = 0;
+        if (!ReadUpdaterSpanUnchecked(kGlobalClientValTrackUpdater, begin, n, 4096)) {
             return 0;
         }
         auto getBusInfo = reinterpret_cast<FnGetBusInfo>(kAddrGetBusInfo);
         auto getTarget  = reinterpret_cast<FnValTrackGetTargetProp>(kAddrValTrackGetTargetProp);
         auto propGetPtr = reinterpret_cast<FnPropGetPtr>(kAddrPropGetPtr);
 
-        for (auto* it = begin; it < end; ++it) {
-            auto* ent = static_cast<uint8_t*>(*it);
+        for (ptrdiff_t idx = 0; idx < n; ++idx) {
+            auto* ent = static_cast<uint8_t*>(begin[idx]);
             if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(ent))) {
                 continue;
             }
