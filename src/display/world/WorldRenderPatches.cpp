@@ -295,6 +295,56 @@ constexpr size_t kOffWrsSkyRadiosityConvolveEnable = 0x02BFULL;
 constexpr size_t kDx11DeviceGetCapsSlot            = 8u; // Dx11RenderDevice::getCaps (+0x40, returns DxDeviceCaps* at +0x338)
 constexpr size_t kOffDx11DeviceCapsGpuCount        = 0x000CULL;
 
+// Verified NFS14.exe v1.4.0.0 x64 camera-space emitter foreground routing:
+//   Lens-stuck camera emitters (water droplets, lens splatter, screen grunge/scratches,
+//   shockwave lens dirt) have EmitterTemplateData::LocalSpace (+0x110) == 1 and
+//   CameraSpace (+0x111) == 1 with default draw order and ForceFullRes == 0, so
+//   EmitterQuadWPR places them into emitterQuadHalf or emitterQuadMain (Stage 13/21/22),
+//   which run before post-AA Motion Blur and Diaphragm DoF. Loose near-camera dust/debris
+//   emitters have LocalSpace == 0 and stay in half-res untouched.
+//   1) Tag non-opaque LocalSpace + CameraSpace quad emitters with flags 0x0280 (ForceFullRes | 0x200)
+//      in EmitterQuadRenderer::computeRenderFlags (0x1401FEB50). Because addVisibleInstances clears
+//      0x200 whenever 0x80 is set and compares both bits before merging batches, tagged batches
+//      never merge with world-space emitters and enter the full-res path in drawBatch.
+//   2) In EmitterQuadWPR::drawBatch (0x140202190), redirect tagged main-view batches (viewType == 0)
+//      into shaderContextForeground (Stage 24 worldFgTransparent), which runs after Motion Blur
+//      and DoF in both FSR (deferred) and non-FSR paths.
+//   3) In WorldRenderer::prepareDispatchLists (0x1406EDBB2), also append foreground draw lists
+//      (category 1) to ViewDrawData::m_distortionLists (+0x420) so distortion-capable camera-lens
+//      droplets keep their Stage 6 worldDistortion refraction pass in drawTonemap.
+constexpr uintptr_t kAddrEmitterQuadComputeFlags    = 0x1401FEB50ULL;
+constexpr uintptr_t kAddrEmitterQuadComputeFlagsEnd = 0x1401FEB5EULL;
+constexpr uint8_t   kSigEmitterQuadComputeFlags[14] = {
+    0x48, 0x83, 0xEC, 0x08,                         // sub rsp, 8
+    0x4C, 0x8B, 0x8A, 0x98, 0x01, 0x00, 0x00,       // mov r9, qword ptr [rdx + 0x198]
+    0x45, 0x33, 0xD2,                               // xor r10d, r10d
+};
+constexpr uintptr_t kAddrEmitterQuadDrawBatch       = 0x140202190ULL;
+constexpr uintptr_t kAddrEmitterQuadDrawBatchEnd    = 0x1402034CCULL;
+constexpr uint8_t   kSigEmitterQuadDrawBatch[15]    = {
+    0x48, 0x8B, 0xC4,                               // mov rax, rsp
+    0x55, 0x53, 0x56, 0x57,                         // push rbp; push rbx; push rsi; push rdi
+    0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, // push r12..r15
+};
+constexpr uintptr_t kAddrBuildDrawPassesBegin       = ru::frostbite::render::kAddrBuildDrawPassesBegin;
+constexpr uintptr_t kAddrBuildDrawPassesEnd         = ru::frostbite::render::kAddrBuildDrawPassesEnd;
+constexpr uintptr_t kAddrBuildDrawPassesFgDistort   = 0x1406EDBB2ULL;
+constexpr uint8_t   kBytesBuildDrawPassesFgDistort[18] = {
+    0x48, 0x8B, 0x8F, 0x48, 0x08, 0x00, 0x00,       // mov rcx, qword ptr [rdi + 0x848]
+    0x48, 0x8D, 0x41, 0x08,                         // lea rax, [rcx + 8]
+    0x48, 0x89, 0x87, 0x48, 0x08, 0x00, 0x00,       // mov qword ptr [rdi + 0x848], rax
+};
+constexpr size_t   kOffEmitterInstanceTemplate      = 0x0198ULL;
+constexpr size_t   kOffEmitterTemplateData          = 0x0008ULL;
+constexpr size_t   kOffEmitterTemplateLocalSpace    = 0x0110ULL;
+constexpr size_t   kOffEmitterTemplateCameraSpace   = 0x0111ULL;
+constexpr size_t   kOffEmitterBatchRenderFlags      = 0x0014ULL;
+constexpr size_t   kOffWorldViewDescType            = 0x0010ULL;
+constexpr size_t   kOffViewDrawDataDistortEnd       = 0x0428ULL;
+constexpr size_t   kOffViewDrawDataDistortCap       = 0x0430ULL;
+constexpr uint16_t kEmitterFlagOpaque               = 0x0010u;
+constexpr uint16_t kEmitterFlagCameraSpaceFgTag     = 0x0280u;
+
 using FnGetPpsRadialBlurTex = void*(__fastcall*)(void* pps);
 using FnDrawRadialMotionBlur = void(__fastcall*)(
     void* racingFeatures,
@@ -316,6 +366,9 @@ ru::NoDestruct<SafetyHookMid>    g_drawRootViewPreTranspHook{};
 ru::NoDestruct<SafetyHookMid>    g_drawRootViewSmaaVelHook{};
 ru::NoDestruct<SafetyHookInline> g_skyEnvmapDrawHook{};
 ru::NoDestruct<SafetyHookInline> g_vemUpdateHook{};
+ru::NoDestruct<SafetyHookInline> g_emitterQuadComputeFlagsHook{};
+ru::NoDestruct<SafetyHookInline> g_emitterQuadDrawBatchHook{};
+ru::NoDestruct<SafetyHookMid>    g_buildDrawPassesFgDistortHook{};
 
 struct SkyEnvmapTrackedState {
     uintptr_t skyTex[6]{};          // +0x0F10, +0x0F30, +0x0F50, +0x0F70, +0x0F78, +0x0F80
@@ -1130,6 +1183,97 @@ void __fastcall Hooked_SkyEnvmapDraw(void* self, void* renderContext, void* visu
     }
 }
 
+bool IsCameraSpaceEmitterInstanceSeh(void* emitterInstance) noexcept {
+    const uintptr_t instAddr = reinterpret_cast<uintptr_t>(emitterInstance);
+    uintptr_t tmplAddr   = 0ULL;
+    uintptr_t dataAddr   = 0ULL;
+    uint8_t   localSpace = 0u;
+    uint8_t   camSpace   = 0u;
+    return ru::seh::IsPlausibleUserPtr(instAddr) &&
+           ru::seh::SafeRead(instAddr + kOffEmitterInstanceTemplate, tmplAddr, &g_patchMemFault) &&
+           ru::seh::IsPlausibleUserPtr(tmplAddr) &&
+           ru::seh::SafeRead(tmplAddr + kOffEmitterTemplateData, dataAddr, &g_patchMemFault) &&
+           ru::seh::IsPlausibleUserPtr(dataAddr) &&
+           ru::seh::SafeRead(dataAddr + kOffEmitterTemplateLocalSpace, localSpace, &g_patchMemFault) &&
+           ru::seh::SafeRead(dataAddr + kOffEmitterTemplateCameraSpace, camSpace, &g_patchMemFault) &&
+           (localSpace != 0u) &&
+           (camSpace != 0u);
+}
+
+uint16_t __fastcall Hooked_EmitterQuadComputeRenderFlags(void* self, void* emitterInstance) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
+    uint16_t flags = 0u;
+    if (*g_emitterQuadComputeFlagsHook) {
+        flags = g_emitterQuadComputeFlagsHook->fastcall<uint16_t>(self, emitterInstance);
+    }
+    if ((flags & kEmitterFlagOpaque) == 0u && IsCameraSpaceEmitterInstanceSeh(emitterInstance)) {
+        flags |= kEmitterFlagCameraSpaceFgTag;
+    }
+    return flags;
+}
+
+bool ShouldRedirectEmitterBatchToFgSeh(void* batchBlock, void* view) noexcept {
+    const uintptr_t batchAddr = reinterpret_cast<uintptr_t>(batchBlock);
+    const uintptr_t viewAddr  = reinterpret_cast<uintptr_t>(view);
+    uint32_t viewType    = 1u;
+    uint16_t renderFlags = 0u;
+    return ru::seh::IsPlausibleUserPtr(batchAddr) &&
+           ru::seh::IsPlausibleUserPtr(viewAddr) &&
+           ru::seh::SafeRead(viewAddr + kOffWorldViewDescType, viewType, &g_patchMemFault) &&
+           viewType == 0u &&
+           ru::seh::SafeRead(batchAddr + kOffEmitterBatchRenderFlags, renderFlags, &g_patchMemFault) &&
+           ((renderFlags & (kEmitterFlagCameraSpaceFgTag | kEmitterFlagOpaque)) == kEmitterFlagCameraSpaceFgTag);
+}
+
+void __fastcall Hooked_EmitterQuadDrawBatch(
+    void* self,
+    void* batchBlock,
+    void* viewFrameState,
+    void* view,
+    void* shaderContextMain,
+    void* shaderContextHalfRes,
+    void* shaderContextForeground) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
+    if (shaderContextForeground != nullptr && ShouldRedirectEmitterBatchToFgSeh(batchBlock, view)) {
+        shaderContextMain = shaderContextForeground;
+    }
+    if (*g_emitterQuadDrawBatchHook) {
+        g_emitterQuadDrawBatchHook->fastcall<void>(
+            self,
+            batchBlock,
+            viewFrameState,
+            view,
+            shaderContextMain,
+            shaderContextHalfRes,
+            shaderContextForeground);
+    }
+}
+
+void AppendFgListToDistortionSeh(uintptr_t viewDrawDataAddr, uintptr_t entryAddr) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(viewDrawDataAddr) || !ru::seh::IsPlausibleUserPtr(entryAddr)) {
+        return;
+    }
+    __try {
+        const uintptr_t drawList = *reinterpret_cast<const uintptr_t*>(entryAddr + 0x08ULL);
+        if (!ru::seh::IsPlausibleUserPtr(drawList)) {
+            return;
+        }
+        auto* endSlot = reinterpret_cast<uintptr_t*>(viewDrawDataAddr + kOffViewDrawDataDistortEnd);
+        const uintptr_t endPtr = *endSlot;
+        const uintptr_t capPtr = *reinterpret_cast<const uintptr_t*>(viewDrawDataAddr + kOffViewDrawDataDistortCap);
+        if (ru::seh::IsPlausibleUserPtr(endPtr) && endPtr < capPtr) {
+            *reinterpret_cast<uintptr_t*>(endPtr) = drawList;
+            *endSlot = endPtr + sizeof(uintptr_t);
+        }
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+    }
+}
+
+void OnBuildDrawPassesFgDistortionMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
+    AppendFgListToDistortionSeh(static_cast<uintptr_t>(ctx.rdi), static_cast<uintptr_t>(ctx.rdx));
+}
+
 } // namespace
 
 void InstallWorldRenderPatches() noexcept {
@@ -1254,6 +1398,45 @@ void InstallWorldRenderPatches() noexcept {
         "WorldRenderPatches: SkyEnvmap::draw=%d, VisualEnvironmentManager::update=%d.",
         okSingle[0] ? 1 : 0,
         okSingle[1] ? 1 : 0);
+
+    const ru::hooks::VerifyTargetSpec kCamSpaceEmitterVerify[] = {
+        {kAddrBuildDrawPassesFgDistort, kAddrBuildDrawPassesBegin, kAddrBuildDrawPassesEnd, nullptr, 0, "WorldRenderer::prepareDispatchLists (foreground distortion list)"},
+    };
+    const bool okCamSpaceEmitterFg =
+        ru::hooks::VerifyTargetTable(kCamSpaceEmitterVerify, std::size(kCamSpaceEmitterVerify)) &&
+        runTx([](ru::hooks::HookTransaction& tx) {
+            return tx.AddInlineVerified(
+                       g_emitterQuadComputeFlagsHook,
+                       kAddrEmitterQuadComputeFlags,
+                       kAddrEmitterQuadComputeFlagsEnd,
+                       kSigEmitterQuadComputeFlags,
+                       sizeof(kSigEmitterQuadComputeFlags),
+                       reinterpret_cast<void*>(&Hooked_EmitterQuadComputeRenderFlags),
+                       "EmitterQuadRenderer::computeRenderFlags (camera-space tag)",
+                       true) &&
+                   tx.AddInlineVerified(
+                       g_emitterQuadDrawBatchHook,
+                       kAddrEmitterQuadDrawBatch,
+                       kAddrEmitterQuadDrawBatchEnd,
+                       kSigEmitterQuadDrawBatch,
+                       sizeof(kSigEmitterQuadDrawBatch),
+                       reinterpret_cast<void*>(&Hooked_EmitterQuadDrawBatch),
+                       "EmitterQuadWPR::drawBatch (camera-space foreground route)",
+                       true) &&
+                   tx.AddMidVerified(
+                       g_buildDrawPassesFgDistortHook,
+                       kAddrBuildDrawPassesFgDistort,
+                       kBytesBuildDrawPassesFgDistort,
+                       sizeof(kBytesBuildDrawPassesFgDistort),
+                       &OnBuildDrawPassesFgDistortionMid,
+                       "WorldRenderer::prepareDispatchLists (foreground distortion route)");
+        });
+    log::Debug(
+        "WorldRenderPatches: camera-space emitter foreground routing=%d (ComputeFlags=0x%llX, DrawBatch=0x%llX, FgDistort=0x%llX).",
+        okCamSpaceEmitterFg ? 1 : 0,
+        static_cast<unsigned long long>(kAddrEmitterQuadComputeFlags),
+        static_cast<unsigned long long>(kAddrEmitterQuadDrawBatch),
+        static_cast<unsigned long long>(kAddrBuildDrawPassesFgDistort));
 }
 
 } // namespace ru::display
