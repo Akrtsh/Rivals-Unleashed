@@ -242,9 +242,12 @@ constexpr uintptr_t kAddrGameplayShakeLoopSite         = 0x140107570ULL;
 
 // - ExternalDrivingControllerEntity unclamped hitch lerps (dt*7.2 @ 0x14010DED1,
 //   dt*6.0 @ 0x1401133D5) invert on hitches > 139 ms / 167 ms.
+// - ExternalDrivingControllerEntity::internalUpdate (0x14010E60A) converts 16:9 horizontal FOV to
+//   vertical FOV via atan(tan(hFov/2) * (height / width)), causing Vert- cropping above 16:9.
 constexpr uintptr_t kAddrExtDriveCamUpdStart           = 0x14010DDA0ULL;
 constexpr uintptr_t kAddrExtDriveCamUpdEnd             = 0x14010E797ULL;
 constexpr uintptr_t kAddrExtDriveLerp72Site            = 0x14010DED1ULL;
+constexpr uintptr_t kAddrExtDriveHorPlusFovSite        = 0x14010E60AULL;
 constexpr uintptr_t kAddrExtDriveSubStart              = 0x140113330ULL;
 constexpr uintptr_t kAddrExtDriveSubEnd                = 0x1401134B6ULL;
 constexpr uintptr_t kAddrExtDriveLerp60Site            = 0x1401133D5ULL;
@@ -294,6 +297,7 @@ ru::NoDestruct<SafetyHookMid> g_extDriveBounceTargetHook{};
 ru::NoDestruct<SafetyHookMid> g_gameplayShakeEpsHook{};
 ru::NoDestruct<SafetyHookMid> g_gameplayShakeLoopHook{};
 ru::NoDestruct<SafetyHookMid> g_extDriveLerp72Hook{};
+ru::NoDestruct<SafetyHookMid> g_extDriveHorPlusFovHook{};
 ru::NoDestruct<SafetyHookMid> g_extDriveLerp60Hook{};
 ru::NoDestruct<SafetyHookMid> g_cinebotDamperDivGuardHook{};
 ru::NoDestruct<SafetyHookMid> g_camFovDivGuardHook{};
@@ -1462,6 +1466,17 @@ void OnGameplayShakeLoopSubDtMid(SafetyHookContext& ctx) {
     }
 }
 
+void OnExtDriveHorPlusFovMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // Preserve 16:9 vertical FOV for aspect ratios wider than 16:9 (Hor+) by clamping
+    // invAspect = height / width to >= 9/16 before atan(tan(hFov/2) * invAspect).
+    constexpr float kMinInvAspect16x9 = 9.0f / 16.0f;
+    const float invAspect = ctx.xmm8.f32[0];
+    if (std::isfinite(invAspect) && invAspect < kMinInvAspect16x9) {
+        ctx.xmm8.f32[0] = kMinInvAspect16x9;
+    }
+}
+
 void OnCinebotDamperDivGuardMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     // Guard CinebotDamperEntity `divss xmm11, xmm8` against zero dt when paused.
@@ -1577,6 +1592,10 @@ void InstallCameraShakeFixes() {
         0x0F, 0x28, 0xD9,                               // movaps xmm3, xmm1
         0x41, 0x0F, 0x28, 0xD5,                         // movaps xmm2, xmm13
     };
+    static constexpr uint8_t kSigExtDriveHorPlusFov[10] = {
+        0xF3, 0x41, 0x0F, 0x59, 0xC0,                   // mulss xmm0, xmm8
+        0xE8, 0x3A, 0xD5, 0xBF, 0x00,                   // call crt::atanf
+    };
     static constexpr uint8_t kSigExtDriveLerp60[12] = {
         0xF3, 0x0F, 0x5C, 0xF7,                         // subss xmm6, xmm7
         0xF3, 0x0F, 0x59, 0x3D, 0xB7, 0xA8, 0x2B, 0x01, // mulss xmm7, [0x1413CDC98]
@@ -1616,6 +1635,7 @@ void InstallCameraShakeFixes() {
         {&g_gameplayShakeEpsHook, kAddrGameplayShakeEpsSite, kAddrGameplayShakeEpsStart, kAddrGameplayShakeEpsEnd, kSigGameplayShakeEps, sizeof(kSigGameplayShakeEps), &OnGameplayShakeEpsMid, "CameraGameplayShake eps", true},
         {&g_gameplayShakeLoopHook, kAddrGameplayShakeLoopSite, kAddrGameplayShakeLoopStart, kAddrGameplayShakeLoopEnd, kSigGameplayShakeLoop, sizeof(kSigGameplayShakeLoop), &OnGameplayShakeLoopSubDtMid, "CameraGameplayShake subDt", true},
         {&g_extDriveLerp72Hook, kAddrExtDriveLerp72Site, kAddrExtDriveCamUpdStart, kAddrExtDriveCamUpdEnd, kSigExtDriveLerp72, sizeof(kSigExtDriveLerp72), &OnClampXmmUnitMid<&SafetyHookContext::xmm4, false>, "ExternalDriving lerp7.2 clamp", true},
+        {&g_extDriveHorPlusFovHook, kAddrExtDriveHorPlusFovSite, kAddrExtDriveCamUpdStart, kAddrExtDriveCamUpdEnd, kSigExtDriveHorPlusFov, sizeof(kSigExtDriveHorPlusFov), &OnExtDriveHorPlusFovMid, "ExternalDriving Hor+ FOV clamp", true},
         {&g_extDriveLerp60Hook, kAddrExtDriveLerp60Site, kAddrExtDriveSubStart, kAddrExtDriveSubEnd, kSigExtDriveLerp60, sizeof(kSigExtDriveLerp60), &OnClampXmmUnitMid<&SafetyHookContext::xmm7, false>, "ExternalDriving lerp6.0 clamp", true},
         {&g_cinebotDamperDivGuardHook, kAddrCinebotDamperDivSite, kAddrCinebotDamperStart, kAddrCinebotDamperEnd, kSigCinebotDamperDiv, sizeof(kSigCinebotDamperDiv), &OnCinebotDamperDivGuardMid, "CinebotDamper zero-dt guard", true},
         {&g_camFovDivGuardHook, kAddrCamFovDivSite, kAddrCamFovDivStart, kAddrCamFovDivEnd, kSigCamFovDiv, sizeof(kSigCamFovDiv), &OnCamFovDivGuardMid, "CameraFovController zero-duration guard", true},
