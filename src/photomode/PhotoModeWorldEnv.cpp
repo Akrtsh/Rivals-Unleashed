@@ -905,13 +905,19 @@ void DetectTodTimeJumpSeh(uint8_t* todEnt, TodJumpCheck& out) noexcept {
             (wantPrev == curNext) &&
             (wantNext == ((curNext + 1u) % static_cast<uint32_t>(entryCount)));
 
+        // Compare the unclamped global clock against Frostbite's live lastTime so
+        // WrapTodHours()'s 23.999h upper clamp does not look like a backward step
+        // during the final 0.001h before midnight rollover.
+        const float liveCompareHours =
+            (rawGlobalTime >= 0.0f && rawGlobalTime <= 24.0f) ? rawGlobalTime : targetHours;
+
         const char* reason = nullptr;
         if (!isSameInterval && !isSingleForwardStep) {
             reason = "multi-keyframe jump";
         } else if (isSingleForwardStep && (pendingLoad != 0u || pendingUnload != 0u)) {
             reason = "overlapping pending transition";
         } else if (isSameInterval && curPrev <= curNext &&
-                   std::isfinite(lastTime) && targetHours < (lastTime - 1e-4f)) {
+                   std::isfinite(lastTime) && liveCompareHours < (lastTime - 1e-4f)) {
             reason = "backward clock step";
         }
 
