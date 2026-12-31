@@ -2003,8 +2003,8 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
 
     // Ordered PC-first layout (AMD Anti-Lag 2 / NVIDIA Reflex row is inserted only when detected on this system)
     fb::DataContainer* const desiredRows[] = {
-        rowScreenRes,                                        // 1. Screen Resolution
-        rowFullScreen,                                       // 2. Window Mode
+        rowFullScreen,                                       // 1. Window Mode
+        rowScreenRes,                                        // 2. Screen Resolution (hidden in Borderless)
         static_cast<fb::DataContainer*>(dispSelRefs[0]),     // 3. VSync
         static_cast<fb::DataContainer*>(dispSelRefs[1]),     // 4. Limit FPS
         static_cast<fb::DataContainer*>(dispSelRefs[2]),     // 5a. AMD Anti-Lag 2 (optional, detected-only)
@@ -2037,6 +2037,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     displayRowHidden.reserve(std::size(desiredRows));
     displayRowVisibleIdx.reserve(std::size(desiredRows));
     const Config initCfg = Config::Get();
+    const bool showScreenRes = (initCfg.windowMode != WindowMode::Borderless);
     const bool showUpscalerPreset = IsFidelityFxTemporalUpscaler(initCfg.antiAliasing);
     const bool showResScale = !showUpscalerPreset;
     const bool showSharpness =
@@ -2047,6 +2048,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
             continue;
         }
         const bool isHiddenRow =
+            (!showScreenRes && row == rowScreenRes) ||
             (!showUpscalerPreset && row == static_cast<fb::DataContainer*>(upscalerPresetRef)) ||
             (!showResScale && row == static_cast<fb::DataContainer*>(resScaleRef)) ||
             (!showSharpness && row == static_cast<fb::DataContainer*>(sharpnessRef));
@@ -2072,6 +2074,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         cascadeAlphaTracks);
 
     g_displaySubMenuData.store(reinterpret_cast<const void*>(subMenuObj), std::memory_order_release);
+    g_screenResRowRef.store(rowScreenRes, std::memory_order_release);
     g_upscalerPresetRowRef.store(upscalerPresetRef, std::memory_order_release);
     g_resScaleRowRef.store(resScaleRef, std::memory_order_release);
     g_sharpnessRowRef.store(sharpnessRef, std::memory_order_release);

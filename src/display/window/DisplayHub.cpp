@@ -378,9 +378,24 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
     const WindowMode mode = cfg.windowMode;
     if (mode == WindowMode::Fullscreen) {
         ScopedLowLatencySwapChainTransition lowLatencyGuard(pSwapChain);
-        return (*g_resizeTargetHook)
-                   ? g_resizeTargetHook->stdcall<HRESULT>(pSwapChain, pNewTargetParameters)
-                   : S_OK;
+        const HRESULT hr = (*g_resizeTargetHook)
+                               ? g_resizeTargetHook->stdcall<HRESULT>(pSwapChain, pNewTargetParameters)
+                               : S_OK;
+        if (pNewTargetParameters &&
+            pNewTargetParameters->Width >= 320u && pNewTargetParameters->Height >= 200u) {
+            if (SUCCEEDED(hr)) {
+                g_cachedBufferWidth.store(static_cast<int>(pNewTargetParameters->Width), std::memory_order_relaxed);
+                g_cachedBufferHeight.store(static_cast<int>(pNewTargetParameters->Height), std::memory_order_relaxed);
+                ru::frostbite::SetDesiredFullscreenResolution(
+                    pNewTargetParameters->Width, pNewTargetParameters->Height);
+            }
+            ru::log::Debug(
+                "DisplayHub: Fullscreen ResizeTarget(%ux%u) returned hr=0x%08lX.",
+                pNewTargetParameters->Width,
+                pNewTargetParameters->Height,
+                static_cast<unsigned long>(hr));
+        }
+        return hr;
     }
 
     if (mode == WindowMode::Borderless) {
@@ -1007,6 +1022,12 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
     uint32_t syncW = resW;
     uint32_t syncH = resH;
     (void)window_ctrl::SyncDxDisplaySettingsResolutionSeh(syncW, syncH, true);
+
+    if (cfg.windowMode == WindowMode::Fullscreen) {
+        ru::frostbite::SetDesiredFullscreenResolution(resW, resH);
+    } else {
+        ru::frostbite::SetDesiredFullscreenResolution(0u, 0u);
+    }
 
     if (!hwnd) {
         ru::frostbite::RequestImmediateSettingsSync();

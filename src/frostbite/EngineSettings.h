@@ -37,6 +37,11 @@ void RequestImmediateSettingsSync();
 void SetTemporaryResolutionScaleOverride(float scale) noexcept;
 float GetTemporaryResolutionScaleOverride() noexcept;
 
+// Tracks the user's desired Exclusive Fullscreen resolution so Frostbite's deferred Graphics.lua
+// console flush cannot overwrite DxDisplaySettings.FullscreenWidth/Height back to 0 or stale values.
+// Passing 0, 0 clears the override (e.g. when leaving Exclusive Fullscreen).
+void SetDesiredFullscreenResolution(uint32_t width, uint32_t height) noexcept;
+
 // Resolves the target MeshStreamingSettings.PoolSize in KiB from GstRender MeshQuality
 // (Low=200 MiB, Medium=250 MiB, High=300 MiB, Ultra=350 MiB).
 uint32_t ResolveDesiredMeshStreamingPoolSizeKiB(int32_t* outMeshQualityTier = nullptr) noexcept;

@@ -227,6 +227,8 @@ std::atomic<bool> g_settingsSyncInstalled{false};
 std::atomic<int64_t> g_nextRefreshQpc{0};
 std::atomic<uintptr_t> g_targetWindowHwnd{0};
 std::atomic<float> g_tempResolutionScaleOverride{0.0f};
+std::atomic<uint32_t> g_desiredFullscreenWidth{0};
+std::atomic<uint32_t> g_desiredFullscreenHeight{0};
 std::atomic<bool> g_pendingResampleRestore{false};
 bool g_savedResampleValid   = false;
 uint8_t g_savedResampleEnable = 0u;
@@ -1241,6 +1243,16 @@ void ApplySettingsToContainer(
             if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offDxFullscreen, 1u)) {
                 log::Debug("EngineSettings: set DxDisplaySettings.Fullscreen=1");
             }
+            const uint32_t wantW = g_desiredFullscreenWidth.load(std::memory_order_acquire);
+            const uint32_t wantH = g_desiredFullscreenHeight.load(std::memory_order_acquire);
+            if (wantW >= 320u && wantH >= 200u && wantW <= 16384u && wantH <= 16384u) {
+                bool resUpdated = false;
+                resUpdated |= SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offDxFullscreenWidth, wantW);
+                resUpdated |= SetFieldIfChanged<uint32_t>(bytes, g_settingsMeta.offDxFullscreenHeight, wantH);
+                if (resUpdated) {
+                    log::Debug("EngineSettings: set DxDisplaySettings.FullscreenResolution=%ux%u", wantW, wantH);
+                }
+            }
         }
         const uint8_t want = cfg.vsync ? 1u : 0u;
         if (SetFieldIfChanged<uint8_t>(bytes, g_settingsMeta.offDxVsyncEnable, want)) {
@@ -1997,6 +2009,16 @@ void ForceRefreshEngineSettings(void* hwnd) {
         return;
     }
     SyncFrostbiteSettings(true, true);
+}
+
+void SetDesiredFullscreenResolution(uint32_t width, uint32_t height) noexcept {
+    if (width >= 320u && height >= 200u && width <= 16384u && height <= 16384u) {
+        g_desiredFullscreenWidth.store(width, std::memory_order_release);
+        g_desiredFullscreenHeight.store(height, std::memory_order_release);
+    } else {
+        g_desiredFullscreenWidth.store(0u, std::memory_order_release);
+        g_desiredFullscreenHeight.store(0u, std::memory_order_release);
+    }
 }
 
 double GetPrimaryDisplayRefreshHz() {

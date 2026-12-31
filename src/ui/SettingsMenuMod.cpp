@@ -51,6 +51,7 @@ std::atomic<const void*> g_xbox360L3TextData{nullptr};
 std::array<std::atomic<void*>, kXbox360L3DotCount> g_xbox360L3DotDataPtrs{};
 
 std::atomic<const void*> g_displaySubMenuData{nullptr};
+std::atomic<void*> g_screenResRowRef{nullptr};
 std::atomic<void*> g_upscalerPresetRowRef{nullptr};
 std::atomic<void*> g_resScaleRowRef{nullptr};
 std::atomic<void*> g_sharpnessRowRef{nullptr};
@@ -452,6 +453,7 @@ void* g_activeDisplaySubMenu = nullptr;
 uintptr_t g_displayMenuItemsBeginSnapshot = 0;
 std::array<void*, kMaxDisplayMenuRows> g_displayAllMenuItems{};
 size_t g_displayAllMenuItemCount = 0;
+void* g_displayScreenResMenuItem = nullptr;
 void* g_displayUpscalerMenuItem = nullptr;
 void* g_displayResScaleMenuItem = nullptr;
 void* g_displaySharpnessMenuItem = nullptr;
@@ -484,6 +486,10 @@ UpscalerPreset UiIndexToUpscalerPreset(int uiIdx) noexcept {
 
 int ClampResolutionScaleStep(int rawScale, AntiAliasingMode mode) noexcept {
     return std::clamp(rawScale, GetMinManualResolutionScale(mode), 150);
+}
+
+bool IsScreenResolutionLocked(const StagedDisplayState& s) noexcept {
+    return s.windowMode == WindowMode::Borderless;
 }
 
 bool IsUpscalerPresetLocked(const StagedDisplayState& s) noexcept {
@@ -1357,7 +1363,10 @@ void RefreshAllDisplayCustomWidgets() noexcept {
     SyncDisplayConditionalRowsVisibilitySeh();
 }
 
-bool TryReadSelectedResolutionDimensionsSeh(uint32_t& outW, uint32_t& outH) noexcept {
+bool TryReadSelectedResolutionDimensionsSeh(
+    uint32_t& outW,
+    uint32_t& outH,
+    bool preferStoredIndex = false) noexcept {
     outW = 0u;
     outH = 0u;
     void* resEnt = g_activeResolutionEntity.load(std::memory_order_acquire);
@@ -1365,8 +1374,16 @@ bool TryReadSelectedResolutionDimensionsSeh(uint32_t& outW, uint32_t& outH) noex
     uintptr_t resVft = 0;
     int32_t curIdx = -1;
     if (!IsPlausibleUserPtr(resAddr) ||
-        !SafeReadPtr(resAddr, resVft) || resVft != kVtableProfileOptionEntityRes ||
-        !SafeReadI32(resAddr + 0x44, curIdx) || curIdx < 0) {
+        !SafeReadPtr(resAddr, resVft) || resVft != kVtableProfileOptionEntityRes) {
+        return false;
+    }
+    if (preferStoredIndex) {
+        int32_t storedIdx = -1;
+        if (SafeReadI32(resAddr + 0x48, storedIdx) && storedIdx >= 0) {
+            curIdx = storedIdx;
+        }
+    }
+    if (curIdx < 0 && (!SafeReadI32(resAddr + 0x44, curIdx) || curIdx < 0)) {
         return false;
     }
     __try {
@@ -1394,7 +1411,10 @@ bool TryReadSelectedResolutionDimensionsSeh(uint32_t& outW, uint32_t& outH) noex
     }
 }
 
-void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApply) noexcept {
+void CommitDisplayStateLive(
+    const StagedDisplayState& state,
+    bool forceWindowApply,
+    bool preferStoredResolution = false) noexcept {
     const Config prevCfg = Config::Get();
     const bool targetVsync = state.vsyncOn;
     const bool windowOrVsyncChanged =
@@ -1419,12 +1439,18 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     SetRenderProfileBoolSeh("FullscreenEnabled", state.windowMode == WindowMode::Fullscreen);
     SetRenderProfileBoolSeh("VSyncEnabled", state.vsyncOn);
 
+    uint32_t targetW = 0u;
+    uint32_t targetH = 0u;
+    if (state.windowMode != WindowMode::Borderless &&
+        TryReadSelectedResolutionDimensionsSeh(targetW, targetH, preferStoredResolution)) {
+        // Keep GstRender.ResolutionWidth/Height synced directly before Graphics.lua flushes:
+        // ClientUIProfileOptionEntityResolution::event(Apply) returns early when m_currentIndex == m_defaultIndex,
+        // which otherwise leaves ResolutionWidth/Height at 0 or stale values and snaps Fullscreen back to desktop.
+        SetProfileEnumIndexSeh(1, "ResolutionWidth", static_cast<int32_t>(targetW));
+        SetProfileEnumIndexSeh(1, "ResolutionHeight", static_cast<int32_t>(targetH));
+    }
+
     if (forceWindowApply || windowOrVsyncChanged) {
-        uint32_t targetW = 0u;
-        uint32_t targetH = 0u;
-        if (state.windowMode == WindowMode::Fullscreen) {
-            (void)TryReadSelectedResolutionDimensionsSeh(targetW, targetH);
-        }
         ru::events::InvokeApplyWindowAndVSync(targetW, targetH);
     } else {
         frostbite::RequestImmediateSettingsSync();
@@ -1530,7 +1556,27 @@ constexpr CustomSelectorDesc kCustomSelectors[kSelectorKindCount] = {
     // 1: SkipIntro
     {CustomSelectorKind::SkipIntro, &GetConfigBoolSelector<&Config::skipIntro>, &StepConfigBoolSelector<&Config::skipIntro>, &FormatOnOffSelector},
     // 2: WindowMode
-    {CustomSelectorKind::WindowMode, &GetStagedEnumSelector<WindowMode, &StagedDisplayState::windowMode, 2, false>, &StepStagedEnumSelector<WindowMode, &StagedDisplayState::windowMode, 2, false>, &FormatSidTableSelector<kWindowModeSids, 3>},
+    {
+        CustomSelectorKind::WindowMode,
+        &GetStagedEnumSelector<WindowMode, &StagedDisplayState::windowMode, 2, false>,
+        [](int delta) noexcept {
+            bool changed = false;
+            {
+                ru::SrwExclusiveLock lock(g_uiLock);
+                const auto nextMode = static_cast<WindowMode>(
+                    std::clamp(static_cast<int>(g_stagedDisplay.windowMode) + delta, 0, 2));
+                if (nextMode != g_stagedDisplay.windowMode) {
+                    g_stagedDisplay.windowMode = nextMode;
+                    changed = true;
+                }
+            }
+            if (changed) {
+                RefreshTrackedScreenResArrowsSeh();
+                SyncDisplayConditionalRowsVisibilitySeh();
+            }
+        },
+        &FormatSidTableSelector<kWindowModeSids, 3>,
+    },
     // 3: VSync
     {CustomSelectorKind::VSync, &GetStagedBoolSelector<&StagedDisplayState::vsyncOn>, &StepStagedBoolSelector<&StagedDisplayState::vsyncOn>, &FormatOnOffSelector},
     // 4: LimitFps
@@ -2073,11 +2119,14 @@ void __fastcall Hooked_SelectorWidgetOnInit(void* widget) {
         return;
     }
     if (IsScreenResSelectorIfaceSeh(reinterpret_cast<const void*>(ifaceAddr))) {
+        bool screenResVisible = true;
         {
             ru::SrwExclusiveLock lock(g_uiLock);
+            screenResVisible = !IsScreenResolutionLocked(g_stagedDisplay);
             RegisterEntitySlotLocked(g_activeScreenResWidgets, widget, kVtableSelectorWidget);
         }
 
+        ApplyMenuItemVisibilitySeh(widget, screenResVisible);
         InvokeSelectorArrowsRefreshSeh(widget);
         return;
     }
@@ -2177,9 +2226,11 @@ void __fastcall Hooked_SubMenuStaticOnEnter(void* self, void* arg2, uint32_t* se
         return;
     }
 
+    void* screenResRowRef = g_screenResRowRef.load(std::memory_order_acquire);
     void* upscalerRowRef  = g_upscalerPresetRowRef.load(std::memory_order_acquire);
     void* resScaleRowRef  = g_resScaleRowRef.load(std::memory_order_acquire);
     void* sharpnessRowRef = g_sharpnessRowRef.load(std::memory_order_acquire);
+    const void* screenResIfaceData = g_screenResIfaceData.load(std::memory_order_acquire);
     void* resScaleIfaceData = g_resScaleIfaceData.load(std::memory_order_acquire);
     void* sharpnessIfaceData = g_sharpnessIfaceData.load(std::memory_order_acquire);
     const void* upscalerIfaceData = nullptr;
@@ -2210,6 +2261,7 @@ void __fastcall Hooked_SubMenuStaticOnEnter(void* self, void* arg2, uint32_t* se
     };
 
     std::array<void*, kMaxDisplayMenuRows> captured{};
+    void* foundScreenRes = nullptr;
     void* foundUpscaler = nullptr;
     void* foundResScale = nullptr;
     void* foundSharpness = nullptr;
@@ -2220,6 +2272,9 @@ void __fastcall Hooked_SubMenuStaticOnEnter(void* self, void* arg2, uint32_t* se
         }
         captured[i] = reinterpret_cast<void*>(itemAddr);
 
+        if (!foundScreenRes && matchDisplayRowItem(itemAddr, screenResRowRef, 0x1C8ULL, screenResIfaceData)) {
+            foundScreenRes = reinterpret_cast<void*>(itemAddr);
+        }
         if (!foundUpscaler && matchDisplayRowItem(itemAddr, upscalerRowRef, 0x1C8ULL, upscalerIfaceData)) {
             foundUpscaler = reinterpret_cast<void*>(itemAddr);
         }
@@ -2231,12 +2286,13 @@ void __fastcall Hooked_SubMenuStaticOnEnter(void* self, void* arg2, uint32_t* se
         }
     }
 
-    if (foundUpscaler || foundResScale || foundSharpness) {
+    if (foundScreenRes || foundUpscaler || foundResScale || foundSharpness) {
         ru::SrwExclusiveLock lock(g_uiLock);
         g_activeDisplaySubMenu = self;
         g_displayMenuItemsBeginSnapshot = itemsBegin;
         g_displayAllMenuItems = captured;
         g_displayAllMenuItemCount = itemCount;
+        g_displayScreenResMenuItem = foundScreenRes;
         g_displayUpscalerMenuItem = foundUpscaler;
         g_displayResScaleMenuItem = foundResScale;
         g_displaySharpnessMenuItem = foundSharpness;
@@ -2369,7 +2425,10 @@ void HandleDisplayAnchorEvent(fb::s32 evId) noexcept {
             restored = g_stagedDisplay;
         }
 
-        CommitDisplayStateLive(restored, false);
+        CommitDisplayStateLive(
+            restored,
+            restored.windowMode != WindowMode::Borderless,
+            /*preferStoredResolution=*/true);
         RefreshAllDisplayCustomWidgets();
         ru::state::NotifyPausedSceneDirty();
     } else if (evId == kEvent_RestoreDefault) {
@@ -2619,6 +2678,7 @@ void SyncReflectionQualityProfileFromConfig() noexcept {
 }
 
 void SyncDisplayConditionalRowsVisibilitySeh() noexcept {
+    bool wantScreenRes = true;
     bool wantUpscaler = false;
     bool wantResScale = true;
     bool wantSharpness = false;
@@ -2626,6 +2686,7 @@ void SyncDisplayConditionalRowsVisibilitySeh() noexcept {
     std::array<void*, kMaxDisplayMenuRows> cascadeFlashTracks{};
     std::array<void*, kMaxDisplayMenuRows> cascadeAlphaTracks{};
     size_t orderedRowCount = 0;
+    void* screenResRowRef = g_screenResRowRef.load(std::memory_order_acquire);
     void* upscalerRowRef  = g_upscalerPresetRowRef.load(std::memory_order_acquire);
     void* resScaleRowRef  = g_resScaleRowRef.load(std::memory_order_acquire);
     void* sharpnessRowRef = g_sharpnessRowRef.load(std::memory_order_acquire);
@@ -2634,11 +2695,13 @@ void SyncDisplayConditionalRowsVisibilitySeh() noexcept {
     uintptr_t beginSnap = 0;
     std::array<void*, kMaxDisplayMenuRows> allItems{};
     size_t allCount = 0;
+    void* screenResItem = nullptr;
     void* upscalerItem = nullptr;
     void* resScaleItem = nullptr;
     void* sharpnessItem = nullptr;
 
     AcquireSRWLockShared(&g_uiLock);
+    wantScreenRes = !IsScreenResolutionLocked(g_stagedDisplay);
     wantUpscaler = !IsUpscalerPresetLocked(g_stagedDisplay);
     wantResScale = !IsResolutionScaleLocked(g_stagedDisplay);
     wantSharpness = !IsSharpnessLocked(g_stagedDisplay);
@@ -2650,6 +2713,7 @@ void SyncDisplayConditionalRowsVisibilitySeh() noexcept {
     beginSnap = g_displayMenuItemsBeginSnapshot;
     allItems = g_displayAllMenuItems;
     allCount = g_displayAllMenuItemCount;
+    screenResItem = g_displayScreenResMenuItem;
     upscalerItem = g_displayUpscalerMenuItem;
     resScaleItem = g_displayResScaleMenuItem;
     sharpnessItem = g_displaySharpnessMenuItem;
@@ -2663,6 +2727,7 @@ void SyncDisplayConditionalRowsVisibilitySeh() noexcept {
             continue;
         }
         const bool isHiddenRow =
+            (!wantScreenRes && rowRef == screenResRowRef) ||
             (!wantUpscaler && rowRef == upscalerRowRef) ||
             (!wantResScale && rowRef == resScaleRowRef) ||
             (!wantSharpness && rowRef == sharpnessRowRef);
@@ -2673,6 +2738,9 @@ void SyncDisplayConditionalRowsVisibilitySeh() noexcept {
             cascadeFlashTracks[i], cascadeAlphaTracks[i], isHiddenRow, rowVisIdx);
     }
 
+    if (screenResItem) {
+        ApplyMenuItemVisibilitySeh(screenResItem, wantScreenRes);
+    }
     if (upscalerItem) {
         ApplyMenuItemVisibilitySeh(upscalerItem, wantUpscaler);
     }
@@ -2684,7 +2752,7 @@ void SyncDisplayConditionalRowsVisibilitySeh() noexcept {
     }
 
     if (!subMenu || !expectedSubMenuData ||
-        (!upscalerItem && !resScaleItem && !sharpnessItem) ||
+        (!screenResItem && !upscalerItem && !resScaleItem && !sharpnessItem) ||
         allCount == 0 || allCount > kMaxDisplayMenuRows) {
         return;
     }
@@ -2727,7 +2795,8 @@ void SyncDisplayConditionalRowsVisibilitySeh() noexcept {
     void* curSelectedItem = reinterpret_cast<void*>(curSelectedItemAddr);
 
     auto isItemHidden = [&](void* item) noexcept -> bool {
-        return (!wantUpscaler && item == upscalerItem) ||
+        return (!wantScreenRes && item == screenResItem) ||
+               (!wantUpscaler && item == upscalerItem) ||
                (!wantResScale && item == resScaleItem) ||
                (!wantSharpness && item == sharpnessItem);
     };

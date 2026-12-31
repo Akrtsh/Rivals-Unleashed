@@ -159,6 +159,7 @@ extern std::atomic<const void*> g_xbox360L3TextData;
 extern std::array<std::atomic<void*>, kXbox360L3DotCount> g_xbox360L3DotDataPtrs;
 
 extern std::atomic<const void*> g_displaySubMenuData;
+extern std::atomic<void*> g_screenResRowRef;
 extern std::atomic<void*> g_upscalerPresetRowRef;
 extern std::atomic<void*> g_resScaleRowRef;
 extern std::atomic<void*> g_sharpnessRowRef;
