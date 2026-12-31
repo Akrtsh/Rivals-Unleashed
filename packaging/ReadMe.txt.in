@@ -22,11 +22,4 @@ Installation
    directly in the in-game Settings menus) and launch the game normally
    (Steam, EA App, or Frosty).
 
-Diagnostics
------------
-Runtime logs are written to RivalsUnleashed.log next to RivalsUnleashed.asi
-according to LogLevel (Off, Error, Warn, Info, or Debug under [Diagnostics];
-default Info). Stall and crash stack traces are written on an unexpected stall
-or crash whenever HangWatchdog is enabled.
-
 See the Licenses/ folder for the MIT License and third-party notices.
