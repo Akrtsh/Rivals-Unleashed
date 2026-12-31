@@ -37,16 +37,18 @@ packaging/               ReadMe.txt.in template and license texts copied into st
 external/                Vendored third-party libraries (safetyhook + Zydis, tracy)
 assets/                  README logo and screenshots
 src/
-  loader/                AsiLoader.cpp (minimal dinput8.dll), DllMain.cpp, ProfilerBridge.cpp, ProxyDInput8.def, Version.rc, single-instance guard, phased kSubsystems bootstrap
-  core/                  Config, HookTransaction, Memory, SehMemory, NoDestruct, SideTable, Logger, Callbacks, RuntimeState, ProfilerBridge.h, HangDebugger, Version.h.in
-  frostbite/             DRM unpack bootstrap, Types.h, Singletons.h, EngineSettings, EnginePatches, BlueprintPatcher, EbxBuilder, engine/physics/streaming fixes
+  loader/                AsiLoader.cpp (minimal dinput8.dll), DllMain.cpp, ProfilerBridge.cpp, ProxyDInput8.def, Version.rc, single-instance guard, phased kInitSteps bootstrap
+  core/                  Config, HookTransaction, Memory, SehMemory, NoDestruct, SideTable, LruCache, Logger, Callbacks, RuntimeState, ProfilerBridge.h, HangDebugger, Version.h.in
+  frostbite/             DRM unpack bootstrap, EngineAddresses.h, RendererLayout.h, Types.h, Singletons.h, MainStateObserver, EngineSettings, EnginePatches, BlueprintPatcher, EbxBuilder, engine/physics/streaming fixes
   interpolation/         30 Hz -> render FPS interpolation (vehicles, wheels/FX, cameras, drivers/aero, helicopters, weapons, UI/world)
-  display/               RHI/DX12 bridge (D3d11Helpers, Dx11RhiOpt, FsrDx12Bridge, UpscalerTypes), window/latency (DisplayHub, AntiLag2, NvidiaReflex, HudScalingFix), and WorldRenderer pass pipeline (RenderPipeline, AA, jitter/MV, AO, shadows, reflections, DoF, auto-exposure, tonemapping)
+  display/               rhi/ (D3D11 helpers, RHI opts, FSR DX12 bridge), window/ (DisplayHub, WindowModeController, Anti-Lag 2, Reflex), temporal/ (RenderPipeline, JitterController, MotionVectors, SMAA T2x, TemporalAa, Upscaler), passes/ (GTAO, AutoExposure, DoF, MotionBlur, Tonemapper), lighting/ (shadows, envmaps, planar, tiled lights), world/ (WorldRenderPatches, AR/HUD/occlusion/sampler fixes)
+  shaders/               Build-time FXC-compiled HLSL shaders and shared shader headers
   audio/                 Engine/spatial audio timing, EAAudioCore fixes, LFE routing, headphone binaural DSP
-  gameplay/              Single-player pause, intro skip, video playback, loading/streaming pacing, save hardening, EMP/event fixes, online/Blaze, Discord RPC
-  input/                 Raw input, Alt-Tab input recovery, stick deadzone, Xbox Impulse Triggers
+  gameplay/              Single-player pause, intro skip, video playback, loading/streaming pacing, save hardening, EMP/event fixes, ToD randomizer, online/Blaze, Discord RPC
+  input/                 Raw input, Alt-Tab input recovery, windowed mouse capture control, stick deadzone, Xbox Impulse Triggers
   photomode/             Camera rig, effects drawer, LUT loader, world staging, native UI, lossless PNG capture
   ui/                    Native Frostbite Settings menu integration and Scaleform fixes
+tools/
   profiler/              Opt-in standalone RivalsProfiler.asi plugin (Tracy profiler, HUD overlay, buffer viewer, and GPU/engine probes; excluded from default builds)
 ```
 
@@ -55,7 +57,7 @@ src/
 - Each directory under `src/` maps to its corresponding namespace: `ru::loader`, `ru::frostbite`, `ru::interp` (`src/interpolation/`), `ru::display`, `ru::audio`, `ru::gameplay`, `ru::input`, `ru::photomode`, `ru::ui`, `ru::profiler`, and `ru` / `ru::<service>` (`ru::hooks`, `ru::mem`, `ru::seh`, `ru::log`, `ru::events`, `ru::state`, `ru::diag`) under `src/core/`.
 - Shared Frostbite definitions live in `src/frostbite/Types.h` (`namespace fb`) and `src/frostbite/Singletons.h` (`namespace ru::frostbite`).
 - Prefer `ru::state` (`src/core/RuntimeState.h`) for cross-layer atomic snapshots and `ru::events` (`src/core/Callbacks.h`) for lifecycle and config hooks (Present, periodic ticks, WndProc observers, `OnConfigChanged`, render-settings sync, Stage 21 pre-transparent callbacks, clean exit) rather than adding cyclic includes between feature directories.
-- CMake enforces layer boundaries both via separate static libraries (`ru_core_base`, `ru_core`, `ru_d3d11_util`, `ru_rhi`, `ru_frostbite`, `ru_gameplay`, `ru_input`, `ru_audio`, `ru_interpolation`, `ru_window`, `ru_render`, `ru_ui`, `ru_photomode`) and via the `ru_check_layers` build target (`cmake/CheckLayerBoundaries.cmake`), which checks every `#include` under `src/` against the target DAG on each build. Keep `ru_core_base`/`ru_core` free of upward includes and keep `ru_frostbite` free of feature-layer includes.
+- CMake enforces layer boundaries both via separate static libraries (`ru_core_base`, `ru_core`, `ru_d3d11_util`, `ru_rhi`, `ru_frostbite`, `ru_gameplay`, `ru_input`, `ru_audio`, `ru_interpolation`, `ru_window`, `ru_render_core`, `ru_render_passes`, `ru_ui`, `ru_photomode`) and via the `ru_check_layers` build target (`cmake/CheckLayerBoundaries.cmake`), which checks every `#include` under `src/` against the target DAG on each build. Keep `ru_core_base`/`ru_core` free of upward includes and keep `ru_frostbite` free of feature-layer includes.
 - Keep shipping feature code free of `RU_TARGET_PROFILER` guards and Tracy includes. The opt-in `RivalsProfiler.asi` plugin links `ru_core_base` and `ru_d3d11_util` directly (compiled once, with no duplicate source list) and attaches to `RivalsUnleashed.asi` at runtime through the C-ABI bridge in `src/core/ProfilerBridge.h` (implemented in `src/loader/ProfilerBridge.cpp`), or runs standalone on vanilla `NFS14.exe` when `RivalsUnleashed.asi` is absent.
 - Keep `tools/profiler/` (using `tools/profiler/ProfilerHostClient.h`), `ru_core_base`, and `ru_d3d11_util` decoupled from `Config` and other feature libraries.
 
@@ -101,8 +103,8 @@ Copy the contents of `build/Release/` into your Need for Speed: Rivals directory
 
 ### Lifecycle, Loader Lock, and Shutdown Safety
 
-- **Respect Loader Lock and DRM unpacking.** Never install SafetyHook detours, suspend or wait on threads, or initialize subsystems inside `DllMain`. `OnProcessAttach` only performs lightweight setup and calls `ru::frostbite::InstallEarlyExecutionContextHook` (which arms early IAT hooks and a non-waited unpack watchdog); all subsystems initialize after `Core/Activation64.dll` finishes decrypting `NFS14.exe`, dispatched through the `kSubsystems` table in `src/loader/DllMain.cpp`.
-- **Keep non-diagnostic background-worker subsystems at the end of `kSubsystems`.** `HangDebugger` initializes first for startup stall/crash coverage, while background workers such as `DiscordRichPresence` (IPC) and `ImpulseTriggerFix` (WinRT/WGI) initialize last so hook installation completes before extra worker threads start.
+- **Respect Loader Lock and DRM unpacking.** Never install SafetyHook detours, suspend or wait on threads, or initialize subsystems inside `DllMain`. `OnProcessAttach` only performs lightweight setup and calls `ru::frostbite::InstallEarlyExecutionContextHook` (which arms early IAT hooks and a non-waited unpack watchdog); all subsystems initialize after `Core/Activation64.dll` finishes decrypting `NFS14.exe`, dispatched through the `kInitSteps` table in `src/loader/DllMain.cpp`.
+- **Keep non-diagnostic background-worker subsystems at the end of `kInitSteps`.** `HangDebugger` initializes first for startup stall/crash coverage, while background workers such as `HangDebugger` watchdog, `DiscordRichPresence` (IPC), and `ImpulseTriggerFix` (WinRT/WGI) initialize last so hook installation completes before extra worker threads start.
 - **Use `ru::NoDestruct<T>` for file-scope hooks and non-trivial globals.** The DLL is pinned via `GET_MODULE_HANDLE_EX_FLAG_PIN` and compiled with `/Zc:threadSafeInit-`. Wrapping `SafetyHookInline`, `SafetyHookMid`, `ru::SideTable`, and non-trivial file-scope containers in `ru::NoDestruct<T>` prevents CRT `atexit` / `DLL_PROCESS_DETACH` teardown races while other threads may still execute through detours. Avoid function-local non-trivial `static` variables that assume thread-safe initialization.
 - **Use clean-exit callbacks instead of `DLL_PROCESS_DETACH`.** `OnProcessDetach` returns immediately on process exit. Register teardown logic via `ru::events::RegisterOnCleanExit` (triggered once on game window teardown) and check `ru::frostbite::IsGameShuttingDownSeh()` where engine state may already be tearing down.
 
@@ -115,7 +117,7 @@ Copy the contents of `build/Release/` into your Need for Speed: Rivals directory
 - **Never allocate, acquire blocking locks, call `ru::log::*`, or call `ru::seh::ReportFaultOnce` inside real-time audio DSP callbacks, inside `UnhandledExceptionFilter`, or while `HangDebugger` has suspended a thread.** Even one-shot logging in those contexts can deadlock on `g_logLock` or stall audio; use `ru::log::WriteCrashLine` inside crash handlers.
 - **Keep per-frame and per-object hot loops lock-free and allocation-free.** In render, simulation, and `JobManager` hot paths, avoid heap allocations and blocking locks, and gate any diagnostic logging to one-shot or throttled warnings.
 - **Follow `src/display/rhi/D3d11Helpers.h` contracts for D3D11 and HLSL work.**
-  - Never add a static `d3dcompiler` link dependency. Compile shaders with `ru::display::CompileHlslShader` (dynamically resolves `d3dcompiler_47/46/43.dll` with in-memory DXBC caching) and queue them off-thread during startup via `ru::display::PrecompileHlslShaderAsync` to prevent render-thread shader hitches.
+  - Never add a static `d3dcompiler` link dependency. Place mod HLSL shaders under `src/shaders/` so CMake compiles them at build time with `fxc` into embedded static DXBC headers (`shaders/CommonShaders.h`, `shaders/PassShaders.h`, etc.), avoiding runtime `D3DCompile` stalls and external shader caches.
   - Save and restore PS/CS constant buffers using `ru::display::SavedConstantBuffers<N>` so Frostbite's D3D11.1 dynamic constant-buffer slices (`FirstConstant` / `NumConstants`) are preserved; call `.Release()` explicitly after restoring (it is intentionally trivially destructible for SEH functions).
   - Release COM interfaces with `ru::mem::SafeRelease`, handle swapchain resize and teardown cleanly, and preserve Frostbite's `ReadOnlyDepthEnable` and render-target state contracts.
 
@@ -125,11 +127,11 @@ Copy the contents of `build/Release/` into your Need for Speed: Rivals directory
 
 1. Add `<SubsystemName>.h` and `<SubsystemName>.cpp` under the appropriate `src/<layer>/` directory using the layer's namespace.
 2. Expose a clear entry point matching the filename (for example, `Install<SubsystemName>()`).
-3. Add the `.cpp` file to its corresponding layer static library (for example, `ru_frostbite`, `ru_gameplay`, or `ru_render`) in `CMakeLists.txt`.
-4. Register the subsystem in `kSubsystems` inside `src/loader/DllMain.cpp` under the matching `InitPhase` in dependency order (`kSubsystems` monotonicity is checked by `static_assert`; non-diagnostic background-worker subsystems belong in `InitPhase::BackgroundWorkers`).
+3. Add the `.cpp` file to its corresponding layer static library (for example, `ru_frostbite`, `ru_gameplay`, `ru_render_core`, or `ru_render_passes`) in `CMakeLists.txt`.
+4. Register the subsystem inside its layer registrar called by `kInitSteps` in `src/loader/DllMain.cpp` under the matching `InitPhase` in dependency order (`kInitSteps` monotonicity is checked by `static_assert`; non-diagnostic background-worker subsystems belong in `InitPhase::BackgroundWorkers`).
 5. If registering new global callbacks in `ru::events`, check the fixed capacities in `src/core/Callbacks.cpp` (registrations past capacity are ignored).
 6. Prefix all `ru::log::*` calls with the module filename (for example, `RawInputFix: ...`).
-7. Update [CHANGES.md](CHANGES.md), including the subsystem count in Section 1.1 if adding or removing an entry in `kSubsystems`.
+7. Update [CHANGES.md](CHANGES.md) for user-visible fixes, optimizations, or features.
 
 ### Adding a Configuration Option
 

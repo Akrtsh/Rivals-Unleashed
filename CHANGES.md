@@ -51,7 +51,7 @@ Handles safe runtime injection, executable validation, DRM unpack detection, and
 
 ### 1.1. Deployment & Bootstrap
 - Ships a minimal `dinput8.dll` proxy and ASI loader (`AsiLoader`) paired with `Scripts/RivalsUnleashed.asi` (or drop `Scripts/` into an existing ASI loader)
-  - defers `.asi` `LoadLibraryW` loading out of `dinput8.dll`'s `DllMain` with hardened search flags so plugin startup avoids Loader Lock deadlocks and DLL hijacking, keeps `RivalsUnleashed.ini`, logs, shader caches, and optional FidelityFX DLLs next to `RivalsUnleashed.asi`, and forwards all 6 standard `dinput8.dll` exports to System32 so stock DirectInput behavior stays intact
+  - defers `.asi` `LoadLibraryW` loading out of `dinput8.dll`'s `DllMain` with hardened search flags so plugin startup avoids Loader Lock deadlocks and DLL hijacking, keeps `RivalsUnleashed.ini`, logs, and optional FidelityFX DLLs next to `RivalsUnleashed.asi`, and forwards all 6 standard `dinput8.dll` exports to System32 so stock DirectInput behavior stays intact
   - returns `S_FALSE` from `DllCanUnloadNow` when active so COM cannot unload the proxy early
   - compiles Release binaries with `/GL`, `/LTCG`, `/Gy`, `/Gw`, and `/OPT:REF,ICF` for whole-program optimization, COMDAT folding, and dead-code stripping
   - eliminates all `thread_local` declarations and enforces a zero PE `.tls` directory (`CheckZeroTls.cmake`) so dynamic DLL loading never hits implicit TLS index exhaustion or teardown crashes
@@ -61,7 +61,7 @@ Handles safe runtime injection, executable validation, DRM unpack detection, and
 - Pins the module in memory on attach so external `FreeLibrary` calls cannot unmap active hooks or threads
 - Defers hook installation past `Activation64.dll` decryption without holding Loader Lock so startup never deadlocks
   - detects unpack completion across 6 encrypted code and typeinfo probes via early IAT hooks, `DirectInput8Create`, and a fallback watchdog
-  - restores early IAT hooks, initializes all 77 subsystems in dependency order once decrypted, and demotes routine startup logs to `Debug` so `Info` logs stay concise
+  - restores early IAT hooks, initializes all layered subsystems in dependency order via phased registrars once decrypted, and demotes routine startup logs to `Debug` so `Info` logs stay concise
 - Verifies `.pdata` function bounds and expected instruction bytes before every patch to prevent patching mismatched binaries
   - wraps multi-site inline, mid, byte, and vtable (`AddVtablePatch`) installs in `HookTransaction` so partial verification failures roll back cleanly
   - uses cache-line-aligned striped call counters and atomic empty `SideTable` fast paths to prevent cross-core lock contention on parallel worker hooks
@@ -84,7 +84,7 @@ Unlocks the render framerate while keeping simulation locked at 30 Hz and preven
   - raises Frostbite's cap to `10000` when uncapped or when Anti-Lag 2 / Reflex caps frames so limiters never fight each other
 - Bypasses `GameTime::tick` Mode 4's trailing 8-sample sim-frame average clamp so occasional slow 30 Hz ticks cannot drag down render pacing
 - Disables `GameTimeSettings.DoubleNoTickWait` to eliminate redundant sleeps on non-sim frames
-- Extends `fb::isWindowVisible` to require foreground focus and raises `GameTimeSettings.MaxInactiveVariableFps` from 10 to 30 so unfocused Borderless/Windowed and minimized windows throttle to 30 FPS without dropping below the 30 Hz simulation and network tick rate
+- Extends `fb::isWindowVisible` to require foreground focus, raises `GameTimeSettings.MaxInactiveVariableFps` from 10 to 30 so unfocused Borderless/Windowed and minimized windows throttle to 30 FPS without dropping below the 30 Hz simulation and network tick rate, and caps the FrontEnd title screen to 30 FPS while disengaging low-latency limiters so idle menus do not run away at uncapped framerates
 - Re-syncs 11 Frostbite settings containers via live reflection on Lua, settings, console flushes, and periodic Present checks so the engine cannot revert mod settings
   - caches validated `SettingsManager` container pointers across 500 ms ticks and throttles unchanged `GstInput` deadzone sync to 5 s to cut periodic overhead
 - Unlocks `JobManager`'s processor cap from 6 up to 16 logical cores (`JobSystemOpt`) to scale CPU workloads across modern multi-core CPUs
@@ -171,14 +171,14 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
   - gates depth reads to `[0.12, 0.20)` luma contrast so over 95% of pixels skip sampling the depth buffer
 - Centralizes subpixel viewport jitter in `JitterController` (`WorldRenderer::setupViews`) using the incoming update `frameCounter` for SMAA T2x and upscaling
 - Generates per-pixel `R16G16_FLOAT` screen-space motion vectors and an `R8_UNORM` reactive mask (`MotionVectors`, split into modular shaders, GPU, capture, and stage units) for camera motion, rigid/composite/skinned meshes, procedural foliage/cloth, and transparents, feeding `SMAA T2x`, `FSR 3/4`, and post-AA `MotionBlur`
-  - builds the reactive mask in a compute shader (`CS_ReactiveMask`), moves lookup tables from `.data` to `.bss` to shrink binary size, and shares a zero-copy motion-vector handle with the FSR 3/4 bridge (with Stage 24 reactive prep fused into `CS_FsrPrep`)
+  - builds the reactive mask in a compute shader (`CS_ReactiveMask`), preserves current vehicle deformation in frozen Photo Mode motion vectors, moves lookup tables from `.data` to `.bss` to shrink binary size, and shares a zero-copy motion-vector handle with the FSR 3/4 bridge (with Stage 24 reactive prep fused into `CS_FsrPrep`)
 - Rewrites SMAA T2x Pass 4 (`SMAATemporalReprojection`) to fix temporal ghosting, blur, and foliage strobing
   - consumes `MotionVectors` velocity (`main_mv_stdz`/`main_mv_revz`) with 3x3 closest-depth dilation and reactive-mask blend damping, falling back to CPU FP64 camera-relative depth reprojection (`moving_stdz`, `moving_revz`, `static`, `cut`) when unavailable
   - flushes dirty projection matrices when Motion Blur is Off so camera-relative T2x reprojection never breaks without motion blur
   - uses a 2-frame FIR (`0.50`), 5-tap color-hull clamping, fractional-offset Laplacian unsharp compensation, and dual-gated rejection tapering to keep edges sharp without 1-pixel foliage shimmer
 - Adds AMD FidelityFX Super Resolution (`FSR 3.x` and `FSR 4.x`) temporal upscaling over a DX11-to-DX12 interop bridge (`FsrDx12Bridge`, `TemporalAa`, `Upscaler`)
   - bridges D3D11 render targets and `MotionVectors` buffers to D3D12 via shared textures and `ID3D11Fence`/`ID3D12Fence` synchronization, loading `amd_fidelityfx_loader_dx12.dll` / `amd_fidelityfx_upscaler_dx12.dll` (and driver `amdxcffx64.dll` for FSR 4 when present)
-  - auto-detects live provider versions (`FSR 3.1.x` / `FSR 4.x`) for UI labels, supports 5 quality presets (`NativeAA`, `Quality`, `Balanced`, `Performance`, `UltraPerformance`), configurable sharpening (`UpscalerSharpness`), Halton(2,3) phase-matched jitter, automatic negative texture `MipmapBias`, and validates DX12 bridge inputs with DRED device-removed diagnostics so bad frames fall back cleanly and GPU TDRs log fault data
+  - auto-detects live provider versions (`FSR 3.1.x` / `FSR 4.x`) for UI labels, supports 5 quality presets (`NativeAA`, `Quality`, `Balanced`, `Performance`, `UltraPerformance`), configurable sharpening (`UpscalerSharpness`), Halton(2,3) phase-matched jitter, automatic negative texture `MipmapBias`, and validates DX12 bridge inputs so bad frames fall back cleanly
 - Applies FSR 1 EASU spatial upscaling with configurable RCAS sharpening (`Upscaler`) when `SMAA T2x` runs below `100%` `ResolutionScale`, while keeping scaled windowed-sinc resampling for other manual modes and >100% SSAA downsampling
 - Replaces Frostbite's Lanczos resampler with a 1-pass bilinear-paired scaled windowed-sinc resampler for sharper upscaling and cleaner SSAA downscaling
 - Fixes AR overlays and 3D HUD widgets under `ResolutionScale != 100%` and SMAA T2x so overlays align and occlude properly
@@ -189,7 +189,7 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
 - Allocates `m_uiFullResOverlayRts` at native display resolution so Scaleform HUD stays sharp at any `ResolutionScale`
 - Normalizes `Chromostereopsis` chromatic aberration offsets to a 1920px baseline so strength stays consistent at 4K and 200% SSAA captures
 - Fixes occlusion queries under resolution scaling and high FPS so lens flares and sky visibility stay accurate
-  - scales expected viewports for lens flares and `OcclusionQueryManager` to internal render resolution
+  - scales expected viewports for lens flares and `OcclusionQueryManager` to internal render resolution and routes lens flares through the full-res pass to avoid half-res clipping
   - scales `OcclusionQueryManager`'s 100-frame idle retirement timer by render FPS (`100..2000` frames) to stop excessive query churn
 - Fixes `DxShaderContext::bindSamplersAndStaticTextures` under non-zero `MipLODBias` so resolution scaling preserves 16x AF and global `MipmapBias`
 
@@ -220,6 +220,9 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
   - skips `DynamicEnvmapShadow` CPU builds and GPU draws when the camera is stationary (`< 0.15 m`) and the sun has not moved
 - Scales planar road reflection resolution dynamically to half resolution on dry inland roads (`PlanarReflectionOpt`) to cut GPU cost without degrading wet roads or water
   - keeps full `0.4x` planar resolution when weather is wet, on coastal water or mirror surfaces, on bridges/overpasses (> 4 m), in Hideout/Garage, or in Photo Mode
+- Fixes single-GPU `SkyEnvmap::draw` radiosity parity and `VisualEnvironmentManager::update` sky dirty-bit drops (`WorldRenderPatches`)
+  - pairs even-parity `m_skyEnvmapCube` flushes with a radiosity follow-up pass when needed and re-arms `skyEnvmapDirty` on resolved texture or blend changes
+  - tracks `SkyRenderer::updateProceduralSkyGradient` uploads, keeps `proceduralSkyGradientDirty` armed across level loads, and pre-uploads the `1x128` procedural sky gradient on the render thread before `SkyEnvmap::draw` so neither initial open-world frames nor sky cubemap reflections sample the default white texture
 
 ### 4.3. Ambient Occlusion, Auto-Exposure & Tonemapping
 - Unlocks hidden full-resolution `HBAO Full` (`HbaoHalfResEnable = 0`) for sharper vanilla ambient occlusion
@@ -249,13 +252,13 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
 - Tears down stock scene motion blur targets and passes (`EnginePatches`) while preserving wheel radial motion blur
   - skips the `MotionBlurEnable` `HDR 1` allocation, velocity target allocation (`view+0x1B8/+0x1C0/+0x1C8`), and `worldVelocity`/`worldMotionBlurMask` draw passes while routing `worldMainTransparent` and `worldFgTransparent` consistently to `HDR 0`
   - decouples `PostProcess::drawRadialMotionBlur` onto `HDR 0` before transparents so spinning wheel blur keeps working without full-screen motion blur overhead
-- Replaces stock scene motion blur with a post-AA tile-classified motion blur pipeline (`MotionBlur`) driven by `MotionVectors`
+- Replaces stock scene motion blur with a post-AA linear-HDR tile-classified motion blur pipeline (`MotionBlur`) driven by `MotionVectors`
+  - runs Motion Blur and Diaphragm DoF in linear HDR before foreground effects and routes camera-space lens emitters (water droplets, lens dirt) into the foreground pass (preserving distortion refraction) so lens effects are not smeared by motion blur or DoF
   - classifies 16x16 tiles into 9 buckets (Tier 0 copy, Tier 1 uniform 2/4/6/8-pair, and Tier 2 boundary 2/4/6/8-pair passes) with depth-aware foreground/background weights, radial blur support, and 30 FPS reference shutter scaling
 - Enables `WorldRenderSettings.ReadOnlyDepthEnable = 1` and marks `DecalVolumeRenderer`'s `RenderTargetSet` read-only to eliminate the redundant full-res depth copy
 
 ### 4.5. DirectX 11 RHI & Shader Optimizations
-- Precompiles mod HLSL shaders on up to 6 normal-priority background workers (scaled by CPU core count with `busyWorkers`-aware spawning) into a hashed in-memory DXBC bytecode cache so first-frame render passes avoid synchronous `D3DCompile` stutters
-  - persists compiled DXBC bytecode to `RivalsUnleashed.shadercache` next to the module (with temp fallback), keyed by dual-64-bit source hashes, entry/target/macros, and `d3dcompiler_*.dll` version stamps with FNV-1a integrity verification so repeat launches skip `D3DCompile`
+- Compiles all mod HLSL shaders at build time via `fxc` into embedded static DXBC headers (`src/shaders/`) so startup and first-frame passes incur zero runtime `D3DCompile` stalls, zero `d3dcompiler_*.dll` dependency, and no external `.shadercache` file
 - Passes `D3D11_ASYNC_GETDATA_DONOTFLUSH` in `Dx11RenderDevice::beginFrameAndWaitGpuFence`'s spin loop to stop redundant per-iteration GPU command-buffer flushes
 - Restores DX11.1 constant buffer offsetting and `WRITE_NO_OVERWRITE` instancing (`Dx11RhiOpt`) to reduce CPU draw-submission overhead
   - fixes both `DxConstantBufferPool::releaseMapping` mutex leaks and initializes uninitialized `m_frameIndex` in `DxConstantBufferPool::ctor`
@@ -285,7 +288,7 @@ Fixes High-DPI scaling, upgrades DXGI presentation, stabilizes Alt-Tab across al
   - enforces `WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX` and `WS_EX_APPWINDOW` on Borderless windows so Alt-Tab and taskbar restore work cleanly while preserving DirectFlip
   - periodically re-strips restored borders and blocks vanilla `MoveWindow(0, 0)` so Borderless stays aligned
   - centers Windowed mode with DPI-aware `AdjustWindowRectExForDpi` borders
-  - applies `WS_SYSMENU`, `WS_MINIMIZEBOX`, and `WS_EX_APPWINDOW` on the window owner thread after fullscreen `CreateSwapChain`, `SetFullscreenState(TRUE)`, and before minimize so Alt-Tab and taskbar restore work reliably without racing DXGI transitions
+  - applies `WS_SYSMENU`, `WS_MINIMIZEBOX`, and `WS_EX_APPWINDOW` on the window owner thread after fullscreen `CreateSwapChain`, `SetFullscreenState(TRUE)`, and before minimize so Alt-Tab and taskbar restore work reliably without racing DXGI transitions, and preserves selected fullscreen resolutions across `ResizeTarget` and `EngineSettings` syncs
   - dispatches cross-thread window positioning via a threadpool worker to avoid load-time `WM_SIZE` deadlocks
   - honestly rejects `SetFullscreenState(TRUE)` in Borderless/Windowed to prevent shrunken 75% UI and overlay deadlocks
   - self-heals `Dx11Screen` backbuffer/UI safe-rect drift, recovers initial boot foreground focus within 3.5 s, and preserves ANSI/Unicode `WndProc` semantics
@@ -301,7 +304,7 @@ Fixes High-DPI scaling, upgrades DXGI presentation, stabilizes Alt-Tab across al
 ## 6. Input & Controllers
 Fixes dropped fast taps, zero-`dt` gamepad glitches, deadzone rigidity, background rumble, and adds Xbox Impulse Triggers.
 - Fixes `Win32RawKeyboard::wndProc` and `Win32RawMouse::wndProc` wiping the `wentDown` bit on same-frame release so sub-33 ms fast taps are never dropped
-  - promotes `wentDown | wentUp` frames in `Win32RawKeyboard::update` and clears cached keyboard/mouse state on focus loss to prevent stuck inputs
+  - promotes `wentDown | wentUp` frames in `Win32RawKeyboard::update`, clears cached keyboard/mouse state on focus loss to prevent stuck inputs, releases OS mouse capture in Windowed and Borderless modes outside Photo Mode (keeping cursor capture active inside Photo Mode), and latches held Driving Pause Menu exit buttons (`B` / `Start` / `Back` / `Esc` / `Backspace`) until released so closing the pause menu never triggers Pursuit Tech bound to the same button
 - Guards `XInputPad::read` against `dt < 1e-4` or non-finite values so `1 / dt` NaNs never slam sticks to `-32768`
 - Gates disconnected `XInputGetCapabilities` polling on `WM_DEVICECHANGE` notifications with a 2 s backoff (and skips redundant checks on connected pads) to eliminate per-frame XInput polling stalls
 - Replaces synchronous WMI `Win32_PNPEntity` enumeration in `isXInputDeviceViaWmi` with an in-process Raw Input HID `IG_` check, and overlaps XInput/DirectInput enumeration with `GameRenderer::init` on a COM-initialized worker thread joined at `InputManager::createDevices` to eliminate cold-boot input stalls
@@ -381,7 +384,7 @@ Adds a native Frostbite-UI photo suite, instant Quick Snapshot, camera rig with 
   - adds Color tab controls for LUT filter/strength, `1/3 EV` exposure (`-3.0..+3.0 EV`), tonemapper (`Default`/`AgX`/`GT7`/`Linear`, with `Linear` forcing native `TonemapMethod_Linear` without filmic transition flashes), bloom, saturation, contrast, RGB tints, and hue shift
   - adds World & Car tab controls for camera mode, pause, slow-motion, time of day, rain, snow, independent GPU car wetness, driver visibility, lights, Cop-only sirens, live-probed active aero/airbrake states, composition guides (`Rule of Thirds`, `Golden Ratio`, `2.39:1`, `4:5`), capture scale, and reset
 - Adds pause-safe world staging, car controls, culling bypass, and LOD0 locking so shots stay consistent while paused
-  - streams Time of Day bundles without black flicker, fixes `blendVE` `0/0` NaN and resident-bundle VE bugs, evaluates live sun/moon tracks while paused, and restores SP/MP time cleanly
+  - streams Time of Day bundles without black flicker, fixes `blendVE` `0/0` NaN and resident-bundle VE bugs, avoids false backward-step ToD resets during midnight rollover, evaluates live sun/moon tracks while paused, and restores SP/MP time cleanly
   - pumps weather emitters while paused and injects live `WetCarAmount` shader params independently of road reflections
   - hides/shows only the local player's driver and bypasses the `15.8 m` cull when visible so telephoto shots keep the driver
   - updates lights, sirens, and active aero synchronously and pumps `SequenceEntity` and flap trackers so wings move immediately while paused
@@ -402,7 +405,7 @@ Expands and reorders Frostbite's native Settings menus, restores hidden PC and A
 - Expands `GAME` Settings with 5 live mod controls (`Impulse Triggers`, `Stick Deadzone`, `Skip Intro`, `Pause in Single-Player`, `Discord Rich Presence`) wired to `Reset to Default`
   - synthesizes a native scrolling schematic past 9 rows and fixes staggered entrance cascades, offscreen flash gradients, and stray audio ticks
 - Overhauls `PC SETTINGS` into a unified up-to-23-row layout wired to `Snapshot`/`Apply`/`Revert`/`RestoreDefault`
-  - adds 3-way `Window Mode`, `VSync`, dynamic `Limit FPS` (with VRR cap, native Hz, and fixed selector behavior), hardware-gated `AMD Anti-Lag 2` and `NVIDIA Reflex`, conditional `Upscaler Quality` (replacing `Resolution Scale` under FSR 3/4), `Resolution Scale`, conditional `Sharpness` slider (`0%..100%` for FSR 3/4 and SMAA T2x below 100%), `Graphics Preset` (including `Unleashed` and auto-detection), `Anti-Aliasing` (with dynamic runtime FSR version labels), and `Tonemapper`
+  - adds 3-way `Window Mode` (placed first, hiding `Screen Resolution` when `Borderless` is selected), `VSync`, dynamic `Limit FPS` (with VRR cap, native Hz, and fixed selector behavior), hardware-gated `AMD Anti-Lag 2` and `NVIDIA Reflex`, conditional `Upscaler Quality` (replacing `Resolution Scale` under FSR 3/4), `Resolution Scale`, conditional `Sharpness` slider (`0%..100%` for FSR 3/4 and SMAA T2x below 100%), `Graphics Preset` (including `Unleashed` and auto-detection), `Anti-Aliasing` (with dynamic runtime FSR version labels), and `Tonemapper`
   - fixes `PC SETTINGS` entrance cascade animations so hidden rows are skipped without cadence gaps and dynamically added rows (`Upscaler Quality`, `Sharpness`) animate cleanly in visual order
   - restores hidden `Texture Quality`, `Mesh Quality` (default `Ultra`), `Terrain Quality`, and `Undergrowth Quality` (default `Ultra`)
   - extends `Lighting Quality` (`+Unleashed`), `Reflection Quality` (`+Unleashed`), and `Ambient Occlusion` (`+HBAO Full`, `+GTAO`)
@@ -467,7 +470,7 @@ Adds native Single-Player pause, intro skipping, faster loading, save integrity 
 - Fixes Hot Pursuit launch aborts under Heat-4 or full ambient AI budgets (`EventSpawnerFix`)
   - overrides SP AI-racer and HP AI-cop spawn vetoes and removes the 3 s dead wait on 0-slot AI spawns
   - bypasses FreeRoam wait timeouts caused by aggroed cops, handles 15 s timeout and 0-participant launch fallbacks, and replaces `-NaN` centroids with the player's start position
-- Randomizes the starting world time of day once per game boot for Single-Player sessions (`RandomizeTimeOfDay`, `TimeOfDayRandomizer`) so each solo launch starts at a fresh hour while keeping Multiplayer sessions on the synced server clock
+- Randomizes the starting world time of day once per game boot for Single-Player sessions (`RandomizeTimeOfDay`, `TimeOfDayRandomizer`), syncing the client clock at construction and guarding non-sequential clock jumps so each solo launch starts cleanly at a fresh hour while keeping Multiplayer sessions on the synced server clock
 
 ## 11. Online, Networking & Discord Rich Presence
 Handles offline sign-in, multiplayer packet pacing, online parser security fixes, and Discord Rich Presence.
@@ -520,7 +523,7 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
   - scales `TorusTransposerEntity` by active Cinebot `dt` and replaces its linear spring solver with exponential `1 - (1 - w)^(dt * 30)` to stop 20x slow-mo spin and 2.44x spring lag
   - clamps `ExternalDriving` spring, FOV, and `dt * 7.2`/`dt * 6.0` hitch lerps against inversion and replaces `[-240*dt, +240*dt]` longitudinal spring clamping with fixed `[-8, +8] m`
   - guards zero-`dt` divisions in `CinebotDamperEntity` against pause NaNs, guards zero-duration divisions in `CameraFovController::update`, and fixes `CameraCloudControllerEntity`'s `33.0f`-second clamp typo to `0.033f` seconds
-  - syncs live viewport aspect ratio into `ClientCameraView::m_renderView` and `buildFrustum` to eliminate 4:3 VFX culling at 16:9 and ultrawide resolutions
+  - syncs live viewport aspect ratio into `ClientCameraView::m_renderView` and `buildFrustum` to eliminate 4:3 VFX culling at 16:9 and ultrawide resolutions, and preserves Hor+ camera FOV scaling above 16:9 aspect ratios
   - resets `GameViewDesc.m_prevView` on active camera switches to prevent 1-frame motion-blur and temporal reprojection spikes
 - Fixes wheel visual, turbo FX, and loose body-part bugs
   - gives FL and FR wheels independent steer smoothing states in `RaceVehicle::updateWheelVisuals` with exponential `dt` decay to eliminate asymmetric front steering
