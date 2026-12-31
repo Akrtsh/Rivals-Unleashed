@@ -240,6 +240,9 @@ constexpr size_t kOffRfRadialWheelEnd              = 0x23088ULL;
 constexpr uint32_t kMaxWorldRendererViews          = 2u;
 
 // VisualEnvironment sky/static-envmap offsets (shared by VemUpdate & SkyEnvmap::draw):
+constexpr size_t    kOffVeProceduralSky            = 0x0310ULL;
+constexpr size_t    kVeProceduralSkySize           = 0x00B0ULL;
+constexpr size_t    kOffVeProceduralSkyEnable      = 0x03B8ULL;
 constexpr size_t    kOffVeSkyGradientTex           = 0x0F10ULL;
 constexpr size_t    kOffVePanoramicTex             = 0x0F30ULL;
 constexpr size_t    kOffVePanoramicAlphaTex        = 0x0F50ULL;
@@ -255,15 +258,21 @@ constexpr size_t    kOffVeSkyBlendVis0             = 0x103CULL;
 constexpr size_t    kOffVeSkyBlendVis1             = 0x1040ULL;
 constexpr size_t    kOffVeSkyGradBlend             = 0x1074ULL;
 constexpr size_t    kOffVeSkyEnvmapDirty           = 0x10F8ULL;
+constexpr size_t    kOffVeProceduralSkyDirty       = 0x10F9ULL;
 
 // Verified NFS14.exe v1.4.0.0 x64 VisualEnvironmentManager::update (.pdata 0x1406F3F60..0x1406F5196):
-//   Clears ve->skyEnvmapDirty (+0x10F8) at 0x1406F3FCD and only memcmps Sky (+0x200),
-//   ProceduralSky (+0x310), and Enlighten (+0x0B0) at 0x1406F4FEB..0x1406F5035. It never compares
-//   the resolved sky/staticEnvmap texture pointers (+0x0F10..+0x1008), skyBlendTextureCount (+0x1038),
-//   or blend weights (+0x103C/+0x1040/+0x1074), and early returns in GameRenderer::createUpdateJob can
-//   drop a single-frame dirty bit before SkyEnvmap::draw runs. Compare the live VisualEnvironment
-//   against the last state actually baked by SkyEnvmap::draw and keep skyEnvmapDirty armed until
-//   SkyEnvmap::draw completes a bake with the updated inputs.
+//   Clears both ve->skyEnvmapDirty (+0x10F8) and ve->proceduralSkyGradientDirty (+0x10F9) via a
+//   16-bit zero store at 0x1406F3FCD, then only memcmps Sky (+0x200), ProceduralSky (+0x310, 0xB0 B),
+//   and Enlighten (+0x0B0) at 0x1406F4FEB..0x1406F5053. It never compares the resolved sky/staticEnvmap
+//   texture pointers (+0x0F10..+0x1008), skyBlendTextureCount (+0x1038), or blend weights
+//   (+0x103C/+0x1040/+0x1074), and ticks during level load or early returns in
+//   GameRenderer::createUpdateJob drop single-frame dirty bits before the render thread consumes them.
+//   Because SkyRenderer::createProceduralSkyTexture (0x1406CA0A0) initializes the 1x128 gradient
+//   texture (SkyRenderer+0x180) to solid white (0xFFFFFFFF), dropping +0x10F9 during load leaves
+//   both sky rendering and SkyEnvmap cubemap bakes sampling solid white until ProceduralSky changes
+//   again. Compare the live VisualEnvironment against the last state actually baked by SkyEnvmap::draw
+//   and the last ProceduralSky block actually uploaded to SkyRenderer+0x180, keeping both dirty flags
+//   armed until the render thread consumes them.
 constexpr uintptr_t kAddrVemUpdate                 = 0x1406F3F60ULL;
 constexpr uintptr_t kAddrVemUpdateEnd              = 0x1406F5196ULL;
 constexpr uint8_t kSigVemUpdate[16]                = {
@@ -271,6 +280,23 @@ constexpr uint8_t kSigVemUpdate[16]                = {
     0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x88,
 };
 constexpr size_t kOffVemVisualEnvironment          = 0x1150ULL;
+
+// Verified NFS14.exe v1.4.0.0 x64 SkyRenderer::updateProceduralSkyGradient
+// (root .pdata 0x1406F5510..0x1406F5549):
+//   Locks and uploads the 1x128 procedural sky gradient texture at SkyRenderer+0x180 from
+//   VisualEnvironment+0x310 (0xB0 bytes) when VisualEnvironment+0x3B8 (Enable) != 0. Must run on
+//   the render thread (calls Dx11RenderDevice::lock). SkyRenderer::drawSkyInternal only calls it
+//   when ve+0x10F9 != 0, and SkyRenderer::drawCubemap (called earlier by SkyEnvmap::draw) never
+//   calls it at all. Track the last uploaded ProceduralSky block and pre-upload on the render thread
+//   inside SkyEnvmap::draw whenever the active texture or ProceduralSky block is stale.
+constexpr uintptr_t kAddrSkyUpdateProcGradient     = 0x1406F5510ULL;
+constexpr uintptr_t kAddrSkyUpdateProcGradientEnd  = 0x1406F5549ULL;
+constexpr uint8_t kSigSkyUpdateProcGradient[16]    = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x56,
+    0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00, 0x48,
+};
+constexpr size_t kOffSkyEnvmapSkyRenderer          = 0x00B8ULL;
+constexpr size_t kOffSkyRendererProcSkyTex         = 0x0180ULL;
 
 // Verified NFS14.exe v1.4.0.0 x64 SkyEnvmap::draw (root .pdata 0x1406E3F00..0x1406E3F88):
 //   On single-GPU systems, when m_dirtyFlag (+0xD0) == 1 and (++m_frameParityCounter) is even,
@@ -366,6 +392,7 @@ ru::NoDestruct<SafetyHookMid>    g_drawRootViewPreTranspHook{};
 ru::NoDestruct<SafetyHookMid>    g_drawRootViewSmaaVelHook{};
 ru::NoDestruct<SafetyHookInline> g_skyEnvmapDrawHook{};
 ru::NoDestruct<SafetyHookInline> g_vemUpdateHook{};
+ru::NoDestruct<SafetyHookInline> g_skyUpdateProcGradientHook{};
 ru::NoDestruct<SafetyHookInline> g_emitterQuadComputeFlagsHook{};
 ru::NoDestruct<SafetyHookInline> g_emitterQuadDrawBatchHook{};
 ru::NoDestruct<SafetyHookMid>    g_buildDrawPassesFgDistortHook{};
@@ -378,13 +405,21 @@ struct SkyEnvmapTrackedState {
     bool      valid      = false;
 };
 
+struct ProceduralSkyTrackedState {
+    uintptr_t skyRenderer = 0ULL;
+    uintptr_t procSkyTex  = 0ULL;
+    uint8_t   data[kVeProceduralSkySize]{};
+    bool      valid       = false;
+};
+
 struct SkyEnvmapTrackedPool {
-    SRWLOCK               lock = SRWLOCK_INIT;
-    SkyEnvmapTrackedState lastBaked{};
-    uintptr_t             lastRadiositySelf    = 0ULL;
-    uintptr_t             lastRadiosityCubeTex = 0ULL;
-    SkyEnvmapTrackedState lastRadiosityBaked{};
-    bool                  isMultiGpu           = false;
+    SRWLOCK                   lock = SRWLOCK_INIT;
+    SkyEnvmapTrackedState     lastBaked{};
+    uintptr_t                 lastRadiositySelf    = 0ULL;
+    uintptr_t                 lastRadiosityCubeTex = 0ULL;
+    SkyEnvmapTrackedState     lastRadiosityBaked{};
+    ProceduralSkyTrackedState lastProcSky{};
+    bool                      isMultiGpu           = false;
 };
 
 ru::NoDestruct<SkyEnvmapTrackedPool> g_skyEnvmapTracked{};
@@ -412,6 +447,8 @@ std::atomic<bool>      g_hbaoHalfLinZSkipLogged{false};
 std::atomic<bool>      g_velTargetsSkipLogged{false};
 std::atomic<uint32_t>  g_activePatchCalls{0};
 std::atomic<bool>      g_vemSkyDirtyFixLogged{false};
+std::atomic<bool>      g_vemProcSkyDirtyFixLogged{false};
+std::atomic<bool>      g_skyEnvmapProcSkyUploadLogged{false};
 
 uint8_t ReadWorldRendererRoDepthFlagSeh(uintptr_t worldRendererAddr) noexcept {
     uintptr_t wrsAddr = 0u;
@@ -1026,13 +1063,13 @@ bool SkyEnvmapTrackedStateDiffers(
     return false;
 }
 
-bool SetVeSkyEnvmapDirtyIfClearSeh(uintptr_t veAddr, bool& outWasClear) noexcept {
+bool SetVeDirtyFlagIfClearSeh(uintptr_t veAddr, size_t offset, bool& outWasClear) noexcept {
     outWasClear = false;
     if (!ru::seh::IsPlausibleUserPtr(veAddr)) {
         return false;
     }
     __try {
-        auto* flag = reinterpret_cast<uint8_t*>(veAddr + kOffVeSkyEnvmapDirty);
+        auto* flag = reinterpret_cast<uint8_t*>(veAddr + offset);
         outWasClear = (*flag == 0u);
         *flag = 1u;
         return true;
@@ -1040,6 +1077,90 @@ bool SetVeSkyEnvmapDirtyIfClearSeh(uintptr_t veAddr, bool& outWasClear) noexcept
         outWasClear = false;
         return false;
     }
+}
+
+bool ClearVeProcSkyDirtySeh(uintptr_t veAddr) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(veAddr)) {
+        return false;
+    }
+    __try {
+        *reinterpret_cast<uint8_t*>(veAddr + kOffVeProceduralSkyDirty) = 0u;
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
+bool WriteSkyEnvmapDirtyFlagSeh(uintptr_t selfAddr, uint8_t value) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(selfAddr)) {
+        return false;
+    }
+    __try {
+        *reinterpret_cast<uint8_t*>(selfAddr + kOffSkyEnvmapDirtyFlag) = value;
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
+bool ReadProceduralSkyStateSeh(
+    uintptr_t veAddr,
+    uint8_t (&outData)[kVeProceduralSkySize],
+    uint8_t& outEnable) noexcept {
+    outEnable = 0u;
+    if (!ru::seh::IsPlausibleUserPtr(veAddr)) {
+        return false;
+    }
+    __try {
+        const auto* ve = reinterpret_cast<const uint8_t*>(veAddr);
+        outEnable = *(ve + kOffVeProceduralSkyEnable);
+        std::memcpy(outData, ve + kOffVeProceduralSky, kVeProceduralSkySize);
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        outEnable = 0u;
+        return false;
+    }
+}
+
+bool ReadSkyEnvmapSkyRendererSeh(uintptr_t skyEnvmapAddr, uintptr_t& outSkyRenderer) noexcept {
+    outSkyRenderer = 0ULL;
+    return ru::seh::IsPlausibleUserPtr(skyEnvmapAddr) &&
+           ru::seh::SafeRead(skyEnvmapAddr + kOffSkyEnvmapSkyRenderer, outSkyRenderer, &g_patchMemFault) &&
+           ru::seh::IsPlausibleUserPtr(outSkyRenderer);
+}
+
+bool ReadSkyRendererProcSkyTexSeh(uintptr_t skyRendererAddr, uintptr_t& outTex) noexcept {
+    outTex = 0ULL;
+    return ru::seh::IsPlausibleUserPtr(skyRendererAddr) &&
+           ru::seh::SafeRead(skyRendererAddr + kOffSkyRendererProcSkyTex, outTex, &g_patchMemFault) &&
+           ru::seh::IsPlausibleUserPtr(outTex);
+}
+
+void RunSkyUpdateProcGradient(void* skyRenderer, void* visualEnvironment) {
+    if (*g_skyUpdateProcGradientHook) {
+        g_skyUpdateProcGradientHook->fastcall<void>(skyRenderer, visualEnvironment);
+    }
+
+    const uintptr_t srAddr = reinterpret_cast<uintptr_t>(skyRenderer);
+    const uintptr_t veAddr = reinterpret_cast<uintptr_t>(visualEnvironment);
+    uintptr_t procSkyTex = 0ULL;
+    uint8_t procData[kVeProceduralSkySize]{};
+    uint8_t procEnable = 0u;
+    if (ReadSkyRendererProcSkyTexSeh(srAddr, procSkyTex) &&
+        ReadProceduralSkyStateSeh(veAddr, procData, procEnable) &&
+        procEnable != 0u) {
+        AcquireSRWLockExclusive(&g_skyEnvmapTracked->lock);
+        g_skyEnvmapTracked->lastProcSky.skyRenderer = srAddr;
+        g_skyEnvmapTracked->lastProcSky.procSkyTex  = procSkyTex;
+        std::memcpy(g_skyEnvmapTracked->lastProcSky.data, procData, kVeProceduralSkySize);
+        g_skyEnvmapTracked->lastProcSky.valid = true;
+        ReleaseSRWLockExclusive(&g_skyEnvmapTracked->lock);
+    }
+}
+
+void __fastcall Hooked_SkyUpdateProcGradient(void* self, void* visualEnvironment) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
+    RunSkyUpdateProcGradient(self, visualEnvironment);
 }
 
 void __fastcall Hooked_VemUpdate(void* self, void* renderView) {
@@ -1058,20 +1179,40 @@ void __fastcall Hooked_VemUpdate(void* self, void* renderView) {
 
     SkyEnvmapTrackedState live{};
     ReadSkyEnvmapTrackedStateSeh(veAddr, live);
-    if (!live.valid) {
-        return;
-    }
+
+    uint8_t liveProcSky[kVeProceduralSkySize]{};
+    uint8_t procSkyEnable = 0u;
+    const bool procSkyValid = ReadProceduralSkyStateSeh(veAddr, liveProcSky, procSkyEnable);
 
     bool needsRedirty = false;
+    bool needsProcSkyRedirty = false;
     AcquireSRWLockShared(&g_skyEnvmapTracked->lock);
-    if (!g_skyEnvmapTracked->isMultiGpu && g_skyEnvmapTracked->lastBaked.valid) {
+    if (live.valid && !g_skyEnvmapTracked->isMultiGpu && g_skyEnvmapTracked->lastBaked.valid) {
         needsRedirty = SkyEnvmapTrackedStateDiffers(live, g_skyEnvmapTracked->lastBaked);
+    }
+    if (procSkyValid && procSkyEnable != 0u) {
+        needsProcSkyRedirty =
+            !g_skyEnvmapTracked->lastProcSky.valid ||
+            std::memcmp(liveProcSky, g_skyEnvmapTracked->lastProcSky.data, kVeProceduralSkySize) != 0;
     }
     ReleaseSRWLockShared(&g_skyEnvmapTracked->lock);
 
+    if (needsProcSkyRedirty) {
+        bool procWasClear = false;
+        const bool setProcOk = SetVeDirtyFlagIfClearSeh(veAddr, kOffVeProceduralSkyDirty, procWasClear);
+        bool skyWasClear = false;
+        (void)SetVeDirtyFlagIfClearSeh(veAddr, kOffVeSkyEnvmapDirty, skyWasClear);
+        if (setProcOk && procWasClear &&
+            !g_vemProcSkyDirtyFixLogged.exchange(true, std::memory_order_relaxed)) {
+            log::Debug(
+                "WorldRenderPatches: VisualEnvironmentManager::update re-armed proceduralSkyGradientDirty (enable=%u).",
+                static_cast<unsigned int>(procSkyEnable));
+        }
+    }
+
     if (needsRedirty) {
         bool wasClear = false;
-        if (SetVeSkyEnvmapDirtyIfClearSeh(veAddr, wasClear) && wasClear &&
+        if (SetVeDirtyFlagIfClearSeh(veAddr, kOffVeSkyEnvmapDirty, wasClear) && wasClear &&
             !g_vemSkyDirtyFixLogged.exchange(true, std::memory_order_relaxed)) {
             log::Debug(
                 "WorldRenderPatches: VisualEnvironmentManager::update re-armed skyEnvmapDirty after texture/blend change (blendCount=%u, tex=[%u,%u,%u,%u], w=[%.3f,%.3f,%.3f]).",
@@ -1090,9 +1231,48 @@ void __fastcall Hooked_VemUpdate(void* self, void* renderView) {
 void __fastcall Hooked_SkyEnvmapDraw(void* self, void* renderContext, void* visualEnvironment) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
     const uintptr_t selfAddr = reinterpret_cast<uintptr_t>(self);
+    const uintptr_t veAddr   = reinterpret_cast<uintptr_t>(visualEnvironment);
 
     SkyEnvmapDrawSnapshot before{};
     ReadSkyEnvmapStateSeh(selfAddr, false, before);
+
+    // Pre-upload the 1x128 procedural sky gradient on the render thread before SkyEnvmap::draw
+    // samples SkyRenderer+0x180 into m_skyEnvmapCube / m_radiositySkyCube, so neither sky cubemap
+    // reflections nor the initial open-world frame sample the default 0xFFFFFFFF white texture.
+    uintptr_t skyRendererAddr = 0ULL;
+    uintptr_t procSkyTexAddr  = 0ULL;
+    uint8_t   liveProcSky[kVeProceduralSkySize]{};
+    uint8_t   procSkyEnable = 0u;
+    if (*g_skyUpdateProcGradientHook &&
+        ReadSkyEnvmapSkyRendererSeh(selfAddr, skyRendererAddr) &&
+        ReadSkyRendererProcSkyTexSeh(skyRendererAddr, procSkyTexAddr) &&
+        ReadProceduralSkyStateSeh(veAddr, liveProcSky, procSkyEnable) &&
+        procSkyEnable != 0u) {
+        bool needProcSkyUpload = false;
+        AcquireSRWLockShared(&g_skyEnvmapTracked->lock);
+        const auto& lastProc = g_skyEnvmapTracked->lastProcSky;
+        if (!lastProc.valid ||
+            lastProc.skyRenderer != skyRendererAddr ||
+            lastProc.procSkyTex != procSkyTexAddr ||
+            std::memcmp(liveProcSky, lastProc.data, kVeProceduralSkySize) != 0) {
+            needProcSkyUpload = true;
+        }
+        ReleaseSRWLockShared(&g_skyEnvmapTracked->lock);
+
+        if (needProcSkyUpload) {
+            RunSkyUpdateProcGradient(reinterpret_cast<void*>(skyRendererAddr), visualEnvironment);
+            (void)ClearVeProcSkyDirtySeh(veAddr);
+            if (before.valid && before.dirtyFlag == 0u && WriteSkyEnvmapDirtyFlagSeh(selfAddr, 1u)) {
+                before.dirtyFlag = 1u;
+            }
+            if (!g_skyEnvmapProcSkyUploadLogged.exchange(true, std::memory_order_relaxed)) {
+                log::Debug(
+                    "WorldRenderPatches: SkyEnvmap::draw pre-uploaded procedural sky gradient (sr=0x%llX, tex=0x%llX).",
+                    static_cast<unsigned long long>(skyRendererAddr),
+                    static_cast<unsigned long long>(procSkyTexAddr));
+            }
+        }
+    }
 
     if (*g_skyEnvmapDrawHook) {
         g_skyEnvmapDrawHook->fastcall<void>(self, renderContext, visualEnvironment);
@@ -1108,7 +1288,6 @@ void __fastcall Hooked_SkyEnvmapDraw(void* self, void* renderContext, void* visu
         return;
     }
 
-    const uintptr_t veAddr = reinterpret_cast<uintptr_t>(visualEnvironment);
     SkyEnvmapTrackedState curVe{};
     ReadSkyEnvmapTrackedStateSeh(veAddr, curVe);
 
@@ -1385,19 +1564,21 @@ void InstallWorldRenderPatches() noexcept {
         static_cast<unsigned long long>(kAddrDrawRootViewPreTransparent));
 
     const ru::hooks::InlineHookSpec kSingleInlines[] = {
-        {&g_skyEnvmapDrawHook,          kAddrSkyEnvmapDraw,          kAddrSkyEnvmapDrawEnd,          kSigSkyEnvmapDraw,          sizeof(kSigSkyEnvmapDraw),          reinterpret_cast<void*>(&Hooked_SkyEnvmapDraw),          "SkyEnvmap::draw (single-GPU radiosity parity fix)",      true},
-        {&g_vemUpdateHook,              kAddrVemUpdate,              kAddrVemUpdateEnd,              kSigVemUpdate,              sizeof(kSigVemUpdate),              reinterpret_cast<void*>(&Hooked_VemUpdate),              "VisualEnvironmentManager::update (VEM post-dispatch and skyEnvmapDirty fix)", true},
+        {&g_skyEnvmapDrawHook,          kAddrSkyEnvmapDraw,          kAddrSkyEnvmapDrawEnd,          kSigSkyEnvmapDraw,          sizeof(kSigSkyEnvmapDraw),          reinterpret_cast<void*>(&Hooked_SkyEnvmapDraw),          "SkyEnvmap::draw (single-GPU radiosity parity and procedural sky sync)", true},
+        {&g_vemUpdateHook,              kAddrVemUpdate,              kAddrVemUpdateEnd,              kSigVemUpdate,              sizeof(kSigVemUpdate),              reinterpret_cast<void*>(&Hooked_VemUpdate),              "VisualEnvironmentManager::update (VEM post-dispatch and sky dirty sync)", true},
+        {&g_skyUpdateProcGradientHook,  kAddrSkyUpdateProcGradient,  kAddrSkyUpdateProcGradientEnd,  kSigSkyUpdateProcGradient,  sizeof(kSigSkyUpdateProcGradient),  reinterpret_cast<void*>(&Hooked_SkyUpdateProcGradient),  "SkyRenderer::updateProceduralSkyGradient (procedural sky upload track)", true},
     };
-    bool okSingle[2]{};
+    bool okSingle[3]{};
     for (size_t i = 0u; i < std::size(kSingleInlines); ++i) {
         okSingle[i] = runTx([&](ru::hooks::HookTransaction& tx) {
             return tx.AddInlineTable(&kSingleInlines[i], 1u);
         });
     }
     log::Debug(
-        "WorldRenderPatches: SkyEnvmap::draw=%d, VisualEnvironmentManager::update=%d.",
+        "WorldRenderPatches: SkyEnvmap::draw=%d, VisualEnvironmentManager::update=%d, SkyRenderer::updateProceduralSkyGradient=%d.",
         okSingle[0] ? 1 : 0,
-        okSingle[1] ? 1 : 0);
+        okSingle[1] ? 1 : 0,
+        okSingle[2] ? 1 : 0);
 
     const ru::hooks::VerifyTargetSpec kCamSpaceEmitterVerify[] = {
         {kAddrBuildDrawPassesFgDistort, kAddrBuildDrawPassesBegin, kAddrBuildDrawPassesEnd, nullptr, 0, "WorldRenderer::prepareDispatchLists (foreground distortion list)"},
