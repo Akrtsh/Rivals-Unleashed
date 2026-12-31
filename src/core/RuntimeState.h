@@ -65,6 +65,8 @@ void SetInGarageOrHideout(bool inGarage) noexcept;
 
 bool IsDrivingMenuOpen() noexcept;
 void SetDrivingMenuOpen(bool open) noexcept;
+void NotifyDrivingMenuClosed() noexcept;
+uint64_t GetDrivingMenuCloseGeneration() noexcept;
 
 bool IsMenuRootActive() noexcept;
 void SetMenuRootActive(bool active) noexcept;

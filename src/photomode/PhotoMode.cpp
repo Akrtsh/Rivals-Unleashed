@@ -1792,6 +1792,15 @@ bool PollTriggerHold(
     return true;
 }
 
+// Driving Pause Menu exit button-release latch: masks held menu-exit buttons (B / Start / Back)
+// after closing the Driving Pause Menu until released so holding B to exit never triggers
+// Pursuit Tech bound to B on the first unpaused frame, while leaving throttle/brake/steer untouched.
+constexpr WORD      kMenuExitPadButtons  = 0x2000u | 0x0010u | 0x0020u; // B | Start | Back
+constexpr ULONGLONG kMenuExitLatchMaxMs  = 2000ULL;
+std::atomic<uint64_t>  g_seenMenuCloseGenPad{0};
+std::atomic<uint16_t>  g_menuExitPadMask{0};
+std::atomic<ULONGLONG> g_menuExitPadUntilMs{0};
+
 DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
     ru::hooks::ScopedActiveCall<uint32_t> callGuard(g_activeHookCalls);
     const FnXInputGetState orig = g_origXInputGetState.load(std::memory_order_acquire);
@@ -1881,6 +1890,26 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
 
     if (!isPrimaryPad) {
         return res;
+    }
+
+    const uint64_t closeGen = ru::state::GetDrivingMenuCloseGeneration();
+    if (closeGen != g_seenMenuCloseGenPad.load(std::memory_order_acquire)) {
+        g_seenMenuCloseGenPad.store(closeGen, std::memory_order_release);
+        const WORD heldExit = static_cast<WORD>(raw.wButtons & kMenuExitPadButtons);
+        g_menuExitPadMask.store(heldExit, std::memory_order_release);
+        if (heldExit != 0u) {
+            g_menuExitPadUntilMs.store(GetMonotonicTimeMs() + kMenuExitLatchMaxMs, std::memory_order_release);
+        }
+    }
+    const WORD exitMask = g_menuExitPadMask.load(std::memory_order_acquire);
+    if (exitMask != 0u) {
+        const WORD stillHeld = static_cast<WORD>(exitMask & raw.wButtons);
+        if (stillHeld == 0u || GetMonotonicTimeMs() >= g_menuExitPadUntilMs.load(std::memory_order_acquire)) {
+            g_menuExitPadMask.store(0u, std::memory_order_release);
+        } else {
+            g_menuExitPadMask.store(stillHeld, std::memory_order_release);
+            pState->Gamepad.wButtons &= static_cast<WORD>(~stillHeld);
+        }
     }
 
     // Inactive gameplay fast path: skip focus/session checks, QPC, and g_inputLock unless L3 is pressed or held.

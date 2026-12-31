@@ -204,6 +204,20 @@ void RunUiSystemUpdateImpl(
     if (const auto orig = reinterpret_cast<FnUISystemUpdate>(origAtom.load(std::memory_order_acquire))) {
         orig(uiSystem, deltaTime);
     }
+    if (ru::state::IsDrivingMenuOpen()) {
+        bool menuRootActive  = false;
+        bool inGarage        = false;
+        bool drivingMenuOpen = false;
+        ReadMenuRootSnapshotSeh(menuRootActive, inGarage, drivingMenuOpen);
+        if (!drivingMenuOpen) {
+            ru::state::SetMenuRootActive(menuRootActive);
+            ru::state::SetInGarageOrHideout(inGarage);
+            ru::state::SetDrivingMenuOpen(false);
+            if (!inGarage) {
+                ru::state::NotifyDrivingMenuClosed();
+            }
+        }
+    }
     g_uiPostCallbacks.ForEach([&](UiSystemUpdateCallback fn) { fn(uiSystem, deltaTime); });
 }
 
@@ -273,9 +287,13 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     ReadMenuRootSnapshotSeh(menuRootActive, inGarage, drivingMenuOpen);
     const bool screenFadeActive = IsScreenFadeWidgetActiveSeh();
 
+    const bool prevDrivingMenuOpen = ru::state::IsDrivingMenuOpen();
     ru::state::SetMenuRootActive(menuRootActive);
     ru::state::SetInGarageOrHideout(inGarage);
     ru::state::SetDrivingMenuOpen(drivingMenuOpen);
+    if (prevDrivingMenuOpen && !drivingMenuOpen && !inGarage) {
+        ru::state::NotifyDrivingMenuClosed();
+    }
     ru::state::SetScreenFadeActiveCached(screenFadeActive);
     UpdateWeatherSnapshotSeh();
     (void)ru::state::IncrementMainFrameSequence();

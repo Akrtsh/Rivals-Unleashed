@@ -14,6 +14,7 @@ namespace ru::state {
 namespace {
 
 std::atomic<uint64_t>  g_pausedSceneRevision{1ULL};
+std::atomic<uint64_t>  g_drivingMenuCloseGen{0ULL};
 std::atomic<int64_t>   g_lastGameplaySimQpc{0};
 std::atomic<float>     g_smoothedFrameDelta{1.0f / 30.0f};
 std::atomic<bool>      g_mode0LoadingActive{false};
@@ -83,6 +84,14 @@ void NotifyPausedSceneDirty() noexcept {
 
 uint64_t GetPausedSceneRevision() noexcept {
     return g_pausedSceneRevision.load(std::memory_order_acquire);
+}
+
+void NotifyDrivingMenuClosed() noexcept {
+    g_drivingMenuCloseGen.fetch_add(1ULL, std::memory_order_acq_rel);
+}
+
+uint64_t GetDrivingMenuCloseGeneration() noexcept {
+    return g_drivingMenuCloseGen.load(std::memory_order_acquire);
 }
 
 void NotifyGameplaySimTick() noexcept {

@@ -2,6 +2,7 @@
 #include "input/RawInputFix.h"
 
 #include "core/Callbacks.h"
+#include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Locks.h"
 #include "core/Logger.h"
@@ -114,6 +115,17 @@ constexpr uintptr_t kIatXGamepadTerminate  = 0x1413AB118ULL;
 constexpr uintptr_t kIatXGamepadGetList    = 0x1413AB120ULL;
 constexpr uintptr_t kIatXGamepadRelease    = 0x1413AB128ULL;
 constexpr uintptr_t kIatXGamepadInitialize = 0x1413AB130ULL;
+
+// Verified NFS14.exe v1.4.0.0 x64 .rdata IAT slots for USER32 cursor/capture APIs.
+// Every call site in NFS14.exe lives inside Win32RawMouse / Win32RawKeyboard:
+//   - ClipCursor              (0x1413AAE90): Win32RawMouse::applyClipCursor, setCaptured
+//   - SetCursorPos            (0x1413AAEA0): Win32RawMouse::recenterCursor, setCursorPos, setCursorLock, wndProc
+//   - ShowCursor              (0x1413AAEA8): Win32RawMouse::setCaptured, fb::setCursorVisibility
+//   - RegisterRawInputDevices (0x1413AAE68): Win32RawMouse/Win32RawKeyboard registration
+constexpr uintptr_t kIatUser32RegisterRawInputDevices = 0x1413AAE68ULL;
+constexpr uintptr_t kIatUser32ClipCursor              = 0x1413AAE90ULL;
+constexpr uintptr_t kIatUser32SetCursorPos            = 0x1413AAEA0ULL;
+constexpr uintptr_t kIatUser32ShowCursor              = 0x1413AAEA8ULL;
 
 struct EmptyXGamepadVector {
     void* begin = nullptr;
@@ -504,8 +516,19 @@ std::atomic<bool>                   g_maskedRawKeysDirty{false};
 std::atomic<bool>                   g_hasRawKeyboardState{false};
 std::atomic<KeyboardFilterCallback> g_keyboardFilterCallback{nullptr};
 std::atomic<bool>                   g_suppressBufferedKeyboard{false};
+
+// Driving Pause Menu exit key-release latch: masks held menu-exit keys (Esc, Backspace, B)
+// after closing the Driving Pause Menu until released so holding them never leaks into gameplay.
+constexpr uint8_t   kMenuExitKbDiks[3]  = { 0x01u, 0x0Eu, 0x30u }; // DIK_ESCAPE, DIK_BACK, DIK_B
+constexpr ULONGLONG kMenuExitKbMaxMs    = 2000ULL;
+std::atomic<uint64_t>  g_seenMenuCloseGenKb{0};
+std::atomic<uint8_t>   g_menuExitKbMask{0};
+std::atomic<ULONGLONG> g_menuExitKbUntilMs{0};
 std::atomic<bool>     g_mouseInputSuppressed{false};
 std::atomic<bool>     g_pendingRegisterRawMouse{false};
+std::atomic<bool>     g_pendingMouseCaptureSync{false};
+std::atomic<bool>     g_mouseCaptureActive{false};
+std::atomic<WindowMode> g_lastObservedWindowMode{WindowMode::Borderless};
 std::atomic<bool>     g_sawRawMouseInput{false};
 std::atomic<bool>     g_sawRawMouseWheel{false};
 std::atomic<bool>     g_sawRawMouseButtons{false};
@@ -514,6 +537,181 @@ std::atomic<int32_t>  g_mouseDeltaY{0};
 std::atomic<int32_t>  g_mouseWheelDelta{0};
 std::atomic<uint32_t> g_mouseButtons{0};
 std::atomic<uint32_t> g_mouseButtonsPressed{0};
+
+using FnClipCursor              = BOOL(WINAPI*)(const RECT* lpRect);
+using FnSetCursorPos            = BOOL(WINAPI*)(int x, int y);
+using FnShowCursor              = int(WINAPI*)(BOOL bShow);
+using FnRegisterRawInputDevices = BOOL(WINAPI*)(PCRAWINPUTDEVICE pRawInputDevices, UINT uiNumDevices, UINT cbSize);
+
+std::atomic<FnClipCursor>              g_origClipCursor{nullptr};
+std::atomic<FnSetCursorPos>            g_origSetCursorPos{nullptr};
+std::atomic<FnShowCursor>              g_origShowCursor{nullptr};
+std::atomic<FnRegisterRawInputDevices> g_origRegisterRawInputDevices{nullptr};
+
+bool IsWindowedOrBorderlessMode() noexcept {
+    return ru::Config::Get().windowMode != WindowMode::Fullscreen;
+}
+
+bool ShouldKeepMouseUncaptured() noexcept {
+    return IsWindowedOrBorderlessMode() &&
+           !g_mouseInputSuppressed.load(std::memory_order_acquire);
+}
+
+void EnsureOsCursorCountVisible() noexcept {
+    int count = ShowCursor(TRUE);
+    if (count > 0) {
+        ShowCursor(FALSE);
+        return;
+    }
+    for (int i = 0; i < 32 && count < 0; ++i) {
+        count = ShowCursor(TRUE);
+    }
+}
+
+void StripRawMouseLegacyBlockOnOwnerThread(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    UINT deviceCount = 0;
+    if (GetRegisteredRawInputDevices(nullptr, &deviceCount, sizeof(RAWINPUTDEVICE)) != 0 ||
+        deviceCount == 0 || deviceCount > 32) {
+        return;
+    }
+    RAWINPUTDEVICE existing[32]{};
+    UINT fetched = deviceCount;
+    if (GetRegisteredRawInputDevices(existing, &fetched, sizeof(RAWINPUTDEVICE)) == static_cast<UINT>(-1)) {
+        return;
+    }
+    for (UINT i = 0; i < fetched; ++i) {
+        if (existing[i].usUsagePage == 0x01 && existing[i].usUsage == 0x02 &&
+            (existing[i].dwFlags & (RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE)) != 0u) {
+            RAWINPUTDEVICE passive{};
+            passive.usUsagePage = 0x01;
+            passive.usUsage     = 0x02;
+            passive.dwFlags     = 0u;
+            passive.hwndTarget  = hwnd;
+            (void)RegisterRawInputDevices(&passive, 1u, sizeof(passive));
+            break;
+        }
+    }
+}
+
+void ClipCursorToClientRect(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
+        return;
+    }
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) {
+        return;
+    }
+    POINT tl{rc.left, rc.top};
+    POINT br{rc.right, rc.bottom};
+    if (ClientToScreen(hwnd, &tl) && ClientToScreen(hwnd, &br)) {
+        RECT screenRc{tl.x, tl.y, br.x, br.y};
+        (void)ClipCursor(&screenRc);
+    }
+}
+
+void RecenterCursorInClient(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
+        return;
+    }
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) {
+        return;
+    }
+    POINT center{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
+    if (ClientToScreen(hwnd, &center)) {
+        (void)SetCursorPos(center.x, center.y);
+    }
+}
+
+void ReleaseMouseCaptureOnOwnerThread(HWND hwnd, bool restoreArrowCursor) noexcept {
+    g_mouseCaptureActive.store(false, std::memory_order_release);
+    (void)ClipCursor(nullptr);
+    EnsureOsCursorCountVisible();
+    if (hwnd) {
+        StripRawMouseLegacyBlockOnOwnerThread(hwnd);
+    }
+    if (restoreArrowCursor) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    }
+}
+
+BOOL WINAPI Hooked_IatClipCursor(const RECT* lpRect) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeInputCalls);
+    FnClipCursor orig = g_origClipCursor.load(std::memory_order_acquire);
+    if (!orig) {
+        orig = &ClipCursor;
+    }
+    if (lpRect != nullptr && ShouldKeepMouseUncaptured()) {
+        return orig(nullptr);
+    }
+    return orig(lpRect);
+}
+
+BOOL WINAPI Hooked_IatSetCursorPos(int x, int y) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeInputCalls);
+    if (ShouldKeepMouseUncaptured()) {
+        return TRUE;
+    }
+    FnSetCursorPos orig = g_origSetCursorPos.load(std::memory_order_acquire);
+    return orig ? orig(x, y) : SetCursorPos(x, y);
+}
+
+int WINAPI Hooked_IatShowCursor(BOOL bShow) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeInputCalls);
+    if (bShow == FALSE && ShouldKeepMouseUncaptured()) {
+        // Satisfy Frostbite's fb::setCursorVisibility hide loop without driving the OS cursor
+        // display counter negative (keeps title bar, resize edges, and other monitors visible).
+        return -2;
+    }
+    FnShowCursor orig = g_origShowCursor.load(std::memory_order_acquire);
+    return orig ? orig(bShow) : ShowCursor(bShow);
+}
+
+BOOL WINAPI Hooked_IatRegisterRawInputDevices(
+    PCRAWINPUTDEVICE pRawInputDevices,
+    UINT uiNumDevices,
+    UINT cbSize) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeInputCalls);
+    FnRegisterRawInputDevices orig = g_origRegisterRawInputDevices.load(std::memory_order_acquire);
+    if (!orig) {
+        orig = &RegisterRawInputDevices;
+    }
+    if (pRawInputDevices == nullptr || uiNumDevices == 0u || uiNumDevices > 16u ||
+        cbSize != sizeof(RAWINPUTDEVICE) || !IsWindowedOrBorderlessMode()) {
+        return orig(pRawInputDevices, uiNumDevices, cbSize);
+    }
+
+    RAWINPUTDEVICE patched[16]{};
+    bool modified = false;
+    for (UINT i = 0u; i < uiNumDevices; ++i) {
+        patched[i] = pRawInputDevices[i];
+        if (patched[i].usUsagePage == 0x01u && patched[i].usUsage == 0x02u &&
+            (patched[i].dwFlags & RIDEV_REMOVE) == 0u &&
+            (patched[i].dwFlags & (RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE)) != 0u) {
+            patched[i].dwFlags &= ~static_cast<DWORD>(RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE);
+            modified = true;
+        }
+    }
+    return orig(modified ? patched : pRawInputDevices, uiNumDevices, cbSize);
+}
+
+void OnInputConfigChanged(const ru::Config& cfg) noexcept {
+    const WindowMode prev = g_lastObservedWindowMode.exchange(cfg.windowMode, std::memory_order_acq_rel);
+    if (prev != cfg.windowMode) {
+        g_pendingMouseCaptureSync.store(true, std::memory_order_release);
+        if (const auto hwnd = static_cast<HWND>(ru::state::GetGameWindowHwnd())) {
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+        }
+    }
+}
+
+void OnInputCleanExit() noexcept {
+    g_mouseCaptureActive.store(false, std::memory_order_release);
+    (void)ClipCursor(nullptr);
+}
 
 void ClearCachedInputOnFocusLoss() noexcept {
     {
@@ -579,6 +777,44 @@ void __fastcall Hooked_RawKeyboardUpdate(void* self, float dt, uint8_t skipFlag)
         }
     }
 
+    bool maskedMenuExitKey = false;
+    const uint64_t menuCloseGen = ru::state::GetDrivingMenuCloseGeneration();
+    if (menuCloseGen != g_seenMenuCloseGenKb.load(std::memory_order_acquire)) {
+        g_seenMenuCloseGenKb.store(menuCloseGen, std::memory_order_release);
+        uint8_t heldMask = 0u;
+        for (size_t i = 0; i < std::size(kMenuExitKbDiks); ++i) {
+            if ((frameKeys[kMenuExitKbDiks[i]] & 0x03u) != 0u) {
+                heldMask |= static_cast<uint8_t>(1u << i);
+            }
+        }
+        g_menuExitKbMask.store(heldMask, std::memory_order_release);
+        if (heldMask != 0u) {
+            g_menuExitKbUntilMs.store(GetTickCount64() + kMenuExitKbMaxMs, std::memory_order_release);
+        }
+    }
+    const uint8_t exitKbMask = g_menuExitKbMask.load(std::memory_order_acquire);
+    if (exitKbMask != 0u) {
+        const bool expired = (GetTickCount64() >= g_menuExitKbUntilMs.load(std::memory_order_acquire));
+        uint8_t remaining = 0u;
+        for (size_t i = 0; i < std::size(kMenuExitKbDiks); ++i) {
+            const uint8_t bit = static_cast<uint8_t>(1u << i);
+            if ((exitKbMask & bit) == 0u) {
+                continue;
+            }
+            const uint8_t dik = kMenuExitKbDiks[i];
+            if (!expired && (frameKeys[dik] & 0x03u) != 0u) {
+                remaining |= bit;
+                frameKeys[dik] = 0u;
+                maskedMenuExitKey = true;
+            } else if (frameKeys[dik] != 0u) {
+                // Suppress the release edge (bit 2) of a key whose press was masked.
+                frameKeys[dik] = 0u;
+                maskedMenuExitKey = true;
+            }
+        }
+        g_menuExitKbMask.store(remaining, std::memory_order_release);
+    }
+
     uint8_t rawSnapshot[256]{};
     uint8_t mutableGameKeys[256]{};
     bool anyKeyActivity = false;
@@ -636,7 +872,7 @@ void __fastcall Hooked_RawKeyboardUpdate(void* self, float dt, uint8_t skipFlag)
                 }
                 g_maskedRawKeysDirty.store(anyMasked, std::memory_order_release);
             }
-            if (modified || promotedFastTap) {
+            if (modified || promotedFastTap || maskedMenuExitKey) {
                 WriteRawKeyboardFrameSeh(self, frameKeys);
             }
         }
@@ -647,7 +883,7 @@ void __fastcall Hooked_RawKeyboardUpdate(void* self, float dt, uint8_t skipFlag)
             std::memset(g_maskedRawKeys, 0, sizeof(g_maskedRawKeys));
             g_maskedRawKeysDirty.store(false, std::memory_order_release);
         }
-        if (promotedFastTap) {
+        if (promotedFastTap || maskedMenuExitKey) {
             WriteRawKeyboardFrameSeh(self, frameKeys);
         }
     }
@@ -818,8 +1054,9 @@ void EnsureRawMouseRegisteredOnOwnerThread(HWND hwnd) noexcept {
         if (GetRegisteredRawInputDevices(existing, &fetched, sizeof(RAWINPUTDEVICE)) != static_cast<UINT>(-1)) {
             for (UINT i = 0; i < fetched; ++i) {
                 if (existing[i].usUsagePage == 0x01 && existing[i].usUsage == 0x02 &&
-                    (existing[i].hwndTarget == hwnd || existing[i].hwndTarget == nullptr)) {
-                    return; // Mouse raw input already registered for this window
+                    (existing[i].hwndTarget == hwnd || existing[i].hwndTarget == nullptr) &&
+                    (existing[i].dwFlags & (RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE)) == 0u) {
+                    return; // Passive mouse raw input already registered for this window
                 }
             }
         }
@@ -835,6 +1072,27 @@ void EnsureRawMouseRegisteredOnOwnerThread(HWND hwnd) noexcept {
     }
 }
 
+void SyncMouseCaptureOnOwnerThread(HWND hwnd, bool isForeground) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    const bool suppressed = g_mouseInputSuppressed.load(std::memory_order_acquire);
+    if (suppressed && isForeground && !IsIconic(hwnd)) {
+        EnsureRawMouseRegisteredOnOwnerThread(hwnd);
+        ClipCursorToClientRect(hwnd);
+        RecenterCursorInClient(hwnd);
+        SetCursor(nullptr);
+        g_mouseCaptureActive.store(true, std::memory_order_release);
+    } else if (ShouldKeepMouseUncaptured()) {
+        ReleaseMouseCaptureOnOwnerThread(hwnd, !isForeground);
+    } else if (!isForeground || IsIconic(hwnd)) {
+        ReleaseMouseCaptureOnOwnerThread(hwnd, true);
+    } else if (g_mouseCaptureActive.exchange(false, std::memory_order_acq_rel)) {
+        // Exited Photo Mode while in Exclusive Fullscreen: keep cursor clipped to client rect.
+        ClipCursorToClientRect(hwnd);
+    }
+}
+
 ru::events::WndProcResult RawInputWndProcObserver(void* rawHwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam) {
     ru::events::WndProcResult res{};
     const auto hwnd = static_cast<HWND>(rawHwnd);
@@ -845,10 +1103,24 @@ ru::events::WndProcResult RawInputWndProcObserver(void* rawHwnd, uint32_t msg, u
     if (g_pendingRegisterRawMouse.exchange(false, std::memory_order_acq_rel)) {
         EnsureRawMouseRegisteredOnOwnerThread(hwnd);
     }
+    if (g_pendingMouseCaptureSync.exchange(false, std::memory_order_acq_rel)) {
+        const bool fg = (GetForegroundWindow() == hwnd) && !IsIconic(hwnd);
+        SyncMouseCaptureOnOwnerThread(hwnd, fg);
+    }
 
     const bool suppressed = g_mouseInputSuppressed.load(std::memory_order_acquire);
 
     switch (msg) {
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT && (IsWindowedOrBorderlessMode() || suppressed)) {
+                const bool fg = (GetForegroundWindow() == hwnd) && !IsIconic(hwnd);
+                SetCursor(fg ? nullptr : LoadCursorW(nullptr, IDC_ARROW));
+                res.handled = true;
+                res.lresult = TRUE;
+                return res;
+            }
+            break;
+        }
         case WM_INPUT: {
             if (!suppressed) {
                 break;
@@ -895,6 +1167,9 @@ ru::events::WndProcResult RawInputWndProcObserver(void* rawHwnd, uint32_t msg, u
                                 g_mouseWheelDelta.fetch_add(static_cast<int32_t>(wheel), std::memory_order_relaxed);
                                 g_sawRawMouseWheel.store(true, std::memory_order_release);
                             }
+                        }
+                        if (ru::state::IsGameWindowForeground()) {
+                            RecenterCursorInClient(hwnd);
                         }
                         res.handled = true;
                         res.lresult = (IsWindowUnicode(hwnd) != FALSE)
@@ -957,10 +1232,27 @@ ru::events::WndProcResult RawInputWndProcObserver(void* rawHwnd, uint32_t msg, u
             break;
         case WM_KILLFOCUS:
             ClearCachedInputOnFocusLoss();
+            ReleaseMouseCaptureOnOwnerThread(hwnd, true);
             break;
+        case WM_ACTIVATE: {
+            const bool active = (LOWORD(wParam) != WA_INACTIVE) && (HIWORD(wParam) == 0u);
+            if (!active) {
+                ReleaseMouseCaptureOnOwnerThread(hwnd, true);
+            } else if (suppressed) {
+                SyncMouseCaptureOnOwnerThread(hwnd, true);
+            } else if (IsWindowedOrBorderlessMode()) {
+                ReleaseMouseCaptureOnOwnerThread(hwnd, false);
+            }
+            break;
+        }
         case WM_ACTIVATEAPP:
             if (wParam == FALSE) {
                 ClearCachedInputOnFocusLoss();
+                ReleaseMouseCaptureOnOwnerThread(hwnd, true);
+            } else if (suppressed) {
+                SyncMouseCaptureOnOwnerThread(hwnd, !IsIconic(hwnd));
+            } else if (IsWindowedOrBorderlessMode()) {
+                ReleaseMouseCaptureOnOwnerThread(hwnd, false);
             }
             break;
         default:
@@ -975,9 +1267,72 @@ void InstallRawInputFix() {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    g_lastObservedWindowMode.store(ru::Config::Get().windowMode, std::memory_order_release);
+    ru::events::RegisterOnConfigChanged(&OnInputConfigChanged);
+    ru::events::RegisterOnCleanExit(&OnInputCleanExit);
     ru::events::RegisterWndProcObserver(&RawInputWndProcObserver);
     if (!ru::mem::IsMainExecutableRivalsX64()) {
         return;
+    }
+
+    // Prevent stock Win32RawMouse from clipping, recentering, globally hiding via ShowCursor,
+    // or blocking legacy mouse messages (RIDEV_NOLEGACY) in Windowed/Borderless mode unless
+    // Photo Mode is actively capturing relative mouse look.
+    {
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        HMODULE hWin32u = GetModuleHandleW(L"win32u.dll");
+        auto isUser32Target = [hUser32, hWin32u](uintptr_t p, const char* exportName) noexcept -> bool {
+            if (!ru::seh::IsPlausibleUserPtr(p)) {
+                return false;
+            }
+            if ((hUser32 != nullptr && ru::mem::IsPointerInsideModule(hUser32, p)) ||
+                (hWin32u != nullptr && ru::mem::IsPointerInsideModule(hWin32u, p))) {
+                return true;
+            }
+            return hUser32 != nullptr &&
+                   p == reinterpret_cast<uintptr_t>(GetProcAddress(hUser32, exportName));
+        };
+
+        uintptr_t pClip = 0, pSetPos = 0, pShow = 0, pRegRaw = 0;
+        if (ru::seh::SafeReadPtr(kIatUser32ClipCursor, pClip) && isUser32Target(pClip, "ClipCursor") &&
+            ru::seh::SafeReadPtr(kIatUser32SetCursorPos, pSetPos) && isUser32Target(pSetPos, "SetCursorPos") &&
+            ru::seh::SafeReadPtr(kIatUser32ShowCursor, pShow) && isUser32Target(pShow, "ShowCursor") &&
+            ru::seh::SafeReadPtr(kIatUser32RegisterRawInputDevices, pRegRaw) && isUser32Target(pRegRaw, "RegisterRawInputDevices")) {
+            g_origClipCursor.store(reinterpret_cast<FnClipCursor>(pClip), std::memory_order_release);
+            g_origSetCursorPos.store(reinterpret_cast<FnSetCursorPos>(pSetPos), std::memory_order_release);
+            g_origShowCursor.store(reinterpret_cast<FnShowCursor>(pShow), std::memory_order_release);
+            g_origRegisterRawInputDevices.store(reinterpret_cast<FnRegisterRawInputDevices>(pRegRaw), std::memory_order_release);
+
+            void* origClip = nullptr;
+            void* origSetPos = nullptr;
+            void* origShow = nullptr;
+            void* origRegRaw = nullptr;
+            const ru::hooks::VtablePatchSpec kMouseIatPatches[] = {
+                {kIatUser32ClipCursor,              0u, reinterpret_cast<void*>(&Hooked_IatClipCursor),              &origClip,   "User32::ClipCursor"},
+                {kIatUser32SetCursorPos,            0u, reinterpret_cast<void*>(&Hooked_IatSetCursorPos),            &origSetPos, "User32::SetCursorPos"},
+                {kIatUser32ShowCursor,              0u, reinterpret_cast<void*>(&Hooked_IatShowCursor),              &origShow,   "User32::ShowCursor"},
+                {kIatUser32RegisterRawInputDevices, 0u, reinterpret_cast<void*>(&Hooked_IatRegisterRawInputDevices), &origRegRaw, "User32::RegisterRawInputDevices"},
+            };
+            ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeInputCalls, 200);
+            if (tx.AddVtablePatchTable(kMouseIatPatches, std::size(kMouseIatPatches))) {
+                tx.Commit();
+                if (origClip)   g_origClipCursor.store(reinterpret_cast<FnClipCursor>(origClip), std::memory_order_release);
+                if (origSetPos) g_origSetCursorPos.store(reinterpret_cast<FnSetCursorPos>(origSetPos), std::memory_order_release);
+                if (origShow)   g_origShowCursor.store(reinterpret_cast<FnShowCursor>(origShow), std::memory_order_release);
+                if (origRegRaw) g_origRegisterRawInputDevices.store(reinterpret_cast<FnRegisterRawInputDevices>(origRegRaw), std::memory_order_release);
+                ru::log::Debug("RawInputFix: Armed uncaptured Windowed/Borderless mouse policy (4/4 User32 IAT hooks).");
+            } else {
+                tx.Rollback();
+                g_origClipCursor.store(nullptr, std::memory_order_release);
+                g_origSetCursorPos.store(nullptr, std::memory_order_release);
+                g_origShowCursor.store(nullptr, std::memory_order_release);
+                g_origRegisterRawInputDevices.store(nullptr, std::memory_order_release);
+                ru::log::Warn("RawInputFix: Failed to patch User32 mouse IAT slots; rolled back.");
+            }
+        } else {
+            ru::log::Warn("RawInputFix: Unexpected User32 IAT targets for mouse capture guard; skipping.");
+        }
     }
 
     // Hook Win32RawKeyboard::update (0x14034A7B0, vtable 0x141453670 slot 1) so Photo Mode
@@ -1198,13 +1553,14 @@ void SetMouseInputSuppressed(bool suppressed) noexcept {
         if (suppressed) {
             g_mouseButtons.store(0u, std::memory_order_release);
         }
+        g_pendingMouseCaptureSync.store(true, std::memory_order_release);
     }
-    if (suppressed) {
-        if (const auto hwnd = static_cast<HWND>(ru::state::GetGameWindowHwnd())) {
-            if (!g_sawRawMouseInput.load(std::memory_order_acquire)) {
-                g_pendingRegisterRawMouse.store(true, std::memory_order_release);
-                PostMessageW(hwnd, WM_NULL, 0, 0);
-            }
+    if (const auto hwnd = static_cast<HWND>(ru::state::GetGameWindowHwnd())) {
+        if (suppressed && !g_sawRawMouseInput.load(std::memory_order_acquire)) {
+            g_pendingRegisterRawMouse.store(true, std::memory_order_release);
+        }
+        if (prev != suppressed || (suppressed && !g_sawRawMouseInput.load(std::memory_order_acquire))) {
+            PostMessageW(hwnd, WM_NULL, 0, 0);
         }
     }
 }
